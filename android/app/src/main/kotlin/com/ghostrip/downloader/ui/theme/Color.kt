@@ -1,0 +1,20 @@
+package com.ghostrip.downloader.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+// Exact original Desktop GhostRip (Darkmatter Studio) palette from src/styles.css
+val BgDark = Color(0xFF0D0C10)
+val PanelDark = Color(0xD9141418)
+val RecessedDark = Color(0xE60A0A0D)
+val BorderSubtle = Color(0x16FFFFFF)     // rgba(255, 255, 255, 0.085)
+val BorderHighlight = Color(0x2BFFFFFF)  // rgba(255, 255, 255, 0.17)
+
+val FgBright = Color(0xFFF4F4F6)
+val FgNormal = Color(0xFFC9C9CE)
+val FgMuted = Color(0xFF7C7C85)
+val AccentOrange = Color(0xFFE78A53)
+val AccentOrangeSoft = Color(0x22E78A53)
+val AccentOnOrange = Color(0xFF121113)
+val TealSecondary = Color(0xFF5F8787)
+val OkGreen = Color(0xFF34D399)
+val DangerRed = Color(0xFFF87171)

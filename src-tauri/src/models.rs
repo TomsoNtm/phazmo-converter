@@ -1,0 +1,326 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EncodingSpeed {
+    Eco,
+    Balanced,
+    Turbo,
+}
+
+impl Default for EncodingSpeed {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioFormat {
+    M4a,
+    Mp3,
+    Flac,
+    Opus,
+}
+
+impl Default for AudioFormat {
+    fn default() -> Self {
+        Self::M4a
+    }
+}
+
+impl AudioFormat {
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Flac => "flac",
+            Self::Opus => "opus",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioQuality {
+    Best,
+    #[serde(rename = "320")]
+    Kbps320,
+    #[serde(rename = "256")]
+    Kbps256,
+    #[serde(rename = "192")]
+    Kbps192,
+    #[serde(rename = "128")]
+    Kbps128,
+}
+
+impl Default for AudioQuality {
+    fn default() -> Self {
+        Self::Best
+    }
+}
+
+impl AudioQuality {
+    pub fn bitrate_kbps(&self) -> Option<u32> {
+        match self {
+            Self::Best => None,
+            Self::Kbps320 => Some(320),
+            Self::Kbps256 => Some(256),
+            Self::Kbps192 => Some(192),
+            Self::Kbps128 => Some(128),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateStatus {
+    None,
+    InPlaylist,
+    InFolder,
+    InArchive,
+}
+
+impl Default for DuplicateStatus {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamCandidate {
+    pub kind: StreamKind,
+    pub protocol: StreamProtocol,
+    pub codec: StreamCodec,
+    pub bitrate_kbps: u32,
+    pub url: String,
+    pub badge: String,
+    pub is_original_download: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamKind {
+    Original,
+    Transcoding,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamProtocol {
+    Progressive,
+    Hls,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamCodec {
+    Original,
+    Aac,
+    Mp3,
+    Opus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackInfo {
+    pub id: u64,
+    pub title: String,
+    pub raw_title: String,
+    pub artist: String,
+    pub uploader: String,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<u32>,
+    pub duration_ms: u64,
+    pub playback_count: Option<u64>,
+    pub permalink_url: String,
+    pub artwork_url: Option<String>,
+    pub artwork_url_hi_res: Option<String>,
+    pub waveform_url: Option<String>,
+    pub track_number: Option<u32>,
+    pub track_total: Option<u32>,
+    pub best_stream: Option<StreamCandidate>,
+    pub streams: Vec<StreamCandidate>,
+    pub duplicate_status: DuplicateStatus,
+    pub suggested_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveResult {
+    pub kind: String, // "track" | "playlist" | "user_tracks" | "user_likes"
+    pub title: String,
+    pub artist: String,
+    pub artwork_url: Option<String>,
+    pub permalink_url: String,
+    pub tracks: Vec<TrackInfo>,
+    pub duplicate_count: usize,
+}
+
+fn default_filename_template() -> String {
+    "{title}".to_string()
+}
+
+fn default_flac_compression() -> u8 {
+    5
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub output_dir: String,
+    pub format: AudioFormat,
+    pub quality: AudioQuality,
+    pub embed_artwork: bool,
+    pub embed_metadata: bool,
+    pub smart_artist_split: bool,
+    pub skip_duplicates: bool,
+    pub create_playlist_subfolder: bool,
+    pub concurrency: usize,
+    pub oauth_token: String,
+    pub cached_client_id: Option<String>,
+    #[serde(default)]
+    pub normalize_audio: bool,
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
+    #[serde(default = "default_flac_compression")]
+    pub flac_compression: u8,
+    #[serde(default = "default_true")]
+    pub preload_preview: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub window_glass: bool,
+    #[serde(default)]
+    pub download_lyrics: bool,
+    #[serde(default)]
+    pub encoding_speed: EncodingSpeed,
+    #[serde(default)]
+    pub yt_cookies_browser: String,
+    #[serde(default)]
+    pub sponsorblock_enabled: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let music_dir = dirs::audio_dir()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("Phazmo");
+        Self {
+            output_dir: music_dir.to_string_lossy().to_string(),
+            format: AudioFormat::M4a,
+            quality: AudioQuality::Best,
+            embed_artwork: true,
+            embed_metadata: true,
+            smart_artist_split: true,
+            skip_duplicates: true,
+            create_playlist_subfolder: true,
+            concurrency: 3,
+            oauth_token: String::new(),
+            cached_client_id: None,
+            normalize_audio: false,
+            filename_template: default_filename_template(),
+            flac_compression: default_flac_compression(),
+            preload_preview: true,
+            onboarding_completed: false,
+            minimize_to_tray: true,
+            window_glass: true,
+            download_lyrics: false,
+            encoding_speed: EncodingSpeed::Balanced,
+            yt_cookies_browser: String::new(),
+            sponsorblock_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadTrackRequest {
+    pub track: TrackInfo,
+    pub custom_filename: Option<String>,
+    pub trim_start_sec: Option<f64>,
+    pub trim_end_sec: Option<f64>,
+    #[serde(default)]
+    pub fade_in_sec: Option<f64>,
+    #[serde(default)]
+    pub fade_out_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadBatchRequest {
+    pub playlist_title: Option<String>,
+    pub tracks: Vec<DownloadTrackRequest>,
+    pub output_dir: String,
+    pub format: AudioFormat,
+    pub quality: AudioQuality,
+    pub embed_artwork: bool,
+    pub embed_metadata: bool,
+    pub create_playlist_subfolder: bool,
+    pub concurrency: usize,
+    #[serde(default)]
+    pub normalize_audio: bool,
+    #[serde(default)]
+    pub flac_compression: Option<u8>,
+    #[serde(default)]
+    pub download_lyrics: bool,
+    #[serde(default)]
+    pub encoding_speed: EncodingSpeed,
+    #[serde(default)]
+    pub yt_cookies_browser: String,
+    #[serde(default)]
+    pub sponsorblock_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressEvent {
+    pub job_id: String,
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub stage: String, // "queued" | "downloading" | "converting" | "tagging" | "done" | "error" | "cancelled"
+    pub progress: f32, // 0.0..=100.0
+    pub speed_mbps: f32,
+    pub output_path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegStatus {
+    pub available: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegDownloadEvent {
+    pub stage: String, // "downloading" | "extracting" | "ready" | "error"
+    pub progress: f32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryTrack {
+    pub path: String,
+    pub filename: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_sec: u64,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+    pub artwork_data_url: Option<String>,
+}

@@ -1,0 +1,41 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# Local compiled binaries, release staging & secrets (distributed via GitHub Releases, not Git)
+*.exe
+*.msi
+*.apk
+*.aab
+*.zip
+_backups/
+release_assets/
+.env
+.env.*
+*.keystore
+*.jks
+
+# Android build outputs & local SDK config (source code in android/ IS tracked)
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+
+# Local experimental prototypes / scratch directories & local media generator scripts
+concepts/
+sounddrop-blood/
+sounddrop-rust-cli/
+_motion_lab/
+scripts/generate_readme_media.py
+__pycache__/
+*.pyc
+src-tauri/icons/source-ascii-master.png
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

@@ -1,0 +1,94 @@
+<resources>
+    <string name="app_name">Phazmo</string>
+    <string name="brand_upper">PHAZMO</string>
+
+    <!-- Status & Top Bar -->
+    <string name="status_ready">GOTOWY</string>
+    <string name="status_init">ŁADOWANIE</string>
+    <string name="status_updating">AKTUALIZACJA</string>
+    <string name="status_error">BŁĄD</string>
+    <string name="engine_dialog_title">Silnik pobierania</string>
+    <string name="engine_dialog_ready">yt-dlp i FFmpeg są gotowe do pracy.</string>
+    <string name="engine_dialog_loading">Inicjalizacja wbudowanego yt-dlp i FFmpeg…</string>
+    <string name="engine_dialog_update">Sprawdź aktualizację yt-dlp</string>
+    <string name="engine_dialog_close">Zamknij</string>
+
+    <!-- Tabs -->
+    <string name="tab_downloader">Pobieranie</string>
+    <string name="tab_library">Biblioteka</string>
+    <string name="tab_settings">Ustawienia</string>
+
+    <!-- Downloader Screen -->
+    <string name="url_prefix">URL</string>
+    <string name="url_placeholder">Spotify, SoundCloud, YouTube…</string>
+    <string name="cd_paste">Wklej</string>
+    <string name="cd_clear">Wyczyść</string>
+    <string name="export_target">FORMAT EKSPORTU</string>
+    <string name="spotify_ready">GOTOWE NA SPOTIFY</string>
+    <string name="btn_export_audio">POBIERZ AUDIO</string>
+    <string name="queue_header">KOLEJKA · %1$d</string>
+    <string name="recent_header">OSTATNIO POBRANE</string>
+    <string name="btn_clear">Wyczyść</string>
+    <string name="btn_cancel">Anuluj</string>
+    <string name="btn_listen">Odsłuchaj</string>
+    <string name="empty_title">Wklej link albo Udostępnij → Phazmo</string>
+    <string name="empty_subtitle">Spotify · SoundCloud · YouTube · 1000+ stron</string>
+
+    <!-- Clipboard Banner -->
+    <string name="clipboard_detected">Wykryto link (%1$s) — wkleić?</string>
+    <string name="clipboard_paste">Wklej</string>
+    <string name="source_spotify">Spotify</string>
+    <string name="source_youtube">YouTube</string>
+    <string name="source_soundcloud">SoundCloud</string>
+    <string name="source_bandcamp">Bandcamp</string>
+    <string name="source_music">Muzyka</string>
+
+    <!-- Library Screen -->
+    <string name="library_empty_title">Brak pobranych utworów</string>
+    <string name="library_empty_subtitle">Pliki zapisane w %1$s pojawią się tutaj.</string>
+    <string name="library_count">%1$d utworów w %2$s</string>
+    <string name="library_refresh">Odśwież</string>
+    <string name="no_audio_player">Brak odtwarzacza audio na urządzeniu</string>
+    <string name="chooser_listen">Odsłuchaj w…</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_folder_title">FOLDER ZAPISU</string>
+    <string name="settings_folder_default">Music/Phazmo (Domyślny)</string>
+    <string name="settings_folder_choose">Wybierz folder</string>
+    <string name="settings_folder_reset">Przywróć domyślny</string>
+    <string name="settings_default_format">DOMYŚLNY FORMAT</string>
+    <string name="settings_filename_title">NAZWA PLIKU</string>
+    <string name="settings_filename_hint">Tagi: {artist}, {title}, {album}</string>
+    <string name="settings_engine_title">SILNIK (YT-DLP I FFMPEG)</string>
+    <string name="settings_update_ytdlp">Aktualizuj yt-dlp</string>
+    <string name="settings_updating">Sprawdzanie aktualizacji…</string>
+
+    <!-- Share BottomSheet -->
+    <string name="share_title">Pobierz przez Phazmo</string>
+    <string name="share_download_bg">Pobierz w tle</string>
+    <string name="share_started_toast">Pobieranie uruchomione w tle…</string>
+
+    <!-- Service & Notifications -->
+    <string name="notif_channel_progress">Aktywne pobieranie</string>
+    <string name="notif_channel_done">Zakończone pobierania</string>
+    <string name="notif_downloading_title">Pobieranie audio…</string>
+    <string name="notif_done_single_title">Pobrano utwór</string>
+    <string name="notif_done_batch_title">Zakończono kolejkę</string>
+    <string name="notif_done_batch_text">Zapisano %1$d utworów w %2$s</string>
+    <string name="notif_error_title">Błąd pobierania</string>
+
+    <!-- Stages -->
+    <string name="stage_queued">W kolejce…</string>
+    <string name="stage_matching">Dopasowywanie utworu…</string>
+    <string name="stage_downloading">Pobieranie strumienia…</string>
+    <string name="stage_converting">Konwersja i tagowanie…</string>
+    <string name="stage_saving">Zapisywanie pliku…</string>
+    <string name="stage_done">Gotowe</string>
+    <string name="stage_cancelled">Anulowano</string>
+    <string name="stage_error">Błąd</string>
+    <string name="saved_single">Zapisano: %1$s</string>
+    <string name="saved_multiple">Zapisano %1$d plików</string>
+    <string name="ytdlp_updated">yt-dlp zaktualizowany</string>
+    <string name="ytdlp_up_to_date">yt-dlp jest już aktualny</string>
+    <string name="ytdlp_update_failed">Nie udało się sprawdzić aktualizacji</string>
+</resources>

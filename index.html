@@ -1,0 +1,987 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Phazmo</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Subtle Animated Ambient ASCII Background Pattern -->
+      <canvas id="bg-ascii-canvas" class="bg-ascii-canvas" aria-hidden="true"></canvas>
+
+      <!-- Top Studio Header (zero left sidebar; drag region + centered pill tabs + minimal window controls) -->
+      <header class="studio-header" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <img src="/mascot.png" class="brand-mascot" alt="" data-tauri-drag-region />
+          <span class="brand-name" data-tauri-drag-region>PHAZMO</span>
+        </div>
+
+        <nav class="top-tabs" role="tablist" aria-label="Nawigacja">
+          <button id="nav-home" type="button" class="top-tab active" role="tab">Downloader</button>
+          <button id="nav-library" type="button" class="top-tab" role="tab">
+            Library <span id="lib-count" class="tab-count">0</span>
+          </button>
+          <button id="nav-settings" type="button" class="top-tab" role="tab">Settings</button>
+        </nav>
+
+        <div class="header-right">
+          <button id="btn-update-pill" type="button" class="update-pill hidden" title="New Phazmo update available">
+            <span id="update-pill-text">Update</span>
+          </button>
+          <button id="btn-queue-drawer" type="button" class="queue-toggle-btn" title="Download Queue">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6"></line>
+              <line x1="8" y1="12" x2="21" y2="12"></line>
+              <line x1="8" y1="18" x2="21" y2="18"></line>
+              <circle cx="3.5" cy="6" r="1"></circle>
+              <circle cx="3.5" cy="12" r="1"></circle>
+              <circle cx="3.5" cy="18" r="1"></circle>
+            </svg>
+            <span>Queue</span>
+            <span id="queue-badge" class="queue-badge hidden">0</span>
+          </button>
+          <div class="win-controls">
+            <button id="btn-win-min" type="button" class="win-btn" title="Minimize" aria-label="Minimize">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <line x1="5" y1="12" x2="19" y2="12"></line>
+              </svg>
+            </button>
+            <button id="btn-win-max" type="button" class="win-btn" title="Maximize" aria-label="Maximize">
+              <svg id="win-icon-max" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+              </svg>
+              <svg id="win-icon-restore" class="hidden" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="7" width="13" height="13" rx="2"></rect>
+                <path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"></path>
+              </svg>
+            </button>
+            <button id="btn-win-close" type="button" class="win-btn win-btn-close" title="Close" aria-label="Close">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- FFmpeg auto-install banner (only when missing) -->
+      <div id="ffmpeg-banner" class="ffmpeg-banner hidden">
+        <div class="ffmpeg-banner-top">
+          <span id="ffmpeg-banner-msg">FFmpeg engine is required to export M4A/MP3/FLAC audio.</span>
+          <button id="btn-install-ffmpeg" class="btn btn-accent btn-sm">Install FFmpeg</button>
+        </div>
+        <div id="ffmpeg-progress-track" class="progress-track hidden">
+          <div id="ffmpeg-progress-fill" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <!-- TAB 1: DOWNLOADER (Darkmatter Studio 2-Column Deck) -->
+      <div id="view-home" class="tab-view">
+        <main class="studio-main">
+          <!-- Full-Width Command URL Input with discrete Clear (X) button -->
+          <div id="url-bar" class="url-bar">
+            <span class="url-prefix">URL</span>
+            <input
+              id="url-input"
+              type="text"
+              placeholder="Paste or drag a link (Spotify, SoundCloud, YouTube, YT Music...) or drop a file"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="btn-url-clear" type="button" class="url-clear-btn hidden" title="Clear URL" aria-label="Clear URL">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+              </svg>
+            </button>
+            <button id="btn-resolve" class="btn-analyze" title="Analyze link">
+              <span id="resolve-arrow">ANALYZE</span>
+              <span id="resolve-spinner" class="spinner hidden"></span>
+            </button>
+          </div>
+          <p id="url-error" class="inline-error hidden"></p>
+
+          <!-- 2-Column Studio Deck -->
+          <div class="studio-deck">
+            <!-- LEFT PANEL: Signal, Semi-3D ASCII CD (Drag & Drop zone), Waveform Trim, Metadata / Playlist -->
+            <section id="deck-left" class="studio-panel deck-left">
+              <div class="panel-head">
+                <div class="panel-head-left">
+                  <button id="btn-back-playlist" type="button" class="btn-back-pl hidden">← Playlist</button>
+                  <span>SIGNAL &amp; TRIM DECK</span>
+                </div>
+                <span id="deck-range-readout" class="mono-dim">READY</span>
+              </div>
+
+              <!-- Idle State: Large Semi-3D Tilted Spinning ASCII CD + Local File Drop Zone -->
+              <div id="idle-stage" class="idle-stage">
+                <canvas id="ascii-cd-3d" class="ascii-cd-3d"></canvas>
+                <div class="idle-caption">
+                  <span class="idle-title">Paste a link or drop an audio / video file</span>
+                  <span class="idle-sub">Spotify · SoundCloud · YouTube · Local (.mp4 .mkv .wav .flac .mp3 .m4a)</span>
+                  <button id="btn-browse-local" type="button" class="btn-browse-local">Browse Local File…</button>
+                </div>
+              </div>
+
+              <!-- Loaded Preview State -->
+              <div id="preview-section" class="preview-body hidden">
+                <div class="preview-header">
+                  <div id="preview-art-wrap" class="preview-art-wrap" title="Click to change cover art">
+                    <img id="preview-art" class="preview-art" alt="Cover" />
+                    <span class="preview-art-edit">EDIT</span>
+                  </div>
+                  <div class="preview-meta">
+                    <h2 id="preview-title" class="preview-title"></h2>
+                    <p id="preview-artist" class="preview-artist"></p>
+                    <div class="preview-stats-row">
+                      <div id="preview-stats" class="preview-stats"></div>
+                      <button id="btn-switch-source" type="button" class="text-btn source-switch-btn hidden" title="Pick a different YouTube audio match">Switch Source</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Single-Track Zoomable Waveform Trim -->
+                <div id="trim-panel" class="trim-panel hidden">
+                  <div class="trim-bar">
+                    <div class="trim-play-group">
+                      <button id="btn-play-preview" type="button" class="play-btn" title="Play / Pause (Space)">
+                        <svg id="icon-play" width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+                          <polygon points="6 3 20 12 6 21 6 3"></polygon>
+                        </svg>
+                        <svg id="icon-pause" class="hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+                          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                        </svg>
+                        <span id="play-spinner" class="spinner spinner-xs hidden"></span>
+                      </button>
+                      <span id="trim-playhead" class="trim-time">0:00</span>
+                      <span id="trim-summary" class="trim-summary"></span>
+                      <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
+                        <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
+                          <svg class="vol-icon-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                          </svg>
+                          <svg class="vol-icon-off hidden" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                            <line x1="23" y1="9" x2="17" y2="15"></line>
+                            <line x1="17" y1="9" x2="23" y2="15"></line>
+                          </svg>
+                        </button>
+                        <input id="trim-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
+                        <span id="trim-vol-tip" class="vol-tip">60%</span>
+                      </div>
+                    </div>
+                    <div class="trim-actions">
+                      <label class="fade-pill" title="Fade In duration">
+                        <span>IN</span>
+                        <select id="select-fade-in" class="fade-select">
+                          <option value="0">0s</option>
+                          <option value="0.5">0.5s</option>
+                          <option value="1">1s</option>
+                          <option value="2">2s</option>
+                          <option value="3">3s</option>
+                          <option value="5">5s</option>
+                        </select>
+                      </label>
+                      <label class="fade-pill" title="Fade Out duration">
+                        <span>OUT</span>
+                        <select id="select-fade-out" class="fade-select">
+                          <option value="0">0s</option>
+                          <option value="0.5">0.5s</option>
+                          <option value="1">1s</option>
+                          <option value="2">2s</option>
+                          <option value="3">3s</option>
+                          <option value="5">5s</option>
+                        </select>
+                      </label>
+                      <button id="btn-auto-trim" type="button" class="text-btn">Trim Silence</button>
+                      <button id="btn-reset-trim" type="button" class="text-btn hidden">Reset</button>
+                    </div>
+                  </div>
+
+                  <div id="waveform-wrap" class="waveform-wrap">
+                    <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
+                    <div id="waveform-skeleton" class="waveform-skeleton hidden" aria-live="polite">
+                      <div class="wave-skel-bars" aria-hidden="true">
+                        <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                        <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                        <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                      </div>
+                      <span id="wave-skel-label" class="wave-skel-label">Fetching audio preview…</span>
+                    </div>
+                    <span id="zoom-badge" class="zoom-badge hidden">4.5× ZOOM</span>
+                    <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I)">
+                      <span class="trim-grip"></span>
+                    </div>
+                    <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O)">
+                      <span class="trim-grip"></span>
+                    </div>
+                  </div>
+
+                  <div class="trim-foot">
+                    <span class="time-edit-wrap" title="Click to edit start time">START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
+                    <span id="trim-clip-duration" class="trim-clip-pill" title="Selected clip duration">Clip: 0:00</span>
+                    <span class="trim-hint">Space: Play · I/O: In/Out · Scroll: Zoom</span>
+                    <span class="time-edit-wrap" title="Click to edit end time">END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
+                  </div>
+                </div>
+
+                <!-- Single-Track Live Metadata Editor -->
+                <div id="meta-editor" class="meta-editor hidden">
+                  <div class="meta-editor-bar">
+                    <span class="mono-label">METADATA TAGS</span>
+                    <div class="meta-editor-actions">
+                      <button id="btn-change-cover" type="button" class="text-btn">Cover…</button>
+                      <button id="btn-swap-meta" type="button" class="text-btn">⇄ Swap</button>
+                      <button id="btn-use-uploader" type="button" class="text-btn">Use Uploader</button>
+                    </div>
+                  </div>
+                  <div class="meta-grid">
+                    <div class="meta-field">
+                      <label for="meta-title">TITLE</label>
+                      <input id="meta-title" class="studio-in" type="text" placeholder="Track title" spellcheck="false" />
+                    </div>
+                    <div class="meta-field">
+                      <label for="meta-artist">ARTIST</label>
+                      <input id="meta-artist" class="studio-in" type="text" placeholder="Artist" spellcheck="false" />
+                    </div>
+                    <div class="meta-field">
+                      <label for="meta-album">ALBUM</label>
+                      <input id="meta-album" class="studio-in" type="text" placeholder="Album" spellcheck="false" />
+                    </div>
+                    <div class="meta-field">
+                      <label for="meta-year">YEAR</label>
+                      <input id="meta-year" class="studio-in" type="text" maxlength="4" placeholder="2026" inputmode="numeric" />
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Playlist / Album Batch Queue -->
+                <div id="playlist-panel" class="playlist-panel hidden">
+                  <div class="playlist-toolbar">
+                    <div class="playlist-counts">
+                      <span id="playlist-selected-count">0 selected</span>
+                      <span id="playlist-dup-badge" class="badge-dup hidden"></span>
+                    </div>
+                    <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
+                    <div class="playlist-actions">
+                      <button id="btn-select-new" class="text-btn">New Only</button>
+                      <button id="btn-select-all" class="text-btn">Select All</button>
+                      <button id="btn-select-none" class="text-btn">None</button>
+                    </div>
+                  </div>
+                  <div id="tracklist" class="tracklist"></div>
+                </div>
+              </div>
+            </section>
+
+            <!-- RIGHT PANEL: Export Target + Mini Semi-3D ASCII CD + Morphing CTA -->
+            <section id="export-panel" class="studio-panel deck-right">
+              <div class="panel-head">
+                <span>EXPORT TARGET</span>
+                <span id="est-size" class="mono-teal"></span>
+              </div>
+
+              <!-- 2x2 Tactile Format Selector -->
+              <div class="fmt-grid">
+                <button type="button" class="fmt-btn active" data-fmt="m4a" data-q="best">
+                  <span class="fmt-name">M4A · Best</span>
+                  <span class="fmt-desc">AAC 1:1 Remux</span>
+                </button>
+                <button type="button" class="fmt-btn" data-fmt="mp3" data-q="320">
+                  <span class="fmt-name">MP3 · 320k</span>
+                  <span class="fmt-desc">ID3v2.3 Universal</span>
+                </button>
+                <button type="button" class="fmt-btn" data-fmt="flac" data-q="best">
+                  <span class="fmt-name">FLAC</span>
+                  <span class="fmt-desc">Lossless Archive</span>
+                </button>
+                <button type="button" class="fmt-btn" data-fmt="opus" data-q="best">
+                  <span class="fmt-name">OPUS</span>
+                  <span class="fmt-desc">Original Stream</span>
+                </button>
+              </div>
+
+              <!-- Context-aware Bitrate / Compression / Stream Copy row -->
+              <div class="quality-inline">
+                <label id="quality-label" class="mono-label" for="select-quality">BITRATE</label>
+                <span id="stream-copy-pill" class="stream-copy-pill hidden">Original / Stream Copy</span>
+                <select id="select-quality" class="studio-select">
+                  <option value="best">Best Available</option>
+                  <option value="320">320 kbps</option>
+                  <option value="256">256 kbps</option>
+                  <option value="192">192 kbps</option>
+                  <option value="128">128 kbps</option>
+                </select>
+                <select id="select-flac-level" class="studio-select hidden">
+                  <option value="0">0 · Largest file (Fastest)</option>
+                  <option value="3">3 · Larger file (Fast)</option>
+                  <option value="5" selected>5 · Balanced (Recommended)</option>
+                  <option value="8">8 · Smallest file (Max compression)</option>
+                </select>
+                <!-- Hidden format mirror for JS persistence -->
+                <select id="select-format" class="hidden">
+                  <option value="m4a">m4a</option>
+                  <option value="mp3">mp3</option>
+                  <option value="flac">flac</option>
+                  <option value="opus">opus</option>
+                </select>
+              </div>
+
+              <!-- Honest Upscaling Warning ("Zero Lies" policy) -->
+              <p id="upscale-warn" class="upscale-warn hidden"></p>
+
+              <!-- Loudness Normalization Toggle -->
+              <div class="normalize-row">
+                <label class="check-row" title="Equalize perceived loudness across YouTube, SoundCloud, and local files">
+                  <input id="chk-normalize" type="checkbox" />
+                  <span class="check-box"></span>
+                  <span>Normalize Audio <span class="mono-dim">(-14 LUFS)</span></span>
+                </label>
+              </div>
+
+              <!-- Save Directory -->
+              <div class="field-block">
+                <div class="field-label-row">
+                  <label class="mono-label" for="folder-input">SAVE DIRECTORY</label>
+                  <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
+                </div>
+                <div class="folder-row">
+                  <input id="folder-input" class="studio-in" type="text" readonly />
+                  <button id="btn-select-folder" type="button" class="btn-sec">Select</button>
+                </div>
+              </div>
+
+              <!-- Output Filename / Playlist Folder -->
+              <div class="field-block">
+                <label id="filename-label" class="mono-label" for="filename-input">OUTPUT FILENAME</label>
+                <div class="filename-row">
+                  <input id="filename-input" class="studio-in" type="text" placeholder="Output filename..." spellcheck="false" />
+                  <span id="filename-ext" class="ext-tag">.m4a</span>
+                </div>
+              </div>
+
+              <!-- Full-Bleed Solid Beat-Reactive EQ Visualizer (zero label, zero wasted gap) -->
+              <div id="mini-cd-strip" class="mini-cd-strip hidden">
+                <canvas id="mini-eq-canvas" class="mini-eq-canvas"></canvas>
+              </div>
+
+              <!-- Inline Export Error (compact, never pushes action buttons off screen) -->
+              <div id="export-error" class="export-error hidden"></div>
+
+              <!-- Actions: Clear + Morphing Export Button + Quick Reveal in Folder -->
+              <div class="export-actions">
+                <button id="btn-cancel" type="button" class="btn-sec">Clear</button>
+                <div id="beam-wrap" class="beam-wrap">
+                  <button id="btn-download" type="button" class="beam-btn" disabled>
+                    <span id="dl-label" class="dl-state">EXPORT AUDIO →</span>
+                    <span id="dl-loading" class="dl-state dl-loading hidden">
+                      <span class="dl-ring" aria-hidden="true"></span>
+                      <span id="dl-pct">0%</span>
+                    </span>
+                    <span id="dl-done" class="dl-state dl-done hidden">
+                      <svg class="dl-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M5 13l4 4L19 7"></path>
+                      </svg>
+                      <span>SAVED</span>
+                    </span>
+                    <span id="dl-err" class="dl-state dl-err hidden">
+                      <svg class="dl-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="6" y1="6" x2="18" y2="18"></line>
+                        <line x1="18" y1="6" x2="6" y2="18"></line>
+                      </svg>
+                      <span>ERROR</span>
+                    </span>
+                  </button>
+                </div>
+                <button id="btn-reveal-saved" type="button" class="btn-reveal-saved hidden" title="Open folder &amp; highlight saved file">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                  <span>Folder</span>
+                </button>
+                <button id="btn-open-in-library" type="button" class="btn-reveal-saved hidden" title="Open saved file in Library">
+                  <span>Library</span>
+                </button>
+              </div>
+            </section>
+          </div>
+        </main>
+      </div>
+
+      <!-- TAB 2: LIBRARY -->
+      <div id="view-library" class="tab-view hidden">
+        <div class="tab-scroll">
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">Library</h2>
+              <div class="lib-path-bar">
+                <button id="btn-lib-back" type="button" class="lib-back-btn hidden" title="Go up one folder (Backspace)">← Back</button>
+                <button id="btn-lib-folder" type="button" class="lib-folder-chip" title="Click to change default Library folder">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                  <span id="lib-folder-path">Music</span>
+                  <span class="lib-folder-change">Change</span>
+                </button>
+              </div>
+            </div>
+            <div class="view-header-actions">
+              <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
+              <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
+              <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
+            </div>
+          </div>
+
+          <!-- Library Filter Pills & Sort Controls -->
+          <div class="lib-controls-bar">
+            <div class="lib-filter-pills" id="lib-filter-pills">
+              <button type="button" class="filter-pill active" data-ext="all">ALL</button>
+              <button type="button" class="filter-pill" data-ext="m4a">M4A</button>
+              <button type="button" class="filter-pill" data-ext="mp3">MP3</button>
+              <button type="button" class="filter-pill" data-ext="flac">FLAC</button>
+              <button type="button" class="filter-pill" data-ext="opus">OPUS</button>
+              <button type="button" id="pill-dups" class="filter-pill filter-pill-dup hidden" data-ext="dups">DUPS <span id="lib-dup-count">0</span></button>
+            </div>
+            <div class="lib-sort-group">
+              <span class="mono-label">SORT</span>
+              <select id="lib-sort" class="studio-select">
+                <option value="newest">Newest</option>
+                <option value="name">Name</option>
+                <option value="size">Size</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Bulk Selection & Duplicate Cleanup Bar -->
+          <div id="lib-bulk-bar" class="lib-bulk-bar hidden">
+            <span id="lib-bulk-count" class="mono-dim">0 selected</span>
+            <div class="lib-bulk-actions">
+              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best Quality</button>
+              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
+              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize -14 LUFS</button>
+              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete Selected</button>
+              <button id="btn-bulk-clear" type="button" class="text-btn hidden">Clear Selection</button>
+            </div>
+          </div>
+
+          <div id="lib-list" class="lib-list-full"></div>
+        </div>
+      </div>
+
+      <!-- TAB 3: SETTINGS -->
+      <div id="view-settings" class="tab-view hidden">
+        <div class="tab-scroll settings-stack">
+          <div class="view-header">
+            <div>
+              <h2 class="view-title">Settings</h2>
+              <p class="view-sub">Filename templates, embedded tags, duplicates, and SoundCloud Go+</p>
+            </div>
+          </div>
+
+          <div class="studio-panel settings-block">
+            <div class="panel-head"><span>FILENAME TEMPLATE</span></div>
+            <input id="template-input" class="studio-in" type="text" placeholder="{title}" spellcheck="false" />
+            <div class="template-presets">
+              <span class="mono-dim">Presets:</span>
+              <button type="button" class="preset-chip tpl-preset" data-tpl="{title}">{title}</button>
+              <button type="button" class="preset-chip tpl-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
+              <button type="button" class="preset-chip tpl-preset" data-tpl="{year} - {artist} - {title}">{year} - {artist} - {title}</button>
+            </div>
+          </div>
+
+          <div class="studio-panel settings-block">
+            <div class="panel-head"><span>AUDIO &amp; EMBEDDED DATA</span></div>
+            <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
+            <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
+            <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
+            <label class="check-row"><input id="chk-normalize-settings" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness (-14 LUFS) by default</span></label>
+            <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
+            <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
+            <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
+            <label class="check-row"><input id="chk-download-lyrics" type="checkbox" /><span class="check-box"></span><span>Download Synced Lyrics (.lrc via LRCLIB)</span></label>
+            <label class="check-row"><input id="chk-sponsorblock" type="checkbox" /><span class="check-box"></span><span>Skip YouTube Intros / Talking (SponsorBlock)</span></label>
+          </div>
+
+          <div class="studio-panel settings-block">
+            <div class="panel-head"><span>PLAYLISTS &amp; DUPLICATES</span></div>
+            <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
+            <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
+            <div class="inline-setting-row">
+              <span>Parallel Downloads</span>
+              <div class="concurrency-control">
+                <input id="range-concurrency" type="range" min="1" max="6" value="3" />
+                <span id="concurrency-val" class="mono-bright">3</span>
+              </div>
+            </div>
+            <div class="inline-setting-row">
+              <span>Encoding Speed</span>
+              <select id="select-encoding-speed" class="studio-select">
+                <option value="eco">Eco (Quiet · Low CPU)</option>
+                <option value="balanced" selected>Balanced (Recommended)</option>
+                <option value="turbo">Turbo (Max Speed)</option>
+              </select>
+            </div>
+            <div class="inline-setting-row" id="row-yt-cookies">
+              <span>YouTube Cookies (18+ Tracks)</span>
+              <select id="select-yt-cookies" class="studio-select">
+                <option value="">Off (Default)</option>
+                <option value="firefox">Firefox</option>
+                <option value="chrome">Chrome</option>
+                <option value="edge">Edge</option>
+                <option value="brave">Brave</option>
+                <option value="opera">Opera</option>
+              </select>
+            </div>
+            <div class="inline-setting-row">
+              <span>Download History Archive</span>
+              <button id="btn-clear-archive" type="button" class="btn-sec">Clear History</button>
+            </div>
+          </div>
+
+          <div class="studio-panel settings-block">
+            <div class="panel-head"><span>CORE DEPENDENCIES &amp; UPDATES</span></div>
+            <div class="inline-setting-row">
+              <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.5.5</span></span>
+              <div class="update-row-right">
+                <span id="dep-update-state" class="mono-teal"></span>
+                <button id="btn-check-update" type="button" class="btn-sec">Check Updates</button>
+              </div>
+            </div>
+            <div class="inline-setting-row">
+              <span>yt-dlp Engine <span id="dep-ytdlp-ver" class="mono-dim">checking…</span></span>
+              <button id="btn-update-ytdlp" type="button" class="btn-sec">Update yt-dlp</button>
+            </div>
+            <div class="inline-setting-row">
+              <span>FFmpeg Engine <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
+              <span id="dep-ffmpeg-state" class="mono-teal">Ready</span>
+            </div>
+            <div class="inline-setting-row">
+              <span>Initial Setup Screen</span>
+              <button id="btn-open-onboarding" type="button" class="btn-sec">Run Setup Wizard</button>
+            </div>
+          </div>
+
+          <div class="studio-panel settings-block">
+            <div class="panel-head"><span>SOUNDCLOUD GO+ (OPTIONAL · 256K AAC)</span></div>
+            <input id="oauth-input" class="studio-in" type="password" placeholder="Optional oauth_token from SoundCloud cookies..." autocomplete="off" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Global Full-Width Docked Bottom Player Bar (visible across all tabs) -->
+      <div id="mini-player" class="docked-player hidden">
+        <div class="dock-left">
+          <img id="mini-art" class="mini-art hidden" alt="" />
+          <div class="mini-meta">
+            <div id="mini-title" class="mini-title"></div>
+            <div id="mini-artist" class="mini-artist"></div>
+          </div>
+        </div>
+
+        <div class="dock-center">
+          <div class="mini-controls">
+            <button id="btn-mini-shuffle" type="button" class="mini-icon-btn" title="Shuffle (no repeats until full queue finishes)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="16 3 21 3 21 8"></polyline>
+                <line x1="4" y1="20" x2="21" y2="3"></line>
+                <polyline points="21 16 21 21 16 21"></polyline>
+                <line x1="15" y1="15" x2="21" y2="21"></line>
+                <line x1="4" y1="4" x2="9" y2="9"></line>
+              </svg>
+            </button>
+            <button id="btn-mini-prev" type="button" class="mini-icon-btn" title="Previous">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"></polygon><rect x="5" y="4" width="2.5" height="16" rx="1"></rect></svg>
+            </button>
+            <button id="btn-mini-play" type="button" class="play-btn" title="Play / Pause (Space)">
+              <svg id="mini-icon-play" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+              <svg id="mini-icon-pause" class="hidden" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+            </button>
+            <button id="btn-mini-next" type="button" class="mini-icon-btn" title="Next">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"></polygon><rect x="16.5" y="4" width="2.5" height="16" rx="1"></rect></svg>
+            </button>
+            <button id="btn-mini-loop" type="button" class="mini-icon-btn mini-loop-btn" title="Loop: Off">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="17 1 21 5 17 9"></polyline>
+                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                <polyline points="7 23 3 19 7 15"></polyline>
+                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+              </svg>
+              <span id="mini-loop-one" class="loop-one-badge hidden">1</span>
+            </button>
+          </div>
+          <div class="mini-seek-group">
+            <span id="mini-time-cur" class="mini-time">0:00</span>
+            <div id="mini-seek-track" class="mini-progress-track" title="Click or drag to seek">
+              <div id="mini-progress-fill" class="mini-progress-fill"></div>
+            </div>
+            <span id="mini-time-dur" class="mini-time">0:00</span>
+          </div>
+        </div>
+
+        <div class="dock-right">
+          <div class="vol-control" id="mini-vol-wrap" title="Volume (scroll to adjust)">
+            <button id="btn-mini-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
+              <svg class="vol-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              </svg>
+              <svg class="vol-icon-off hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                <line x1="23" y1="9" x2="17" y2="15"></line>
+                <line x1="17" y1="9" x2="23" y2="15"></line>
+              </svg>
+            </button>
+            <input id="mini-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
+            <span id="mini-vol-tip" class="vol-tip">60%</span>
+          </div>
+          <button id="btn-mini-close" type="button" class="win-btn" title="Stop">×</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- In-App Mini-Spek Spectrum Modal -->
+    <div id="spek-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="spek-card">
+        <div class="spek-head">
+          <div>
+            <div id="spek-title" class="spek-title">Spectrum Analysis</div>
+            <div id="spek-meta" class="spek-meta">Analyzing…</div>
+          </div>
+          <div class="spek-head-right">
+            <button id="btn-spek-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize this file to -14 LUFS (preserves tags & cover art)">Normalize -14 LUFS</button>
+            <span id="spek-dot" class="spek-dot hidden" data-tip=""></span>
+            <button id="btn-spek-close" type="button" class="win-btn" title="Close">×</button>
+          </div>
+        </div>
+        <div id="spek-body" class="spek-body">
+          <div id="spek-loading" class="spek-loading">
+            <span class="dl-ring"></span>
+            <span>Scanning FFT frequency ceiling &amp; rendering spectrogram…</span>
+          </div>
+          <div id="spek-chart" class="spek-chart hidden">
+            <div class="spek-main-row">
+              <div class="spek-yaxis" aria-hidden="true">
+                <span>22k</span><span>20k</span><span>18k</span><span>16k</span><span>14k</span><span>12k</span><span>10k</span><span>8k</span><span>6k</span><span>4k</span><span>2k</span><span>0</span>
+              </div>
+              <div class="spek-img-wrap">
+                <img id="spek-img" class="spek-img" alt="Audio Spectrogram" />
+                <div class="spek-guide spek-guide-20k" title="20 kHz (TRUE HQ)"></div>
+                <div class="spek-guide spek-guide-16k" title="16 kHz (Lossy cutoff)"></div>
+              </div>
+              <div class="spek-db-scale" aria-hidden="true">
+                <div class="spek-db-bar"></div>
+                <div class="spek-db-labels">
+                  <span>0 dB</span><span>-30</span><span>-60</span><span>-90</span><span>-120</span>
+                </div>
+              </div>
+            </div>
+            <div id="spek-xaxis" class="spek-xaxis" aria-hidden="true">
+              <span>0:00</span><span>0:30</span><span>1:00</span><span>1:30</span><span>2:00</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Lossless In-Place Library Tags Modal -->
+    <div id="tags-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="tags-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Edit Tags (Lossless)</div>
+            <div id="tags-file-sub" class="spek-meta">In-place metadata update · zero re-encoding</div>
+          </div>
+          <button id="btn-tags-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div class="tags-body">
+          <div class="tags-cover-row">
+            <div id="tags-art-wrap" class="preview-art-wrap editable" title="Click to change cover art">
+              <img id="tags-art" class="preview-art" alt="Cover" />
+              <span class="preview-art-edit">EDIT</span>
+            </div>
+            <div class="tags-cover-info">
+              <div class="mono-label">COVER ART</div>
+              <button id="btn-tags-cover" type="button" class="btn-sec btn-sm">Change Cover…</button>
+            </div>
+          </div>
+          <div class="meta-field tags-filename-field">
+            <label for="tags-filename">FILE NAME</label>
+            <div class="tags-filename-row">
+              <input id="tags-filename" class="studio-in" type="text" spellcheck="false" />
+              <span id="tags-filename-ext" class="ext-pill">.mp3</span>
+            </div>
+          </div>
+          <div class="meta-grid">
+            <div class="meta-field">
+              <label for="tags-title">TITLE</label>
+              <input id="tags-title" class="studio-in" type="text" spellcheck="false" />
+            </div>
+            <div class="meta-field">
+              <label for="tags-artist">ARTIST</label>
+              <input id="tags-artist" class="studio-in" type="text" spellcheck="false" />
+            </div>
+            <div class="meta-field">
+              <label for="tags-album">ALBUM</label>
+              <input id="tags-album" class="studio-in" type="text" spellcheck="false" />
+            </div>
+            <div class="meta-field">
+              <label for="tags-year">YEAR</label>
+              <input id="tags-year" class="studio-in" type="text" maxlength="4" inputmode="numeric" />
+            </div>
+          </div>
+          <div class="tags-actions">
+            <button id="btn-tags-cancel" type="button" class="btn-sec">Cancel</button>
+            <button id="btn-tags-save" type="button" class="btn-analyze">SAVE TAGS</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Standalone Library Trim Modal -->
+    <div id="trim-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="trim-modal-card">
+        <div class="spek-head">
+          <div>
+            <div id="lt-title" class="spek-title">Trim Audio</div>
+            <div id="lt-sub" class="spek-meta">Preserves original tags &amp; cover art</div>
+          </div>
+          <button id="btn-lt-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+
+        <div class="trim-bar">
+          <div class="trim-play-group">
+            <button id="btn-lt-play" type="button" class="play-btn" title="Play / Pause">
+              <svg id="lt-icon-play" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+              <svg id="lt-icon-pause" class="hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+            </button>
+            <span id="lt-playhead" class="trim-time">0:00</span>
+            <span id="lt-summary" class="trim-summary"></span>
+          </div>
+          <div class="trim-actions">
+            <label class="fade-pill" title="Fade In duration">
+              <span>IN</span>
+              <select id="lt-fade-in" class="fade-select">
+                <option value="0">0s</option><option value="0.5">0.5s</option><option value="1">1s</option><option value="2">2s</option><option value="3">3s</option><option value="5">5s</option>
+              </select>
+            </label>
+            <label class="fade-pill" title="Fade Out duration">
+              <span>OUT</span>
+              <select id="lt-fade-out" class="fade-select">
+                <option value="0">0s</option><option value="0.5">0.5s</option><option value="1">1s</option><option value="2">2s</option><option value="3">3s</option><option value="5">5s</option>
+              </select>
+            </label>
+            <button id="btn-lt-silence" type="button" class="text-btn">Trim Silence</button>
+            <button id="btn-lt-reset" type="button" class="text-btn">Reset</button>
+          </div>
+        </div>
+
+        <div id="lt-wave-wrap" class="waveform-wrap">
+          <canvas id="lt-wave-canvas" class="waveform-canvas"></canvas>
+          <div id="lt-handle-start" class="trim-handle trim-handle-start"><span class="trim-grip"></span></div>
+          <div id="lt-handle-end" class="trim-handle trim-handle-end"><span class="trim-grip"></span></div>
+        </div>
+
+        <div class="trim-foot">
+          <span>START <strong id="lt-start-lbl">0:00.0</strong></span>
+          <span id="lt-clip-duration" class="trim-clip-pill">Clip: 0:00</span>
+          <span class="trim-hint">Drag handles to trim · Drag waveform to scrub</span>
+          <span>END <strong id="lt-end-lbl">0:00.0</strong></span>
+        </div>
+
+        <div class="tags-actions">
+          <button id="btn-lt-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-lt-copy" type="button" class="btn-sec">Save Copy</button>
+          <button id="btn-lt-overwrite" type="button" class="btn-analyze">OVERWRITE FILE</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- First-Run Onboarding Setup Overlay -->
+    <div id="onboarding-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card">
+        <div class="onboard-head">
+          <div class="brand onboard-brand">
+            <img src="/mascot.png" class="onboard-mascot" alt="Phazmo" />
+            <div>
+              <span class="brand-name">WELCOME TO PHAZMO</span>
+              <p class="view-sub">Quick 1-step setup for your Library directory and default audio format.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <label class="mono-label" for="ob-folder">DEFAULT LIBRARY &amp; SAVE DIRECTORY</label>
+          <div class="folder-row">
+            <input id="ob-folder" class="studio-in" type="text" readonly />
+            <button id="btn-ob-folder" type="button" class="btn-sec">Browse…</button>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <span class="mono-label">DEFAULT EXPORT FORMAT</span>
+          <div class="fmt-grid">
+            <button type="button" class="fmt-btn ob-fmt active" data-fmt="m4a" data-q="best">
+              <span class="fmt-name">M4A · Best</span>
+              <span class="fmt-desc">AAC 1:1 Remux</span>
+            </button>
+            <button type="button" class="fmt-btn ob-fmt" data-fmt="mp3" data-q="320">
+              <span class="fmt-name">MP3 · 320k</span>
+              <span class="fmt-desc">ID3v2.3 Universal</span>
+            </button>
+            <button type="button" class="fmt-btn ob-fmt" data-fmt="flac" data-q="best">
+              <span class="fmt-name">FLAC</span>
+              <span class="fmt-desc">Lossless Archive</span>
+            </button>
+            <button type="button" class="fmt-btn ob-fmt" data-fmt="opus" data-q="best">
+              <span class="fmt-name">OPUS</span>
+              <span class="fmt-desc">Original Stream</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="field-block">
+          <span class="mono-label">ENCODING SPEED PROFILE</span>
+          <div class="ob-speed-grid">
+            <button type="button" class="fmt-btn ob-speed" data-speed="eco">
+              <span class="fmt-name">Eco</span>
+              <span class="fmt-desc">Quiet · Low CPU</span>
+            </button>
+            <button type="button" class="fmt-btn ob-speed active" data-speed="balanced">
+              <span class="fmt-name">Balanced</span>
+              <span class="fmt-desc">2× Faster · Rec.</span>
+            </button>
+            <button type="button" class="fmt-btn ob-speed" data-speed="turbo">
+              <span class="fmt-name">Turbo</span>
+              <span class="fmt-desc">Max CPU Speed</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="onboard-deps">
+          <span class="mono-dim">Audio Engine: <strong id="ob-ff-status" class="mono-teal">Checking…</strong></span>
+          <button id="btn-ob-install-ff" type="button" class="btn-sec btn-sm hidden">Install FFmpeg</button>
+        </div>
+
+        <div class="tags-actions">
+          <button id="btn-ob-start" type="button" class="btn-analyze">GET STARTED →</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Switch YouTube Source Picker Modal -->
+    <div id="source-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Switch Audio Source</div>
+            <div id="source-modal-sub" class="spek-meta">Pick a different YouTube match for this track</div>
+          </div>
+          <button id="btn-source-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="source-list" class="source-list"></div>
+      </div>
+    </div>
+
+    <!-- In-App Update Changelog Modal -->
+    <div id="update-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div id="update-modal-title" class="spek-title">Update Available</div>
+            <div id="update-modal-sub" class="spek-meta">New release ready on GitHub</div>
+          </div>
+          <button id="btn-update-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="update-changelog-body" class="update-changelog-box"></div>
+        <div class="tags-actions">
+          <button id="btn-update-later" type="button" class="btn-sec">Later</button>
+          <button id="btn-update-download" type="button" class="btn-analyze">Download Update →</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mp3tag-style Batch Tags Modal -->
+    <div id="batch-tags-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="batch-tags-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Batch Tag Tools</div>
+            <div id="bt-sub" class="spek-meta">Mp3tag-style lossless batch tagging &amp; renaming</div>
+          </div>
+          <button id="btn-bt-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+
+        <div class="bt-tabs">
+          <button type="button" class="bt-tab active" data-mode="fn2tag">Filename → Tags</button>
+          <button type="button" class="bt-tab" data-mode="tag2fn">Tags → Filename</button>
+          <button type="button" class="bt-tab" data-mode="common">Set Common</button>
+          <button type="button" class="bt-tab" data-mode="clean">Clean Titles</button>
+        </div>
+
+        <div id="bt-clean-section" class="field-block hidden">
+          <p class="view-sub">Removes junk like <code>(Official Music Video)</code>, <code>[HD]</code>, <code>(Lyrics)</code>, <code>(Visualizer)</code>, <code>(Audio)</code> losslessly.</p>
+          <label class="check-row"><input id="chk-bt-clean-rename" type="checkbox" checked /><span class="check-box"></span><span>Also clean filenames on disk</span></label>
+        </div>
+
+        <div id="bt-tpl-section" class="field-block">
+          <label class="mono-label" for="bt-template">TEMPLATE</label>
+          <input id="bt-template" class="studio-in" type="text" value="{artist} - {title}" spellcheck="false" />
+          <div class="template-presets">
+            <span class="mono-dim">Presets:</span>
+            <button type="button" class="preset-chip bt-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
+            <button type="button" class="preset-chip bt-preset" data-tpl="{title} - {artist}">{title} - {artist}</button>
+            <button type="button" class="preset-chip bt-preset" data-tpl="{track} - {artist} - {title}">{track} - {artist} - {title}</button>
+            <button type="button" class="preset-chip bt-preset" data-tpl="{title}">{title}</button>
+          </div>
+        </div>
+
+        <div id="bt-common-section" class="meta-grid hidden">
+          <div class="meta-field">
+            <label for="bt-common-artist">ARTIST (LEAVE BLANK TO KEEP)</label>
+            <input id="bt-common-artist" class="studio-in" type="text" placeholder="Keep existing" spellcheck="false" />
+          </div>
+          <div class="meta-field">
+            <label for="bt-common-album">ALBUM (LEAVE BLANK TO KEEP)</label>
+            <input id="bt-common-album" class="studio-in" type="text" placeholder="Keep existing" spellcheck="false" />
+          </div>
+          <div class="meta-field">
+            <label for="bt-common-year">YEAR (LEAVE BLANK TO KEEP)</label>
+            <input id="bt-common-year" class="studio-in" type="text" maxlength="4" placeholder="2026" inputmode="numeric" />
+          </div>
+        </div>
+
+        <div id="bt-preview-box" class="bt-preview-box"></div>
+
+        <div class="tags-actions">
+          <button id="btn-bt-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-bt-apply" type="button" class="btn-analyze">APPLY</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Slide-Over Download Queue Drawer -->
+    <div id="queue-backdrop" class="queue-backdrop hidden"></div>
+    <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Download Queue">
+      <div class="queue-head">
+        <div>
+          <div class="spek-title">Download Queue</div>
+          <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
+        </div>
+        <div class="queue-head-actions">
+          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
+          <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
+          <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+      </div>
+      <div id="queue-list" class="queue-list"></div>
+    </aside>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

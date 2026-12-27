@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="288"
+    android:viewportHeight="288">
+
+    <!-- Clip everything to the exact GhostRip rounded squircle (136x136 centered inside 192dp safe circle) -->
+    <group>
+        <clip-path android:pathData="M108,76 L180,76 C197.7,76 212,90.3 212,108 L212,180 C212,197.7 197.7,212 180,212 L108,212 C90.3,212 76,197.7 76,180 L76,108 C76,90.3 90.3,76 108,76 Z" />
+
+        <!-- Warm orange icon backdrop matching ic_ghostrip.png -->
+        <path android:pathData="M76,76 L212,76 L212,212 L76,212 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="144"
+                    android:endY="212"
+                    android:startX="144"
+                    android:startY="76"
+                    android:type="linear">
+                    <item android:color="#FF9B35" android:offset="0.0" />
+                    <item android:color="#F47A24" android:offset="0.62" />
+                    <item android:color="#E05B1B" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Headphone band arc -->
+        <path
+            android:pathData="M98,139 C101,109 120,97 144,97 C168,97 187,109 190,139"
+            android:strokeColor="#FFF3E6"
+            android:strokeLineCap="round"
+            android:strokeWidth="5.2" />
+
+        <!-- Headphone top cushion -->
+        <path
+            android:pathData="M116,108 C124,101 134,97 144,97 C154,97 164,101 172,108"
+            android:strokeColor="#FFF9F3"
+            android:strokeLineCap="round"
+            android:strokeWidth="8.5" />
+
+        <!-- Left headphone earcup -->
+        <group
+            android:pivotX="98"
+            android:pivotY="141"
+            android:rotation="18">
+            <path
+                android:fillColor="#FFF6EC"
+                android:pathData="M92,131 L104,131 C107.3,131 110,133.7 110,137 L110,147 C110,150.3 107.3,153 104,153 L92,153 C88.7,153 86,150.3 86,147 L86,137 C86,133.7 88.7,131 92,131 Z" />
+        </group>
+
+        <!-- Right headphone earcup -->
+        <group
+            android:pivotX="190"
+            android:pivotY="141"
+            android:rotation="-18">
+            <path
+                android:fillColor="#FFF6EC"
+                android:pathData="M184,131 L196,131 C199.3,131 202,133.7 202,137 L202,147 C202,150.3 199.3,153 196,153 L184,153 C180.7,153 178,150.3 178,147 L178,137 C178,133.7 180.7,131 184,131 Z" />
+        </group>
+
+        <!-- Smooth bell-shaped cream GhostRip body matching ic_ghostrip.png -->
+        <path android:pathData="M88,214 C96,196 101,176 104,156 C108,131 122,118 144,118 C166,118 180,131 184,156 C187,176 192,196 200,214 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="144"
+                    android:endY="212"
+                    android:startX="144"
+                    android:startY="118"
+                    android:type="linear">
+                    <item android:color="#FFFCF9" android:offset="0.0" />
+                    <item android:color="#FFF5EC" android:offset="0.68" />
+                    <item android:color="#FDE3D1" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Left eye (animated scaleY for natural blink) -->
+        <group
+            android:name="left_eye"
+            android:pivotX="131"
+            android:pivotY="153"
+            android:rotation="8">
+            <path
+                android:fillColor="#2D211B"
+                android:pathData="M131,145 C134.8,145 137.2,148.5 137.2,153 C137.2,157.5 134.8,161 131,161 C127.2,161 124.8,157.5 124.8,153 C124.8,148.5 127.2,145 131,145 Z" />
+        </group>
+
+        <!-- Right eye (animated scaleY for natural blink) -->
+        <group
+            android:name="right_eye"
+            android:pivotX="157"
+            android:pivotY="153"
+            android:rotation="-8">
+            <path
+                android:fillColor="#2D211B"
+                android:pathData="M157,145 C160.8,145 163.2,148.5 163.2,153 C163.2,157.5 160.8,161 157,161 C153.2,161 150.8,157.5 150.8,153 C150.8,148.5 153.2,145 157,145 Z" />
+        </group>
+    </group>
+</vector>

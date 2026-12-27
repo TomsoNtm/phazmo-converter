@@ -1,0 +1,42 @@
+[package]
+name = "sounddrop"
+version = "0.5.5"
+description = "Fast, open-source Windows desktop audio ripper, trimmer, and library manager"
+authors = ["TomsoNtm"]
+edition = "2021"
+
+[lib]
+name = "sounddrop_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
+futures = "0.3"
+regex = "1"
+url = "2"
+dirs = "5"
+thiserror = "2"
+lofty = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
+window-vibrancy = "0.6"
+drag = "2.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"

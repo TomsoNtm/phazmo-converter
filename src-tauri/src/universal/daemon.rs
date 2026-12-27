@@ -1,0 +1,665 @@
+use crate::universal::arch6::{download_query_range_streaming, Arch6Client, UA_VISIONOS};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex, RwLock};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW_LOW_PRIO: u32 = 0x08000000 | 0x00004000; // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+
+const WORKER_SCRIPT: &str = r#"import sys, os, gc, json, time, threading
+from concurrent.futures import ThreadPoolExecutor
+
+# Reserve original stdout strictly for JSON-RPC; redirect sys.stdout to devnull so yt_dlp can NEVER corrupt the pipe!
+_rpc_out = sys.stdout
+sys.stdout = open(os.devnull, "w", encoding="utf-8")
+
+import yt_dlp
+
+FMT = "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best"
+IDLE_SECS = 300
+write_lock = threading.Lock()
+last_activity = [time.monotonic()]
+_tls = threading.local()
+
+class _NullLogger:
+    def debug(self, msg): pass
+    def warning(self, msg): pass
+    def error(self, msg): pass
+
+def send(obj):
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with write_lock:
+        _rpc_out.write(line)
+        _rpc_out.flush()
+
+def idle_watchdog():
+    while True:
+        time.sleep(15)
+        if time.monotonic() - last_activity[0] > IDLE_SECS:
+            os._exit(0)
+
+threading.Thread(target=idle_watchdog, daemon=True).start()
+
+def get_ydl(profile):
+    inst = getattr(_tls, profile, None)
+    if inst is not None:
+        return inst
+    base = {
+        "format": FMT,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "logger": _NullLogger(),
+        "noplaylist": True,
+        "skip_download": True,
+        "source_address": "0.0.0.0",
+        "check_formats": False,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
+    }
+    if profile == "yt_fast":
+        base["extractor_args"] = {
+            "youtube": {
+                "player_client": ["default", "-tv_samsung"],
+                "player_skip": ["webpage", "configs"],
+            }
+        }
+    elif profile == "yt_full":
+        base["js_runtimes"] = {"node": {}}
+    inst = yt_dlp.YoutubeDL(base)
+    setattr(_tls, profile, inst)
+    return inst
+
+def handle_request(req):
+    rid = req.get("id")
+    cmd = req.get("cmd", "extract")
+    url = req.get("url", "")
+    fast = bool(req.get("fast", True))
+    dest = req.get("dest", "")
+    try:
+        if cmd == "gc":
+            gc.collect()
+            send({"id": rid, "ok": True})
+            return
+
+        if cmd == "download":
+            opts = {
+                "format": FMT,
+                "quiet": True,
+                "no_warnings": True,
+                "noprogress": True,
+                "logger": _NullLogger(),
+                "noplaylist": True,
+                "nopart": True,
+                "source_address": "0.0.0.0",
+                "concurrent_fragment_downloads": 4,
+                "outtmpl": dest,
+            }
+            if fast:
+                opts["extractor_args"] = {"youtube": {"player_client": ["default", "-tv_samsung"]}}
+            else:
+                opts["js_runtimes"] = {"node": {}}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            if os.path.exists(dest) and os.path.getsize(dest) > 1000:
+                send({"id": rid, "ok": True, "url": dest, "filesize": int(os.path.getsize(dest))})
+            else:
+                send({"id": rid, "ok": False, "error": "daemon download produced empty file"})
+            return
+
+        # Two-stage extract: fast tuned profile first (skips tv_samsung + webpage), fallback to full profile
+        info = None
+        if fast and ("youtube.com" in url or "youtu.be" in url):
+            try:
+                info = get_ydl("yt_fast").extract_info(url, download=False)
+            except Exception:
+                info = None
+        if info is None:
+            info = get_ydl("yt_full").extract_info(url, download=False)
+
+        direct_url = info.get("url") or ""
+        proto = (info.get("protocol") or "").lower()
+        ext = (info.get("ext") or "").lower()
+        if not direct_url or "m3u8" in proto or "dash" in proto:
+            send({"id": rid, "ok": False, "error": f"non-direct protocol: {proto}"})
+            return
+        headers = info.get("http_headers") or {}
+        filesize = info.get("filesize") or info.get("filesize_approx") or 0
+        send({
+            "id": rid,
+            "ok": True,
+            "url": direct_url,
+            "headers": headers,
+            "filesize": int(filesize),
+            "ext": ext,
+        })
+    except Exception as e:
+        send({"id": rid, "ok": False, "error": str(e)[:280]})
+
+pool = ThreadPoolExecutor(max_workers=6)
+send({"id": 0, "ok": True, "ready": True})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    last_activity[0] = time.monotonic()
+    try:
+        req = json.loads(raw)
+    except Exception:
+        continue
+    if req.get("cmd") == "quit":
+        break
+    pool.submit(handle_request, req)
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedStream {
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub filesize: u64,
+    pub ext: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerResponse {
+    id: u64,
+    ok: bool,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    filesize: u64,
+    #[serde(default)]
+    ext: String,
+    #[serde(default)]
+    error: String,
+}
+
+struct RunningWorker {
+    stdin: ChildStdin,
+    _child: Child,
+}
+
+/// Persistent warm `yt_dlp` JSON-RPC worker pool kept in RAM during active use,
+/// with automatic 5-minute idle sleep (0 MB RAM in System Tray) and zero-config
+/// portable Python bootstrap for Windows machines without Python installed.
+pub struct WarmYtDlpDaemon {
+    pub arch6: Arch6Client,
+    worker: Arc<Mutex<Option<RunningWorker>>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<ExtractedStream, String>>>>>,
+    next_id: AtomicU64,
+    python_exe: RwLock<Option<PathBuf>>,
+    bootstrapping: AtomicBool,
+}
+
+impl WarmYtDlpDaemon {
+    pub fn new() -> Self {
+        Self {
+            arch6: Arch6Client::new(),
+            worker: Arc::new(Mutex::new(None)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            python_exe: RwLock::new(None),
+            bootstrapping: AtomicBool::new(false),
+        }
+    }
+
+    fn daemon_dir() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("SoundDrop")
+            .join("bin")
+            .join("py_daemon")
+    }
+
+    fn worker_script_path() -> PathBuf {
+        Self::daemon_dir().join("phazmo_worker.py")
+    }
+
+    /// Check if system `python` has `yt_dlp`, or if our portable embedded Python daemon is installed.
+    async fn detect_python_with_ytdlp(&self) -> Option<PathBuf> {
+        if let Some(cached) = self.python_exe.read().await.clone() {
+            if cached.exists() || cached.to_string_lossy() == "python" {
+                return Some(cached);
+            }
+        }
+
+        // 1. Check our managed portable embedded Python first
+        let embedded = Self::daemon_dir().join("python.exe");
+        if embedded.exists() {
+            let mut cmd = Command::new(&embedded);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
+            cmd.kill_on_drop(true);
+            if let Ok(out) = cmd.args(["-c", "import yt_dlp"]).output().await {
+                if out.status.success() {
+                    *self.python_exe.write().await = Some(embedded.clone());
+                    return Some(embedded);
+                }
+            }
+        }
+
+        // 2. Check system `python` with `yt_dlp` already installed
+        let mut sys_cmd = Command::new("python");
+        #[cfg(target_os = "windows")]
+        sys_cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
+        sys_cmd.kill_on_drop(true);
+        if let Ok(out) = sys_cmd.args(["-c", "import yt_dlp"]).output().await {
+            if out.status.success() {
+                let p = PathBuf::from("python");
+                *self.python_exe.write().await = Some(p.clone());
+                return Some(p);
+            }
+        }
+
+        None
+    }
+
+    /// One-time background bootstrap of official Windows Embedded Python (~10.5 MB) + yt-dlp wheel (~3.5 MB)
+    /// into `%APPDATA%\SoundDrop\bin\py_daemon\`. Never blocks downloads (yt-dlp.exe handles traffic until ready).
+    pub async fn ensure_ready_background(self: Arc<Self>, http: Client) {
+        // Pre-warm Arch 6 Zero-Python visitorData immediately (~115 ms)!
+        self.arch6.prewarm(&http).await;
+
+        // If Python + yt_dlp are already on disk, keep RAM at 0 MB until an Arch 5 fallback actually needs it.
+        if self.detect_python_with_ytdlp().await.is_some() {
+            return;
+        }
+        if self.bootstrapping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let dir = Self::daemon_dir();
+        let _ = tokio::fs::create_dir_all(&dir).await;
+
+        let res: Result<(), String> = async {
+            // Download Python 3.12.8 embeddable zip (~10.5 MB) and yt-dlp zipapp (~3.5 MB) in parallel!
+            let py_zip_url = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip";
+            let ytdlp_zip_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
+            let py_fut = async {
+                http.get(py_zip_url)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .bytes()
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let yt_fut = async {
+                http.get(ytdlp_zip_url)
+                    .header("User-Agent", "Phazmo/0.5.5")
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .bytes()
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let (py_res, yt_res) = tokio::join!(py_fut, yt_fut);
+            let py_bytes = py_res?;
+            let ytdlp_bytes = yt_res?;
+
+            let dir_c = dir.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                // Extract python embed zip
+                let cursor = std::io::Cursor::new(py_bytes);
+                let mut archive = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
+                for i in 0..archive.len() {
+                    let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+                    let out_path = dir_c.join(file.mangled_name());
+                    if file.is_dir() {
+                        std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                    } else {
+                        if let Some(p) = out_path.parent() {
+                            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                        }
+                        let mut out_f = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                        std::io::copy(&mut file, &mut out_f).map_err(|e| e.to_string())?;
+                    }
+                }
+
+                // Save yt-dlp zipapp as yt_dlp.zip and add it to python312._pth!
+                let ytdlp_zip_path = dir_c.join("yt_dlp.zip");
+                std::fs::write(&ytdlp_zip_path, &ytdlp_bytes).map_err(|e| e.to_string())?;
+
+                let pth_path = dir_c.join("python312._pth");
+                let pth_content = "python312.zip\nyt_dlp.zip\n.\nimport site\n";
+                std::fs::write(&pth_path, pth_content).map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+            Ok(())
+        }
+        .await;
+
+        self.bootstrapping.store(false, Ordering::SeqCst);
+        if res.is_ok() && self.detect_python_with_ytdlp().await.is_some() {
+            let _ = self.ensure_worker_spawned().await;
+        }
+    }
+
+    async fn ensure_worker_spawned(&self) -> Result<(), String> {
+        let mut guard = self.worker.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let py = self
+            .detect_python_with_ytdlp()
+            .await
+            .ok_or_else(|| "Warm daemon Python not ready yet".to_string())?;
+
+        let dir = Self::daemon_dir();
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let script_path = Self::worker_script_path();
+        tokio::fs::write(&script_path, WORKER_SCRIPT)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut cmd = Command::new(&py);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
+        cmd.arg("-u")
+            .arg(&script_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn warm yt_dlp daemon: {}", e))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open daemon stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open daemon stdout".to_string())?;
+
+        let pending_map = self.pending.clone();
+        let worker_arc = self.worker.clone();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout).lines();
+            let mut ready_tx_opt = Some(ready_tx);
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Ok(resp) = serde_json::from_str::<WorkerResponse>(&line) {
+                    if resp.id == 0 {
+                        if let Some(tx) = ready_tx_opt.take() {
+                            let _ = tx.send(());
+                        }
+                        continue;
+                    }
+                    let tx_opt = pending_map.lock().await.remove(&resp.id);
+                    if let Some(tx) = tx_opt {
+                        if resp.ok && !resp.url.is_empty() {
+                            let _ = tx.send(Ok(ExtractedStream {
+                                url: resp.url,
+                                headers: resp.headers,
+                                filesize: resp.filesize,
+                                ext: resp.ext,
+                            }));
+                        } else {
+                            let _ = tx.send(Err(if resp.error.is_empty() {
+                                "Daemon extraction failed".into()
+                            } else {
+                                resp.error
+                            }));
+                        }
+                    }
+                }
+            }
+            // Worker exited (e.g. after 5-min idle sleep) -> clear stale handle & fail waiters cleanly
+            *worker_arc.lock().await = None;
+            let mut map = pending_map.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err("Warm daemon exited".into()));
+            }
+        });
+
+        match tokio::time::timeout(std::time::Duration::from_secs(8), ready_rx).await {
+            Ok(Ok(())) => {}
+            _ => {
+                return Err("Warm daemon failed to initialize in time".into());
+            }
+        }
+        *guard = Some(RunningWorker {
+            stdin,
+            _child: child,
+        });
+        Ok(())
+    }
+
+    /// Gracefully stop the warm Python worker process (used on app exit / tray quit).
+    pub async fn shutdown(&self) {
+        let worker_opt = match tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            self.worker.lock(),
+        )
+        .await
+        {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        if let Some(mut w) = worker_opt {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                async {
+                    let _ = w.stdin.write_all(b"{\"cmd\":\"quit\"}\n").await;
+                    let _ = w.stdin.flush().await;
+                },
+            )
+            .await;
+            let _ = w._child.kill().await;
+        }
+        let mut map = self.pending.lock().await;
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err("Daemon shut down".into()));
+        }
+    }
+
+    /// Extract direct CDN audio URL + headers using the warm in-RAM `yt_dlp` daemon (~0.75s, 0 spawns!).
+    pub async fn extract_direct_stream(&self, page_url: &str, fast: bool) -> Result<ExtractedStream, String> {
+        self.send_rpc(serde_json::json!({
+            "cmd": "extract",
+            "url": page_url,
+            "fast": fast,
+        }), 20)
+        .await
+    }
+
+    /// Download directly inside the warm in-RAM `yt_dlp` daemon (~1.2s, 0 spawns, 0 %TEMP% unpack!).
+    pub async fn download_in_daemon(&self, page_url: &str, dest_path: &Path, fast: bool) -> Result<(), String> {
+        let _ = self
+            .send_rpc(
+                serde_json::json!({
+                    "cmd": "download",
+                    "url": page_url,
+                    "dest": dest_path.to_string_lossy().to_string(),
+                    "fast": fast,
+                }),
+                45,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_rpc(&self, mut payload: serde_json::Value, timeout_secs: u64) -> Result<ExtractedStream, String> {
+        self.ensure_worker_spawned().await?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        payload["id"] = serde_json::json!(id);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let line = format!("{}\n", payload);
+
+        let write_res = {
+            let mut guard = self.worker.lock().await;
+            match guard.as_mut() {
+                Some(w) => {
+                    let r = w.stdin.write_all(line.as_bytes()).await;
+                    if r.is_ok() {
+                        let _ = w.stdin.flush().await;
+                    } else {
+                        *guard = None;
+                    }
+                    r
+                }
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "Worker not running",
+                )),
+            }
+        };
+
+        if let Err(e) = write_res {
+            self.pending.lock().await.remove(&id);
+            return Err(format!("Daemon write failed: {}", e));
+        }
+
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(Ok(stream))) => Ok(stream),
+            Ok(Ok(Err(err))) => {
+                if err.contains("exited") {
+                    *self.worker.lock().await = None;
+                }
+                Err(err)
+            }
+            _ => {
+                // Only drop this request's waiter — don't kill the shared daemon for other concurrent tracks!
+                self.pending.lock().await.remove(&id);
+                Err("Warm daemon RPC timed out".into())
+            }
+        }
+    }
+
+    /// Unified Hyper-Engine download cascade:
+    /// 1. Arch 6 (Zero-Python VISIONOS in pure Rust + &range= streaming, ~0.24s!)
+    /// 2. Tuned Arch 5 (Warm daemon extract with -tv_samsung + &range= streaming)
+    /// 3. Arch 4 (In-daemon yt_dlp download, 0 spawns)
+    pub async fn fast_download_audio<F>(
+        &self,
+        http: &Client,
+        page_url: &str,
+        dest_path: &Path,
+        cancel: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(f32, f32) + Send + Sync + 'static,
+    {
+        let on_prog = Arc::new(on_progress);
+
+        // Tier 1: Arch 6 Zero-Python VISIONOS (YouTube / YT Music only — SoundCloud & other sites skip cleanly!)
+        if let Ok(a6) = self.arch6.extract_visionos(http, page_url).await {
+            let prog_c = on_prog.clone();
+            let empty_hdrs = HashMap::new();
+            if download_query_range_streaming(
+                http,
+                &a6.url,
+                a6.content_length,
+                &a6.user_agent,
+                &empty_hdrs,
+                dest_path,
+                cancel.clone(),
+                move |p, m| prog_c(p, m),
+            )
+            .await
+            .is_ok()
+            {
+                return Ok(());
+            }
+            let _ = tokio::fs::remove_file(dest_path).await;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Anulowano".into());
+        }
+
+        // Tier 2: Tuned Arch 5 (Warm daemon extract + &range= streaming)
+        if let Ok(stream) = self.extract_direct_stream(page_url, true).await {
+            let prog_c = on_prog.clone();
+            let ua = stream
+                .headers
+                .get("User-Agent")
+                .or_else(|| stream.headers.get("user-agent"))
+                .map(String::as_str)
+                .unwrap_or(UA_VISIONOS);
+            if download_query_range_streaming(
+                http,
+                &stream.url,
+                stream.filesize,
+                ua,
+                &stream.headers,
+                dest_path,
+                cancel.clone(),
+                move |p, m| prog_c(p, m),
+            )
+            .await
+            .is_ok()
+            {
+                return Ok(());
+            }
+            let _ = tokio::fs::remove_file(dest_path).await;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Anulowano".into());
+        }
+
+        // Tier 3: Instant Arch 4 fallback inside the SAME warm daemon (~1.2s, 0 spawns!)
+        if self.download_in_daemon(page_url, dest_path, true).await.is_ok() {
+            on_prog(100.0, 0.0);
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_file(dest_path).await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Anulowano".into());
+        }
+        if self.download_in_daemon(page_url, dest_path, false).await.is_ok() {
+            on_prog(100.0, 0.0);
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_file(dest_path).await;
+        Err("Arch 6 / Warm daemon failed".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_arch5_end_to_end() {
+        let http = Client::new();
+        let t_match = std::time::Instant::now();
+        let matched = crate::universal::ytdlp::resolve_ytmatch_url(&http, "spazma|||da da da(żyje dla rapu)|||98")
+            .await
+            .expect("ytmatch failed");
+        println!("YTMATCH OK in {:.2}s: {}", t_match.elapsed().as_secs_f32(), matched);
+        let daemon = Arc::new(WarmYtDlpDaemon::new());
+        let tmp = std::env::temp_dir().join("phazmo_live_arch5_test.raw");
+        let t1 = std::time::Instant::now();
+        daemon
+            .fast_download_audio(&http, &matched, &tmp, Arc::new(AtomicBool::new(false)), |_, _| {})
+            .await
+            .expect("fast_download_audio failed");
+        let sz = std::fs::metadata(&tmp).unwrap().len();
+        let _ = std::fs::remove_file(&tmp);
+        println!("HYPER-ENGINE DL OK in {:.2}s: {} bytes", t1.elapsed().as_secs_f32(), sz);
+    }
+}
