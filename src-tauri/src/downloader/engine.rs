@@ -96,6 +96,7 @@ where
         let enc_speed = encoding_speed;
         let yt_cookies = req.yt_cookies_browser.clone();
         let sponsorblock = req.sponsorblock_enabled;
+        let embed_wav_markers = req.embed_wav_markers;
         let reserved_c = reserved_paths.clone();
         let archive_dirty_c = archive_dirty.clone();
         let completed_count_c = completed_count.clone();
@@ -134,6 +135,7 @@ where
                 enc_speed,
                 &yt_cookies,
                 sponsorblock,
+                embed_wav_markers,
                 reserved_c,
                 dl_permit,
                 cpu_sem_c,
@@ -343,6 +345,7 @@ async fn process_single_track<F>(
     encoding_speed: EncodingSpeed,
     yt_cookies_browser: &str,
     sponsorblock_enabled: bool,
+    embed_wav_markers: bool,
     reserved_paths: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     dl_permit: tokio::sync::OwnedSemaphorePermit,
     cpu_sem: Arc<Semaphore>,
@@ -743,6 +746,18 @@ where
     if let Err(e) = tag_res {
         let _ = tokio::fs::remove_file(&output_path).await;
         return Err(e.to_string());
+    }
+
+    // Optional 3.4: Embed Premiere Pro / Audition RIFF cue beat markers into WAV 24-bit exports
+    if *format == AudioFormat::Wav && embed_wav_markers {
+        if let Ok(analysis) = crate::downloader::analysis::analyze_track_musical(ffmpeg_path, &output_path).await {
+            let p_wav = output_path.clone();
+            let beats = analysis.beat_times_sec;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::downloader::analysis::append_wav_beat_markers(&p_wav, &beats, 48000);
+            })
+            .await;
+        }
     }
 
     if let Some(lh) = lyrics_handle {

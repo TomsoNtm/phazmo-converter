@@ -5,6 +5,28 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - 2026-12-27
+
+### Added
+- **Auto BPM & Camelot Key Detection (Pure Rust)**: automatically analyzes tempo (sub-0.5 BPM parabolic precision) and harmonic key (12-color Camelot Wheel palette, e.g. `128 BPM · 8A · Am`) on track preview and embeds `TBPM` / `TKEY` tags on export; always visible in Library with 1-click key filtering, and toggleable in both Onboarding & Settings.
+- **Pro Trimmer & DAW Upgrade**:
+  - **`WAV · 24-bit`** (`pcm_s24le` @ 48 kHz) export format tailored for FL Studio, Premiere Pro, and Ableton.
+  - **Optional Premiere / Audition Beat Markers**: native `RIFF cue ` + `LIST/adtl/labl` beat markers embedded into WAV exports when enabled.
+  - **Visual & Audible Fade Curves**: Bezier Fade In / Fade Out curves drawn directly on the waveform with real-time audible preview.
+  - **`Loop` (`L` hotkey)**, floating cursor timecode HUD, and **`Drag Slice`** to drag a trimmed WAV clip straight into your DAW or video editor.
+- **`Phazmo Beam` (Zero-Cable Wi-Fi Transfer)**: local LAN server with inline SVG QR code, 6-digit PIN authentication, and a Darkmatter mobile web UI for instant PC → Android / iPhone transfers.
+- **`Ghost Sync`**: pin playlists with `Watch` and sync newly added tracks in 1 click via Settings → `Sync Now`.
+- **Experimental `Chapters` / Setlist Splitter**: detects chapters in long mixes/sets and lets you pick individual segments.
+- **`Ctrl+K` Command Palette & Adaptive Cover-Art Glow**: instant keyboard launcher plus subtle cover-matched chromatic glow (`--art-glow`).
+- **Collapsible Settings Categories & Live Settings Search**: Settings organized into 5 clean expandable sections with instant search filtering (`Search settings…`).
+- **Upgraded First-Run Setup Wizard**: added `Smart Features` quick toggles (Auto BPM & Camelot Key, -14 LUFS Normalization, and auto-detected Browser Cookies for YouTube 18+ tracks).
+- **Android Built-In Darkmatter Mini-Player**: native in-app `MediaPlayer` bar with progress scrubbing and play/pause directly inside the companion app (`v0.5.6`).
+
+### Improved & Fixed
+- **Fixed `0xc0000409` Cold-Start Crash**: restored safe panic unwinding with crash logging to `%APPDATA%\SoundDrop\crash.log`, fixed a mutex deadlock in `daemon.rs`, and hardened `arch6.rs` & local drop IPC limits.
+- **Fixed YouTube Tarpit Stalls on Preview**: lowered Arch 6 connect/first-byte stall timeout from `25s` → `5–6s` so stalled GoogleVideo streams fail-fast and switch cleanly to fallback.
+- **Fluid Window Resizing & Crisp Windows 11 Corners**: aligned `.app-shell` radius (`8px`) with native Windows 11 DWM Mica framing, enabled smooth responsive scaling (`min 960×650` up to fullscreen/ultrawide) with real-time `ResizeObserver` waveform redraws.
+
 ## [0.5.5] - 2026-12-27
 
 ### Added

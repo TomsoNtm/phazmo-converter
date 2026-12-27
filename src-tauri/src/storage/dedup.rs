@@ -210,6 +210,8 @@ mod tests {
             streams: vec![],
             duplicate_status: DuplicateStatus::None,
             suggested_filename: format!("{} - {}", artist, title),
+            bpm: None,
+            initial_key: None,
         }
     }
 

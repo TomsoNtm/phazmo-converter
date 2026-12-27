@@ -290,6 +290,8 @@ impl WarmYtDlpDaemon {
                     .send()
                     .await
                     .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?
                     .bytes()
                     .await
                     .map_err(|e| e.to_string())
@@ -299,6 +301,8 @@ impl WarmYtDlpDaemon {
                     .header("User-Agent", "Phazmo/0.5.5")
                     .send()
                     .await
+                    .map_err(|e| e.to_string())?
+                    .error_for_status()
                     .map_err(|e| e.to_string())?
                     .bytes()
                     .await
@@ -344,9 +348,7 @@ impl WarmYtDlpDaemon {
         .await;
 
         self.bootstrapping.store(false, Ordering::SeqCst);
-        if res.is_ok() && self.detect_python_with_ytdlp().await.is_some() {
-            let _ = self.ensure_worker_spawned().await;
-        }
+        let _ = res;
     }
 
     async fn ensure_worker_spawned(&self) -> Result<(), String> {
@@ -424,6 +426,8 @@ impl WarmYtDlpDaemon {
                     }
                 }
             }
+            // Drop ready_tx BEFORE acquiring worker_arc lock to prevent AB-BA deadlock on early crash
+            drop(ready_tx_opt.take());
             // Worker exited (e.g. after 5-min idle sleep) -> clear stale handle & fail waiters cleanly
             *worker_arc.lock().await = None;
             let mut map = pending_map.lock().await;

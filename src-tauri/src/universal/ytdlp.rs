@@ -1254,6 +1254,8 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             streams: vec![stream],
             duplicate_status: DuplicateStatus::None,
             suggested_filename: sanitize_filename(&t_title),
+            bpm: None,
+            initial_key: None,
         });
     }
 
@@ -1385,6 +1387,8 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             streams: vec![stream],
             duplicate_status: DuplicateStatus::None,
             suggested_filename: sanitize_filename(&title),
+            bpm: None,
+            initial_key: None,
         };
         return Ok(ResolveResult {
             kind: "track".into(),
@@ -1528,6 +1532,8 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             streams: vec![stream],
             duplicate_status: DuplicateStatus::None,
             suggested_filename: sanitize_filename(&t_title),
+            bpm: None,
+            initial_key: None,
         });
     }
 
@@ -1798,6 +1804,8 @@ fn parse_ytdlp_track(
         streams: vec![stream],
         duplicate_status: DuplicateStatus::None,
         suggested_filename,
+        bpm: None,
+        initial_key: None,
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::models::{AudioFormat, TrackInfo};
 use lofty::config::WriteOptions;
-use lofty::id3::v2::{AttachedPictureFrame, Frame, Id3v2Tag};
+use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
 use lofty::probe::Probe;
@@ -141,6 +141,10 @@ pub fn write_metadata(
     if !embed_metadata && !embed_artwork {
         return Ok(());
     }
+    // WAV 24-bit is kept pure PCM + optional RIFF cue markers for DAWs/Premiere
+    if *format == AudioFormat::Wav {
+        return Ok(());
+    }
 
     // For MP3, build a dedicated ID3v2.3 tag with an explicit Latin-1 APIC frame.
     // Lofty 0.22's generic Tag -> ID3v2.3 conversion encodes APIC with UTF-16 (0x01)
@@ -172,6 +176,24 @@ pub fn write_metadata(
             }
             if let Some(comment) = build_track_comment(track) {
                 id3.set_comment(comment);
+            }
+            if let Some(bpm) = track.bpm {
+                if bpm > 0 {
+                    id3.insert(Frame::Text(TextInformationFrame::new(
+                        FrameId::Valid(std::borrow::Cow::Borrowed("TBPM")),
+                        TextEncoding::Latin1,
+                        bpm.to_string(),
+                    )));
+                }
+            }
+            if let Some(ref key) = track.initial_key {
+                if !key.trim().is_empty() {
+                    id3.insert(Frame::Text(TextInformationFrame::new(
+                        FrameId::Valid(std::borrow::Cow::Borrowed("TKEY")),
+                        TextEncoding::Latin1,
+                        key.trim().to_string(),
+                    )));
+                }
             }
         }
 
@@ -210,6 +232,7 @@ pub fn write_metadata(
             AudioFormat::Mp3 => TagType::Id3v2,
             AudioFormat::M4a => TagType::Mp4Ilst,
             AudioFormat::Flac | AudioFormat::Opus => TagType::VorbisComments,
+            AudioFormat::Wav => return Ok(()),
         }
     };
 
@@ -241,6 +264,16 @@ pub fn write_metadata(
             }
             if let Some(comment) = build_track_comment(track) {
                 tag.insert_text(ItemKey::Comment, comment);
+            }
+            if let Some(bpm) = track.bpm {
+                if bpm > 0 {
+                    tag.insert_text(ItemKey::Bpm, bpm.to_string());
+                }
+            }
+            if let Some(ref key) = track.initial_key {
+                if !key.trim().is_empty() {
+                    tag.insert_text(ItemKey::InitialKey, key.trim().to_string());
+                }
             }
         }
 
@@ -331,6 +364,8 @@ mod tests {
             streams: vec![],
             duplicate_status: DuplicateStatus::None,
             suggested_filename: "CO! CO! CO!".into(),
+            bpm: None,
+            initial_key: None,
         };
 
         write_metadata(
@@ -411,6 +446,8 @@ mod tests {
             streams: vec![],
             duplicate_status: DuplicateStatus::None,
             suggested_filename: "Custom Cover Test".into(),
+            bpm: None,
+            initial_key: None,
         };
 
         let http = Client::new();

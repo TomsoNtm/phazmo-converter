@@ -1,3 +1,4 @@
+pub mod beam;
 pub mod downloader;
 pub mod models;
 pub mod soundcloud;
@@ -64,6 +65,7 @@ pub struct AppState {
     pub active_cancel_flags: Arc<tokio::sync::Mutex<Vec<Arc<AtomicBool>>>>,
     pub tray_notified: Arc<AtomicBool>,
     pub library_cache: Arc<RwLock<HashMap<String, (u64, u64, Arc<LibraryTrack>)>>>,
+    pub beam: Arc<beam::BeamServerState>,
 }
 
 #[cfg(target_os = "windows")]
@@ -750,6 +752,8 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
             let mut artist = String::new();
             let mut duration_sec = 0u64;
             let mut artwork_data_url = None;
+            let mut bpm: Option<u32> = None;
+            let mut initial_key: Option<String> = None;
 
             if let Ok(tagged) = Probe::open(&p).and_then(|pr| pr.read()) {
                 duration_sec = tagged.properties().duration().as_secs();
@@ -761,6 +765,19 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
                     }
                     if let Some(a) = tag.artist() {
                         artist = a.to_string();
+                    }
+                    if let Some(b_str) = tag.get_string(&lofty::tag::ItemKey::Bpm) {
+                        if let Ok(v) = b_str.trim().parse::<f32>() {
+                            if v >= 40.0 && v <= 260.0 {
+                                bpm = Some(v.round() as u32);
+                            }
+                        }
+                    }
+                    if let Some(k_str) = tag.get_string(&lofty::tag::ItemKey::InitialKey) {
+                        let kt = k_str.trim();
+                        if !kt.is_empty() {
+                            initial_key = Some(kt.to_string());
+                        }
                     }
                     if let Some(pic) = tag.pictures().first() {
                         let data = pic.data();
@@ -785,6 +802,8 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
                 size_bytes,
                 modified_ms,
                 artwork_data_url,
+                bpm,
+                initial_key,
             });
             new_entries.insert(path_str, (modified_ms, size_bytes, Arc::clone(&track)));
             items.push(track);
@@ -1043,6 +1062,8 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         streams: vec![stream],
         duplicate_status: DuplicateStatus::None,
         suggested_filename: sanitize_filename(&title),
+        bpm: None,
+        initial_key: None,
     };
 
     Ok(ResolveResult {
@@ -1316,6 +1337,8 @@ async fn save_file_tags(
             streams: vec![],
             duplicate_status: crate::models::DuplicateStatus::None,
             suggested_filename: String::new(),
+            bpm: None,
+            initial_key: None,
         };
 
         crate::downloader::metadata::write_metadata(
@@ -1474,6 +1497,8 @@ async fn trim_local_file(
             streams: vec![],
             duplicate_status: crate::models::DuplicateStatus::None,
             suggested_filename: title,
+            bpm: None,
+            initial_key: None,
         };
         (dur, tr, art)
     })
@@ -1729,6 +1754,8 @@ async fn normalize_local_file(
             streams: vec![],
             duplicate_status: crate::models::DuplicateStatus::None,
             suggested_filename: title,
+            bpm: None,
+            initial_key: None,
         };
         (dur, tr, art)
     })
@@ -2049,6 +2076,8 @@ async fn batch_tags_from_filename(
                 streams: vec![],
                 duplicate_status: crate::models::DuplicateStatus::None,
                 suggested_filename: title,
+                bpm: None,
+                initial_key: None,
             };
 
             crate::downloader::metadata::write_metadata(
@@ -2265,6 +2294,8 @@ async fn batch_set_common_tags(
                 streams: vec![],
                 duplicate_status: crate::models::DuplicateStatus::None,
                 suggested_filename: cur_title,
+                bpm: None,
+                initial_key: None,
             };
 
             crate::downloader::metadata::write_metadata(
@@ -2389,6 +2420,8 @@ async fn batch_clean_titles(
                     streams: vec![],
                     duplicate_status: crate::models::DuplicateStatus::None,
                     suggested_filename: final_title,
+                    bpm: None,
+                    initial_key: None,
                 };
                 crate::downloader::metadata::write_metadata(
                     &p,
@@ -2425,6 +2458,159 @@ async fn batch_clean_titles(
 }
 
 #[tauri::command]
+async fn analyze_bpm_key(
+    path: Option<String>,
+    track_id: Option<u64>,
+    write_tags: bool,
+) -> Result<crate::downloader::analysis::TrackMusicalAnalysis, String> {
+    let p = if let Some(raw) = path.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(raw)
+    } else if let Some(tid) = track_id {
+        std::env::temp_dir()
+            .join("sounddrop_tmp")
+            .join(format!("cache_v2_{}.raw", tid))
+    } else {
+        return Err("Missing path or trackId.".into());
+    };
+    if !p.exists() || !p.is_file() {
+        return Err("Audio file not found.".into());
+    }
+    let ff = detect_ffmpeg()
+        .await
+        .path
+        .ok_or_else(|| "FFmpeg not installed.".to_string())?;
+    let res = crate::downloader::analysis::analyze_track_musical(&ff, &p).await?;
+    if write_tags {
+        let p_c = p.clone();
+        let bpm_str = format!("{}", res.bpm.round() as u32);
+        let key_str = format!("{} ({})", res.camelot, res.key);
+        let _ = tokio::task::spawn_blocking(move || {
+            use lofty::config::WriteOptions;
+            use lofty::prelude::*;
+            use lofty::probe::Probe;
+            use lofty::tag::ItemKey;
+            if let Ok(mut tagged) = Probe::open(&p_c).and_then(|pr| pr.read()) {
+                let tag_opt = if tagged.primary_tag().is_some() {
+                    tagged.primary_tag_mut()
+                } else {
+                    tagged.first_tag_mut()
+                };
+                if let Some(tag) = tag_opt {
+                    tag.insert_text(ItemKey::Bpm, bpm_str);
+                    tag.insert_text(ItemKey::InitialKey, key_str);
+                    let _ = tagged.save_to_path(&p_c, WriteOptions::default());
+                }
+            }
+        })
+        .await;
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn export_drag_slice(
+    track_id: u64,
+    title: String,
+    local_source_path: Option<String>,
+    trim_start_sec: Option<f64>,
+    trim_end_sec: Option<f64>,
+    total_duration_sec: f64,
+    fade_in_sec: Option<f64>,
+    fade_out_sec: Option<f64>,
+) -> Result<String, String> {
+    let ff = detect_ffmpeg()
+        .await
+        .path
+        .ok_or_else(|| "FFmpeg not installed.".to_string())?;
+    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
+    tokio::fs::create_dir_all(&temp_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let src = if let Some(lp) = local_source_path.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(lp)
+    } else {
+        temp_dir.join(format!("cache_v2_{}.raw", track_id))
+    };
+    if !src.exists() {
+        return Err("Play or preload the preview first so the slice is ready to drag.".into());
+    }
+    let safe = crate::soundcloud::api::sanitize_filename(&title);
+    let out_wav = temp_dir.join(format!("slice_{}_{}.wav", safe, uuid::Uuid::new_v4().simple()));
+    process_audio(
+        &ff,
+        &src,
+        &out_wav,
+        &StreamCodec::Original,
+        &AudioFormat::Wav,
+        &AudioQuality::Best,
+        trim_start_sec,
+        trim_end_sec,
+        total_duration_sec,
+        fade_in_sec,
+        fade_out_sec,
+        false,
+        5,
+        2,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(out_wav.to_string_lossy().to_string())
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChapterItem {
+    title: String,
+    start_sec: f64,
+    end_sec: f64,
+}
+
+#[tauri::command]
+async fn detect_track_chapters(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Vec<ChapterItem>, String> {
+    let ytdlp = crate::universal::ytdlp::ensure_ytdlp(&state.sc.http).await?;
+    let mut cmd = tokio::process::Command::new(&ytdlp);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    cmd.kill_on_drop(true);
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "--skip-download", &url]);
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Ok(vec![]);
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let mut chapters = Vec::new();
+    if let Some(arr) = json["chapters"].as_array() {
+        for ch in arr {
+            let title = ch["title"].as_str().unwrap_or("Chapter").trim().to_string();
+            let s = ch["start_time"].as_f64().unwrap_or(0.0);
+            let e = ch["end_time"].as_f64().unwrap_or(0.0);
+            if e > s + 1.0 {
+                chapters.push(ChapterItem { title, start_sec: s, end_sec: e });
+            }
+        }
+    }
+    Ok(chapters)
+}
+
+#[tauri::command]
+async fn start_beam_server(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<beam::BeamSessionInfo, String> {
+    state.beam.start(paths).await
+}
+
+#[tauri::command]
+async fn stop_beam_server(state: State<'_, AppState>) -> Result<(), String> {
+    state.beam.stop().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn stage_dropped_local_file(request: tauri::ipc::Request<'_>) -> Result<String, String> {
     let raw_name = request
         .headers()
@@ -2452,6 +2638,9 @@ async fn stage_dropped_local_file(request: tauri::ipc::Request<'_>) -> Result<St
     };
     if bytes.is_empty() {
         return Err("Dropped file is empty".into());
+    }
+    if bytes.len() > 300 * 1024 * 1024 {
+        return Err("File is over 300 MB — use 'Browse Local File…' for huge videos.".into());
     }
     let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
     tokio::fs::create_dir_all(&temp_dir)
@@ -2660,7 +2849,22 @@ pub fn run() {
         active_cancel_flags: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         tray_notified: Arc::new(AtomicBool::new(false)),
         library_cache: Arc::new(RwLock::new(HashMap::new())),
+        beam: Arc::new(beam::BeamServerState::new()),
     };
+
+    // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(dir) = dirs::config_dir() {
+            let log_dir = dir.join("SoundDrop");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let msg = format!("[Phazmo Panic] {}\n", info);
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("crash.log"))
+                .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+        }
+    }));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -2859,6 +3063,11 @@ pub fn run() {
             batch_set_common_tags,
             batch_clean_titles,
             search_yt_sources,
+            analyze_bpm_key,
+            export_drag_slice,
+            detect_track_chapters,
+            start_beam_server,
+            stop_beam_server,
             stage_dropped_local_file,
             check_app_update,
             open_external_url,

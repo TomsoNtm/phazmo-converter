@@ -5,7 +5,12 @@ import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -146,15 +151,67 @@ fun MainScreen(
         if (uri != null) viewModel.onCustomFolderSelected(uri)
     }
 
-    fun openAudio(uri: Uri, mimeType: String?) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mimeType ?: "audio/*")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+    var playerTitle by remember { mutableStateOf<String?>(null) }
+    var playerPlaying by remember { mutableStateOf(false) }
+    var playerProgress by remember { mutableStateOf(0f) }
+    val mediaPlayerRef = remember { arrayOfNulls<MediaPlayer>(1) }
+
+    fun stopInAppPlayer() {
         runCatching {
-            context.startActivity(Intent.createChooser(intent, context.getString(R.string.chooser_listen)))
+            mediaPlayerRef[0]?.stop()
+            mediaPlayerRef[0]?.release()
+        }
+        mediaPlayerRef[0] = null
+        playerPlaying = false
+        playerTitle = null
+        playerProgress = 0f
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { stopInAppPlayer() }
+    }
+
+    LaunchedEffect(playerPlaying, playerTitle) {
+        while (playerPlaying) {
+            val mp = mediaPlayerRef[0]
+            if (mp != null) {
+                val dur = runCatching { mp.duration }.getOrDefault(0)
+                val pos = runCatching { mp.currentPosition }.getOrDefault(0)
+                if (dur > 0) playerProgress = (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+            }
+            kotlinx.coroutines.delay(250L)
+        }
+    }
+
+    fun openAudio(uri: Uri, mimeType: String?) {
+        val label = state.libraryTracks.firstOrNull { it.uri == uri }?.displayName?.substringBeforeLast('.')
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')
+            ?: "Audio"
+        runCatching {
+            stopInAppPlayer()
+            val mp = MediaPlayer().apply {
+                setDataSource(context, uri)
+                setOnCompletionListener {
+                    playerPlaying = false
+                    playerProgress = 0f
+                }
+                prepare()
+                start()
+            }
+            mediaPlayerRef[0] = mp
+            playerTitle = label
+            playerPlaying = true
+            playerProgress = 0f
         }.onFailure {
-            Toast.makeText(context, context.getString(R.string.no_audio_player), Toast.LENGTH_SHORT).show()
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType ?: "audio/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                context.startActivity(Intent.createChooser(intent, context.getString(R.string.chooser_listen)))
+            }.onFailure {
+                Toast.makeText(context, context.getString(R.string.no_audio_player), Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -242,6 +299,72 @@ fun MainScreen(
                         onFilenameTemplateChange = viewModel::onFilenameTemplateChange,
                         onUpdateYtDlp = viewModel::updateYtDlp,
                     )
+                }
+            }
+
+            // Built-in Darkmatter In-App Mini-Player
+            if (playerTitle != null) {
+                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xF5141318)),
+                ) {
+                    LinearProgressIndicator(
+                        progress = { playerProgress },
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        color = AccentOrange,
+                        trackColor = Color(0xFF23222A),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(AccentOrange)
+                                .clickable {
+                                    val mp = mediaPlayerRef[0] ?: return@clickable
+                                    if (playerPlaying) {
+                                        runCatching { mp.pause() }
+                                        playerPlaying = false
+                                    } else {
+                                        runCatching { mp.start() }
+                                        playerPlaying = true
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (playerPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = "Play/Pause",
+                                tint = AccentOnOrange,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Text(
+                            text = playerTitle ?: "",
+                            color = FgBright,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close Player",
+                            tint = FgMuted,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clickable { stopInAppPlayer() },
+                        )
+                    }
                 }
             }
 

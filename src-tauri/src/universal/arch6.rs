@@ -293,7 +293,7 @@ where
             }
         }
         let resp = req
-            .timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(6))
             .send()
             .await
             .map_err(|e| format!("Arch6 GET failed: {}", e))?;
@@ -307,13 +307,15 @@ where
         let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
         let mut stream = resp.bytes_stream();
         let mut done: u64 = 0;
+        let mut got_first_chunk = false;
         while let Some(chunk_res) = tokio::time::timeout(
-            std::time::Duration::from_secs(25),
+            std::time::Duration::from_secs(if got_first_chunk { 8 } else { 5 }),
             stream.next(),
         )
         .await
         .map_err(|_| "Arch6 single-stream chunk timed out".to_string())?
         {
+            got_first_chunk = true;
             if cancel.load(Ordering::Relaxed) {
                 return Err("Anulowano".into());
             }
@@ -350,7 +352,11 @@ where
     let mut handles = Vec::with_capacity(ranges.len());
 
     for (start, end) in ranges {
-        let permit = sem.clone().acquire_owned().await.unwrap();
+        let permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "Arch6 semaphore closed".to_string())?;
         let http_c = http.clone();
         let sep = if url.contains('?') { '&' } else { '?' };
         let chunk_url = format!("{}{}range={}-{}", url, sep, start, end);
@@ -380,7 +386,7 @@ where
                 }
             }
             let resp = tokio::time::timeout(
-                std::time::Duration::from_secs(25),
+                std::time::Duration::from_secs(6),
                 req.send(),
             )
             .await
@@ -434,13 +440,15 @@ where
             }
 
             let mut buf_start_offset = start;
+            let mut got_first_chunk = false;
             while let Some(chunk_res) = tokio::time::timeout(
-                std::time::Duration::from_secs(25),
+                std::time::Duration::from_secs(if got_first_chunk { 8 } else { 5 }),
                 stream.next(),
             )
             .await
             .map_err(|_| format!("Arch6 range {}-{} chunk timed out", start, end))?
             {
+                got_first_chunk = true;
                 if cancel_c.load(Ordering::Relaxed) || abort_c.load(Ordering::Relaxed) {
                     return Err("Anulowano".into());
                 }

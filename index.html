@@ -198,6 +198,9 @@
                           <option value="5">5s</option>
                         </select>
                       </label>
+                      <button id="btn-trim-loop" type="button" class="text-btn trim-loop-btn" title="Loop Selection (Hotkey: L)">Loop</button>
+                      <button id="btn-drag-slice" type="button" class="text-btn" title="Export &amp; drag trimmed WAV slice straight into FL Studio / Premiere">Drag Slice</button>
+                      <button id="btn-chapters" type="button" class="text-btn hidden" title="Experimental: detect &amp; split YouTube/SoundCloud chapters">Chapters</button>
                       <button id="btn-auto-trim" type="button" class="text-btn">Trim Silence</button>
                       <button id="btn-reset-trim" type="button" class="text-btn hidden">Reset</button>
                     </div>
@@ -214,6 +217,7 @@
                       <span id="wave-skel-label" class="wave-skel-label">Fetching audio preview…</span>
                     </div>
                     <span id="zoom-badge" class="zoom-badge hidden">4.5× ZOOM</span>
+                    <span id="waveform-hud" class="waveform-hud hidden">0:00.00</span>
                     <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I)">
                       <span class="trim-grip"></span>
                     </div>
@@ -269,6 +273,7 @@
                     </div>
                     <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
                     <div class="playlist-actions">
+                      <button id="btn-watch-playlist" type="button" class="text-btn" title="Ghost Sync: pin playlist to auto-download newly added tracks">Watch</button>
                       <button id="btn-select-new" class="text-btn">New Only</button>
                       <button id="btn-select-all" class="text-btn">Select All</button>
                       <button id="btn-select-none" class="text-btn">None</button>
@@ -304,6 +309,10 @@
                   <span class="fmt-name">OPUS</span>
                   <span class="fmt-desc">Original Stream</span>
                 </button>
+                <button type="button" class="fmt-btn fmt-btn-wide" data-fmt="wav" data-q="best">
+                  <span class="fmt-name">WAV · 24-bit</span>
+                  <span class="fmt-desc">48 kHz Uncompressed PCM · DAW Ready</span>
+                </button>
               </div>
 
               <!-- Context-aware Bitrate / Compression / Stream Copy row -->
@@ -329,7 +338,17 @@
                   <option value="mp3">mp3</option>
                   <option value="flac">flac</option>
                   <option value="opus">opus</option>
+                  <option value="wav">wav</option>
                 </select>
+              </div>
+
+              <!-- Optional 3.4: Premiere Pro / Audition WAV Beat Markers (shown ONLY when WAV is selected) -->
+              <div id="wav-markers-row" class="normalize-row hidden">
+                <label class="check-row" title="Append native RIFF cue beat markers for Premiere Pro &amp; Adobe Audition">
+                  <input id="chk-wav-markers" type="checkbox" />
+                  <span class="check-box"></span>
+                  <span>Embed Beat Markers <span class="mono-dim">(Premiere / Audition)</span></span>
+                </label>
               </div>
 
               <!-- Honest Upscaling Warning ("Zero Lies" policy) -->
@@ -432,6 +451,7 @@
             </div>
             <div class="view-header-actions">
               <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
+              <button id="btn-beam-lib" type="button" class="btn-sec" title="Phazmo Beam: send tracks to phone over local Wi-Fi (QR)">Beam</button>
               <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
               <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
             </div>
@@ -445,6 +465,7 @@
               <button type="button" class="filter-pill" data-ext="mp3">MP3</button>
               <button type="button" class="filter-pill" data-ext="flac">FLAC</button>
               <button type="button" class="filter-pill" data-ext="opus">OPUS</button>
+              <button type="button" class="filter-pill" data-ext="wav">WAV</button>
               <button type="button" id="pill-dups" class="filter-pill filter-pill-dup hidden" data-ext="dups">DUPS <span id="lib-dup-count">0</span></button>
             </div>
             <div class="lib-sort-group">
@@ -479,97 +500,149 @@
           <div class="view-header">
             <div>
               <h2 class="view-title">Settings</h2>
-              <p class="view-sub">Filename templates, embedded tags, duplicates, and SoundCloud Go+</p>
+              <p class="view-sub">Organized studio preferences, engine speed, tags, and updates</p>
+            </div>
+            <div class="view-header-actions">
+              <input id="settings-search" class="studio-in lib-search" type="search" placeholder="Search settings…" spellcheck="false" autocomplete="off" />
             </div>
           </div>
+          <div id="settings-empty" class="lib-empty hidden">No matching settings.</div>
 
-          <div class="studio-panel settings-block">
-            <div class="panel-head"><span>FILENAME TEMPLATE</span></div>
-            <input id="template-input" class="studio-in" type="text" placeholder="{title}" spellcheck="false" />
-            <div class="template-presets">
-              <span class="mono-dim">Presets:</span>
-              <button type="button" class="preset-chip tpl-preset" data-tpl="{title}">{title}</button>
-              <button type="button" class="preset-chip tpl-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
-              <button type="button" class="preset-chip tpl-preset" data-tpl="{year} - {artist} - {title}">{year} - {artist} - {title}</button>
+          <details class="studio-panel settings-acc" open>
+            <summary class="settings-acc-head">
+              <div class="settings-acc-title">
+                <span>AUDIO &amp; METADATA</span>
+                <span class="settings-acc-sub">Tags, cover art, auto BPM/Key, loudness &amp; lyrics</span>
+              </div>
+              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </summary>
+            <div class="settings-acc-body">
+              <label class="check-row"><input id="chk-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto-detect BPM &amp; Camelot Key on preview (embeds TBPM / TKEY)</span></label>
+              <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
+              <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
+              <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
+              <label class="check-row"><input id="chk-normalize-settings" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness (-14 LUFS) by default</span></label>
+              <label class="check-row"><input id="chk-download-lyrics" type="checkbox" /><span class="check-box"></span><span>Download Synced Lyrics (.lrc via LRCLIB)</span></label>
+              <label class="check-row"><input id="chk-sponsorblock" type="checkbox" /><span class="check-box"></span><span>Skip YouTube Intros / Talking (SponsorBlock)</span></label>
             </div>
-          </div>
+          </details>
 
-          <div class="studio-panel settings-block">
-            <div class="panel-head"><span>AUDIO &amp; EMBEDDED DATA</span></div>
-            <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
-            <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
-            <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
-            <label class="check-row"><input id="chk-normalize-settings" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness (-14 LUFS) by default</span></label>
-            <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
-            <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
-            <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
-            <label class="check-row"><input id="chk-download-lyrics" type="checkbox" /><span class="check-box"></span><span>Download Synced Lyrics (.lrc via LRCLIB)</span></label>
-            <label class="check-row"><input id="chk-sponsorblock" type="checkbox" /><span class="check-box"></span><span>Skip YouTube Intros / Talking (SponsorBlock)</span></label>
-          </div>
-
-          <div class="studio-panel settings-block">
-            <div class="panel-head"><span>PLAYLISTS &amp; DUPLICATES</span></div>
-            <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
-            <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
-            <div class="inline-setting-row">
-              <span>Parallel Downloads</span>
-              <div class="concurrency-control">
-                <input id="range-concurrency" type="range" min="1" max="6" value="3" />
-                <span id="concurrency-val" class="mono-bright">3</span>
+          <details class="studio-panel settings-acc" open>
+            <summary class="settings-acc-head">
+              <div class="settings-acc-title">
+                <span>DOWNLOADS &amp; ENGINE</span>
+                <span class="settings-acc-sub">Speed profile, concurrency, 18+ cookies, Ghost Sync &amp; duplicates</span>
+              </div>
+              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </summary>
+            <div class="settings-acc-body">
+              <div class="inline-setting-row" style="border-top:none; padding-top:0;">
+                <span>Encoding Speed</span>
+                <select id="select-encoding-speed" class="studio-select">
+                  <option value="eco">Eco (Quiet · Low CPU)</option>
+                  <option value="balanced" selected>Balanced (Recommended)</option>
+                  <option value="turbo">Turbo (Max Speed)</option>
+                </select>
+              </div>
+              <div class="inline-setting-row">
+                <span>Parallel Downloads</span>
+                <div class="concurrency-control">
+                  <input id="range-concurrency" type="range" min="1" max="6" value="3" />
+                  <span id="concurrency-val" class="mono-bright">3</span>
+                </div>
+              </div>
+              <div class="inline-setting-row" id="row-yt-cookies">
+                <span>YouTube Cookies (18+ Tracks)</span>
+                <select id="select-yt-cookies" class="studio-select">
+                  <option value="">Off (Default)</option>
+                  <option value="firefox">Firefox</option>
+                  <option value="chrome">Chrome</option>
+                  <option value="edge">Edge</option>
+                  <option value="brave">Brave</option>
+                  <option value="opera">Opera</option>
+                </select>
+              </div>
+              <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
+              <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
+              <div class="inline-setting-row">
+                <span>Ghost Sync <span id="ghost-sync-count" class="mono-dim">(0 watched)</span></span>
+                <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
+              </div>
+              <div class="inline-setting-row">
+                <span>Download History Archive</span>
+                <button id="btn-clear-archive" type="button" class="btn-sec">Clear History</button>
               </div>
             </div>
-            <div class="inline-setting-row">
-              <span>Encoding Speed</span>
-              <select id="select-encoding-speed" class="studio-select">
-                <option value="eco">Eco (Quiet · Low CPU)</option>
-                <option value="balanced" selected>Balanced (Recommended)</option>
-                <option value="turbo">Turbo (Max Speed)</option>
-              </select>
-            </div>
-            <div class="inline-setting-row" id="row-yt-cookies">
-              <span>YouTube Cookies (18+ Tracks)</span>
-              <select id="select-yt-cookies" class="studio-select">
-                <option value="">Off (Default)</option>
-                <option value="firefox">Firefox</option>
-                <option value="chrome">Chrome</option>
-                <option value="edge">Edge</option>
-                <option value="brave">Brave</option>
-                <option value="opera">Opera</option>
-              </select>
-            </div>
-            <div class="inline-setting-row">
-              <span>Download History Archive</span>
-              <button id="btn-clear-archive" type="button" class="btn-sec">Clear History</button>
-            </div>
-          </div>
+          </details>
 
-          <div class="studio-panel settings-block">
-            <div class="panel-head"><span>CORE DEPENDENCIES &amp; UPDATES</span></div>
-            <div class="inline-setting-row">
-              <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.5.5</span></span>
-              <div class="update-row-right">
-                <span id="dep-update-state" class="mono-teal"></span>
-                <button id="btn-check-update" type="button" class="btn-sec">Check Updates</button>
+          <details class="studio-panel settings-acc">
+            <summary class="settings-acc-head">
+              <div class="settings-acc-title">
+                <span>FILENAME TEMPLATE</span>
+                <span class="settings-acc-sub">Custom output naming pattern &amp; quick presets</span>
+              </div>
+              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </summary>
+            <div class="settings-acc-body">
+              <input id="template-input" class="studio-in" type="text" placeholder="{title}" spellcheck="false" />
+              <div class="template-presets">
+                <span class="mono-dim">Presets:</span>
+                <button type="button" class="preset-chip tpl-preset" data-tpl="{title}">{title}</button>
+                <button type="button" class="preset-chip tpl-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
+                <button type="button" class="preset-chip tpl-preset" data-tpl="{year} - {artist} - {title}">{year} - {artist} - {title}</button>
               </div>
             </div>
-            <div class="inline-setting-row">
-              <span>yt-dlp Engine <span id="dep-ytdlp-ver" class="mono-dim">checking…</span></span>
-              <button id="btn-update-ytdlp" type="button" class="btn-sec">Update yt-dlp</button>
-            </div>
-            <div class="inline-setting-row">
-              <span>FFmpeg Engine <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
-              <span id="dep-ffmpeg-state" class="mono-teal">Ready</span>
-            </div>
-            <div class="inline-setting-row">
-              <span>Initial Setup Screen</span>
-              <button id="btn-open-onboarding" type="button" class="btn-sec">Run Setup Wizard</button>
-            </div>
-          </div>
+          </details>
 
-          <div class="studio-panel settings-block">
-            <div class="panel-head"><span>SOUNDCLOUD GO+ (OPTIONAL · 256K AAC)</span></div>
-            <input id="oauth-input" class="studio-in" type="password" placeholder="Optional oauth_token from SoundCloud cookies..." autocomplete="off" />
-          </div>
+          <details class="studio-panel settings-acc">
+            <summary class="settings-acc-head">
+              <div class="settings-acc-title">
+                <span>INTERFACE &amp; BEHAVIOR</span>
+                <span class="settings-acc-sub">Background preview, system tray &amp; Mica glass</span>
+              </div>
+              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </summary>
+            <div class="settings-acc-body">
+              <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
+              <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
+              <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
+            </div>
+          </details>
+
+          <details class="studio-panel settings-acc">
+            <summary class="settings-acc-head">
+              <div class="settings-acc-title">
+                <span>UPDATES, DEPENDENCIES &amp; ACCOUNTS</span>
+                <span class="settings-acc-sub">App updates, yt-dlp, FFmpeg, Setup Wizard &amp; SoundCloud Go+</span>
+              </div>
+              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </summary>
+            <div class="settings-acc-body">
+              <div class="inline-setting-row" style="border-top:none; padding-top:0;">
+                <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.5.6</span></span>
+                <div class="update-row-right">
+                  <span id="dep-update-state" class="mono-teal"></span>
+                  <button id="btn-check-update" type="button" class="btn-sec">Check Updates</button>
+                </div>
+              </div>
+              <div class="inline-setting-row">
+                <span>yt-dlp Engine <span id="dep-ytdlp-ver" class="mono-dim">checking…</span></span>
+                <button id="btn-update-ytdlp" type="button" class="btn-sec">Update yt-dlp</button>
+              </div>
+              <div class="inline-setting-row">
+                <span>FFmpeg Engine <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
+                <span id="dep-ffmpeg-state" class="mono-teal">Ready</span>
+              </div>
+              <div class="inline-setting-row">
+                <span>Initial Setup Screen</span>
+                <button id="btn-open-onboarding" type="button" class="btn-sec">Run Setup Wizard</button>
+              </div>
+              <div class="field-block" style="padding-top:8px; border-top:1px solid var(--border);">
+                <label class="mono-label" for="oauth-input">SOUNDCLOUD GO+ (OPTIONAL · 256K AAC)</label>
+                <input id="oauth-input" class="studio-in" type="password" placeholder="Optional oauth_token from SoundCloud cookies..." autocomplete="off" />
+              </div>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -862,6 +935,15 @@
           </div>
         </div>
 
+        <div class="field-block">
+          <span class="mono-label">SMART FEATURES</span>
+          <div class="ob-toggles">
+            <label class="check-row"><input id="ob-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto BPM &amp; Camelot Key <span class="mono-dim">(embeds TBPM / TKEY)</span></span></label>
+            <label class="check-row"><input id="ob-normalize" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness <span class="mono-dim">(-14 LUFS)</span></span></label>
+            <label id="ob-cookies-row" class="check-row hidden"><input id="ob-yt-cookies" type="checkbox" /><span class="check-box"></span><span id="ob-yt-cookies-label">Use browser cookies for YouTube 18+ tracks</span></label>
+          </div>
+        </div>
+
         <div class="onboard-deps">
           <span class="mono-dim">Audio Engine: <strong id="ob-ff-status" class="mono-teal">Checking…</strong></span>
           <button id="btn-ob-install-ff" type="button" class="btn-sec btn-sm hidden">Install FFmpeg</button>
@@ -870,6 +952,46 @@
         <div class="tags-actions">
           <button id="btn-ob-start" type="button" class="btn-analyze">GET STARTED →</button>
         </div>
+      </div>
+    </div>
+
+    <!-- Phazmo Beam (Wi-Fi LAN Transfer PC -> Phone) Modal -->
+    <div id="beam-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card beam-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Phazmo Beam (Wi-Fi Sync)</div>
+            <div id="beam-sub" class="spek-meta">Scan QR with your phone on the same Wi-Fi</div>
+          </div>
+          <button id="btn-beam-close" type="button" class="win-btn" title="Stop Beam &amp; Close">×</button>
+        </div>
+        <div id="beam-qr-wrap" class="beam-qr-wrap"></div>
+        <div class="beam-info-row">
+          <span id="beam-url" class="mono-dim"></span>
+          <span id="beam-pin" class="mono-teal"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command Palette (Ctrl+K) Modal -->
+    <div id="cmd-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card cmd-card">
+        <input id="cmd-input" class="studio-in cmd-input" type="text" placeholder="Type a command or track name… (Esc to close)" autocomplete="off" spellcheck="false" />
+        <div id="cmd-list" class="cmd-list"></div>
+      </div>
+    </div>
+
+    <!-- Experimental Chapters / Setlist Splitter Modal -->
+    <div id="chapters-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Chapters (Experimental)</div>
+            <div id="chapters-sub" class="spek-meta">Click a chapter to jump trim points</div>
+          </div>
+          <button id="btn-chapters-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="chapters-list" class="source-list"></div>
       </div>
     </div>
 

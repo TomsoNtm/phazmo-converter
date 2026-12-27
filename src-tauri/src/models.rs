@@ -21,6 +21,7 @@ pub enum AudioFormat {
     Mp3,
     Flac,
     Opus,
+    Wav,
 }
 
 impl Default for AudioFormat {
@@ -36,6 +37,7 @@ impl AudioFormat {
             Self::Mp3 => "mp3",
             Self::Flac => "flac",
             Self::Opus => "opus",
+            Self::Wav => "wav",
         }
     }
 }
@@ -145,6 +147,10 @@ pub struct TrackInfo {
     pub streams: Vec<StreamCandidate>,
     pub duplicate_status: DuplicateStatus,
     pub suggested_filename: String,
+    #[serde(default)]
+    pub bpm: Option<u32>,
+    #[serde(default)]
+    pub initial_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +175,16 @@ fn default_flac_compression() -> u8 {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedPlaylist {
+    pub url: String,
+    pub title: String,
+    pub format: AudioFormat,
+    pub quality: AudioQuality,
+    pub last_synced_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +223,12 @@ pub struct AppConfig {
     pub yt_cookies_browser: String,
     #[serde(default)]
     pub sponsorblock_enabled: bool,
+    #[serde(default)]
+    pub embed_wav_markers: bool,
+    #[serde(default = "default_true")]
+    pub auto_bpm_key: bool,
+    #[serde(default)]
+    pub watched_playlists: Vec<WatchedPlaylist>,
 }
 
 impl Default for AppConfig {
@@ -238,6 +260,9 @@ impl Default for AppConfig {
             encoding_speed: EncodingSpeed::Balanced,
             yt_cookies_browser: String::new(),
             sponsorblock_enabled: false,
+            embed_wav_markers: false,
+            auto_bpm_key: true,
+            watched_playlists: Vec::new(),
         }
     }
 }
@@ -279,6 +304,12 @@ pub struct DownloadBatchRequest {
     pub yt_cookies_browser: String,
     #[serde(default)]
     pub sponsorblock_enabled: bool,
+    #[serde(default)]
+    pub embed_wav_markers: bool,
+    #[serde(default = "default_true")]
+    pub auto_bpm_key: bool,
+    #[serde(default)]
+    pub watched_playlists: Vec<WatchedPlaylist>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,4 +354,8 @@ pub struct LibraryTrack {
     pub size_bytes: u64,
     pub modified_ms: u64,
     pub artwork_data_url: Option<String>,
+    #[serde(default)]
+    pub bpm: Option<u32>,
+    #[serde(default)]
+    pub initial_key: Option<String>,
 }

@@ -423,6 +423,12 @@ pub async fn process_audio(
                     .arg("-b:a")
                     .arg(format!("{}k", br));
             }
+            AudioFormat::Wav => {
+                cmd.arg("-c:a")
+                    .arg("pcm_s24le")
+                    .arg("-ar")
+                    .arg("48000");
+            }
         }
     }
 

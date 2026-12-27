@@ -558,6 +558,8 @@ pub fn parse_track(
         streams,
         duplicate_status: DuplicateStatus::None,
         suggested_filename,
+        bpm: None,
+        initial_key: None,
     }
 }
 
