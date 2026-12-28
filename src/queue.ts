@@ -38,6 +38,8 @@ export interface QueueHost {
   fileNameFor(track: TrackInfo): string;
   onStart(): void;
   onProgress(): void;
+  /** One engine batch ended, its last events are still in `jobs`. */
+  onBatchEnd(): void;
   onFailed(): void;
   /** One engine batch ended; these files are on disk. */
   onSaved(paths: string[]): void;
@@ -780,6 +782,7 @@ export async function listenToQueue() {
           b.elapsedMs += elapsedBatch;
           if (!batchItems(b).some((it) => it.status === "queued")) writeBatchPlaylist(b);
         });
+      host.onBatchEnd();
       queue.activeId = null;
       queue.activeIds = [];
       queue.activeById.clear();

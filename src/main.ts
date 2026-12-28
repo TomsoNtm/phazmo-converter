@@ -1896,26 +1896,26 @@ function syncTrackRowJob(r: TrackRowRefs) {
   r.wrap.classList.toggle("is-done", job?.stage === "done");
   r.wrap.classList.toggle("is-error", job?.stage === "error");
 
-  let status: HTMLElement | undefined;
+  let status = r.status;
   if (job) {
-    status = document.createElement("span");
+    status ??= document.createElement("span");
+    status.title = "";
     status.className = `track-status-pill${job.stage === "done" ? " done" : job.stage === "error" ? " error" : " active"}`;
     if (job.stage === "done") status.textContent = "SAVED ✓";
     else if (job.stage === "error") { status.textContent = "ERROR"; status.title = job.error ? `${friendlyError(job.error).text}\n${job.error}` : "Failed"; }
     else if (job.stage === "queued") status.textContent = "QUEUED";
     else status.textContent = `${Math.round(job.progress)}%`;
-  } else if (r.isDup) {
-    status = document.createElement("span");
+  } else if (r.isDup || r.track.skipReason) {
+    status ??= document.createElement("span");
+    status.title = "";
     status.className = "badge-dup";
-    status.textContent = dupLabel(r.track.duplicateStatus);
-  } else if (r.track.skipReason) {
-    status = document.createElement("span");
-    status.className = "badge-dup";
-    status.textContent = r.track.skipReason;
+    status.textContent = r.isDup ? dupLabel(r.track.duplicateStatus) : r.track.skipReason!;
+  } else {
+    status?.remove();
+    status = undefined;
   }
-  r.status?.remove();
+  if (status && !r.status) r.right.prepend(status);
   r.status = status;
-  if (status) r.right.prepend(status);
 
   if (!job) {
     r.bar?.remove();
@@ -2480,11 +2480,11 @@ async function openSourcePicker(opts: {
   }
 }
 
-let progressUiTimer: number | null = null;
-function scheduleProgressUiRefresh() {
-  if (progressUiTimer !== null) return;
-  progressUiTimer = window.setTimeout(() => {
-    progressUiTimer = null;
+let progressTimer: number | null = null;
+/** The engine reports many times a second; the screen follows a few times a second. */
+function scheduleProgress() {
+  progressTimer ??= window.setTimeout(() => {
+    showProgress();
     if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null && !viewHome.classList.contains("hidden")) {
       trackRowRefs.forEach(syncTrackRowJob);
     }
@@ -2518,7 +2518,10 @@ function finishTaskbarProgress() {
   taskbarErrorTimer = window.setTimeout(() => setTaskbarProgress(ProgressBarStatus.None), TASKBAR_ERROR_MS);
 }
 
-function updateExportProgressFromQueue() {
+/** Brings the rows, the export button and the taskbar up to date with the last events. */
+function showProgress() {
+  if (progressTimer !== null) clearTimeout(progressTimer);
+  progressTimer = null;
   if (queue.jobs.size === 0) return;
   let sum = 0;
   let counted = 0;
@@ -2540,7 +2543,6 @@ function updateExportProgressFromQueue() {
     updateDownloadButton(own ? Math.round(own.progress) : avg);
   }
   if (queue.activeId !== null) setTaskbarProgress(ProgressBarStatus.Normal, avg);
-  scheduleProgressUiRefresh();
 }
 
 let resolveSeq = 0;
@@ -4505,7 +4507,11 @@ const queueHost: QueueHost = {
     setTaskbarProgress(ProgressBarStatus.Normal, 0);
     syncAnalyzeWithQueue();
   },
-  onProgress: updateExportProgressFromQueue,
+  onProgress: scheduleProgress,
+  onBatchEnd: () => {
+    showProgress();
+    scheduleProgress(); // the rows and the drawer
+  },
   onFailed: () => { taskbarFailed = true; },
   onSaved: (paths) => {
     analyzeDownloaded(paths);
@@ -5518,7 +5524,6 @@ function batchScopeLabel(count: number): string {
       selectFormat.value = btn.dataset.fmt || "m4a";
       selectQuality.value = btn.dataset.q || "best";
       syncFormatButtonsUI();
-  enhanceCustomSelects();
       await persistConfig();
     });
   });
@@ -6665,8 +6670,7 @@ function batchScopeLabel(count: number): string {
       return vizDataArray;
     },
   });
-  await refreshFfmpegStatus();
-  await refreshLibrary();
+  await Promise.all([refreshFfmpegStatus(), refreshLibrary()]); // the first one starts a program, the list must not wait for it
   if (!config.onboardingCompleted) {
     await openOnboardingModal();
   }
