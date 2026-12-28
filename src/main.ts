@@ -9,6 +9,7 @@ import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } fro
 import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
 import { bindChapters, canHaveChapters, openChapters, pageUrlOf, type Chapter } from "./chapters";
 import { fitCanvas } from "./canvas";
+import { bindCommandPalette, closeCommandPalette, isCommandPaletteOpen, toggleCommandPalette, type PaletteCommand } from "./commandPalette";
 import { enhanceCustomSelects, syncCustomSelects } from "./customSelect";
 import { $, setText } from "./dom";
 import {
@@ -35,11 +36,12 @@ import {
 import { resolveTracklist, songTextOf, takeTracklist } from "./tracklist";
 import { MIN_CLIP_SEC, bindTimeEdit, clampEnd, clampStart, isTrimmed, nudgeSeconds, trimPoints, type TrimEdits } from "./trim";
 import { bindTrimWindow, closeTrimWindow, handleTrimWindowKey, isTrimmingFile, isTrimWindowOpen, openTrimWindow, pauseTrimWindow, setTrimWindowVolume } from "./trimWindow";
+import { bindUpdateWindow, closeUpdateWindow, isUpdateWindowOpen } from "./updateWindow";
 import { bindUsbCopy, closeUsbCopy, isUsbCopyOpen } from "./usbCopy";
 import type {
   AudioFormat, AudioQuality, EncodingSpeed, StreamCandidate, TrackInfo, SourceMatch, SourceCandidate, ResolveResult,
   WatchedPlaylist, AppConfig, FfmpegStatus, FfmpegDownloadEvent, LibraryTrack, LibraryFolder, LibraryBrowseResult,
-  AudioQualityReport, CoreDepsInfo, UpdateCheckResult, BgQueueItem, PlaylistEntry,
+  AudioQualityReport, CoreDepsInfo, BgQueueItem, PlaylistEntry,
 } from "./types";
 import { drawFade, drawPlayhead, drawWaveBars, withoutSilence } from "./waveform";
 
@@ -314,9 +316,6 @@ const chkWavMarkers = $<HTMLInputElement>("chk-wav-markers");
 const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
 const ghostSyncCount = $<HTMLSpanElement>("ghost-sync-count");
 const btnGhostSyncNow = $<HTMLButtonElement>("btn-ghost-sync-now");
-const cmdModal = $<HTMLDivElement>("cmd-modal");
-const cmdInput = $<HTMLInputElement>("cmd-input");
-const cmdList = $<HTMLDivElement>("cmd-list");
 const chaptersModal = $<HTMLDivElement>("chapters-modal");
 let trimLoopEnabled = false;
 /** By recording and chapter: another source or part of a set has its own BPM and key. */
@@ -474,20 +473,6 @@ const depYtdlpVer = $<HTMLSpanElement>("dep-ytdlp-ver");
 const depFfmpegVer = $<HTMLSpanElement>("dep-ffmpeg-ver");
 const depFfmpegState = $<HTMLSpanElement>("dep-ffmpeg-state");
 const btnUpdateYtdlp = $<HTMLButtonElement>("btn-update-ytdlp");
-const btnUpdatePill = $<HTMLButtonElement>("btn-update-pill");
-const updatePillText = $<HTMLSpanElement>("update-pill-text");
-const depAppVer = $<HTMLSpanElement>("dep-app-ver");
-const depUpdateState = $<HTMLSpanElement>("dep-update-state");
-const btnCheckUpdate = $<HTMLButtonElement>("btn-check-update");
-let latestUpdateUrl: string | null = null;
-let latestUpdateInfo: UpdateCheckResult | null = null;
-const updateModal = $<HTMLDivElement>("update-modal");
-const updateModalTitle = $<HTMLDivElement>("update-modal-title");
-const updateModalSub = $<HTMLDivElement>("update-modal-sub");
-const updateChangelogBody = $<HTMLDivElement>("update-changelog-body");
-const btnUpdateClose = $<HTMLButtonElement>("btn-update-close");
-const btnUpdateLater = $<HTMLButtonElement>("btn-update-later");
-const btnUpdateDownload = $<HTMLButtonElement>("btn-update-download");
 
 let volTipTimer: number | undefined;
 
@@ -3991,8 +3976,15 @@ function createEmptyState(text: string, button: string, run: () => void): HTMLDi
   return el;
 }
 
-async function init() {
-  config = await invoke<AppConfig>("get_config");
+function pickFormat(format: AudioFormat, quality: AudioQuality) {
+  selectFormat.value = format;
+  selectQuality.value = quality;
+  syncFormatButtonsUI();
+  return persistConfig();
+}
+
+/** Fills the settings and the export panel from the saved configuration. */
+function showSettings() {
   folderInput.value = config.outputDir;
   showLibraryPath(config.outputDir);
   selectFormat.value = config.format;
@@ -4027,6 +4019,10 @@ async function init() {
   rangeConcurrency.value = String(config.concurrency);
   concurrencyVal.textContent = String(config.concurrency);
   selectEncodingSpeed.value = config.encodingSpeed || "balanced";
+}
+
+/** Browsers found on this computer, for the YouTube cookies setting. The fixed list stays when none is found. */
+async function listBrowsers() {
   try {
     const browsers = await invoke<{ id: string; label: string }[]>("detect_installed_browsers");
     if (Array.isArray(browsers) && browsers.length > 0) {
@@ -4056,27 +4052,10 @@ async function init() {
   } catch {
     // Keep static fallback list if browser detection fails
   }
-  selectYtCookies.value = config.ytCookiesBrowser || "";
-  oauthInput.value = config.oauthToken;
-  syncFormatButtonsUI();
-  enhanceCustomSelects();
-  window.addEventListener("resize", placeToasts);
+}
 
-  const applyWindowGlass = async (enabled: boolean) => {
-    try {
-      const glassSupported = await invoke<boolean>("set_window_glass", { enabled });
-      document.body.classList.toggle("solid-mode", !glassSupported);
-    } catch {
-      document.body.classList.toggle("solid-mode", !enabled);
-    }
-  };
-  await applyWindowGlass(chkWindowGlass.checked);
-  chkWindowGlass.addEventListener("change", async () => {
-    await persistConfig();
-    await applyWindowGlass(chkWindowGlass.checked);
-  });
-
-  const appWindow = getCurrentWindow();
+/** Own title bar: minimize, maximize, close and double click. */
+async function bindWindowFrame(appWindow: ReturnType<typeof getCurrentWindow>) {
   const syncMaximizeUI = async () => {
     try {
       const isMax = await appWindow.isMaximized();
@@ -4113,6 +4092,78 @@ async function init() {
   }
   await syncMaximizeUI();
   btnWinClose.addEventListener("click", () => appWindow.close());
+}
+
+/** Commands of the palette; `text` is what the user typed, in lower case. */
+function paletteCommands(text: string): PaletteCommand[] {
+  const activeTrack = getActiveDeckTrack();
+  const actions: PaletteCommand[] = [];
+  if (activeTrack) {
+    actions.push(
+      { label: `Export "${activeTrack.title}"`, sub: "Deck", run: () => btnDownload.click() },
+      { label: "Toggle Loop Selection", sub: "Deck", kbd: "L", run: () => btnTrimLoop.click() },
+      { label: "Trim Silence", sub: "Deck", run: () => btnAutoTrim.click() },
+      { label: "Prepare Drag Slice (WAV)", sub: "Deck", run: prepareSlice },
+    );
+    if (canHaveChapters(activeTrack)) actions.push({ label: "Chapters & Split Set", sub: "Deck", run: openChapters });
+    if (!btnSwitchSource.classList.contains("hidden")) {
+      actions.push({ label: "Switch YouTube Audio Source", sub: "Deck", run: () => btnSwitchSource.click() });
+    }
+  }
+  actions.push(
+    { label: "Go to Downloader", sub: "Navigation", run: () => switchTab("home") },
+    { label: "Go to Library", sub: "Navigation", run: () => switchTab("library") },
+    { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
+    { label: "Keyboard Shortcuts", sub: "Help", run: openShortcuts },
+    { label: "Switch Format → M4A (Best)", sub: "Format", run: () => pickFormat("m4a", "best") },
+    { label: "Switch Format → MP3 320k", sub: "Format", run: () => pickFormat("mp3", "320") },
+    { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => pickFormat("flac", "best") },
+    { label: "Switch Format → OPUS Original", sub: "Format", run: () => pickFormat("opus", "best") },
+    { label: "Switch Format → WAV 24-bit (DAW)", sub: "Format", run: () => pickFormat("wav", "best") },
+    { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`, { key: "normalize" }); } },
+    { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
+    { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
+    { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
+    { label: "Open Batch Tag Tools", sub: "Library", run: () => { switchTab("library"); openBatchTags(); } },
+    { label: "Open Queue Drawer", sub: "Queue", run: () => openQueueDrawer() },
+  );
+  const matchingTracks = libraryTracks.filter((t) => !text || `${t.title} — ${t.artist}`.toLowerCase().includes(text)).slice(0, 14);
+  for (const tr of matchingTracks) {
+    actions.push({
+      label: `${tr.title} — ${tr.artist}`,
+      sub: `${tr.ext.toUpperCase()} · Play`,
+      run: () => { switchTab("library"); playLibraryTrack(tr); },
+    });
+  }
+  return actions;
+}
+
+async function init() {
+  config = await invoke<AppConfig>("get_config");
+  showSettings();
+  await listBrowsers();
+  selectYtCookies.value = config.ytCookiesBrowser || "";
+  oauthInput.value = config.oauthToken;
+  syncFormatButtonsUI();
+  enhanceCustomSelects();
+  window.addEventListener("resize", placeToasts);
+
+  const applyWindowGlass = async (enabled: boolean) => {
+    try {
+      const glassSupported = await invoke<boolean>("set_window_glass", { enabled });
+      document.body.classList.toggle("solid-mode", !glassSupported);
+    } catch {
+      document.body.classList.toggle("solid-mode", !enabled);
+    }
+  };
+  await applyWindowGlass(chkWindowGlass.checked);
+  chkWindowGlass.addEventListener("change", async () => {
+    await persistConfig();
+    await applyWindowGlass(chkWindowGlass.checked);
+  });
+
+  const appWindow = getCurrentWindow();
+  await bindWindowFrame(appWindow);
 
   // Native Tauri v2 OS Drag & Drop for local audio/video conversion
   await appWindow.onDragDropEvent((ev) => {
@@ -4297,121 +4348,7 @@ async function init() {
   btnObStart.addEventListener("click", () => (obMissing.length > 0 ? installAndStart() : closeOnboarding(true)));
   btnObSkip.addEventListener("click", () => closeOnboarding(false));
 
-  const renderInlineMarkdown = (parent: HTMLElement, text: string) => {
-    // Safely render **bold** and `code` spans via textContent (zero innerHTML XSS)
-    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-    let last = 0;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(text)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-      const tok = m[0];
-      if (tok.startsWith("**") && tok.endsWith("**")) {
-        const strong = document.createElement("strong");
-        strong.textContent = tok.slice(2, -2);
-        parent.appendChild(strong);
-      } else if (tok.startsWith("`") && tok.endsWith("`")) {
-        const code = document.createElement("code");
-        code.className = "update-cl-code";
-        code.textContent = tok.slice(1, -1);
-        parent.appendChild(code);
-      }
-      last = m.index + tok.length;
-    }
-    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
-  };
-
-  const openUpdateModal = (info: UpdateCheckResult) => {
-    updateModalTitle.textContent = `Phazmo v${info.latestVersion} Available`;
-    updateModalSub.textContent = `Current: v${info.currentVersion} → New: v${info.latestVersion}`;
-    updateChangelogBody.innerHTML = "";
-    const raw = (info.releaseNotes || "").trim();
-    if (!raw) {
-      const p = document.createElement("div");
-      p.textContent = "A new version of Phazmo is ready to download from GitHub Releases.";
-      updateChangelogBody.appendChild(p);
-    } else {
-      for (const rawLine of raw.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line === "---") continue;
-        if (/^#{1,4}\s+/.test(line)) {
-          const h = document.createElement("div");
-          h.className = "update-cl-h";
-          h.textContent = line.replace(/^#{1,4}\s+/, "");
-          updateChangelogBody.appendChild(h);
-        } else if (/^[-*•]\s+/.test(line)) {
-          const li = document.createElement("div");
-          li.className = "update-cl-li";
-          renderInlineMarkdown(li, line.replace(/^[-*•]\s+/, ""));
-          updateChangelogBody.appendChild(li);
-        } else {
-          const p = document.createElement("div");
-          renderInlineMarkdown(p, line);
-          updateChangelogBody.appendChild(p);
-        }
-      }
-    }
-    updateModal.classList.remove("hidden");
-  };
-
-  btnUpdateClose.addEventListener("click", () => updateModal.classList.add("hidden"));
-  btnUpdateLater.addEventListener("click", () => updateModal.classList.add("hidden"));
-  updateModal.addEventListener("click", (e) => {
-    if (e.target === updateModal) updateModal.classList.add("hidden");
-  });
-  btnUpdateDownload.addEventListener("click", () => {
-    const url = latestUpdateInfo?.releaseUrl || latestUpdateUrl;
-    if (url) invoke("open_external_url", { url }).catch(() => {});
-    updateModal.classList.add("hidden");
-  });
-
-  // App Update Checker (GitHub Releases)
-  const runAppUpdateCheck = async (manual = false) => {
-    if (manual) {
-      btnCheckUpdate.disabled = true;
-      btnCheckUpdate.textContent = "Checking…";
-      depUpdateState.textContent = "";
-    }
-    try {
-      const res = await invoke<UpdateCheckResult>("check_app_update");
-      depAppVer.textContent = `v${res.currentVersion}`;
-      if (res.updateAvailable) {
-        latestUpdateUrl = res.releaseUrl;
-        latestUpdateInfo = res;
-        updatePillText.textContent = `Update v${res.latestVersion}`;
-        btnUpdatePill.classList.remove("hidden");
-        depUpdateState.textContent = `v${res.latestVersion} available`;
-        btnCheckUpdate.textContent = `What's New (v${res.latestVersion})`;
-        if (manual) openUpdateModal(res);
-      } else {
-        latestUpdateUrl = null;
-        latestUpdateInfo = null;
-        btnUpdatePill.classList.add("hidden");
-        depUpdateState.textContent = "Up to date";
-        btnCheckUpdate.textContent = "Check Updates";
-        if (manual) showToast(`Phazmo v${res.currentVersion} is up to date`);
-      }
-    } catch (err) {
-      if (manual) {
-        depUpdateState.textContent = "";
-        btnCheckUpdate.textContent = "Check Updates";
-        showToast(`Update check failed: ${err}`);
-      }
-    } finally {
-      btnCheckUpdate.disabled = false;
-    }
-  };
-  btnUpdatePill.addEventListener("click", () => {
-    if (latestUpdateInfo) openUpdateModal(latestUpdateInfo);
-    else if (latestUpdateUrl) invoke("open_external_url", { url: latestUpdateUrl }).catch(() => {});
-  });
-  btnCheckUpdate.addEventListener("click", () => {
-    if (latestUpdateInfo) {
-      openUpdateModal(latestUpdateInfo);
-    } else {
-      runAppUpdateCheck(true);
-    }
-  });
-  window.setTimeout(() => runAppUpdateCheck(false), 1800);
+  bindUpdateWindow(showToast);
 
   // Core Dependencies: Update yt-dlp button
   btnUpdateYtdlp.addEventListener("click", async () => {
@@ -4985,97 +4922,7 @@ function batchScopeLabel(count: number): string {
     }
   }
 
-  // Command Palette (Ctrl+K) with full Arrow/Enter navigation & contextual deck commands
-  let cmdActiveIdx = 0;
-  const btnCmdOpen = $<HTMLButtonElement>("btn-cmd-open");
-  const syncCmdActive = () => {
-    const items = Array.from(cmdList.querySelectorAll<HTMLButtonElement>(".cmd-item"));
-    if (items.length === 0) return;
-    cmdActiveIdx = ((cmdActiveIdx % items.length) + items.length) % items.length;
-    items.forEach((b, idx) => b.classList.toggle("active", idx === cmdActiveIdx));
-    items[cmdActiveIdx]?.scrollIntoView({ block: "nearest" });
-  };
-  const renderCmdPalette = () => {
-    const q = cmdInput.value.trim().toLowerCase();
-    cmdList.innerHTML = "";
-    cmdActiveIdx = 0;
-    const activeTrack = getActiveDeckTrack();
-    const actions: { label: string; sub: string; kbd?: string; run: () => void }[] = [];
-    if (activeTrack) {
-      actions.push(
-        { label: `Export "${activeTrack.title}"`, sub: "Deck", run: () => btnDownload.click() },
-        { label: "Toggle Loop Selection", sub: "Deck", kbd: "L", run: () => btnTrimLoop.click() },
-        { label: "Trim Silence", sub: "Deck", run: () => btnAutoTrim.click() },
-        { label: "Prepare Drag Slice (WAV)", sub: "Deck", run: prepareSlice },
-      );
-      if (canHaveChapters(activeTrack)) actions.push({ label: "Chapters & Split Set", sub: "Deck", run: openChapters });
-      if (!btnSwitchSource.classList.contains("hidden")) {
-        actions.push({ label: "Switch YouTube Audio Source", sub: "Deck", run: () => btnSwitchSource.click() });
-      }
-    }
-    actions.push(
-      { label: "Go to Downloader", sub: "Navigation", run: () => switchTab("home") },
-      { label: "Go to Library", sub: "Navigation", run: () => switchTab("library") },
-      { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
-      { label: "Keyboard Shortcuts", sub: "Help", run: openShortcuts },
-      { label: "Switch Format → M4A (Best)", sub: "Format", run: () => { selectFormat.value = "m4a"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → MP3 320k", sub: "Format", run: () => { selectFormat.value = "mp3"; selectQuality.value = "320"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => { selectFormat.value = "flac"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → OPUS Original", sub: "Format", run: () => { selectFormat.value = "opus"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → WAV 24-bit (DAW)", sub: "Format", run: () => { selectFormat.value = "wav"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`, { key: "normalize" }); } },
-      { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
-      { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
-      { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
-      { label: "Open Batch Tag Tools", sub: "Library", run: () => { switchTab("library"); openBatchTags(); } },
-      { label: "Open Queue Drawer", sub: "Queue", run: () => openQueueDrawer() },
-    );
-    const matchingTracks = q
-      ? libraryTracks.filter((t) => `${t.title} — ${t.artist}`.toLowerCase().includes(q)).slice(0, 14)
-      : libraryTracks.slice(0, 14);
-    for (const tr of matchingTracks) {
-      actions.push({
-        label: `${tr.title} — ${tr.artist}`,
-        sub: `${tr.ext.toUpperCase()} · Play`,
-        run: () => { switchTab("library"); playLibraryTrack(tr); },
-      });
-    }
-    const filtered = actions.filter((a) => !q || a.label.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q));
-    filtered.forEach((item, i) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = `cmd-item${i === 0 ? " active" : ""}`;
-      const left = document.createElement("span");
-      left.textContent = item.label;
-      const right = document.createElement("span");
-      right.className = "cmd-item-sub";
-      if (item.kbd) {
-        right.innerHTML = `${item.sub} <kbd class="cmd-kbd">${item.kbd}</kbd>`;
-      } else {
-        right.textContent = item.sub;
-      }
-      b.append(left, right);
-      b.addEventListener("mouseenter", () => { cmdActiveIdx = i; syncCmdActive(); });
-      b.addEventListener("click", () => { cmdModal.classList.add("hidden"); item.run(); });
-      cmdList.appendChild(b);
-    });
-  };
-  btnCmdOpen.addEventListener("click", () => {
-    cmdInput.value = "";
-    renderCmdPalette();
-    cmdModal.classList.remove("hidden");
-    cmdInput.focus();
-  });
-  cmdInput.addEventListener("input", renderCmdPalette);
-  cmdInput.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") { e.preventDefault(); cmdActiveIdx++; syncCmdActive(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); cmdActiveIdx--; syncCmdActive(); }
-    else if (e.key === "Enter") {
-      const active = cmdList.querySelectorAll<HTMLButtonElement>(".cmd-item")[cmdActiveIdx];
-      if (active) { e.preventDefault(); active.click(); }
-    }
-  });
-  cmdModal.addEventListener("click", (e) => { if (e.target === cmdModal) cmdModal.classList.add("hidden"); });
+  bindCommandPalette(paletteCommands);
 
   btnSelectFolder.addEventListener("click", async () => {
     const dir = await open({ directory: true, defaultPath: folderInput.value });
@@ -5476,9 +5323,11 @@ function batchScopeLabel(count: number): string {
         [isUsbCopyOpen(), closeUsbCopy],
         [isShortcutsOpen(), closeShortcuts],
         [isShown(onboardingModal), () => closeOnboarding(false)],
-        ...[updateModal, sourceModal].map((el): [boolean, () => void] => [isShown(el), () => hide(el)]),
+        [isUpdateWindowOpen(), closeUpdateWindow],
+        [isShown(sourceModal), () => hide(sourceModal)],
         [isBeamOpen(), closeBeam],
-        ...[cmdModal, chaptersModal, $("report-modal"), $("ghost-sync-modal")].map((el): [boolean, () => void] => [isShown(el), () => hide(el)]),
+        [isCommandPaletteOpen(), closeCommandPalette],
+        ...[chaptersModal, $("report-modal"), $("ghost-sync-modal")].map((el): [boolean, () => void] => [isShown(el), () => hide(el)]),
         [isShown(queueDrawer), closeQueueDrawer],
       ];
       const top = windows.find(([isOpen]) => isOpen);
@@ -5499,14 +5348,7 @@ function batchScopeLabel(count: number): string {
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      if (cmdModal.classList.contains("hidden")) {
-        cmdInput.value = "";
-        renderCmdPalette();
-        cmdModal.classList.remove("hidden");
-        cmdInput.focus();
-      } else {
-        cmdModal.classList.add("hidden");
-      }
+      toggleCommandPalette();
       return;
     }
 
