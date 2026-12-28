@@ -1222,6 +1222,7 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
   padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 12px;
 }
 .tags-body { display: flex; flex-direction: column; gap: 12px; }
+#tags-art:not([src]) { visibility: hidden; }
 .tags-cover-row { display: flex; align-items: center; gap: 12px; }
 .tags-cover-info { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .tags-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
@@ -1902,6 +1903,7 @@ body:not(.solid-mode) .docked-player {
 .concurrency-control input[type="range"] { accent-color: var(--primary); width: 100px; }
 
 .spinner { width: 14px; height: 14px; border: 2px solid rgba(18,17,19,0.25); border-top-color: var(--primary-fg); border-radius: 50%; animation: spin 0.65s linear infinite; }
+.btn-analyze.is-secondary .spinner { border-color: rgba(231,138,83,0.25); border-top-color: var(--primary); }
 .spinner-xs { width: 11px; height: 11px; border-width: 1.8px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

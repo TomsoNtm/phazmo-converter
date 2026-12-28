@@ -72,6 +72,7 @@ let libFilterExt = "all";
 let libSortBy: LibrarySort = "newest";
 let libSubfolders = localStorage.getItem("phazmo_lib_subfolders") === "1";
 let confirmingDeletePath: string | null = null;
+let confirmDeleteTimer = 0;
 const selectedLibPaths = new Set<string>();
 let renderedLibPaths: string[] = [];
 let lastClickedLibIdx: number | null = null;
@@ -900,11 +901,13 @@ function updateUpscaleWarning() {
   }
   const fmt = selectFormat.value as AudioFormat;
   const q = selectQuality.value;
+  const codec = sourceCodec(t);
+  const native = codec === "aac" ? "M4A" : codec === "opus" ? "OPUS" : codec === "mp3" ? "MP3" : "M4A / OPUS";
   if (fmt === "flac") {
-    upscaleWarnEl.textContent = "Lossy source — FLAC adds file size without extra detail. M4A / OPUS recommended.";
+    upscaleWarnEl.textContent = `Lossy source — FLAC adds file size without extra detail. ${native} recommended.`;
     upscaleWarnEl.classList.remove("hidden");
-  } else if (fmt === "mp3" && (q === "320" || q === "best")) {
-    upscaleWarnEl.textContent = "Lossy source — MP3 320k re-encodes audio. M4A / OPUS keeps native stream.";
+  } else if (fmt === "mp3" && codec !== "mp3" && (q === "320" || q === "best")) {
+    upscaleWarnEl.textContent = `Lossy source — MP3 320k re-encodes audio. ${native} keeps native stream.`;
     upscaleWarnEl.classList.remove("hidden");
   } else {
     upscaleWarnEl.classList.add("hidden");
@@ -960,8 +963,29 @@ async function openSpekModal(title: string, path: string) {
   }
 }
 
+/** Codec the audio is most likely downloaded in; undefined when only the download will tell. */
+function sourceCodec(t: TrackInfo): string | undefined {
+  const url = t.bestStream?.url ?? "";
+  if (url.startsWith("local::")) return { m4a: "aac", mp3: "mp3", opus: "opus", flac: "flac", wav: "wav" }[url.split(".").pop()!.toLowerCase()];
+  if (url.startsWith("ytmatch::") || (url.startsWith("ytdlp::") && isYouTubeUrl(url.slice("ytdlp::".length)))) return "opus";
+  return t.bestStream && t.bestStream.codec !== "original" ? t.bestStream.codec : undefined;
+}
+
+/** M4A and OPUS are copied only when the source has the same codec and nothing is cut or changed. */
+function syncStreamCopyPill() {
+  const fmt = selectFormat.value;
+  if (fmt !== "m4a" && fmt !== "opus") return;
+  const deck = getActiveDeckTrack();
+  const track = deck ?? resolved?.tracks[0];
+  const codec = track && sourceCodec(track);
+  const isEdited = chkNormalize.checked || Boolean(deck && (isTrimActive() || hasFades()));
+  const isEncoded = isEdited || (codec !== undefined && codec !== (fmt === "m4a" ? "aac" : "opus"));
+  streamCopyPill.textContent = isEncoded ? `Re-encoded · ${fmt === "m4a" ? "AAC 256k" : "Opus 192k"}` : codec ? "Original / Stream Copy" : "Stream Copy if possible";
+}
+
 function updateEstimatedFileSize() {
   const seq = ++estSizeSeq;
+  syncStreamCopyPill();
   if (!resolved) {
     estSizeEl.textContent = "";
     return;
@@ -1064,6 +1088,8 @@ function resetZoomInstant() {
   zoomLevel = 1; targetZoom = 1;
   zoomCenterSec = trackDurationSec / 2; targetZoomCenterSec = zoomCenterSec;
 }
+
+const hasFades = () => Number(selectFadeIn.value) > 0 || Number(selectFadeOut.value) > 0;
 
 function isTrimActive(): boolean {
   return isTrimmed(trimStartSec, trimEndSec, trackDurationSec);
@@ -1302,7 +1328,7 @@ function drawWaveform() {
   setText(deckRangeReadout, `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}`);
 
   const trimmed = isTrimActive();
-  btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed);
+  btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed && !hasFades());
   trimHint.classList.toggle("hidden", precise);
   syncSliceButton();
 }
@@ -1540,7 +1566,7 @@ function syncFormatButtonsUI() {
     qualityLabel.textContent = fmt === "wav" ? "PCM DEPTH" : "BITRATE";
     selectQuality.classList.add("hidden");
     selectFlacLevel.classList.add("hidden");
-    streamCopyPill.textContent = fmt === "wav" ? "24-bit · 48 kHz Uncompressed" : "Original / Stream Copy";
+    if (fmt === "wav") streamCopyPill.textContent = "24-bit · 48 kHz Uncompressed";
     streamCopyPill.classList.remove("hidden");
   } else {
     qualityLabel.textContent = "BITRATE";
@@ -2045,6 +2071,7 @@ function renderPreview() {
     trimEndSec = savedEdits?.trimEndSec ?? trackDurationSec;
     selectFadeIn.value = String(savedEdits?.fadeInSec ?? 0);
     selectFadeOut.value = String(savedEdits?.fadeOutSec ?? 0);
+    syncCustomSelects();
 
     waveformBars = []; resetZoomInstant();
     trimPanel.classList.remove("hidden");
@@ -3726,6 +3753,13 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
       confirmingDeletePath = item.path;
       if (previous) refreshLibRow(previous);
       refreshLibRow(item.path);
+      // A forgotten question must not turn a later click into a deletion
+      window.clearTimeout(confirmDeleteTimer);
+      confirmDeleteTimer = window.setTimeout(() => {
+        const asked = confirmingDeletePath;
+        confirmingDeletePath = null;
+        if (asked) refreshLibRow(asked);
+      }, 5000);
       return;
     }
     confirmingDeletePath = null;
@@ -4800,8 +4834,8 @@ function batchScopeLabel(count: number): string {
     updateUpscaleWarning();
     await persistConfig();
   });
-  selectFadeIn.addEventListener("change", () => { clearRevealState(); drawWaveform(); });
-  selectFadeOut.addEventListener("change", () => { clearRevealState(); drawWaveform(); });
+  selectFadeIn.addEventListener("change", () => { clearRevealState(); drawWaveform(); syncStreamCopyPill(); });
+  selectFadeOut.addEventListener("change", () => { clearRevealState(); drawWaveform(); syncStreamCopyPill(); });
   chkWavMarkers.addEventListener("change", persistConfig);
 
   // Pro Trimmer: Loop Selection (L), Drag Slice to DAW, Experimental Chapters
@@ -4960,8 +4994,14 @@ function batchScopeLabel(count: number): string {
     if (!t) return;
     const d = metaYearInput.value.replace(/\D/g, "").slice(0, 4);
     metaYearInput.value = d;
-    t.year = d.length === 4 ? Number(d) : undefined;
+    // An unfinished year keeps the old one
+    if (d && Number(d) < 1000) return;
+    t.year = d ? Number(d) : undefined;
     syncDeckFilename(t);
+  });
+  metaYearInput.addEventListener("change", () => {
+    const t = getActiveDeckTrack();
+    if (t) metaYearInput.value = t.year ? String(t.year) : "";
   });
   // Cover Art Editor (pick custom JPG/PNG/WEBP from disk)
   const pickCustomCoverArt = async () => {
@@ -5304,6 +5344,7 @@ function batchScopeLabel(count: number): string {
       // A question on top of an editor handles its own Escape
       const isAsking = !confirmModal.classList.contains("hidden");
       const windows: [isOpen: boolean, close: () => void][] = [
+        [isShown(libCtxMenu), closeLibCtxMenu],
         [isTrimWindowOpen(), closeTrimWindow],
         [isTagEditorOpen(), () => { if (!isAsking) requestCloseTagEditor(); }],
         [isShown(spekModal), () => { spekCurrentPath = null; hide(spekModal); }],
@@ -5688,7 +5729,7 @@ function batchScopeLabel(count: number): string {
       const tEl = document.createElement("div");
       tEl.className = "source-title";
       tEl.textContent = wp.title;
-      const dStr = wp.lastSyncedMs ? new Date(wp.lastSyncedMs).toLocaleString() : "Never";
+      const dStr = wp.lastSyncedMs ? new Date(wp.lastSyncedMs).toLocaleString("en-GB") : "Never";
       const sEl = document.createElement("div");
       sEl.className = "source-sub";
       sEl.textContent = `${wp.format.toUpperCase()} · Last synced: ${dStr}`;

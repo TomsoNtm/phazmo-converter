@@ -136,6 +136,10 @@ fn detect_mime_type(bytes: &[u8]) -> MimeType {
 const SOURCE_MARK: &str = "audio:";
 
 fn build_track_comment(track: &TrackInfo) -> Option<String> {
+    if track.best_stream.as_ref().is_some_and(|s| s.url.starts_with("local::")) {
+        // The address of a local file is its path, which would tell others the name of the Windows account
+        return track.source_url.clone();
+    }
     let url = track.permalink_url.trim();
     let mut parts = Vec::new();
     if !url.is_empty() {

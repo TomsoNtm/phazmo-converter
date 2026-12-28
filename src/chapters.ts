@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { $ } from "./dom";
+import { friendlyError } from "./errors";
 import { formatSec } from "./text";
 import type { TrackInfo } from "./types";
 
@@ -140,7 +141,7 @@ export async function openChapters() {
   } catch (err) {
     if (seq !== scanSeq) return;
     sub.textContent = "Chapter scan failed";
-    showMessage(String(err));
+    showMessage(friendlyError(err).text);
   }
 }
 

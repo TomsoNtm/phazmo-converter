@@ -617,10 +617,13 @@ where
             let Some(sample) = sample else { return Ok(None) };
             check_recording(batch, job, spec, &sample, &cached).await
         };
-        let (artwork, better) = tokio::join!(cover(batch, track), checked);
-        let file = better?.map_or(SourceFile::Kept(file), SourceFile::Own);
+        let matched_page = job.source().as_ref().map(|m| m.url.clone());
+        let page_url = matched_page.or_else(|| first.url.strip_prefix("ytdlp::").map(str::to_string)).unwrap_or_default();
+        let (artwork, music, better) = tokio::join!(cover(batch, track), music_part(batch, job, &page_url), checked);
+        // SponsorBlock times belong to the first video only
+        let (file, music) = better?.map_or((SourceFile::Kept(file), music), |other| (SourceFile::Own(other), (None, None)));
         let codec = detect_downloaded_codec(file.path(), first.codec.clone());
-        return Ok(Source { file, codec, artwork, music: (None, None) });
+        return Ok(Source { file, codec, artwork, music });
     }
 
     let raw = TempFile::new(temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
@@ -669,7 +672,7 @@ async fn download_page<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, stream_url: &st
 where
     F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
 {
-    let Batch { sc, daemon, req, .. } = &**batch;
+    let Batch { sc, daemon, .. } = &**batch;
     let (cancel, track) = (&job.cancel, &job.item.track);
     let match_spec = stream_url.strip_prefix("ytmatch::");
     let page_url = if let Some(spec) = match_spec {
@@ -713,24 +716,10 @@ where
         trace::event("download", json!({ "ms": trace::ms(started), "error": res.as_ref().err() }));
         res
     };
-    let sponsorblock = async {
-        let has_manual_trim = effective_trim(job.item.trim_start_sec, job.item.trim_end_sec) != (None, None);
-        if req.sponsorblock_enabled && !has_manual_trim {
-            if let Some(vid) = crate::universal::arch6::extract_youtube_video_id(&page_url) {
-                let seconds = track.duration_ms as f64 / 1000.0;
-                let (video_sec, wanted_sec) = match match_spec {
-                    Some(_) => (job.source().as_ref().and_then(|m| m.duration_sec), Some(seconds).filter(|s| *s > 0.0)),
-                    None => (Some(seconds), None),
-                };
-                return fetch_sponsorblock_trim(&sc.http, &vid, video_sec, wanted_sec).await;
-            }
-        }
-        (None, None)
-    };
     let sample = async {
         recording_check::fetch_sample(&sc.http, &batch.ffmpeg_path, &doubtful?).await
     };
-    let (downloaded, artwork, music, sample) = tokio::join!(download, cover(batch, track), sponsorblock, sample);
+    let (downloaded, artwork, music, sample) = tokio::join!(download, cover(batch, track), music_part(batch, job, &page_url), sample);
     trace::event("slot", json!({ "ms": trace::ms(started) })); // download + cover + SponsorBlock
     downloaded?;
     let mut raw = raw;
@@ -747,6 +736,23 @@ where
         // SponsorBlock times belong to the first video only
         music: if switched_source.load(Ordering::Relaxed) { (None, None) } else { music },
     })
+}
+
+/// Start and end of the music in a video, if the user wants SponsorBlock and did not cut the track.
+async fn music_part<F>(batch: &Batch<F>, job: &Job, page_url: &str) -> Trim {
+    let has_manual_trim = effective_trim(job.item.trim_start_sec, job.item.trim_end_sec) != (None, None);
+    let Some(video_id) = crate::universal::arch6::extract_youtube_video_id(page_url) else { return (None, None) };
+    if !batch.req.sponsorblock_enabled || has_manual_trim {
+        return (None, None);
+    }
+    let seconds = job.item.track.duration_ms as f64 / 1000.0;
+    // Only a matched song has a source, and its length comes from the catalog
+    let matched = job.source().as_ref().map(|m| m.duration_sec);
+    let (video_sec, wanted_sec) = match matched {
+        Some(video_sec) => (video_sec, Some(seconds).filter(|s| *s > 0.0)),
+        None => (Some(seconds), None),
+    };
+    fetch_sponsorblock_trim(&batch.sc.http, &video_id, video_sec, wanted_sec).await
 }
 
 /// One page with every download method, the fastest first.
@@ -933,7 +939,8 @@ where
     batch.report(job, "tagging", None, None);
     let mut tagged = track.clone();
     let matched_url = job.source().as_ref().map(|m| m.url.clone());
-    tagged.source_url = matched_url.or_else(|| first.url.strip_prefix("ytdlp::").map(str::to_string));
+    // A file of the user keeps the link it had
+    tagged.source_url = matched_url.or_else(|| first.url.strip_prefix("ytdlp::").map(str::to_string)).or(tagged.source_url);
     let (path, format) = (work_file.path().to_path_buf(), req.format.clone());
     let (embed_metadata, embed_artwork) = (req.embed_metadata, req.embed_artwork);
     tokio::task::spawn_blocking(move || {

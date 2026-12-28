@@ -4,6 +4,7 @@ use sounddrop_lib::downloader::{control::QueueControl, engine::run_download_batc
 use sounddrop_lib::models::{DownloadBatchRequest, DownloadProgressEvent};
 use sounddrop_lib::soundcloud::api::SoundCloudClient;
 use sounddrop_lib::universal::daemon::WarmYtDlpDaemon;
+use lofty::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ fn request(input: &Path, out: &Path, names: &[&str]) -> DownloadBatchRequest {
             });
             serde_json::json!({ "jobId": name, "track": {
                 "id": 0, "title": name, "rawTitle": name, "artist": "Artist", "uploader": "Artist", "durationMs": 0,
-                "permalinkUrl": "", "bestStream": stream, "streams": [], "duplicateStatus": "none", "suggestedFilename": name,
+                "permalinkUrl": input, "sourceUrl": "https://example.com/song", "bestStream": stream, "streams": [], "duplicateStatus": "none", "suggestedFilename": name,
             }})
         })
         .collect();
@@ -80,6 +81,10 @@ async fn a_track_that_panics_is_reported_and_leaves_nothing_behind() {
     ends.sort();
     assert_eq!(ends, [("Bad".to_string(), "error".to_string()), ("Good".into(), "done".into())]);
     assert_eq!(files_in(&out), ["Good.mp3"]);
+    // The comment names the page of the song, never the path on this computer
+    let comment = lofty::read_from_path(out.join("Good.mp3")).unwrap();
+    let comment = comment.primary_tag().unwrap().comment().unwrap().into_owned();
+    assert_eq!(comment, "https://example.com/song");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,7 @@
 /** Quick Trim window: cuts one Library file, as a copy or in place. */
 import { invoke } from "@tauri-apps/api/core";
 import { fitCanvas } from "./canvas";
+import { syncCustomSelects } from "./customSelect";
 import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
 import { createAudioBlobUrl, createStreamedAudio, decodePeaks, PLAY_AGAIN_SEC, shouldStream } from "./localAudio";
@@ -137,6 +138,7 @@ export async function openTrimWindow(item: LibraryTrack) {
   sub.textContent = `${item.filename} · preserves tags & cover art`;
   fadeIn.value = "0";
   fadeOut.value = "0";
+  syncCustomSelects();
   total = Math.max(1, item.durationSec || 1);
   start = 0;
   end = total;
@@ -301,6 +303,7 @@ export function bindTrimWindow(h: TrimHost) {
     end = total;
     fadeIn.value = "0";
     fadeOut.value = "0";
+    syncCustomSelects();
     if (audio) audio.currentTime = 0;
     draw();
   });

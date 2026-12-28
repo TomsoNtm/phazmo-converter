@@ -5,6 +5,7 @@ use crate::models::{
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
 use crate::trace;
 use crate::universal::cancelled;
+use crate::universal::catalog;
 use crate::universal::checksum;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::js_runtime;
@@ -134,14 +135,6 @@ pub fn is_soundcloud_url(raw: &str) -> bool {
     lower.contains("soundcloud.com/") || lower.contains("on.soundcloud.com/") || lower.contains("snd.sc/")
 }
 
-fn is_drm_catalog_url(raw: &str) -> bool {
-    let lower = raw.trim().to_lowercase();
-    lower.contains("open.spotify.com/")
-        || lower.contains("music.apple.com/")
-        || lower.contains("tidal.com/")
-        || lower.contains("deezer.com/")
-}
-
 fn unescape_html(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&quot;", "\"")
@@ -151,7 +144,7 @@ fn unescape_html(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
-fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
+pub(super) fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
     let name = regex::escape(name);
     // Attributes come in both orders: property="..." content="..." AND content="..." property="..."
     [
@@ -949,7 +942,7 @@ async fn find_best_audio_source(
     }
 }
 
-/// Resolve a Spotify / Apple Music / Tidal / Deezer track link by reading its public oEmbed &
+/// Second way for a Spotify track link, when its embed page fails: reading its public oEmbed &
 /// OpenGraph metadata (title, artist, album, year, cover art) and matching the best source
 /// across YouTube Music and SoundCloud backup via yt-dlp.
 async fn resolve_catalog_via_youtube(
@@ -1399,15 +1392,15 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             artwork_url_hi_res: largest,
             // The place on the album, never on the playlist
             track_number: td["trackNumber"].as_u64().map(|n| n as u32).filter(|n| *n > 0),
-            ..spotify_track(&format!("spotify:playlist:{}:{}", uri, idx), title, &artist, duration_ms)
+            ..catalog_track(&format!("spotify:playlist:{}:{}", uri, idx), title, &artist, duration_ms)
         });
     }
 
     Ok((tracks, missing))
 }
 
-/// A Spotify track whose recording is looked up on YouTube Music when it is played or downloaded.
-fn spotify_track(id: &str, title: &str, artist: &str, duration_ms: u64) -> TrackInfo {
+/// A song of a catalog whose recording is looked up on YouTube Music when it is played or downloaded.
+pub(super) fn catalog_track(id: &str, title: &str, artist: &str, duration_ms: u64) -> TrackInfo {
     let dur_sec = (duration_ms as f64 / 1000.0).round() as u64;
     let stream = StreamCandidate {
         kind: StreamKind::Transcoding,
@@ -1536,7 +1529,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             permalink_url: permalink_url.clone(),
             artwork_url: cover.clone(),
             artwork_url_hi_res: cover_hd,
-            ..spotify_track(&format!("spotify:track:{}", id), title, &artist, ent["duration"].as_u64().unwrap_or(0))
+            ..catalog_track(&format!("spotify:track:{}", id), title, &artist, ent["duration"].as_u64().unwrap_or(0))
         };
         return Ok(ResolveResult {
             kind: "track".into(),
@@ -1617,7 +1610,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
                 artwork_url: cover,
                 track_number: (!is_playlist).then_some((idx + 1) as u32),
                 track_total: (!is_playlist).then_some(items.len() as u32),
-                ..spotify_track(
+                ..catalog_track(
                     &format!("spotify:{}:{}:{}", kind, uri, idx),
                     title,
                     artist.trim(),
@@ -1650,7 +1643,10 @@ pub async fn resolve_universal(
             }
         }
     }
-    if is_drm_catalog_url(url) {
+    if catalog::is_link(url) {
+        return catalog::resolve(http, url).await;
+    }
+    if url.to_lowercase().contains("open.spotify.com/") {
         return resolve_catalog_via_youtube(http, url, smart_artist_split).await;
     }
     resolve_universal_direct(http, url, smart_artist_split).await
@@ -1694,7 +1690,7 @@ async fn resolve_universal_direct(
         });
     }
 
-    let json: Value = serde_json::from_slice(&out.stdout)
+    let mut json: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("Could not parse yt-dlp metadata: {}", e))?;
 
     let extractor = json["extractor_key"]
@@ -1704,6 +1700,10 @@ async fn resolve_universal_direct(
         .to_string();
 
     if json["_type"].as_str() == Some("playlist") || json["entries"].is_array() {
+        if extractor == "BandcampAlbum" {
+            let link = json["webpage_url"].as_str().unwrap_or(url).to_string();
+            catalog::complete_bandcamp_album(http, &link, &mut json).await;
+        }
         let pl_title = json["title"]
             .as_str()
             .unwrap_or("Playlist")

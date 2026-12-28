@@ -19,7 +19,16 @@ export function enhanceCustomSelects() {
     const target = e.target as Node;
     if (activeDmMenu && !activeDmMenu.el.contains(target) && !activeDmMenu.btn.contains(target)) closeActiveDmMenu();
   });
-  window.addEventListener("keydown", (e) => { if (e.key === "Escape") closeActiveDmMenu(); });
+  // Before the other handlers, so that Escape closes only the menu and not the window under it
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !activeDmMenu) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const { el, btn } = activeDmMenu;
+    const hadFocus = el.contains(document.activeElement);
+    closeActiveDmMenu();
+    if (hadFocus) btn.focus();
+  }, true);
   window.addEventListener("resize", closeActiveDmMenu);
 
   document.querySelectorAll<HTMLSelectElement>("select.studio-select, select.fade-select").forEach((sel) => {
@@ -93,11 +102,11 @@ export function enhanceCustomSelects() {
       btn.classList.add("is-open");
       activeDmMenu = { el: menu, btn };
 
-      // Opened with the keyboard: arrows move, Enter picks, Escape or Tab goes back to the button
+      // Opened with the keyboard: arrows move, Enter picks, Tab goes back to the button
       const opts = Array.from(menu.querySelectorAll<HTMLButtonElement>(".dm-select-opt"));
       menu.addEventListener("keydown", (ev) => {
         const step = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
-        if (!step && ev.key !== "Escape" && ev.key !== "Tab") return;
+        if (!step && ev.key !== "Tab") return;
         ev.preventDefault();
         ev.stopPropagation();
         if (step) opts[(opts.indexOf(document.activeElement as HTMLButtonElement) + step + opts.length) % opts.length].focus();

@@ -186,7 +186,7 @@ def handle_request(req):
         else:
             reply = extract(url, fast, req.get("qjs"))
     except Exception as e:
-        reply = {"ok": False, "error": str(e)[:280]}
+        reply = {"ok": False, "error": yt_dlp.utils.remove_terminal_sequences(str(e))[:280]}
     # Only this process can delete the unfinished file: Windows keeps it locked while the download still runs
     if dest and (rid in dropped or not reply["ok"]):
         try:

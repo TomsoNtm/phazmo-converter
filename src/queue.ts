@@ -536,8 +536,13 @@ export async function writePlaylistFile(outputDir: string, title: string, entrie
 
 function writeBatchPlaylist(batch: QueueBatch) {
   if (!batch.order) return;
-  const saved = new Map(batchItems(batch).filter((it) => it.outputPath).map((it) => [it.track.permalinkUrl, it.outputPath]));
-  writePlaylistFile(batch.outputDir, batch.title, batch.order.map((e) => ({ ...e, path: e.permalinkUrl ? saved.get(e.permalinkUrl) : undefined })));
+  const saved = new Map(batchItems(batch).filter((it) => it.outputPath).map((it) => [it.track.permalinkUrl, it]));
+  writePlaylistFile(batch.outputDir, batch.title, batch.order.map((e) => {
+    const it = e.permalinkUrl ? saved.get(e.permalinkUrl) : undefined;
+    if (!it) return e;
+    const endSec = it.trimEndSec ?? e.durationMs / 1000;
+    return { ...e, path: it.outputPath, durationMs: Math.max(0, Math.round((endSec - (it.trimStartSec ?? 0)) * 1000)) };
+  }));
 }
 
 

@@ -156,6 +156,12 @@ async function saveFile(): Promise<boolean> {
     bpm.focus();
     return false;
   }
+  const years = year.value.trim();
+  if (years && !/^[1-9]\d{3}$/.test(years)) {
+    host.showToast("Year has to have 4 digits, for example 2003", { type: "error", key: "tags" });
+    year.focus();
+    return false;
+  }
   const editDone = host.beginFileEdit();
   let path = oldPath;
   let failure = "Tags were not saved";
@@ -168,13 +174,12 @@ async function saveFile(): Promise<boolean> {
       failure = "BPM and key were saved, the other tags were not";
     }
     if (isTextChanged()) {
-      const years = year.value.replace(/\D/g, "").slice(0, 4);
       path = await invoke<string>("save_file_tags", {
         path,
         title: title.value.trim(),
         artist: artist.value.trim(),
         album: album.value.trim() || null,
-        year: years.length === 4 ? Number(years) : null,
+        year: years ? Number(years) : null,
         customCoverPath: customCover,
         newFilename: filename.value.trim() || null,
       });

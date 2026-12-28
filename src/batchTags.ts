@@ -268,7 +268,7 @@ async function showUndoList() {
     name.className = "mono-bright";
     name.textContent = ACTIONS[entry.action]?.tab ?? entry.action;
     const info = document.createElement("span");
-    const when = new Date(entry.timeMs).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    const when = new Date(entry.timeMs).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
     info.textContent = `${entry.files} ${entry.files === 1 ? "file" : "files"} · ${when}`;
     const btn = document.createElement("button");
     btn.type = "button";

@@ -595,6 +595,7 @@ struct LocalTags {
     artwork_url: Option<String>,
     bpm: Option<f64>,
     initial_key: Option<String>,
+    source_link: Option<String>,
 }
 
 fn read_local_tags(path: &std::path::Path) -> LocalTags {
@@ -608,6 +609,7 @@ fn read_local_tags(path: &std::path::Path) -> LocalTags {
     found.artist = text(tag.artist());
     found.album = Some(text(tag.album())).filter(|a| !a.is_empty());
     found.year = tag.year();
+    found.source_link = downloader::metadata::read_source_link(path);
     let (bpm, key) = musical_tags(tag, mp4_tempo);
     (found.bpm, found.initial_key) = (bpm, key.map(|k| musical_key::label(&k)));
     let cover = tag.pictures().first().filter(|pic| (1..=2_000_000).contains(&pic.data().len()));
@@ -641,7 +643,7 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Local Audio").to_string();
 
     let file = p.clone();
-    let LocalTags { mut title, mut artist, mut album, year, mut duration_ms, artwork_url, bpm, initial_key } =
+    let LocalTags { mut title, mut artist, mut album, year, mut duration_ms, artwork_url, bpm, initial_key, source_link } =
         tokio::task::spawn_blocking(move || read_local_tags(&file)).await.map_err(|e| e.to_string())?;
     // Video containers
     if duration_ms == 0 {
@@ -704,7 +706,7 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         suggested_filename: sanitize_filename(&title),
         bpm,
         initial_key,
-        source_url: None,
+        source_url: source_link,
     };
 
     Ok(ResolveResult {
