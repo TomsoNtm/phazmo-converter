@@ -1449,7 +1449,6 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
     }
 
     let all_raw: Vec<Value> = pages.into_iter().flat_map(|(_, items)| items).collect();
-    let total_u32 = all_raw.len() as u32;
     let mut tracks = Vec::with_capacity(all_raw.len());
 
     for (idx, item) in all_raw.iter().enumerate() {
@@ -1535,8 +1534,9 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             artwork_url: std_art,
             artwork_url_hi_res: hi_res,
             waveform_url: None,
-            track_number: Some((tracks.len() + 1) as u32),
-            track_total: Some(total_u32),
+            // The place on the album, never on the playlist
+            track_number: td["trackNumber"].as_u64().map(|n| n as u32).filter(|n| *n > 0),
+            track_total: None,
             best_stream: Some(stream.clone()),
             streams: vec![stream],
             duplicate_status: DuplicateStatus::None,
@@ -1547,10 +1547,6 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
         });
     }
 
-    let final_total = tracks.len() as u32;
-    for t in &mut tracks {
-        t.track_total = Some(final_total);
-    }
     Ok((tracks, missing))
 }
 
@@ -1817,8 +1813,8 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             artwork_url: t_cover.clone(),
             artwork_url_hi_res: t_cover,
             waveform_url: None,
-            track_number: Some((idx + 1) as u32),
-            track_total: Some(total),
+            track_number: (!is_playlist).then_some((idx + 1) as u32),
+            track_total: (!is_playlist).then_some(total),
             best_stream: Some(stream.clone()),
             streams: vec![stream],
             duplicate_status: DuplicateStatus::None,
@@ -1927,6 +1923,8 @@ async fn resolve_universal_direct(
             .to_string();
         let entries = json["entries"].as_array().cloned().unwrap_or_default();
         let total = entries.len() as u32;
+        // Only an album gives its tracks numbers
+        let is_album = extractor == "BandcampAlbum" || json["id"].as_str().is_some_and(|id| id.starts_with("OLAK5uy_"));
         let mut tracks = Vec::with_capacity(entries.len());
 
         for (idx, entry) in entries.iter().enumerate() {
@@ -1937,8 +1935,8 @@ async fn resolve_universal_direct(
                 entry,
                 &extractor,
                 Some(&pl_title),
-                Some((idx + 1) as u32),
-                Some(total),
+                is_album.then_some((idx + 1) as u32),
+                is_album.then_some(total),
                 smart_artist_split,
             );
             tracks.push(t);
