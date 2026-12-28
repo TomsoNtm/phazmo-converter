@@ -1,6 +1,7 @@
 //! Keeps a playlist folder's `.m3u8` in the order of the source playlist.
 
 use crate::downloader::metadata::read_source_info;
+use crate::library_export::playlist_line;
 use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::dedup::{audio_files, file_artist_matches, normalize_key, normalize_text};
@@ -81,7 +82,7 @@ pub fn write(output_dir: &Path, title: &str, entries: &[PlaylistEntry]) -> Resul
             entry.duration_ms / 1000,
             one_line(&entry.artist),
             one_line(&entry.title),
-            relative
+            playlist_line(&relative)
         ));
         count += 1;
     }
@@ -135,7 +136,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let dir = out.path().join("Mix_ 1");
         std::fs::create_dir(&dir).unwrap();
-        for f in ["Alpha.mp3", "Zulu.mp3"] {
+        for f in ["Alpha.mp3", "Zulu.mp3", "#tag.mp3"] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
         std::fs::write(out.path().join("Single.mp3"), b"x").unwrap();
@@ -143,14 +144,15 @@ mod tests {
             entry("Z", "Zulu", None),
             entry("M", "Missing", None),
             entry("S", "Single", None),
+            entry("T", "#tag", Some(&dir.join("#tag.mp3"))),
             entry("A", "Renamed\nLater", Some(&dir.join("Alpha.mp3"))),
         ];
 
-        assert_eq!(write(out.path(), "Mix: 1", &entries).unwrap(), 3);
+        assert_eq!(write(out.path(), "Mix: 1", &entries).unwrap(), 4);
         let file = dir.join("Mix_ 1.m3u8");
         let text = std::fs::read_to_string(&file).unwrap();
         let paths: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(paths, ["Zulu.mp3", "../Single.mp3", "Alpha.mp3"]);
+        assert_eq!(paths, ["Zulu.mp3", "../Single.mp3", "./#tag.mp3", "Alpha.mp3"]);
         assert!(text.contains("#EXTINF:61,A - Renamed Later\n"));
 
         // A playlist somebody else wrote stays as it is

@@ -33,6 +33,11 @@ pub async fn export_library_playlist(
     Ok(tracks.len())
 }
 
+/// A line that starts with `#` is a comment for players, so such a file name gets `./` in front.
+pub fn playlist_line(path: &str) -> String {
+    if path.starts_with('#') { format!("./{path}") } else { path.to_string() }
+}
+
 /// Extended M3U with one `(track, path to write)` per entry.
 pub fn m3u8<'a>(tracks: impl Iterator<Item = (&'a LibraryTrack, String)>) -> String {
     let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -40,7 +45,7 @@ pub fn m3u8<'a>(tracks: impl Iterator<Item = (&'a LibraryTrack, String)>) -> Str
     for (track, path) in tracks {
         let (artist, title) = (one_line(&track.artist), one_line(&track.title));
         let shown = if artist.is_empty() { title } else { format!("{artist} - {title}") };
-        text.push_str(&format!("#EXTINF:{},{}\n{}\n", track.duration_sec, shown, path));
+        text.push_str(&format!("#EXTINF:{},{}\n{}\n", track.duration_sec, shown, playlist_line(&path)));
     }
     text
 }
