@@ -1,13 +1,14 @@
 use crate::models::{DuplicateStatus, TrackInfo};
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::config::app_config_dir;
-use crate::storage::json_file;
-use serde::{Deserialize, Serialize};
+use crate::storage::json_file::{self, Loaded};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DuplicateArchive {
     pub track_ids: HashSet<u64>,
     pub normalized_keys: HashSet<String>,
@@ -19,10 +20,58 @@ impl DuplicateArchive {
     }
 
     pub fn load() -> Self {
-        let path = Self::archive_path();
-        json_file::load(&path)
-            .and_then(|content| json_file::parse_or_back_up(&path, &content))
-            .unwrap_or_default()
+        Self::load_from(&Self::archive_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match json_file::load_json::<Map<String, Value>>(path) {
+            Loaded::Value(saved) => Self::from_saved(path, &saved),
+            Loaded::Missing => Self::default(),
+            Loaded::Broken(copy) => {
+                json_file::add_notice(format!("The download history was damaged, so a new one was started. The old file is kept as {copy}."));
+                Self::default()
+            }
+            Loaded::Unread => {
+                json_file::add_notice(
+                    "The download history could not be read, probably because another program is using the file. Nothing was overwritten. Phazmo will try again before the next download check.".into(),
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// One damaged entry must not cost the user the whole history.
+    fn from_saved(path: &Path, saved: &Map<String, Value>) -> Self {
+        let list = |name: &str| match saved.get(name) {
+            Some(Value::Array(items)) => (items.as_slice(), false),
+            other => (&[][..], other.is_some()),
+        };
+        let ((ids, bad_ids), (keys, bad_keys)) = (list("track_ids"), list("normalized_keys"));
+        let archive = Self {
+            track_ids: ids.iter().filter_map(Value::as_u64).collect(),
+            normalized_keys: keys.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        };
+        let all_read = ids.iter().all(Value::is_u64) && keys.iter().all(Value::is_string);
+        if bad_ids || bad_keys || !all_read {
+            json_file::back_up(path);
+        }
+        archive
+    }
+
+    /// If the history was locked at start, add what is on disk to what this session knows.
+    pub fn reload_if_unread(&mut self) {
+        self.reload_from(&Self::archive_path());
+    }
+
+    fn reload_from(&mut self, path: &Path) {
+        if !json_file::is_unread(path) {
+            return;
+        }
+        if let Some(saved) = json_file::load_json::<Map<String, Value>>(path).value() {
+            let saved = Self::from_saved(path, &saved);
+            self.track_ids.extend(saved.track_ids);
+            self.normalized_keys.extend(saved.normalized_keys);
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -32,7 +81,13 @@ impl DuplicateArchive {
     pub fn clear(&mut self) -> Result<(), String> {
         self.track_ids.clear();
         self.normalized_keys.clear();
-        self.save()
+        // The user asked for an empty history, so an unread file may go too
+        let path = Self::archive_path();
+        let unread = json_file::is_unread(&path);
+        json_file::set_unread(&path, false);
+        let res = self.save();
+        json_file::set_unread(&path, unread && res.is_err());
+        res
     }
 
     pub fn record_download(&mut self, id: u64, artist: &str, title: &str) {
@@ -245,6 +300,41 @@ mod tests {
         assert_eq!(tracks[1].duplicate_status, DuplicateStatus::InPlaylist);
         assert_eq!(tracks[2].duplicate_status, DuplicateStatus::InFolder);
         assert_eq!(tracks[3].duplicate_status, DuplicateStatus::InArchive);
+    }
+
+    #[test]
+    fn test_damaged_history_entries_do_not_drop_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.json");
+        std::fs::write(&path, r#"{"track_ids":[1,2]}"#).unwrap();
+        assert_eq!(DuplicateArchive::load_from(&path).track_ids.len(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        std::fs::write(&path, r#"{"track_ids":[1,null,3],"normalized_keys":["a b",4]}"#).unwrap();
+        let archive = DuplicateArchive::load_from(&path);
+        assert_eq!((archive.track_ids.len(), archive.normalized_keys.len()), (2, 1));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "the damaged file is copied first");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_history_locked_at_start_is_merged_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.json");
+        std::fs::write(&path, r#"{"track_ids":[1,2],"normalized_keys":["artist song"]}"#).unwrap();
+
+        let lock = json_file::lock_for_test(&path);
+        let mut archive = DuplicateArchive::load_from(&path);
+        archive.record_download(3, "New", "Track");
+        archive.reload_from(&path);
+        assert!(json_file::save_atomic(&path, &archive, false).is_err());
+        drop(lock);
+
+        archive.reload_from(&path);
+        json_file::save_atomic(&path, &archive, false).unwrap();
+        let after = DuplicateArchive::load_from(&path);
+        assert_eq!(after.track_ids, HashSet::from([1, 2, 3]));
+        assert_eq!(after.normalized_keys.len(), 2);
     }
 
     #[test]

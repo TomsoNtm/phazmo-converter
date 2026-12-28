@@ -295,6 +295,7 @@ async fn resolve_url(
     } else {
         None
     };
+    state.archive.write().await.reload_if_unread();
     let archive_r = state.archive.read().await;
     let dup_count = archive_r.annotate_tracks(&mut result.tracks, &PathBuf::from(&out_dir), pl_sub);
     result.duplicate_count = dup_count;
@@ -417,13 +418,34 @@ async fn save_queue(base: Option<String>, state: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn load_queue() -> (Option<String>, Option<String>) {
-    let (base, state) = queue_file_paths();
-    (storage::json_file::load(&base), storage::json_file::load(&state))
+    tokio::task::spawn_blocking(|| {
+        let (base, state) = queue_file_paths();
+        let saved = (storage::json_file::load(&base), storage::json_file::load(&state));
+        // The two files belong together: without one, the other must not be used or replaced
+        if storage::json_file::is_unread(&base) || storage::json_file::is_unread(&state) {
+            storage::json_file::set_unread(&base, true);
+            storage::json_file::set_unread(&state, true);
+            return (None, None);
+        }
+        (saved.0.value(), saved.1.value())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Problems with the settings or history files found at start.
+#[tauri::command]
+fn get_storage_notices() -> Vec<String> {
+    storage::json_file::notices()
 }
 
 #[tauri::command]
 async fn clear_saved_queue() {
     let (base, state) = queue_file_paths();
+    // A queue that could not be read is still the user's
+    if storage::json_file::is_unread(&base) || storage::json_file::is_unread(&state) {
+        return;
+    }
     let _ = tokio::fs::remove_file(base).await;
     let _ = tokio::fs::remove_file(state).await;
 }
@@ -3414,6 +3436,7 @@ pub fn run() {
             write_playlist_file,
             get_library_cover,
             clear_duplicate_archive,
+            get_storage_notices,
             fetch_waveform,
             compute_waveform_peaks,
             load_audio_preview,

@@ -164,12 +164,11 @@ fn store() -> MutexGuard<'static, Store> {
     static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
     static LOADED: AtomicBool = AtomicBool::new(false);
     let mut guard = STORE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if ENABLED.load(Ordering::Relaxed) && !LOADED.swap(true, Ordering::Relaxed) {
-        let path = file_path();
-        let saved: Store = json_file::load(&path)
-            .and_then(|text| json_file::parse_or_back_up(&path, &text))
-            .unwrap_or_default();
-        let saved = saved.from_disk();
+    if ENABLED.load(Ordering::Relaxed) && !LOADED.load(Ordering::Relaxed) {
+        let saved = json_file::load_json::<Store>(&file_path());
+        // A locked file is tried again next time
+        LOADED.store(!matches!(saved, json_file::Loaded::Unread), Ordering::Relaxed);
+        let saved = saved.value().unwrap_or_default().from_disk();
         for (k, e) in saved.entries {
             guard.entries.entry(k).or_insert(e);
         }
