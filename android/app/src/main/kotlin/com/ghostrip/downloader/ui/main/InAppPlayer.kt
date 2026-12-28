@@ -56,17 +56,18 @@ internal class InAppPlayer(private val context: Context) {
         private set
 
     private var player: MediaPlayer? = null
+    private var isLoaded = false
 
     /** [onFailure] is called when Android cannot play this file. */
     fun play(uri: Uri, label: String, onFailure: () -> Unit) {
         // The bar with the last title stays until the new track is ready, so that it does not flicker
         player?.release()
+        isLoaded = false
         isPlaying = false
         val mp = MediaPlayer()
         player = mp
-        var started = false
         mp.setOnPreparedListener {
-            started = true
+            isLoaded = true
             it.start()
             title = label
             progress = 0f
@@ -77,11 +78,12 @@ internal class InAppPlayer(private val context: Context) {
             progress = 0f
         }
         mp.setOnErrorListener { _, _, _ ->
-            if (!started) {
+            val wasLoaded = isLoaded
+            if (!wasLoaded) {
                 stop()
                 onFailure()
             }
-            !started // after the start Android then reports the end of the track
+            !wasLoaded // after the start Android then reports the end of the track
         }
         try {
             mp.setDataSource(context, uri)
@@ -94,7 +96,8 @@ internal class InAppPlayer(private val context: Context) {
     }
 
     fun togglePlaying() {
-        val mp = player ?: return
+        // Pressing play on a track that still loads would be an error for MediaPlayer
+        val mp = player?.takeIf { isLoaded } ?: return
         runCatching { if (isPlaying) mp.pause() else mp.start() }
         isPlaying = !isPlaying
     }
@@ -102,6 +105,7 @@ internal class InAppPlayer(private val context: Context) {
     fun stop() {
         player?.release()
         player = null
+        isLoaded = false
         isPlaying = false
         title = null
         progress = 0f

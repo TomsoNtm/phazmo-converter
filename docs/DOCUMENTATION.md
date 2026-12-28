@@ -5,7 +5,7 @@
 - **Repozytorium:** `https://github.com/TomsoNtm/phazmo-converter`
 - **Autor:** `TomsoNtm`
 - **Licencja:**
-  - **Windows Desktop i kod źródłowy:** MIT (zero bundlowanych binariów; `FFmpeg` i `yt-dlp` są pobierane osobno i uruchamiane jako niezależne procesy CLI w ramach swoich licencji).
+  - **Windows Desktop i kod źródłowy:** GPLv3 (zero bundlowanych binariów; `FFmpeg` i `yt-dlp` są pobierane osobno i uruchamiane jako niezależne procesy CLI w ramach swoich licencji).
   - **Dystrybucja Android APK (`/android`):** zawiera spakowane biblioteki runtime [`youtubedl-android`](https://github.com/JunkFood02/youtubedl-android) (**GPLv3**) oraz [`FFmpeg`](https://ffmpeg.org/) (**LGPL / GPL**), dlatego skompilowany APK podlega warunkom GPLv3/LGPL.
 - **Aktualna wersja:** `0.5.6`
 
