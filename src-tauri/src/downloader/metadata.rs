@@ -1,4 +1,4 @@
-use crate::models::{AudioFormat, TrackInfo};
+use crate::models::{AudioFormat, DuplicateStatus, TrackInfo};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame};
 use lofty::mpeg::MpegFile;
@@ -13,9 +13,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum MetadataError {
-    #[error("Błąd odczytu/zapisu tagów: {0}")]
+    #[error("Could not read or write tags: {0}")]
     Lofty(#[from] lofty::error::LoftyError),
-    #[error("Błąd I/O podczas tagowania: {0}")]
+    #[error("File error while tagging: {0}")]
     Io(#[from] std::io::Error),
 }
 
@@ -157,12 +157,174 @@ pub fn update_metadata(
     write_tags(path, format, track, true, artwork_bytes.is_some(), artwork_bytes, true)
 }
 
+/// Everything Phazmo manages in an existing file's tags, ready to be edited and written back.
+pub struct ExistingTags {
+    pub track: TrackInfo,
+    pub artwork: Option<Vec<u8>>,
+    pub duration_sec: f64,
+}
+
+/// Tag container used by files with this (lowercase) extension.
+pub fn format_for_ext(ext: &str) -> Option<AudioFormat> {
+    match ext {
+        "mp3" => Some(AudioFormat::Mp3),
+        "flac" => Some(AudioFormat::Flac),
+        "opus" | "ogg" => Some(AudioFormat::Opus),
+        "m4a" | "mp4" | "aac" => Some(AudioFormat::M4a),
+        "wav" => Some(AudioFormat::Wav),
+        _ => None,
+    }
+}
+
+/// BPM (sane range only) and musical key stored in a tag.
+pub fn musical_tags(tag: &Tag) -> (Option<u32>, Option<String>) {
+    let bpm = tag
+        .get_string(&ItemKey::Bpm)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| (40.0..=260.0).contains(v))
+        .map(|v| v.round() as u32);
+    let key = tag
+        .get_string(&ItemKey::InitialKey)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (bpm, key)
+}
+
+/// Read a file's tags once. A missing title falls back to the file name.
+pub fn read_existing_tags(path: &Path) -> ExistingTags {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled")
+        .to_string();
+    let mut out = ExistingTags {
+        track: TrackInfo {
+            id: 0,
+            title: stem.clone(),
+            raw_title: stem.clone(),
+            artist: String::new(),
+            uploader: String::new(),
+            album: None,
+            genre: None,
+            year: None,
+            duration_ms: 0,
+            playback_count: None,
+            permalink_url: String::new(),
+            artwork_url: None,
+            artwork_url_hi_res: None,
+            waveform_url: None,
+            track_number: None,
+            track_total: None,
+            best_stream: None,
+            streams: vec![],
+            duplicate_status: DuplicateStatus::None,
+            suggested_filename: stem,
+            bpm: None,
+            initial_key: None,
+        },
+        artwork: None,
+        duration_sec: 0.0,
+    };
+    let Ok(file) = Probe::open(path)
+        .and_then(|p| Ok(p.guess_file_type()?))
+        .and_then(|p| p.read())
+    else {
+        return out;
+    };
+    out.duration_sec = file.properties().duration().as_secs_f64();
+    if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
+        let t = &mut out.track;
+        if let Some(title) = tag.title().filter(|s| !s.trim().is_empty()) {
+            t.title = title.into_owned();
+        }
+        t.artist = tag.artist().map(|s| s.into_owned()).unwrap_or_default();
+        t.uploader = t.artist.clone();
+        t.album = tag.album().map(|s| s.into_owned());
+        t.genre = tag.genre().map(|s| s.into_owned());
+        t.year = tag.year();
+        t.track_number = tag.track();
+        t.track_total = tag.track_total();
+        (t.bpm, t.initial_key) = musical_tags(tag);
+        out.artwork = tag
+            .pictures()
+            .first()
+            .map(|pic| pic.data().to_vec())
+            .filter(|data| !data.is_empty());
+    }
+    out
+}
+
+/// Small square-ish JPEG preview of a file's embedded cover.
+pub fn read_cover_thumbnail(path: &Path, max_side: u32) -> Option<Vec<u8>> {
+    let file = Probe::open(path)
+        .ok()?
+        .options(ParseOptions::new().read_properties(false))
+        .read()
+        .ok()?;
+    let tag = file.primary_tag().or_else(|| file.first_tag())?;
+    let img = image::load_from_memory(tag.pictures().first()?.data()).ok()?;
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&img.thumbnail(max_side, max_side).to_rgb8())
+        .ok()?;
+    Some(out)
+}
+
+/// FFmpeg drops ID3 frames it does not know when re-encoding. Copy the source tag first so cue
+/// points and other DJ data survive; loudness tags are dropped because the audio level changed.
+pub fn carry_over_id3v2(src: &Path, dst: &Path) -> Result<(), MetadataError> {
+    if let Some(mut tag) = read_id3v2(src) {
+        tag.retain(|frame| match frame {
+            Frame::UserText(t) => !t.description.to_ascii_lowercase().starts_with("replaygain"),
+            other => !matches!(other.id_str(), "RVA2" | "RVAD" | "RGAD"),
+        });
+        tag.save_to_path(dst, WriteOptions::new().use_id3v23(true))?;
+    }
+    Ok(())
+}
+
 fn read_id3v2(path: &Path) -> Option<Id3v2Tag> {
     let mut file = std::fs::File::open(path).ok()?;
     MpegFile::read_from(&mut file, ParseOptions::new())
         .ok()?
         .id3v2()
         .cloned()
+}
+
+/// Lofty 0.22 overwrites the first audio frame of FLAC files whose last metadata block is not
+/// PADDING, so append a padding block to such files before it touches them.
+fn ensure_flac_padding(path: &Path) -> std::io::Result<()> {
+    let mut data = std::fs::read(path)?;
+    let mut pos = match data.get(..10) {
+        // Skip a prepended ID3v2 tag (syncsafe size)
+        Some(h) if h.starts_with(b"ID3") => h[6..10].iter().fold(0, |n, b| (n << 7) | *b as usize) + 10,
+        _ => 0,
+    };
+    if data.get(pos..pos + 4) != Some(b"fLaC".as_slice()) {
+        return Ok(());
+    }
+    pos += 4;
+    while let Some(&[head, a, b, c]) = data.get(pos..pos + 4) {
+        let end = pos + 4 + u32::from_be_bytes([0, a, b, c]) as usize;
+        if head & 0x80 == 0 {
+            pos = end;
+            continue;
+        }
+        if head & 0x7F != 1 && end <= data.len() {
+            data[pos] = head & 0x7F;
+            let mut padding = vec![0u8; 4 + 1024];
+            padding[..4].copy_from_slice(&[0x81, 0, 4, 0]);
+            data.splice(end..end, padding);
+            let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+            return std::fs::write(&tmp, &data)
+                .and_then(|_| std::fs::rename(&tmp, path))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                });
+        }
+        break;
+    }
+    Ok(())
 }
 
 fn write_tags(
@@ -350,6 +512,9 @@ fn write_tags(
         }
     }
 
+    if ext_lower == "flac" {
+        ensure_flac_padding(path)?;
+    }
     tagged_file.save_to_path(path, WriteOptions::new())?;
     Ok(())
 }
@@ -357,7 +522,6 @@ fn write_tags(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::DuplicateStatus;
 
     #[test]
     fn test_mp3_id3v23_artwork_and_metadata_roundtrip() {
@@ -538,6 +702,92 @@ mod tests {
         let pics = tagged.primary_tag().unwrap().pictures();
         assert_eq!(pics.len(), 2);
         assert!(pics.iter().any(|p| p.data() == new_cover) && !pics.iter().any(|p| p.data() == cover));
+    }
+
+    #[test]
+    fn test_flac_without_padding_survives_tag_edit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ff = crate::downloader::ffmpeg::local_ffmpeg_path();
+        let ff_bin = if ff.exists() { ff.into_os_string() } else { "ffmpeg".into() };
+        let audio_md5 = |p: &Path| {
+            let out = std::process::Command::new(&ff_bin)
+                .args(["-v", "error", "-i"])
+                .arg(p)
+                .args(["-map", "0:a", "-f", "md5", "-"])
+                .output()
+                .expect("ffmpeg");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let flac = tmp.path().join("owned.flac");
+        if !make_sine(&flac, &["-c:a", "flac"]) {
+            return;
+        }
+        // Keep only the metadata blocks a minimal encoder would write
+        let raw = std::fs::read(&flac).unwrap();
+        for keep in [&[0u8][..], &[0, 4]] {
+            std::fs::write(&flac, rebuild_flac(&raw, keep)).unwrap();
+            let before = audio_md5(&flac);
+            assert!(before.starts_with("MD5="));
+            for title in ["One", "Two"] {
+                let cover = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 0xFF, 0xD9];
+                update_metadata(&flac, &AudioFormat::Flac, &edited_track(title, None), Some(&cover)).expect("update");
+                assert_eq!(audio_md5(&flac), before, "kept blocks {:?}", keep);
+                assert_eq!(read_existing_tags(&flac).track.title, title);
+            }
+        }
+    }
+
+    /// Copy of a FLAC file with only the listed metadata block types.
+    fn rebuild_flac(raw: &[u8], keep: &[u8]) -> Vec<u8> {
+        let (mut pos, mut blocks) = (4usize, Vec::new());
+        loop {
+            let head = raw[pos];
+            let end = pos + 4 + u32::from_be_bytes([0, raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+            if keep.contains(&(head & 0x7F)) {
+                blocks.push(raw[pos..end].to_vec());
+            }
+            pos = end;
+            if head & 0x80 != 0 {
+                break;
+            }
+        }
+        let count = blocks.len();
+        let mut out = b"fLaC".to_vec();
+        for (i, mut block) in blocks.into_iter().enumerate() {
+            block[0] = (block[0] & 0x7F) | if i + 1 == count { 0x80 } else { 0 };
+            out.extend(block);
+        }
+        out.extend_from_slice(&raw[pos..]);
+        out
+    }
+
+    #[test]
+    fn test_carry_over_keeps_dj_data_but_drops_replaygain() {
+        use lofty::id3::v2::{BinaryFrame, ExtendedTextFrame};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("a.mp3"), tmp.path().join("b.mp3"));
+        if !make_sine(&src, &["-c:a", "libmp3lame"]) || !make_sine(&dst, &["-c:a", "libmp3lame"]) {
+            return;
+        }
+        let geob = FrameId::Valid(std::borrow::Cow::Borrowed("GEOB"));
+        let mut seed = Id3v2Tag::default();
+        seed.set_title("Song".into());
+        seed.insert(Frame::Binary(BinaryFrame::new(geob.clone(), b"\0\0\0Serato Markers2\0cue".to_vec())));
+        for name in ["REPLAYGAIN_TRACK_GAIN", "MOOD"] {
+            seed.insert(Frame::UserText(ExtendedTextFrame::new(TextEncoding::Latin1, name.into(), "x".into())));
+        }
+        seed.save_to_path(&src, WriteOptions::new().use_id3v23(true)).expect("seed");
+
+        carry_over_id3v2(&src, &dst).expect("carry over");
+        let mut tags = read_existing_tags(&src);
+        tags.track.bpm = Some(128);
+        update_metadata(&dst, &AudioFormat::Mp3, &tags.track, None).expect("update");
+
+        let tag = read_id3v2(&dst).expect("tag");
+        assert_eq!(tag.title().as_deref(), Some("Song"));
+        assert!(tag.get(&geob).is_some());
+        assert_eq!(tag.get_user_text("MOOD"), Some("x"));
+        assert_eq!(tag.get_user_text("REPLAYGAIN_TRACK_GAIN"), None);
     }
 
     #[test]

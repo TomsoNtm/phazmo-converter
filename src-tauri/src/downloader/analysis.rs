@@ -257,6 +257,22 @@ pub async fn analyze_track_musical(
     .map_err(|e| e.to_string())
 }
 
+/// Continue the constant-tempo beat grid past the analyzed 90 s up to the end of the track.
+pub fn extend_beat_grid(beats: &mut Vec<f32>, bpm: f32, total_sec: f64) {
+    let Some(&first) = beats.first() else { return };
+    let interval = 60.0 / bpm.max(60.0) as f64;
+    while beats.len() < MAX_WAV_MARKERS {
+        // Computed from the first beat so rounding errors never add up
+        let t = first as f64 + beats.len() as f64 * interval;
+        if t >= total_sec {
+            break;
+        }
+        beats.push(((t * 1000.0).round() / 1000.0) as f32);
+    }
+}
+
+const MAX_WAV_MARKERS: usize = 4096;
+
 /// Append standard RIFF `cue ` + `LIST/adtl/labl` beat/downbeat markers to an exported WAV file.
 /// Adobe Premiere Pro, Audition, Reaper, and DaVinci Resolve natively read these chunks and render
 /// beat markers directly on the audio clip with zero plugins!
@@ -277,7 +293,7 @@ pub fn append_wav_beat_markers(
         data.push(0);
     }
 
-    let count = beat_times_sec.len().min(512) as u32;
+    let count = beat_times_sec.len().min(MAX_WAV_MARKERS) as u32;
     // 1. Build `cue ` chunk: 4 bytes count + 24 bytes per CuePoint
     let cue_payload_len = 4 + count * 24;
     let mut cue_chunk = Vec::with_capacity(8 + cue_payload_len as usize);
@@ -355,6 +371,14 @@ mod tests {
         assert_eq!(res.key, "Am");
         assert_eq!(res.camelot, "8A");
         assert!(res.beat_times_sec.len() >= 15);
+    }
+
+    #[test]
+    fn test_beat_grid_extends_to_track_end() {
+        let mut beats = vec![0.25, 0.75, 1.25];
+        extend_beat_grid(&mut beats, 120.0, 240.0);
+        assert_eq!(beats.len(), 480);
+        assert_eq!(*beats.last().unwrap(), 239.75);
     }
 
     #[test]

@@ -11,15 +11,15 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Error)]
 pub enum FfmpegError {
-    #[error("FFmpeg nie został znaleziony. Kliknij 'Pobierz FFmpeg', aby zainstalować go automatycznie.")]
+    #[error("FFmpeg was not found. Install it from the bar at the top.")]
     NotFound,
-    #[error("Błąd sieciowy podczas pobierania FFmpeg: {0}")]
+    #[error("Network error while downloading FFmpeg: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Błąd operacji na plikach: {0}")]
+    #[error("File error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Błąd rozpakowywania archiwum FFmpeg: {0}")]
+    #[error("Could not unpack the FFmpeg archive: {0}")]
     Zip(#[from] zip::result::ZipError),
-    #[error("FFmpeg zakończył się błędem: {0}")]
+    #[error("FFmpeg failed: {0}")]
     ProcessFailed(String),
 }
 
@@ -128,7 +128,7 @@ where
         on_progress(FfmpegDownloadEvent {
             stage: "downloading".into(),
             progress: 0.0,
-            message: "Pobieranie FFmpeg...".into(),
+            message: "Downloading FFmpeg...".into(),
         });
 
         let resp = match http.get(url).send().await {
@@ -177,7 +177,7 @@ where
                     stage: "downloading".into(),
                     progress: pct,
                     message: format!(
-                        "Pobieranie FFmpeg... {:.1} / {:.1} MB",
+                        "Downloading FFmpeg... {:.1} / {:.1} MB",
                         downloaded as f64 / 1_048_576.0,
                         total as f64 / 1_048_576.0
                     ),
@@ -199,7 +199,7 @@ where
         on_progress(FfmpegDownloadEvent {
             stage: "extracting".into(),
             progress: 92.0,
-            message: "Wypakowywanie ffmpeg.exe...".into(),
+            message: "Unpacking ffmpeg.exe...".into(),
         });
 
         let zip_path_clone = zip_path.clone();
@@ -233,7 +233,7 @@ where
                 }
             }
             Err(FfmpegError::ProcessFailed(
-                "Nie znaleziono ffmpeg.exe w archiwum".into(),
+                "ffmpeg.exe was not found in the archive".into(),
             ))
         })
         .await
@@ -247,7 +247,7 @@ where
                 on_progress(FfmpegDownloadEvent {
                     stage: "ready".into(),
                     progress: 100.0,
-                    message: "FFmpeg gotowy!".into(),
+                    message: "FFmpeg is ready!".into(),
                 });
                 return Ok(target_exe);
             }
@@ -438,7 +438,7 @@ pub async fn process_audio(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(FfmpegError::ProcessFailed(if stderr.is_empty() {
-            format!("Kod wyjścia: {:?}", out.status.code())
+            format!("Exit code: {:?}", out.status.code())
         } else {
             stderr
         }));

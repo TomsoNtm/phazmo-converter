@@ -101,7 +101,7 @@ pub async fn ensure_ytdlp(http: &Client) -> Result<String, String> {
         }
     }
 
-    Err("Nie udało się pobrać ani znaleźć yt-dlp.".into())
+    Err("Could not find or download yt-dlp.".into())
 }
 
 pub async fn get_ytdlp_version() -> Option<String> {
@@ -817,7 +817,7 @@ async fn find_best_audio_source(
     match best {
         Some((entry, sc, src)) if sc >= 40 => Ok((entry, sc, src)),
         _ => Err(format!(
-            "Nie znaleziono dopasowania dla „{} — {}” ani na YouTube Music, ani na SoundCloud.",
+            "No match for \"{} — {}\" on YouTube Music or SoundCloud.",
             artist, title
         )),
     }
@@ -864,7 +864,7 @@ async fn resolve_catalog_via_youtube(
 
     let og_title = extract_meta_tag(&html_text, "og:title")
         .or(oembed_title)
-        .ok_or_else(|| "Nie udało się odczytać tytułu z tego linku (upewnij się, że to publiczny utwór).".to_string())?;
+        .ok_or_else(|| "Could not read the title from this link (make sure the track is public).".to_string())?;
     let og_desc = extract_meta_tag(&html_text, "og:description").unwrap_or_default();
     let og_image = extract_meta_tag(&html_text, "og:image").or(oembed_thumb);
     let musician = extract_meta_tag(&html_text, "music:musician_description");
@@ -937,6 +937,7 @@ async fn resolve_catalog_via_youtube(
         permalink_url: track.permalink_url.clone(),
         tracks: vec![track],
         duplicate_count: 0,
+        missing_count: 0,
     })
 }
 
@@ -980,7 +981,7 @@ pub async fn resolve_ytmatch_url(http: &Client, spec: &str) -> Result<String, St
             }
         })
         .filter(|u| !u.is_empty())
-        .ok_or_else(|| "Brak adresu URL dla dopasowanego utworu.".to_string())?;
+        .ok_or_else(|| "The matched track has no URL.".to_string())?;
 
     {
         let mut guard = cache.write().await;
@@ -1129,7 +1130,7 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
     playlist_id: &str,
     coll_artist: &str,
     fallback_year: Option<u32>,
-) -> Result<Vec<TrackInfo>, String> {
+) -> Result<(Vec<TrackInfo>, usize), String> {
     use futures::stream::{self, StreamExt};
 
     const PAGE_SIZE: usize = 100;
@@ -1139,6 +1140,7 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
         return Err("Pathfinder returned empty track list".into());
     }
 
+    let mut missing = 0usize;
     let mut pages: Vec<(usize, Vec<Value>)> = vec![(0, first_items)];
     if total > PAGE_SIZE {
         let offsets: Vec<usize> = (PAGE_SIZE..total).step_by(PAGE_SIZE).collect();
@@ -1147,15 +1149,23 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             let tok = token.to_string();
             let pid = playlist_id.to_string();
             async move {
-                let res = fetch_spotify_pathfinder_page(&client, &tok, &pid, off, PAGE_SIZE).await;
+                let mut res = Err(String::new());
+                for delay_ms in [0, 700, 2000] {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    res = fetch_spotify_pathfinder_page(&client, &tok, &pid, off, PAGE_SIZE).await;
+                    if res.is_ok() {
+                        break;
+                    }
+                }
                 (off, res)
             }
         }))
         .buffer_unordered(4);
 
         while let Some((off, res)) = fetches.next().await {
-            if let Ok((_t, items)) = res {
-                pages.push((off, items));
+            match res {
+                Ok((_t, items)) => pages.push((off, items)),
+                Err(_) => missing += PAGE_SIZE.min(total - off),
             }
         }
         pages.sort_by_key(|(off, _)| *off);
@@ -1263,7 +1273,7 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
     for t in &mut tracks {
         t.track_total = Some(final_total);
     }
-    Ok(tracks)
+    Ok((tracks, missing))
 }
 
 /// Lightning-fast (~0.3s) Spotify Track, Album, and Playlist resolver using Spotify's public
@@ -1291,10 +1301,10 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             .header("User-Agent", "curl/8.0")
             .send()
             .await
-            .map_err(|e| format!("Błąd pobierania danych ze Spotify: {}", e))?
+            .map_err(|e| format!("Could not load data from Spotify: {}", e))?
             .text()
             .await
-            .map_err(|e| format!("Błąd odczytu danych Spotify: {}", e))
+            .map_err(|e| format!("Could not read Spotify data: {}", e))
     };
     // For single tracks, fetch open.spotify.com/track/{id} in parallel (~0 ms extra latency)
     // because Spotify's embed JSON omits the album name while og:description includes it!
@@ -1322,13 +1332,13 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
         .captures(&html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
-        .ok_or_else(|| "Nie udało się odczytać danych utworu/playlisty ze Spotify.".to_string())?;
+        .ok_or_else(|| "Could not read the track or playlist from Spotify.".to_string())?;
 
     let root: Value = serde_json::from_str(json_str)
-        .map_err(|e| format!("Błąd parsowania danych Spotify: {}", e))?;
+        .map_err(|e| format!("Could not parse Spotify data: {}", e))?;
     let ent = &root["props"]["pageProps"]["state"]["data"]["entity"];
     if ent.is_null() {
-        return Err("Pusty zasób Spotify (upewnij się, że link jest publiczny).".into());
+        return Err("Spotify returned nothing (make sure the link is public).".into());
     }
 
     let cover = extract_embed_cover(ent);
@@ -1398,6 +1408,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             permalink_url: track.permalink_url.clone(),
             tracks: vec![track],
             duplicate_count: 0,
+            missing_count: 0,
         });
     }
 
@@ -1424,7 +1435,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
     if is_playlist {
         if let Some(token) = root["props"]["pageProps"]["state"]["settings"]["session"]["accessToken"].as_str() {
             if !token.is_empty() {
-                if let Ok(full_tracks) = fetch_all_spotify_playlist_tracks_pathfinder(
+                if let Ok((full_tracks, missing_count)) = fetch_all_spotify_playlist_tracks_pathfinder(
                     http,
                     token,
                     id,
@@ -1442,6 +1453,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
                             permalink_url: format!("https://open.spotify.com/{}/{}", kind, id),
                             tracks: full_tracks,
                             duplicate_count: 0,
+                            missing_count,
                         });
                     }
                 }
@@ -1545,6 +1557,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
         permalink_url: format!("https://open.spotify.com/{}/{}", kind, id),
         tracks,
         duplicate_count: 0,
+        missing_count: 0,
     })
 }
 
@@ -1556,7 +1569,7 @@ pub async fn resolve_universal(
 ) -> Result<ResolveResult, String> {
     let url = raw_url.trim();
     if url.is_empty() {
-        return Err("Pusty adres URL".into());
+        return Err("The link is empty".into());
     }
     if let Some((kind, id)) = parse_spotify_kind_and_id(url) {
         match resolve_spotify_embed(http, &kind, &id).await {
@@ -1596,14 +1609,14 @@ async fn resolve_universal_direct(
     let out = cmd
         .output()
         .await
-        .map_err(|e| format!("Nie udało się uruchomić yt-dlp: {}", e))?;
+        .map_err(|e| format!("Could not start yt-dlp: {}", e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if stderr.to_lowercase().contains("drm") {
-            return Err("Ten link jest chroniony DRM i nie można go pobrać bezpośrednio.".into());
+            return Err("This link is DRM-protected and cannot be downloaded directly.".into());
         }
         return Err(if stderr.is_empty() {
-            "Nie udało się przeanalizować tego linku.".into()
+            "Could not analyze this link.".into()
         } else {
             stderr
                 .lines()
@@ -1614,7 +1627,7 @@ async fn resolve_universal_direct(
     }
 
     let json: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("Błąd parsowania metadanych yt-dlp: {}", e))?;
+        .map_err(|e| format!("Could not parse yt-dlp metadata: {}", e))?;
 
     let extractor = json["extractor_key"]
         .as_str()
@@ -1662,6 +1675,7 @@ async fn resolve_universal_direct(
             permalink_url: json["webpage_url"].as_str().unwrap_or(url).to_string(),
             tracks,
             duplicate_count: 0,
+            missing_count: 0,
         })
     } else {
         let track = parse_ytdlp_track(&json, &extractor, None, None, None, smart_artist_split);
@@ -1673,6 +1687,7 @@ async fn resolve_universal_direct(
             permalink_url: track.permalink_url.clone(),
             tracks: vec![track],
             duplicate_count: 0,
+            missing_count: 0,
         })
     }
 }
@@ -2011,7 +2026,7 @@ where
     ));
     attempts.push(("bestaudio[ext=m4a]/bestaudio/best", false));
 
-    let mut last_err = String::from("yt-dlp zakończył się błędem podczas pobierania audio");
+    let mut last_err = String::from("yt-dlp failed while downloading audio");
 
     for (attempt_idx, (fmt, use_fast_client)) in attempts.iter().enumerate() {
         if attempt_idx > 0 {
@@ -2052,7 +2067,7 @@ where
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Nie udało się uruchomić yt-dlp: {}", e))?;
+            .map_err(|e| format!("Could not start yt-dlp: {}", e))?;
 
         let stderr_handle = child.stderr.take().map(|err_pipe| {
             tokio::spawn(async move {
@@ -2073,7 +2088,7 @@ where
             while let Ok(Some(line)) = reader.next_line().await {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = child.kill().await;
-                    return Err("Anulowano".into());
+                    return Err("Cancelled".into());
                 }
                 if let Some(rest) = line.strip_prefix("PROG:") {
                     if let Some((pct_s, spd_s)) = rest.split_once('|') {
@@ -2096,14 +2111,14 @@ where
         let status = child
             .wait()
             .await
-            .map_err(|e| format!("Błąd oczekiwania na yt-dlp: {}", e))?;
+            .map_err(|e| format!("yt-dlp did not finish: {}", e))?;
         let stderr_msg = match stderr_handle {
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
         };
 
         if cancel.load(Ordering::Relaxed) {
-            return Err("Anulowano".into());
+            return Err("Cancelled".into());
         }
         if status.success() && dest_path.exists() {
             on_progress(100.0, 0.0);

@@ -1,8 +1,9 @@
 use crate::models::{DuplicateStatus, TrackInfo};
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::config::app_config_dir;
+use crate::storage::json_file;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -19,29 +20,13 @@ impl DuplicateArchive {
 
     pub fn load() -> Self {
         let path = Self::archive_path();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Ok(archive) = serde_json::from_str::<Self>(&content) {
-                return archive;
-            }
-        }
-        Self::default()
+        json_file::load(&path)
+            .and_then(|content| json_file::parse_or_back_up(&path, &content))
+            .unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = app_config_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        let target = Self::archive_path();
-        let tmp = dir.join(format!("archive.{}.tmp", uuid::Uuid::new_v4()));
-        if let Err(e) = std::fs::write(&tmp, json) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        Ok(())
+        json_file::save_atomic(&Self::archive_path(), self, false)
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
@@ -72,10 +57,11 @@ impl DuplicateArchive {
         let mut seen_keys = HashSet::<String>::new();
 
         // Collect normalized stems of existing audio files in target folder(s)
-        let mut folder_stems = scan_folder_stems(output_dir);
+        let mut folder_stems = HashMap::new();
+        scan_folder_stems(output_dir, &mut folder_stems);
         if let Some(sub) = playlist_subfolder {
             let sub_path = output_dir.join(sanitize_filename(sub));
-            folder_stems.extend(scan_folder_stems(&sub_path));
+            scan_folder_stems(&sub_path, &mut folder_stems);
         }
 
         let mut dup_count = 0usize;
@@ -89,8 +75,10 @@ impl DuplicateArchive {
             {
                 track.duplicate_status = DuplicateStatus::InPlaylist;
                 dup_count += 1;
-            } else if (!stem_key.is_empty() && folder_stems.contains(&stem_key))
-                || (!key.is_empty() && folder_stems.contains(&key))
+            } else if (!key.is_empty() && folder_stems.contains_key(&key))
+                || folder_stems
+                    .get(&stem_key)
+                    .is_some_and(|files| files.iter().any(|f| file_artist_matches(f, &track.artist)))
             {
                 track.duplicate_status = DuplicateStatus::InFolder;
                 dup_count += 1;
@@ -115,33 +103,47 @@ impl DuplicateArchive {
     }
 }
 
-fn scan_folder_stems(dir: &Path) -> HashSet<String> {
-    let mut stems = HashSet::new();
+/// The default filename is only the title, so a different artist's song with the same title must
+/// not count as already downloaded. Files without an artist tag still match by name.
+fn file_artist_matches(path: &Path, artist: &str) -> bool {
+    use lofty::prelude::*;
+    let wanted = normalize_text(artist);
+    let tagged = normalize_text(
+        lofty::probe::Probe::open(path)
+            .map(|p| p.options(lofty::config::ParseOptions::new().read_properties(false).read_cover_art(false)))
+            .and_then(|p| p.read())
+            .ok()
+            .as_ref()
+            .and_then(|t| t.primary_tag().or_else(|| t.first_tag()))
+            .and_then(|t| t.artist())
+            .as_deref()
+            .unwrap_or(""),
+    );
+    wanted.is_empty() || tagged.is_empty() || tagged.contains(&wanted) || wanted.contains(&tagged)
+}
+
+fn scan_folder_stems(dir: &Path, stems: &mut HashMap<String, Vec<PathBuf>>) {
     let audio_exts = ["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return stems;
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_lowercase())
             .unwrap_or_default();
-        if !audio_exts.contains(&ext.as_str()) {
+        if !audio_exts.contains(&ext.as_str()) || !entry.file_type().is_ok_and(|t| !t.is_dir()) {
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let norm = normalize_text(stem);
             if !norm.is_empty() {
-                stems.insert(norm);
+                stems.entry(norm).or_default().push(path);
             }
         }
     }
-    stems
 }
 
 pub fn normalize_key(artist: &str, title: &str) -> String {
@@ -236,6 +238,31 @@ mod tests {
         assert_eq!(tracks[1].duplicate_status, DuplicateStatus::InPlaylist);
         assert_eq!(tracks[2].duplicate_status, DuplicateStatus::InFolder);
         assert_eq!(tracks[3].duplicate_status, DuplicateStatus::InArchive);
+    }
+
+    #[test]
+    fn test_title_only_filename_needs_matching_artist_tag() {
+        use lofty::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let flac = dir.path().join("Intro.flac");
+        // Minimal FLAC: marker + STREAMINFO + empty PADDING
+        let mut raw = b"fLaC\x00\x00\x00\x22".to_vec();
+        raw.extend_from_slice(&[0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x0A, 0xC4, 0x42, 0xF0]);
+        raw.extend_from_slice(&[0u8; 20]);
+        raw.extend_from_slice(&[0x81, 0, 0, 0]);
+        std::fs::write(&flac, raw).unwrap();
+        let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::VorbisComments);
+        tag.set_artist("The xx".into());
+        tag.save_to_path(&flac, lofty::config::WriteOptions::default()).unwrap();
+
+        let by_title = |id, artist: &str| TrackInfo {
+            suggested_filename: "Intro".into(),
+            ..dummy_track(id, artist, "Intro")
+        };
+        let mut tracks = vec![by_title(1, "Alt-J"), by_title(2, "The xx")];
+        DuplicateArchive::default().annotate_tracks(&mut tracks, dir.path(), None);
+        assert_eq!(tracks[0].duplicate_status, DuplicateStatus::None);
+        assert_eq!(tracks[1].duplicate_status, DuplicateStatus::InFolder);
     }
 
     #[test]

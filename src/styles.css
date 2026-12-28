@@ -605,7 +605,6 @@ body.win-maximized .app-shell {
 }
 .track-edit-btn { width: 22px; height: 22px; border: none; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .track-edit-btn:hover, .track-edit-btn.active { color: var(--primary); background: rgba(231,138,83,0.14); }
-.track-inline-editor { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 0 8px 8px 32px; }
 
 /* Right Panel: Export Target */
 .fmt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -1057,13 +1056,6 @@ body.win-maximized .app-shell {
 .vol-slider:hover::-webkit-slider-thumb { transform: scale(1.2); }
 
 .settings-stack { max-width: 660px; }
-.settings-block {
-  flex-shrink: 0;
-  height: auto;
-  overflow: visible;
-  padding-bottom: 18px;
-  gap: 10px;
-}
 
 /* In-App Mini-Spek Spectrogram Modal */
 .spek-modal {

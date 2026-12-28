@@ -51,6 +51,7 @@ interface ResolveResult {
   permalinkUrl: string;
   tracks: TrackInfo[];
   duplicateCount: number;
+  missingCount?: number;
 }
 
 interface WatchedPlaylist {
@@ -122,7 +123,9 @@ interface LibraryTrack {
   ext: string;
   sizeBytes: number;
   modifiedMs: number;
-  artworkDataUrl?: string;
+  album?: string;
+  year?: number;
+  trackNumber?: number;
   bpm?: number;
   initialKey?: string;
 }
@@ -139,7 +142,6 @@ interface LibraryBrowseResult {
   parentDir?: string;
   folders: LibraryFolder[];
   tracks: LibraryTrack[];
-  totalCount?: number;
 }
 
 interface AudioQualityReport {
@@ -152,6 +154,12 @@ interface AudioQualityReport {
   integratedLufs?: number | null;
   truePeakDb?: number | null;
   spectrogramDataUrl?: string;
+}
+
+interface BatchTagsResult {
+  updated: number;
+  skipped: number;
+  failed: number;
 }
 
 interface CoreDepsInfo {
@@ -909,7 +917,11 @@ function confirmDialog(opts: { title: string; detail: string; confirmLabel?: str
     const onBg = (e: MouseEvent) => { if (e.target === confirmModal) finish(false); };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); finish(false); }
-      else if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      // A focused button handles Enter itself, so Cancel stays Cancel
+      else if (e.key === "Enter" && !(document.activeElement instanceof HTMLButtonElement && confirmModal.contains(document.activeElement))) {
+        e.preventDefault();
+        finish(true);
+      }
     };
     btnConfirmOk.addEventListener("click", onOk);
     btnConfirmCancel.addEventListener("click", onCancel);
@@ -1358,6 +1370,11 @@ function startSemi3dAsciiCd() {
   const frame = (now: number) => {
     if (document.hidden) {
       rafActive = false;
+      return;
+    }
+    // Extra frames on high-refresh monitors (120/144/240 Hz) only burn CPU and GPU here
+    if (now - lastT < 12) {
+      requestAnimationFrame(frame);
       return;
     }
     const dt = Math.min(0.05, (now - lastT) / 1000);
@@ -2078,6 +2095,48 @@ function syncSingleTrackHeader() {
       : t.artist;
 }
 
+interface TrackRowRefs { track: TrackInfo; isDup: boolean; wrap: HTMLElement; right: HTMLElement; status?: HTMLElement; bar?: HTMLElement; sig?: string }
+let trackRowRefs: TrackRowRefs[] = [];
+
+/** Show a track's download state on its row; skips rows whose state did not change. */
+function syncTrackRowJob(r: TrackRowRefs) {
+  const job = trackJobMap.get(r.track.id);
+  const sig = job ? `${job.stage}|${Math.round(job.progress)}` : "";
+  if (r.sig === sig) return;
+  r.sig = sig;
+  r.wrap.classList.toggle("is-done", job?.stage === "done");
+  r.wrap.classList.toggle("is-error", job?.stage === "error");
+
+  let status: HTMLElement | undefined;
+  if (job) {
+    status = document.createElement("span");
+    status.className = `track-status-pill${job.stage === "done" ? " done" : job.stage === "error" ? " error" : " active"}`;
+    if (job.stage === "done") status.textContent = "SAVED ✓";
+    else if (job.stage === "error") { status.textContent = "ERROR"; status.title = job.error || "Failed"; }
+    else if (job.stage === "queued") status.textContent = "QUEUED";
+    else status.textContent = `${Math.round(job.progress)}%`;
+  } else if (r.isDup) {
+    status = document.createElement("span");
+    status.className = "badge-dup";
+    status.textContent = dupLabel(r.track.duplicateStatus);
+  }
+  r.status?.remove();
+  r.status = status;
+  if (status) r.right.prepend(status);
+
+  if (!job) {
+    r.bar?.remove();
+    r.bar = undefined;
+    return;
+  }
+  if (!r.bar) {
+    r.bar = document.createElement("div");
+    r.bar.className = "track-progress-bar";
+    r.wrap.appendChild(r.bar);
+  }
+  r.bar.style.width = `${Math.max(4, Math.min(100, job.progress))}%`;
+}
+
 let plHideLong = false;
 let lastClickedPlIdx: number | null = null;
 let visiblePlIndices: number[] = [];
@@ -2092,6 +2151,7 @@ function renderTracklist() {
     playlistDupBadge.classList.add("hidden");
   }
   tracklistEl.innerHTML = "";
+  trackRowRefs = [];
   visiblePlIndices = [];
   const fq = playlistFilter.value.trim().toLowerCase();
   resolved.tracks.forEach((track, idx) => {
@@ -2105,9 +2165,8 @@ function renderTracklist() {
     const isChecked = selectedTrackIndices.has(idx);
     const isDup = track.duplicateStatus !== "none";
     const isPlayingRow = previewTrackId === track.id && previewAudio !== null && !previewAudio.paused;
-    const job = trackJobMap.get(track.id);
     const wrap = document.createElement("div");
-    wrap.className = `track-item-wrap${isDup ? " is-dup" : ""}${job?.stage === "done" ? " is-done" : ""}${job?.stage === "error" ? " is-error" : ""}`;
+    wrap.className = `track-item-wrap${isDup ? " is-dup" : ""}`;
     const row = document.createElement("div");
     row.className = "track-row";
 
@@ -2196,18 +2255,6 @@ function renderTracklist() {
 
     const right = document.createElement("div");
     right.className = "track-right";
-    if (job) {
-      const sp = document.createElement("span");
-      sp.className = `track-status-pill${job.stage === "done" ? " done" : job.stage === "error" ? " error" : " active"}`;
-      if (job.stage === "done") sp.textContent = "SAVED ✓";
-      else if (job.stage === "error") { sp.textContent = "ERROR"; sp.title = job.error || "Failed"; }
-      else if (job.stage === "queued") sp.textContent = "QUEUED";
-      else sp.textContent = `${Math.round(job.progress)}%`;
-      right.appendChild(sp);
-    } else if (isDup) {
-      const db = document.createElement("span"); db.className = "badge-dup"; db.textContent = dupLabel(track.duplicateStatus);
-      right.appendChild(db);
-    }
     const dur = document.createElement("span"); dur.className = "track-dur"; dur.textContent = formatDuration(track.durationMs);
     right.appendChild(dur);
 
@@ -2224,12 +2271,9 @@ function renderTracklist() {
     row.append(cbLbl, num, playBtn, img, info, right);
     wrap.appendChild(row);
 
-    if (job) {
-      const pbar = document.createElement("div");
-      pbar.className = "track-progress-bar";
-      pbar.style.width = `${Math.max(4, Math.min(100, job.progress))}%`;
-      wrap.appendChild(pbar);
-    }
+    const refs: TrackRowRefs = { track, isDup, wrap, right };
+    syncTrackRowJob(refs);
+    trackRowRefs.push(refs);
     tracklistEl.appendChild(wrap);
   });
 }
@@ -2452,7 +2496,7 @@ function scheduleProgressUiRefresh() {
   progressUiTimer = window.setTimeout(() => {
     progressUiTimer = null;
     if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null && !viewHome.classList.contains("hidden")) {
-      renderTracklist();
+      trackRowRefs.forEach(syncTrackRowJob);
     }
     queueDrawerRenderer?.();
   }, 180);
@@ -2461,14 +2505,20 @@ function scheduleProgressUiRefresh() {
 function updateExportProgressFromQueue() {
   if (queueJobs.size === 0) return;
   let sum = 0;
+  let counted = 0;
   queueJobs.forEach((j) => {
+    if (j.stage === "cancelled") {
+      if (trackJobMap.get(j.trackId)?.jobId === j.jobId) trackJobMap.delete(j.trackId);
+      return;
+    }
+    counted++;
     sum += j.progress;
     trackJobMap.set(j.trackId, j);
     if (j.stage === "done" && j.outputPath) {
       lastSavedOutputPath = j.outputPath;
     }
   });
-  const avg = Math.min(100, Math.round(sum / queueJobs.size));
+  const avg = Math.min(100, Math.round(sum / Math.max(1, counted)));
   if (isDownloading) updateDownloadButton(avg);
   scheduleProgressUiRefresh();
 }
@@ -2518,6 +2568,7 @@ async function handleResolve() {
       let totalDups = 0;
       let firstArt: string | undefined;
       let failedCount = 0;
+      let missing = 0;
 
       const results = await Promise.allSettled(
         multiUrls.map((u) =>
@@ -2535,6 +2586,7 @@ async function handleResolve() {
           const item = r.value;
           if (!firstArt) firstArt = item.artworkUrl || item.tracks[0]?.artworkUrl;
           totalDups += item.duplicateCount;
+          missing += item.missingCount ?? 0;
           for (const tr of item.tracks) {
             allTracks.push(tr);
           }
@@ -2556,6 +2608,7 @@ async function handleResolve() {
         permalinkUrl: raw,
         tracks: allTracks,
         duplicateCount: totalDups,
+        missingCount: missing,
       };
     } else {
       res = await invoke<ResolveResult>("resolve_url", {
@@ -2567,6 +2620,12 @@ async function handleResolve() {
       if (mySeq !== resolveSeq) return;
     }
 
+    if (res.missingCount) {
+      showToast(
+        `${res.missingCount} ${res.missingCount === 1 ? "track" : "tracks"} could not be loaded. Analyze the link again to retry.`,
+        { type: "warn", durationMs: 8000 }
+      );
+    }
     lastResolvedRawInput = raw;
     playlistFilter.value = "";
     if (activeBgItemId !== null) {
@@ -2744,8 +2803,33 @@ function playAdjacentLibraryTrack(delta: number, fromAutoEnd = false) {
 
 let libPlaySeq = 0;
 
+// Cover thumbnails are fetched only for rows that scroll into view and cached per file version
+interface CoverEntry { pending: Promise<string | null>; url?: string | null }
+const libCoverCache = new Map<string, CoverEntry>();
+const libCoverKey = (item: LibraryTrack) => `${item.path}|${item.modifiedMs}|${item.sizeBytes}`;
+function getLibraryCover(item: LibraryTrack): Promise<string | null> {
+  const key = libCoverKey(item);
+  const cached = libCoverCache.get(key);
+  if (cached) return cached.pending;
+  if (libCoverCache.size >= 1500) libCoverCache.delete(libCoverCache.keys().next().value!);
+  const entry: CoverEntry = {
+    pending: invoke<string | null>("get_library_cover", { path: item.path })
+      .catch(() => null)
+      .then((url) => (entry.url = url)),
+  };
+  libCoverCache.set(key, entry);
+  return entry.pending;
+}
+
+function createLibArt(src: string): HTMLImageElement {
+  const art = document.createElement("img");
+  art.className = "lib-art";
+  art.src = src;
+  art.alt = "";
+  return art;
+}
+
 async function playLibraryTrack(item: LibraryTrack, fromQueueNav = false) {
-  applyAdaptiveArtGlow(item.artworkDataUrl);
   if (playingLibPath === item.path && libAudio) {
     if (libAudio.paused) {
       pauseAllOtherPlayers("library");
@@ -2764,12 +2848,12 @@ async function playLibraryTrack(item: LibraryTrack, fromQueueNav = false) {
   // Keep bottom player bar visible during track switch (prevents 0.5s disappear flicker)
   stopLibraryAudio(true);
   playingLibPath = item.path;
-  if (item.artworkDataUrl) {
-    miniArt.src = item.artworkDataUrl;
-    miniArt.classList.remove("hidden");
-  } else {
-    miniArt.classList.add("hidden");
-  }
+  getLibraryCover(item).then((cover) => {
+    if (mySeq !== libPlaySeq) return;
+    if (cover) miniArt.src = cover;
+    miniArt.classList.toggle("hidden", !cover);
+    applyAdaptiveArtGlow(cover);
+  });
   miniTitleEl.textContent = item.title;
   miniArtistEl.textContent = item.artist || item.ext.toUpperCase();
   miniTimeCur.textContent = "0:00";
@@ -2831,7 +2915,7 @@ async function openTagsModal(item: LibraryTrack) {
   tagsArtist.value = item.artist;
   tagsAlbum.value = "";
   tagsYear.value = "";
-  tagsArt.src = item.artworkDataUrl || "";
+  tagsArt.src = "";
   tagsModal.classList.remove("hidden");
   try {
     const loaded = await invoke<EditableFileTags>("read_file_tags", { path: item.path });
@@ -2985,7 +3069,6 @@ function selectLowerQualityDuplicates() {
   showToast(marked > 0 ? `Selected ${marked} lower-quality duplicate${marked === 1 ? "" : "s"}` : "No duplicates found");
 }
 
-let libraryTotalCount = 0;
 let libraryDirty = false;
 let cachedLibDupKeys: Set<string> | null = null;
 let cachedLibDupTrackCount = 0;
@@ -3002,11 +3085,35 @@ function getLibraryDuplicatesCached(): { dupKeys: Set<string>; dupTrackCount: nu
   return { dupKeys: cachedLibDupKeys, dupTrackCount: cachedLibDupTrackCount };
 }
 
+// Rows are appended in chunks while scrolling, so big folders open and refresh quickly
+const LIB_CHUNK = 120;
+let libRowsShown = LIB_CHUNK;
+let libViewKey = "";
+let appendLibRows: (() => void) | null = null;
+const libCoverTargets = new WeakMap<Element, LibraryTrack>();
+const libRowObserver = new IntersectionObserver(
+  (entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      libRowObserver.unobserve(entry.target);
+      const item = libCoverTargets.get(entry.target);
+      if (!item) {
+        appendLibRows?.();
+        continue;
+      }
+      const placeholder = entry.target;
+      getLibraryCover(item).then((cover) => {
+        if (!cover || !placeholder.isConnected) return;
+        placeholder.replaceWith(createLibArt(cover));
+      });
+    }
+  },
+  { root: viewLibrary.querySelector(".tab-scroll"), rootMargin: "600px 0px" }
+);
+
 function renderLibraryList() {
-  libCountEl.textContent =
-    libraryTotalCount > libraryTracks.length
-      ? `${libraryTracks.length} / ${libraryTotalCount}`
-      : String(libraryTracks.length);
+  libCountEl.textContent = String(libraryTracks.length);
+  libRowObserver.disconnect();
   libListEl.innerHTML = "";
   const { dupKeys, dupTrackCount } = getLibraryDuplicatesCached();
   libDupCount.textContent = String(dupTrackCount);
@@ -3117,8 +3224,15 @@ function renderLibraryList() {
     libListEl.appendChild(frow);
   });
 
+  // Keep the scrolled depth when only row state changed; start over for a different view
+  const viewKey = [libCurrentDir, libFilterExt, libSortBy, harmonicFilterKey, q].join("|");
+  if (viewKey !== libViewKey) {
+    libViewKey = viewKey;
+    libRowsShown = LIB_CHUNK;
+  }
+
   let lastDupGroupKey = "";
-  filtered.forEach((item, rowIdx) => {
+  const appendRow = (item: LibraryTrack, rowIdx: number) => {
     const dupKey = `${item.title.trim().toLowerCase()}|${item.artist.trim().toLowerCase()}`;
     if (libFilterExt === "dups" && dupKey !== lastDupGroupKey) {
       lastDupGroupKey = dupKey;
@@ -3178,18 +3292,16 @@ function renderLibraryList() {
 
     const artWrap = document.createElement("div");
     artWrap.className = "lib-art-wrap";
-    if (item.artworkDataUrl) {
-      const art = document.createElement("img");
-      art.className = "lib-art";
-      art.src = item.artworkDataUrl;
-      art.alt = "";
-      art.loading = "lazy";
-      artWrap.appendChild(art);
+    const knownCover = libCoverCache.get(libCoverKey(item))?.url;
+    if (knownCover) {
+      artWrap.appendChild(createLibArt(knownCover));
     } else {
       const ph = document.createElement("div");
       ph.className = "lib-art-placeholder";
       ph.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
       artWrap.appendChild(ph);
+      libCoverTargets.set(ph, item);
+      libRowObserver.observe(ph);
     }
     if (playingLibPath === item.path) {
       const eq = document.createElement("div");
@@ -3333,7 +3445,20 @@ function renderLibraryList() {
       row.append(meta, actions);
     }
     libListEl.appendChild(row);
-  });
+  };
+
+  let shown = 0;
+  const appendUpTo = (count: number) => {
+    const end = Math.min(count, filtered.length);
+    for (; shown < end; shown++) appendRow(filtered[shown], shown);
+    const last = libListEl.lastElementChild;
+    if (shown < filtered.length && last) libRowObserver.observe(last);
+  };
+  appendLibRows = () => {
+    libRowsShown = shown + LIB_CHUNK;
+    appendUpTo(libRowsShown);
+  };
+  appendUpTo(libRowsShown);
 }
 
 function stopLibraryTrimAudio() {
@@ -3567,13 +3692,11 @@ async function refreshLibrary() {
     libParentDir = res.parentDir ?? null;
     libraryFolders = res.folders;
     libraryTracks = res.tracks;
-    libraryTotalCount = res.totalCount ?? res.tracks.length;
     libFolderPath.textContent = res.currentDir;
     btnLibBack.classList.toggle("hidden", !libParentDir);
   } catch {
     libraryFolders = [];
     libraryTracks = [];
-    libraryTotalCount = 0;
   }
   cachedLibDupKeys = null;
   renderLibraryList();
@@ -4410,6 +4533,20 @@ function cleanMusicTitleClient(raw: string): string {
   return raw.replace(CLEAN_TITLE_RE, "").replace(/\s{2,}/g, " ").trim().replace(/[-|·]+$/, "").trim();
 }
 
+function filenameFromTagsClient(tpl: string, it: LibraryTrack, stem: string): string {
+  const track = it.trackNumber ? String(it.trackNumber).padStart(2, "0") : "";
+  // Replacer functions keep "$" in tags literal
+  return sanitizeFilenameClient(
+    tpl
+      .replace(/%artist%|\{artist\}/gi, () => it.artist || "")
+      .replace(/%title%|\{title\}/gi, () => it.title || stem)
+      .replace(/%album%|\{album\}/gi, () => it.album || "")
+      .replace(/%year%|\{year\}/gi, () => (it.year ? String(it.year) : ""))
+      .replace(/%track%|\{track\}/gi, () => track)
+      .replace(/^\s*-\s*|\s*-\s*$/g, "")
+  );
+}
+
 function renderBatchTagsPreview() {
   btPreviewBox.innerHTML = "";
   const tpl = btTemplate.value.trim() || "{artist} - {title}";
@@ -4428,15 +4565,7 @@ function renderBatchTagsPreview() {
     if (btMode === "fn2tag") {
       if (Object.keys(parseFilenamePreviewClient(stem, tpl)).length > 0) matchCount++;
     } else if (btMode === "tag2fn") {
-      const renamed = sanitizeFilenameClient(
-        tpl
-          .replace(/%artist%|\{artist\}/gi, it.artist || "")
-          .replace(/%title%|\{title\}/gi, it.title || stem)
-          .replace(/%album%|\{album\}/gi, "")
-          .replace(/%year%|\{year\}/gi, "")
-          .replace(/%track%|\{track\}/gi, "")
-          .replace(/^\s*-\s*|\s*-\s*$/g, "")
-      );
+      const renamed = filenameFromTagsClient(tpl, it, stem);
       if (renamed && `${renamed}.${it.ext}` !== it.filename) matchCount++;
     } else if (btMode === "clean") {
       const cTitle = cleanMusicTitleClient(it.title || stem);
@@ -4469,15 +4598,7 @@ function renderBatchTagsPreview() {
       const parts = Object.entries(p).map(([k, v]) => `${k}: ${v}`);
       dst = parts.length > 0 ? parts.join(" · ") : "(skipped — doesn't match template)";
     } else if (btMode === "tag2fn") {
-      const renamed = sanitizeFilenameClient(
-        tpl
-          .replace(/%artist%|\{artist\}/gi, it.artist || "")
-          .replace(/%title%|\{title\}/gi, it.title || stem)
-          .replace(/%album%|\{album\}/gi, "")
-          .replace(/%year%|\{year\}/gi, "")
-          .replace(/%track%|\{track\}/gi, "")
-          .replace(/^\s*-\s*|\s*-\s*$/g, "")
-      );
+      const renamed = filenameFromTagsClient(tpl, it, stem);
       dst = renamed && `${renamed}.${it.ext}` !== it.filename ? `${renamed}.${it.ext}` : "(unchanged)";
     } else if (btMode === "clean") {
       const cTitle = cleanMusicTitleClient(it.title || stem);
@@ -4554,30 +4675,30 @@ function openBatchTagsModal() {
     btnBtApply.textContent = "APPLYING…";
     try {
       let msg = "";
+      const summary = (verb: string, r: BatchTagsResult, skipped = 0) => {
+        const notes = [skipped > 0 ? `${skipped} skipped` : "", r.failed > 0 ? `${r.failed} failed` : ""].filter(Boolean);
+        return `${verb} ${r.updated} ${r.updated === 1 ? "file" : "files"}${notes.length ? ` (${notes.join(", ")})` : ""}`;
+      };
       if (btMode === "fn2tag") {
-        const res = await invoke<{ updated: number; skipped: number }>("batch_tags_from_filename", {
+        const res = await invoke<BatchTagsResult>("batch_tags_from_filename", {
           paths,
           template: btTemplate.value.trim(),
         });
-        msg =
-          res.skipped > 0
-            ? `Updated ${res.updated} ${res.updated === 1 ? "file" : "files"} (${res.skipped} skipped)`
-            : `Updated ${res.updated} ${res.updated === 1 ? "file" : "files"}`;
+        msg = summary("Updated", res, res.skipped);
       } else if (btMode === "tag2fn") {
         const count = await invoke<number>("batch_rename_from_tags", { paths, template: btTemplate.value.trim() });
         msg = `Renamed ${count} ${count === 1 ? "file" : "files"}`;
       } else if (btMode === "clean") {
-        const count = await invoke<number>("batch_clean_titles", { paths, renameFiles: chkBtCleanRename.checked });
-        msg = `Cleaned ${count} ${count === 1 ? "file" : "files"}`;
+        msg = summary("Cleaned", await invoke<BatchTagsResult>("batch_clean_titles", { paths, renameFiles: chkBtCleanRename.checked }));
       } else {
         const yStr = btCommonYear.value.replace(/\D/g, "").slice(0, 4);
-        const count = await invoke<number>("batch_set_common_tags", {
+        const res = await invoke<BatchTagsResult>("batch_set_common_tags", {
           paths,
           artist: btCommonArtist.value.trim() || null,
           album: btCommonAlbum.value.trim() || null,
           year: yStr.length === 4 ? Number(yStr) : null,
         });
-        msg = `Updated ${count} ${count === 1 ? "file" : "files"}`;
+        msg = summary("Updated", res);
       }
       batchTagsModal.classList.add("hidden");
       showToast(msg);
@@ -4777,22 +4898,27 @@ function formatElapsedShort(ms: number): string {
   };
   const queueCardMap = new Map<string, QueueCardRefs>();
 
+  /** Put a finished item back in the queue; a new id keeps late events of the old run away from it. */
+  function requeueItem(item: BgQueueItem) {
+    activeBgBatchByJobId.delete(item.id);
+    item.id = `bg-${bgSeq++}`;
+    item.status = "queued";
+    item.progress = 0;
+    item.speedMbps = 0;
+    item.error = undefined;
+    item.startedAtMs = undefined;
+    item.elapsedMs = undefined;
+  }
+
   function renderQueueCardActions(refs: QueueCardRefs, item: BgQueueItem) {
     refs.actsEl.innerHTML = "";
-    if (item.status === "queued") {
+    if (item.status === "queued" || item.status === "running") {
       const bCancel = document.createElement("button");
       bCancel.type = "button"; bCancel.className = "lib-action-btn danger"; bCancel.textContent = "Cancel";
       bCancel.addEventListener("click", () => {
+        // Only this track stops; the rest of the batch keeps downloading
         item.status = "canceled";
-        renderQueueDrawer();
-      });
-      refs.actsEl.appendChild(bCancel);
-    } else if (item.status === "running") {
-      const bCancel = document.createElement("button");
-      bCancel.type = "button"; bCancel.className = "lib-action-btn danger"; bCancel.textContent = "Cancel";
-      bCancel.addEventListener("click", async () => {
-        item.status = "canceled";
-        await invoke("cancel_downloads").catch(() => {});
+        invoke("cancel_track", { jobId: item.id }).catch(() => {});
         renderQueueDrawer();
       });
       refs.actsEl.appendChild(bCancel);
@@ -4800,9 +4926,7 @@ function formatElapsedShort(ms: number): string {
       const bRetry = document.createElement("button");
       bRetry.type = "button"; bRetry.className = "lib-action-btn"; bRetry.textContent = "Retry";
       bRetry.addEventListener("click", () => {
-        item.status = "queued";
-        item.progress = 0;
-        item.error = undefined;
+        requeueItem(item);
         renderQueueDrawer();
         pumpBackgroundQueue();
       });
@@ -4915,7 +5039,7 @@ function formatElapsedShort(ms: number): string {
   }
 
   let activeBgBatchIds: string[] = [];
-  let activeBgBatchByTrackId = new Map<number, BgQueueItem>();
+  let activeBgBatchByJobId = new Map<string, BgQueueItem>();
 
   async function pumpBackgroundQueue() {
     if (bgQueuePaused || activeBgItemId !== null) return;
@@ -4951,9 +5075,9 @@ function formatElapsedShort(ms: number): string {
 
     activeBgItemId = first.id;
     activeBgBatchIds = batch.map((b) => b.id);
-    activeBgBatchByTrackId = new Map<number, BgQueueItem>();
+    activeBgBatchByJobId = new Map<string, BgQueueItem>();
     for (const b of batch) {
-      activeBgBatchByTrackId.set(b.track.id, b);
+      activeBgBatchByJobId.set(b.id, b);
     }
     activeBatchStartMs = performance.now();
     lastBatchElapsedSummary = "";
@@ -4965,6 +5089,7 @@ function formatElapsedShort(ms: number): string {
         request: {
           playlistTitle: first.playlistTitle,
           tracks: batch.map((b) => ({
+            jobId: b.id,
             track: b.track,
             customFilename: b.customFilename,
             trimStartSec: b.trimStartSec,
@@ -4995,7 +5120,7 @@ function formatElapsedShort(ms: number): string {
       });
       activeBgItemId = null;
       activeBgBatchIds = [];
-      activeBgBatchByTrackId.clear();
+      activeBgBatchByJobId.clear();
       renderQueueDrawer();
       pumpBackgroundQueue();
     }
@@ -5008,9 +5133,10 @@ function formatElapsedShort(ms: number): string {
 
   await listen<DownloadProgressEvent>("download-progress", (ev) => {
     queueJobs.set(ev.payload.jobId, ev.payload);
-    if (activeBgBatchByTrackId.size > 0) {
-      const cur = activeBgBatchByTrackId.get(ev.payload.trackId);
-      if (cur && cur.status !== "canceled") {
+    if (activeBgBatchByJobId.size > 0) {
+      const cur = activeBgBatchByJobId.get(ev.payload.jobId);
+      // "done" wins over a cancel that came too late: the file was saved
+      if (cur && (cur.status !== "canceled" || ev.payload.stage === "done")) {
         cur.progress = ev.payload.progress;
         cur.speedMbps = ev.payload.speedMbps;
         if (ev.payload.outputPath) cur.outputPath = ev.payload.outputPath;
@@ -5036,6 +5162,7 @@ function formatElapsedShort(ms: number): string {
   await listen<string | null>("download-batch-finished", (ev) => {
     let firstErr: string | null = ev.payload;
     let hadCancelled = false;
+    let doneInBatch = 0;
     queueJobs.forEach((j) => {
       if (j.stage === "error" && !firstErr) firstErr = j.error || "Track download failed";
       if (j.stage === "cancelled") hadCancelled = true;
@@ -5045,28 +5172,22 @@ function formatElapsedShort(ms: number): string {
       for (const cur of bgQueue) {
         if (!batchIdSet.has(cur.id)) continue;
         if (cur.status === "running" || cur.status === "queued") {
-          if (hadCancelled) {
-            cur.status = "canceled";
-          } else if (firstErr) {
-            cur.status = "error";
-            cur.error = cur.error || firstErr;
-          } else {
-            cur.status = "done";
-            cur.progress = 100;
-            if (lastSavedOutputPath && !cur.outputPath) cur.outputPath = lastSavedOutputPath;
-          }
+          // Every track reports its own result, so one still open here never finished
+          cur.status = "error";
+          cur.error = ev.payload || "Download did not finish";
+          firstErr = firstErr || cur.error;
         }
       }
-      const finishedCount = activeBgBatchIds.length;
-      let doneInBatch = 0;
+      let finishedCount = 0;
       let errInBatch = 0;
       for (const cur of bgQueue) {
         if (!batchIdSet.has(cur.id)) continue;
+        if (cur.status !== "canceled") finishedCount++;
         if (cur.status === "done") doneInBatch++;
         else if (cur.status === "error") errInBatch++;
       }
       const elapsedBatch = activeBatchStartMs ? performance.now() - activeBatchStartMs : 0;
-      if (elapsedBatch > 0 && doneInBatch > 0 && !hadCancelled) {
+      if (elapsedBatch > 0 && doneInBatch > 0) {
         lastBatchElapsedSummary = formatElapsedShort(elapsedBatch);
         const msg =
           errInBatch > 0
@@ -5078,7 +5199,7 @@ function formatElapsedShort(ms: number): string {
       }
       activeBgItemId = null;
       activeBgBatchIds = [];
-      activeBgBatchByTrackId.clear();
+      activeBgBatchByJobId.clear();
       activeBatchStartMs = null;
       queueJobs.clear();
       renderQueueDrawer();
@@ -5095,7 +5216,7 @@ function formatElapsedShort(ms: number): string {
     isDownloading = false;
     if (firstErr) {
       triggerExportErrorState(firstErr);
-    } else if (hadCancelled) {
+    } else if (hadCancelled && doneInBatch === 0) {
       exportButtonState = "idle";
       updateDownloadButton();
     } else {
@@ -5593,7 +5714,10 @@ function formatElapsedShort(ms: number): string {
       { label: "Open Queue Drawer", sub: "Queue", run: () => openQueueDrawer() },
       { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
     );
-    for (const tr of libraryTracks.slice(0, 60)) {
+    const matchingTracks = q
+      ? libraryTracks.filter((t) => `${t.title} — ${t.artist}`.toLowerCase().includes(q)).slice(0, 14)
+      : libraryTracks.slice(0, 14);
+    for (const tr of matchingTracks) {
       actions.push({
         label: `${tr.title} — ${tr.artist}`,
         sub: `${tr.ext.toUpperCase()} · Play`,
@@ -6452,9 +6576,10 @@ function formatElapsedShort(ms: number): string {
   });
 
   btnExportPlaylist.addEventListener("click", async () => {
+    const rendered = new Set(renderedLibPaths);
     const chosen = selectedLibPaths.size > 0
       ? libraryTracks.filter((t) => selectedLibPaths.has(t.path))
-      : libraryTracks.filter((t) => renderedLibPaths.includes(t.path));
+      : libraryTracks.filter((t) => rendered.has(t.path));
     if (chosen.length === 0) {
       showToast("No tracks to export", { type: "warn" });
       return;
@@ -6512,6 +6637,11 @@ function formatElapsedShort(ms: number): string {
     if (!playingLibPath) return;
     switchTab("library");
     requestAnimationFrame(() => {
+      const idx = playingLibPath ? renderedLibPaths.indexOf(playingLibPath) : -1;
+      if (idx >= libRowsShown) {
+        libRowsShown = idx + LIB_CHUNK;
+        renderLibraryList();
+      }
       const el = libListEl.querySelector<HTMLElement>(".lib-item.playing");
       if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -6609,7 +6739,10 @@ function formatElapsedShort(ms: number): string {
   let queueFilterFailedOnly = false;
 
   let unresumedItems: BgQueueItem[] = [];
+  let queueSnapshotSig = "";
+  let quitting = false;
   const savePendingQueueSnapshot = () => {
+    if (quitting) return; // already saved; quitting cancels the running tracks
     try {
       const pending = [...unresumedItems, ...bgQueue]
         .filter((it) => it.status === "queued" || it.status === "running" || it.status === "error")
@@ -6626,7 +6759,17 @@ function formatElapsedShort(ms: number): string {
     } catch {}
   };
   window.addEventListener("beforeunload", savePendingQueueSnapshot);
+  await listen("app-quitting", () => {
+    savePendingQueueSnapshot();
+    quitting = true;
+  });
   window.setInterval(() => {
+    // Also save on every queue change, so a crash or forced shutdown loses nothing
+    const sig = bgQueue.map((it) => it.id + it.status[0]).join();
+    if (sig !== queueSnapshotSig) {
+      queueSnapshotSig = sig;
+      savePendingQueueSnapshot();
+    }
     const failedCount = bgQueue.filter((it) => it.status === "error").length;
     btnQueueRetryFailed.classList.toggle("hidden", failedCount === 0);
     btnQueueFilterFailed.classList.toggle("hidden", failedCount === 0);
@@ -6652,9 +6795,7 @@ function formatElapsedShort(ms: number): string {
     let n = 0;
     bgQueue.forEach((it) => {
       if (it.status === "error") {
-        it.status = "queued";
-        it.progress = 0;
-        it.error = undefined;
+        requeueItem(it);
         n++;
       }
     });

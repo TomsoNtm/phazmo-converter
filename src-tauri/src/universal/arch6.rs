@@ -317,7 +317,7 @@ where
         {
             got_first_chunk = true;
             if cancel.load(Ordering::Relaxed) {
-                return Err("Anulowano".into());
+                return Err("Cancelled".into());
             }
             let chunk = chunk_res.map_err(|e| format!("Stream read failed: {}", e))?;
             writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
@@ -371,7 +371,7 @@ where
         handles.push(tokio::spawn(async move {
             let _permit = permit;
             if cancel_c.load(Ordering::Relaxed) || abort_c.load(Ordering::Relaxed) {
-                return Err("Anulowano".to_string());
+                return Err("Cancelled".to_string());
             }
             let mut req = http_c
                 .get(&chunk_url)
@@ -450,7 +450,7 @@ where
             {
                 got_first_chunk = true;
                 if cancel_c.load(Ordering::Relaxed) || abort_c.load(Ordering::Relaxed) {
-                    return Err("Anulowano".into());
+                    return Err("Cancelled".into());
                 }
                 let chunk = chunk_res.map_err(|e| format!("Range read failed: {}", e))?;
                 let len = chunk.len() as u64;

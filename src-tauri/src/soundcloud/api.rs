@@ -15,17 +15,17 @@ const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 #[derive(Debug, Error)]
 pub enum SoundCloudError {
-    #[error("Nieprawidłowy link SoundCloud: {0}")]
+    #[error("Invalid SoundCloud link: {0}")]
     InvalidUrl(String),
-    #[error("Błąd sieciowy: {0}")]
+    #[error("Network error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Nie udało się uzyskać client_id SoundCloud: {0}")]
+    #[error("Could not get a SoundCloud client_id: {0}")]
     ClientId(#[from] ClientIdError),
-    #[error("Błąd API SoundCloud ({status}): {message}")]
+    #[error("SoundCloud API error ({status}): {message}")]
     Api { status: u16, message: String },
-    #[error("Nie znaleziono strumieni audio dla tego utworu (może wymagać konta SoundCloud Go+ lub być zablokowany regionalnie)")]
+    #[error("No audio streams found for this track (it may need SoundCloud Go+ or be blocked in your region)")]
     NoStreams,
-    #[error("Nieobsługiwany typ zasobu SoundCloud: {0}")]
+    #[error("Unsupported SoundCloud link type: {0}")]
     UnsupportedKind(String),
 }
 
@@ -141,7 +141,7 @@ impl SoundCloudClient {
     pub async fn canonicalize_url(&self, raw_url: &str) -> Result<String, SoundCloudError> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
-            return Err(SoundCloudError::InvalidUrl("Pusty adres URL".into()));
+            return Err(SoundCloudError::InvalidUrl("The link is empty".into()));
         }
         let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             trimmed.to_string()
@@ -154,7 +154,7 @@ impl SoundCloudClient {
         let host = parsed.host_str().unwrap_or("").to_lowercase();
         if !host.contains("soundcloud.com") && !host.contains("snd.sc") {
             return Err(SoundCloudError::InvalidUrl(
-                "Link musi pochodzić z soundcloud.com lub on.soundcloud.com".into(),
+                "The link must be from soundcloud.com or on.soundcloud.com".into(),
             ));
         }
 
@@ -192,6 +192,7 @@ impl SoundCloudClient {
                     permalink_url: track.permalink_url.clone(),
                     tracks: vec![track],
                     duplicate_count: 0,
+                    missing_count: 0,
                 })
             }
             "playlist" => {
@@ -215,7 +216,7 @@ impl SoundCloudClient {
                     .to_string();
 
                 let raw_tracks = data["tracks"].as_array().cloned().unwrap_or_default();
-                let hydrated = self.hydrate_tracks(raw_tracks).await?;
+                let (hydrated, missing_count) = self.hydrate_tracks(raw_tracks).await;
                 let total = hydrated.len() as u32;
 
                 let tracks: Vec<TrackInfo> = hydrated
@@ -240,6 +241,7 @@ impl SoundCloudClient {
                     permalink_url: pl_url,
                     tracks,
                     duplicate_count: 0,
+                    missing_count,
                 })
             }
             "user" => {
@@ -315,6 +317,7 @@ impl SoundCloudClient {
                     permalink_url: canonical,
                     tracks,
                     duplicate_count: 0,
+                    missing_count: 0,
                 })
             }
             other => Err(SoundCloudError::UnsupportedKind(other.to_string())),
@@ -322,7 +325,8 @@ impl SoundCloudClient {
     }
 
     /// Hydrate stub tracks in a playlist by batch-fetching /tracks?ids=... in chunks of 50.
-    async fn hydrate_tracks(&self, raw_tracks: Vec<Value>) -> Result<Vec<Value>, SoundCloudError> {
+    /// Also returns how many tracks were lost to failed requests (deleted/private ones not counted).
+    async fn hydrate_tracks(&self, raw_tracks: Vec<Value>) -> (Vec<Value>, usize) {
         let mut missing_ids: Vec<u64> = Vec::new();
         for t in &raw_tracks {
             if t.get("title").is_none() || t.get("media").is_none() {
@@ -333,11 +337,11 @@ impl SoundCloudClient {
         }
 
         if missing_ids.is_empty() {
-            return Ok(raw_tracks);
+            return (raw_tracks, 0);
         }
 
         let chunks: Vec<Vec<u64>> = missing_ids.chunks(50).map(|c| c.to_vec()).collect();
-        let fetched_batches: Vec<Result<Value, SoundCloudError>> = stream::iter(chunks)
+        let fetched_batches: Vec<Result<Value, usize>> = stream::iter(chunks)
             .map(|chunk| async move {
                 let ids_str = chunk
                     .iter()
@@ -345,20 +349,31 @@ impl SoundCloudClient {
                     .collect::<Vec<_>>()
                     .join(",");
                 let url = format!("https://api-v2.soundcloud.com/tracks?ids={}", ids_str);
-                self.api_get_json(&url).await
+                for delay_ms in [0, 700, 2000] {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    if let Ok(batch) = self.api_get_json(&url).await {
+                        return Ok(batch);
+                    }
+                }
+                Err(chunk.len())
             })
             .buffer_unordered(4)
             .collect()
             .await;
 
         let mut map = std::collections::HashMap::<u64, Value>::new();
+        let mut lost = 0usize;
         for batch in fetched_batches {
-            if let Ok(Value::Array(arr)) = batch {
-                for item in arr {
-                    if let Some(id) = item["id"].as_u64() {
-                        map.insert(id, item);
+            match batch {
+                Ok(Value::Array(arr)) => {
+                    for item in arr {
+                        if let Some(id) = item["id"].as_u64() {
+                            map.insert(id, item);
+                        }
                     }
                 }
+                Ok(_) => {}
+                Err(n) => lost += n,
             }
         }
 
@@ -372,7 +387,7 @@ impl SoundCloudClient {
                 }
             }
         }
-        Ok(hydrated)
+        (hydrated, lost)
     }
 
     /// Resolve a SoundCloud transcoding URL (or download URL) into the actual signed CDN media URL.

@@ -18,7 +18,7 @@ pub async fn run_download_batch<F>(
     sc: Arc<SoundCloudClient>,
     daemon: Arc<WarmYtDlpDaemon>,
     archive: Arc<RwLock<DuplicateArchive>>,
-    cancel_flag: Arc<AtomicBool>,
+    cancel_flags: Vec<Arc<AtomicBool>>, // one per track, in request order
     req: DownloadBatchRequest,
     emit: F,
 ) -> Result<(), String>
@@ -28,7 +28,7 @@ where
     let ffmpeg_status = detect_ffmpeg().await;
     let ffmpeg_path = ffmpeg_status
         .path
-        .ok_or_else(|| "FFmpeg nie jest zainstalowany. Pobierz FFmpeg z paska u góry.".to_string())?;
+        .ok_or_else(|| "FFmpeg is not installed. Install it from the bar at the top.".to_string())?;
 
     let mut target_dir = PathBuf::from(&req.output_dir);
     if req.create_playlist_subfolder {
@@ -41,7 +41,7 @@ where
     }
     tokio::fs::create_dir_all(&target_dir)
         .await
-        .map_err(|e| format!("Nie udało się utworzyć folderu docelowego: {}", e))?;
+        .map_err(|e| format!("Could not create the output folder: {}", e))?;
 
     let concurrency = req.concurrency.clamp(1, 6);
     // Decoupled Producer-Consumer pools:
@@ -60,8 +60,11 @@ where
     let emit_arc = Arc::new(emit);
     let mut handles = Vec::new();
 
-    for item in req.tracks {
-        let job_id = uuid::Uuid::new_v4().to_string();
+    for (idx, item) in req.tracks.into_iter().enumerate() {
+        let job_id = item
+            .job_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         // Emit queued state immediately
         emit_arc(DownloadProgressEvent {
@@ -82,7 +85,7 @@ where
         let sc_c = sc.clone();
         let daemon_c = daemon.clone();
         let archive_c = archive.clone();
-        let cancel_c = cancel_flag.clone();
+        let cancel_c = cancel_flags.get(idx).cloned().unwrap_or_default();
         let emit_c = emit_arc.clone();
         let ffmpeg_c = ffmpeg_path.clone();
         let dir_c = target_dir.clone();
@@ -265,7 +268,7 @@ async fn fetch_lrclib_lyrics(
     let resp = http
         .get("https://lrclib.net/api/get")
         .query(&query)
-        .header("User-Agent", "Phazmo/0.5.5 (https://github.com/TomsoNtm/phazmo-converter)")
+        .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION"), " (https://github.com/TomsoNtm/phazmo-converter)"))
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
@@ -294,7 +297,7 @@ async fn fetch_sponsorblock_trim(
     );
     let resp = match http
         .get(&url)
-        .header("User-Agent", "Phazmo/0.5.5 (https://github.com/TomsoNtm/phazmo-converter)")
+        .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION"), " (https://github.com/TomsoNtm/phazmo-converter)"))
         .timeout(std::time::Duration::from_millis(2500))
         .send()
         .await
@@ -367,7 +370,7 @@ where
         }
     }
     if candidates.is_empty() {
-        return Err("Brak dostępnego strumienia audio dla tego utworu".to_string());
+        return Err("No audio stream available for this track".to_string());
     }
 
     // Start fetching cover artwork in parallel with audio download!
@@ -403,7 +406,7 @@ where
     } else if using_cache {
         cached_raw.clone()
     } else {
-        temp_dir.join(format!("{}.raw", job_id))
+        temp_dir.join(format!("{}.raw", uuid::Uuid::new_v4()))
     };
 
     let job_id_owned = job_id.to_string();
@@ -512,7 +515,7 @@ where
                 {
                     Ok(())
                 } else if cancel.load(Ordering::Relaxed) {
-                    Err("Anulowano".into())
+                    Err("Cancelled".into())
                 } else {
                     // Final safety-net fallback to yt-dlp.exe CLI
                     let cookies_opt = if yt_cookies_browser.trim().is_empty() {
@@ -563,7 +566,7 @@ where
         } else {
             // Resolve signed CDN media URL, falling back through ranked streams if one returns 404/403
             let mut resolved_stream: Option<(&crate::models::StreamCandidate, String)> = None;
-            let mut last_resolve_err = String::from("Brak dostępnego strumienia audio");
+            let mut last_resolve_err = String::from("No audio stream available");
             for cand in candidates {
                 match sc.resolve_media_url(&cand.url).await {
                     Ok(url) => {
@@ -634,7 +637,7 @@ where
         if !using_cache && !is_local {
             let _ = tokio::fs::remove_file(&temp_input).await;
         }
-        return Err("Anulowano".into());
+        return Err("Cancelled".into());
     }
 
     // Build unique output filename atomically across concurrent tasks in the batch
@@ -670,7 +673,7 @@ where
         if !using_cache && !is_local {
             let _ = tokio::fs::remove_file(&temp_input).await;
         }
-        return Err("Anulowano".into());
+        return Err("Cancelled".into());
     }
 
     emit(DownloadProgressEvent {
@@ -712,7 +715,7 @@ where
 
     if cancel.load(Ordering::Relaxed) {
         let _ = tokio::fs::remove_file(&output_path).await;
-        return Err("Anulowano".into());
+        return Err("Cancelled".into());
     }
 
     // Stage 3: Embed Spotify-compatible metadata + Hi-Res Cover Art
@@ -752,8 +755,10 @@ where
     if *format == AudioFormat::Wav && embed_wav_markers {
         if let Ok(analysis) = crate::downloader::analysis::analyze_track_musical(ffmpeg_path, &output_path).await {
             let p_wav = output_path.clone();
-            let beats = analysis.beat_times_sec;
             let _ = tokio::task::spawn_blocking(move || {
+                let mut beats = analysis.beat_times_sec;
+                let total_sec = crate::downloader::metadata::read_existing_tags(&p_wav).duration_sec;
+                crate::downloader::analysis::extend_beat_grid(&mut beats, analysis.bpm, total_sec);
                 let _ = crate::downloader::analysis::append_wav_beat_markers(&p_wav, &beats, 48000);
             })
             .await;

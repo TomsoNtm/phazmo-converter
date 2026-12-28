@@ -9,13 +9,13 @@ use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
-    #[error("Błąd sieciowy podczas pobierania: {0}")]
+    #[error("Network error while downloading: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Błąd zapisu pliku: {0}")]
+    #[error("Could not write the file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Pusty lub nieprawidłowy plik playlisty HLS (.m3u8)")]
+    #[error("Empty or invalid HLS playlist (.m3u8)")]
     EmptyPlaylist,
-    #[error("Pobieranie zostało anulowane")]
+    #[error("Download cancelled")]
     Cancelled,
 }
 

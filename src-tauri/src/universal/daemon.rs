@@ -298,7 +298,7 @@ impl WarmYtDlpDaemon {
             };
             let yt_fut = async {
                 http.get(ytdlp_zip_url)
-                    .header("User-Agent", "Phazmo/0.5.5")
+                    .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION")))
                     .send()
                     .await
                     .map_err(|e| e.to_string())?
@@ -478,17 +478,28 @@ impl WarmYtDlpDaemon {
     }
 
     /// Extract direct CDN audio URL + headers using the warm in-RAM `yt_dlp` daemon (~0.75s, 0 spawns!).
-    pub async fn extract_direct_stream(&self, page_url: &str, fast: bool) -> Result<ExtractedStream, String> {
+    pub async fn extract_direct_stream(
+        &self,
+        page_url: &str,
+        fast: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExtractedStream, String> {
         self.send_rpc(serde_json::json!({
             "cmd": "extract",
             "url": page_url,
             "fast": fast,
-        }), 20)
+        }), 20, cancel)
         .await
     }
 
     /// Download directly inside the warm in-RAM `yt_dlp` daemon (~1.2s, 0 spawns, 0 %TEMP% unpack!).
-    pub async fn download_in_daemon(&self, page_url: &str, dest_path: &Path, fast: bool) -> Result<(), String> {
+    pub async fn download_in_daemon(
+        &self,
+        page_url: &str,
+        dest_path: &Path,
+        fast: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
         let _ = self
             .send_rpc(
                 serde_json::json!({
@@ -498,12 +509,18 @@ impl WarmYtDlpDaemon {
                     "fast": fast,
                 }),
                 45,
+                cancel,
             )
             .await?;
         Ok(())
     }
 
-    async fn send_rpc(&self, mut payload: serde_json::Value, timeout_secs: u64) -> Result<ExtractedStream, String> {
+    async fn send_rpc(
+        &self,
+        mut payload: serde_json::Value,
+        timeout_secs: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExtractedStream, String> {
         self.ensure_worker_spawned().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         payload["id"] = serde_json::json!(id);
@@ -536,7 +553,19 @@ impl WarmYtDlpDaemon {
             return Err(format!("Daemon write failed: {}", e));
         }
 
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+        let cancelled = async {
+            while !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        };
+        let reply = tokio::select! {
+            r = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx) => r,
+            _ = cancelled => {
+                self.pending.lock().await.remove(&id);
+                return Err("Cancelled".into());
+            }
+        };
+        match reply {
             Ok(Ok(Ok(stream))) => Ok(stream),
             Ok(Ok(Err(err))) => {
                 if err.contains("exited") {
@@ -591,11 +620,11 @@ impl WarmYtDlpDaemon {
             let _ = tokio::fs::remove_file(dest_path).await;
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err("Anulowano".into());
+            return Err("Cancelled".into());
         }
 
         // Tier 2: Tuned Arch 5 (Warm daemon extract + &range= streaming)
-        if let Ok(stream) = self.extract_direct_stream(page_url, true).await {
+        if let Ok(stream) = self.extract_direct_stream(page_url, true, Some(&cancel)).await {
             let prog_c = on_prog.clone();
             let ua = stream
                 .headers
@@ -621,19 +650,19 @@ impl WarmYtDlpDaemon {
             let _ = tokio::fs::remove_file(dest_path).await;
         }
         if cancel.load(Ordering::Relaxed) {
-            return Err("Anulowano".into());
+            return Err("Cancelled".into());
         }
 
         // Tier 3: Instant Arch 4 fallback inside the SAME warm daemon (~1.2s, 0 spawns!)
-        if self.download_in_daemon(page_url, dest_path, true).await.is_ok() {
+        if self.download_in_daemon(page_url, dest_path, true, Some(&cancel)).await.is_ok() {
             on_prog(100.0, 0.0);
             return Ok(());
         }
         let _ = tokio::fs::remove_file(dest_path).await;
         if cancel.load(Ordering::Relaxed) {
-            return Err("Anulowano".into());
+            return Err("Cancelled".into());
         }
-        if self.download_in_daemon(page_url, dest_path, false).await.is_ok() {
+        if self.download_in_daemon(page_url, dest_path, false, Some(&cancel)).await.is_ok() {
             on_prog(100.0, 0.0);
             return Ok(());
         }

@@ -163,6 +163,9 @@ pub struct ResolveResult {
     pub permalink_url: String,
     pub tracks: Vec<TrackInfo>,
     pub duplicate_count: usize,
+    /// Playlist tracks that could not be loaded because of network/API errors.
+    #[serde(default)]
+    pub missing_count: usize,
 }
 
 fn default_filename_template() -> String {
@@ -270,6 +273,9 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadTrackRequest {
+    /// Queue item id chosen by the UI; echoed in progress events and accepted by `cancel_track`.
+    #[serde(default)]
+    pub job_id: Option<String>,
     pub track: TrackInfo,
     pub custom_filename: Option<String>,
     pub trim_start_sec: Option<f64>,
@@ -353,7 +359,9 @@ pub struct LibraryTrack {
     pub ext: String,
     pub size_bytes: u64,
     pub modified_ms: u64,
-    pub artwork_data_url: Option<String>,
+    pub album: Option<String>,
+    pub year: Option<u32>,
+    pub track_number: Option<u32>,
     #[serde(default)]
     pub bpm: Option<u32>,
     #[serde(default)]

@@ -8,6 +8,9 @@ pub mod universal;
 use crate::downloader::engine::run_download_batch;
 use crate::downloader::ffmpeg::{detect_ffmpeg, download_ffmpeg, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
+use crate::downloader::metadata::{
+    carry_over_id3v2, format_for_ext, read_existing_tags, update_metadata, ExistingTags,
+};
 use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
 use crate::models::{
@@ -29,7 +32,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::RwLock;
 
 const MAX_AUDIO_CACHE_BYTES: u64 = 150 * 1024 * 1024; // 150 MB hard LRU cap (~50-60 Opus tracks)
-const MAX_LIBRARY_CACHE_ENTRIES: usize = 600;
+const MAX_LIBRARY_CACHE_ENTRIES: usize = 20_000;
 const LIBRARY_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
 const PLAYABLE_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac", "webm", "mp4", "mkv"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
@@ -57,41 +60,57 @@ fn is_path_within_dir(file: &std::path::Path, dir: &std::path::Path) -> bool {
     }
 }
 
-fn read_existing_musical_tags(path: &std::path::Path) -> (Option<u32>, Option<String>) {
-    use lofty::prelude::*;
-    use lofty::probe::Probe;
-    let mut bpm = None;
-    let mut initial_key = None;
-    if let Ok(tf) = Probe::open(path).and_then(|pr| pr.read()) {
-        if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-            if let Some(b_str) = tag.get_string(&lofty::tag::ItemKey::Bpm) {
-                if let Ok(v) = b_str.trim().parse::<f32>() {
-                    if (40.0..=260.0).contains(&v) {
-                        bpm = Some(v.round() as u32);
-                    }
-                }
-            }
-            if let Some(k_str) = tag.get_string(&lofty::tag::ItemKey::InitialKey) {
-                let kt = k_str.trim();
-                if !kt.is_empty() {
-                    initial_key = Some(kt.to_string());
-                }
-            }
-        }
-    }
-    (bpm, initial_key)
-}
+/// Cancel tokens of one running batch: (queue job id, flag shared with the engine).
+type BatchCancelTokens = Arc<Vec<(String, Arc<AtomicBool>)>>;
 
 pub struct AppState {
     pub sc: Arc<SoundCloudClient>,
     pub daemon: Arc<WarmYtDlpDaemon>,
     pub config: Arc<RwLock<AppConfig>>,
     pub archive: Arc<RwLock<DuplicateArchive>>,
-    pub active_cancel_flags: Arc<tokio::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+    active_batches: Arc<std::sync::Mutex<Vec<BatchCancelTokens>>>,
     pub tray_notified: Arc<AtomicBool>,
     pub library_cache: Arc<RwLock<HashMap<String, (u64, u64, Arc<LibraryTrack>)>>>,
     pub beam: Arc<beam::BeamServerState>,
     pub in_flight_cache: InFlightMap,
+}
+
+impl AppState {
+    async fn forget_library_entries(&self, paths: &[String]) {
+        let mut cache = self.library_cache.write().await;
+        for p in paths {
+            cache.remove(p);
+        }
+    }
+
+    fn cancel_jobs(&self, matches: impl Fn(&str) -> bool) {
+        let batches = self.active_batches.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, flag) in batches.iter().flat_map(|b| b.iter()) {
+            if matches(id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Let the UI save its queue, then stop downloads and the Python worker before exiting.
+fn quit_app(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let _ = app.emit("app-quitting", ());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let st = app.state::<AppState>();
+        st.cancel_jobs(|_| true);
+        st.daemon.shutdown().await;
+        app.exit(0);
+    });
 }
 
 #[cfg(target_os = "windows")]
@@ -143,6 +162,7 @@ try {{
 
 /// Keep %TEMP%/sounddrop_tmp strictly under 150 MB via LRU eviction (oldest files deleted first),
 /// and sweep orphaned `<uuid>.raw` / `preview_*.m4a` temp files older than 30 min left by killed batches.
+/// Dropped files (`drop_*`) are the only copy a loaded or queued track has, so they stay for a day.
 pub fn prune_audio_cache_lru(temp_dir: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(temp_dir) else { return; };
     let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
@@ -158,8 +178,8 @@ pub fn prune_audio_cache_lru(temp_dir: &std::path::Path) {
         }
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         if !name.starts_with("cache_v2_") {
-            // Sweep orphaned download/preview temp files older than 30 minutes
-            if mtime.elapsed().map(|age| age.as_secs() > 1800).unwrap_or(true) {
+            let max_age = if name.starts_with("drop_") { 24 * 3600 } else { 1800 };
+            if mtime.elapsed().map(|age| age.as_secs() > max_age).unwrap_or(true) {
                 let _ = std::fs::remove_file(&p);
             }
             continue;
@@ -195,8 +215,10 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 }
 
 #[tauri::command]
-async fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
+async fn update_config(state: State<'_, AppState>, mut config: AppConfig) -> Result<AppConfig, String> {
     let mut guard = state.config.write().await;
+    // Owned by the backend: the UI may still hold an expired value
+    config.cached_client_id = guard.cached_client_id.clone();
     let cfg_to_save = config.clone();
     tokio::task::spawn_blocking(move || save_config(&cfg_to_save))
         .await
@@ -275,18 +297,25 @@ async fn start_download(
     state: State<'_, AppState>,
     request: DownloadBatchRequest,
 ) -> Result<(), String> {
-    // Each batch gets its own isolated cancel token so an old cancelling batch can NEVER
-    // poison or slow down a newly started batch!
-    let batch_cancel = Arc::new(AtomicBool::new(false));
-    {
-        let mut flags = state.active_cancel_flags.lock().await;
-        flags.push(batch_cancel.clone());
-    }
-    let flags_cleanup = state.active_cancel_flags.clone();
+    // Every track has its own cancel token, so one can be cancelled without touching the others
+    // and an old cancelling batch can never affect a newly started one.
+    let mut request = request;
+    let tokens: BatchCancelTokens = Arc::new(
+        request
+            .tracks
+            .iter_mut()
+            .map(|t| {
+                let id = t.job_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                (id.clone(), Arc::new(AtomicBool::new(false)))
+            })
+            .collect(),
+    );
+    let batches = state.active_batches.clone();
+    batches.lock().unwrap_or_else(|e| e.into_inner()).push(tokens.clone());
+    let cancel_flags: Vec<_> = tokens.iter().map(|(_, flag)| flag.clone()).collect();
     let sc = state.sc.clone();
     let daemon = state.daemon.clone();
     let archive = state.archive.clone();
-    let cancel_for_batch = batch_cancel.clone();
     let app_clone = app.clone();
 
     tokio::spawn(async move {
@@ -295,7 +324,7 @@ async fn start_download(
         let last_emitted = Arc::new(std::sync::Mutex::new(
             HashMap::<String, (String, f32, std::time::Instant)>::new(),
         ));
-        let res = run_download_batch(sc, daemon, archive, cancel_for_batch.clone(), request, move |ev| {
+        let res = run_download_batch(sc, daemon, archive, cancel_flags, request, move |ev| {
             let is_terminal = matches!(ev.stage.as_str(), "done" | "error" | "cancelled");
             let should_emit = {
                 let mut map = last_emitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,10 +352,10 @@ async fn start_download(
             }
         })
         .await;
-        {
-            let mut flags = flags_cleanup.lock().await;
-            flags.retain(|f| !Arc::ptr_eq(f, &cancel_for_batch));
-        }
+        batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|b| !Arc::ptr_eq(b, &tokens));
         let _ = app_clone.emit("download-batch-finished", res.err());
     });
 
@@ -335,10 +364,13 @@ async fn start_download(
 
 #[tauri::command]
 async fn cancel_downloads(state: State<'_, AppState>) -> Result<(), String> {
-    let mut flags = state.active_cancel_flags.lock().await;
-    for f in flags.drain(..) {
-        f.store(true, Ordering::Relaxed);
-    }
+    state.cancel_jobs(|_| true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancel_track(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    state.cancel_jobs(|id| id == job_id);
     Ok(())
 }
 
@@ -391,7 +423,7 @@ async fn fetch_waveform(state: State<'_, AppState>, url: String) -> Result<Vec<u
     let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let samples = json["samples"]
         .as_array()
-        .ok_or_else(|| "Brak próbek waveform".to_string())?;
+        .ok_or_else(|| "No waveform samples available".to_string())?;
     if samples.is_empty() {
         return Ok(vec![]);
     }
@@ -613,7 +645,7 @@ async fn load_audio_preview(
             return Ok(tauri::ipc::Response::new(bytes));
         } else {
             let mut resolved_stream = None;
-            let mut last_err = String::from("Brak dostępnego strumienia do odsłuchu");
+            let mut last_err = String::from("No stream available for preview");
             for cand in candidates {
                 match state.sc.resolve_media_url(&cand.url).await {
                     Ok(url) => {
@@ -692,7 +724,7 @@ async fn load_audio_preview(
         }
     }
 
-    Err("Brak dostępnego strumienia do odsłuchu".into())
+    Err("No stream available for preview".into())
 }
 
 #[tauri::command]
@@ -744,15 +776,11 @@ struct LibraryBrowseResult {
     current_dir: String,
     parent_dir: Option<String>,
     folders: Vec<LibraryFolder>,
-    tracks: Vec<LibraryTrack>,
-    total_count: usize,
+    tracks: Vec<Arc<LibraryTrack>>,
 }
 
 #[tauri::command]
 async fn list_library(state: State<'_, AppState>, dir: String) -> Result<LibraryBrowseResult, String> {
-    use lofty::prelude::*;
-    use lofty::probe::Probe;
-
     let root = PathBuf::from(&dir);
     let parent_dir = root
         .parent()
@@ -765,24 +793,26 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
             parent_dir,
             folders: vec![],
             tracks: vec![],
-            total_count: 0,
         });
     }
 
-    // Snapshot lightweight Arc<LibraryTrack> cache references (no deep base64 cloning!)
+    // Snapshot lightweight Arc<LibraryTrack> cache references
     let prev_cache = state.library_cache.read().await.clone();
-    let (folders, items, total_count, new_entries) = tokio::task::spawn_blocking(move || {
+    let (folders, items, new_entries) = tokio::task::spawn_blocking(move || {
         let exts = ["m4a", "mp3", "flac", "opus", "wav", "ogg"];
         let mut files = Vec::new();
         let mut folders = Vec::new();
         let Ok(rd) = std::fs::read_dir(&root) else {
-            return Ok((vec![], vec![], 0usize, HashMap::new()));
+            return (vec![], vec![], HashMap::new());
         };
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_file() {
-                files.push(p);
-            } else if p.is_dir() {
+            let Some(meta) = entry_file_meta(&entry) else { continue };
+            if meta.is_file() {
+                if exts.contains(&path_ext_lower(&p).as_str()) {
+                    files.push((p, meta));
+                }
+            } else if meta.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with('.') {
                     continue;
@@ -790,12 +820,10 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
                 let mut track_count = 0usize;
                 if let Ok(sub) = std::fs::read_dir(&p) {
                     for se in sub.flatten() {
-                        let sp = se.path();
-                        if sp.is_file() {
-                            let ext = path_ext_lower(&sp);
-                            if exts.contains(&ext.as_str()) {
-                                track_count += 1;
-                            }
+                        if exts.contains(&path_ext_lower(&se.path()).as_str())
+                            && se.file_type().is_ok_and(|t| !t.is_dir())
+                        {
+                            track_count += 1;
                         }
                     }
                 }
@@ -817,110 +845,35 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
 
         folders.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
 
-        let mut new_entries: HashMap<String, (u64, u64, Arc<LibraryTrack>)> = HashMap::new();
-        let mut items: Vec<Arc<LibraryTrack>> = Vec::new();
-        for p in files {
-            let ext = path_ext_lower(&p);
-            if !exts.contains(&ext.as_str()) {
-                continue;
-            }
-            let meta = std::fs::metadata(&p).ok();
-            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        // Unchanged files (same mtime + size) come from the cache; the rest are read in parallel
+        let mut items: Vec<Arc<LibraryTrack>> = Vec::with_capacity(files.len());
+        let mut to_read: Vec<(PathBuf, u64, u64)> = Vec::new();
+        for (p, meta) in files {
+            let size_bytes = meta.len();
             let modified_ms = meta
-                .and_then(|m| m.modified().ok())
+                .modified()
+                .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            let path_str = p.to_string_lossy().to_string();
-
-            // Instant cache hit if file mtime + size unchanged (Arc clone = zero base64 copy!)
-            if let Some((c_mod, c_sz, c_track)) = prev_cache.get(&path_str) {
-                if *c_mod == modified_ms && *c_sz == size_bytes {
-                    items.push(Arc::clone(c_track));
-                    continue;
+            match prev_cache.get(p.to_string_lossy().as_ref()) {
+                Some((c_mod, c_sz, track)) if *c_mod == modified_ms && *c_sz == size_bytes => {
+                    items.push(Arc::clone(track));
                 }
+                _ => to_read.push((p, size_bytes, modified_ms)),
             }
-
-            let filename = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            let stem = p
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&filename)
-                .to_string();
-
-            let mut title = stem.clone();
-            let mut artist = String::new();
-            let mut duration_sec = 0u64;
-            let mut artwork_data_url = None;
-            let mut bpm: Option<u32> = None;
-            let mut initial_key: Option<String> = None;
-
-            if let Ok(tagged) = Probe::open(&p).and_then(|pr| pr.read()) {
-                duration_sec = tagged.properties().duration().as_secs();
-                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        if !t.trim().is_empty() {
-                            title = t.to_string();
-                        }
-                    }
-                    if let Some(a) = tag.artist() {
-                        artist = a.to_string();
-                    }
-                    if let Some(b_str) = tag.get_string(&lofty::tag::ItemKey::Bpm) {
-                        if let Ok(v) = b_str.trim().parse::<f32>() {
-                            if v >= 40.0 && v <= 260.0 {
-                                bpm = Some(v.round() as u32);
-                            }
-                        }
-                    }
-                    if let Some(k_str) = tag.get_string(&lofty::tag::ItemKey::InitialKey) {
-                        let kt = k_str.trim();
-                        if !kt.is_empty() {
-                            initial_key = Some(kt.to_string());
-                        }
-                    }
-                    if let Some(pic) = tag.pictures().first() {
-                        let data = pic.data();
-                        if !data.is_empty() && data.len() <= 2_000_000 {
-                            let mime = pic
-                                .mime_type()
-                                .map(|m| m.as_str())
-                                .unwrap_or("image/jpeg");
-                            artwork_data_url = Some(format!("data:{};base64,{}", mime, encode_base64(data)));
-                        }
-                    }
-                }
-            }
-
-            let track = Arc::new(LibraryTrack {
-                path: path_str.clone(),
-                filename,
-                title,
-                artist,
-                duration_sec,
-                ext,
-                size_bytes,
-                modified_ms,
-                artwork_data_url,
-                bpm,
-                initial_key,
-            });
-            new_entries.insert(path_str, (modified_ms, size_bytes, Arc::clone(&track)));
-            items.push(track);
         }
-
+        let fresh = read_library_tracks(&to_read);
+        let new_entries: HashMap<String, (u64, u64, Arc<LibraryTrack>)> = fresh
+            .iter()
+            .map(|t| (t.path.clone(), (t.modified_ms, t.size_bytes, Arc::clone(t))))
+            .collect();
+        items.extend(fresh);
         items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-        let total_count = items.len();
-        items.truncate(200);
-        let owned_items: Vec<LibraryTrack> = items.into_iter().map(|t| (*t).clone()).collect();
-        Ok::<_, String>((folders, owned_items, total_count, new_entries))
+        (folders, items, new_entries)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
 
     if !new_entries.is_empty() {
         let mut cache = state.library_cache.write().await;
@@ -943,8 +896,89 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
         parent_dir,
         folders,
         tracks: items,
-        total_count,
     })
+}
+
+fn read_library_track(p: &std::path::Path, size_bytes: u64, modified_ms: u64) -> LibraryTrack {
+    use lofty::config::ParseOptions;
+    use lofty::prelude::*;
+    let name = |s: Option<&std::ffi::OsStr>| s.and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let mut track = LibraryTrack {
+        path: p.to_string_lossy().to_string(),
+        filename: name(p.file_name()),
+        title: name(p.file_stem()),
+        artist: String::new(),
+        duration_sec: 0,
+        ext: path_ext_lower(p),
+        size_bytes,
+        modified_ms,
+        album: None,
+        year: None,
+        track_number: None,
+        bpm: None,
+        initial_key: None,
+    };
+    // Covers are loaded separately (`get_library_cover`), only for rows that are on screen
+    let tagged = lofty::probe::Probe::open(p)
+        .map(|pr| pr.options(ParseOptions::new().read_cover_art(false)))
+        .and_then(|pr| pr.read());
+    if let Ok(tagged) = tagged {
+        track.duration_sec = tagged.properties().duration().as_secs();
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(t) = tag.title().filter(|t| !t.trim().is_empty()) {
+                track.title = t.into_owned();
+            }
+            track.artist = tag.artist().map(|a| a.into_owned()).unwrap_or_default();
+            track.album = tag.album().map(|a| a.into_owned());
+            track.year = tag.year();
+            track.track_number = tag.track();
+            (track.bpm, track.initial_key) = crate::downloader::metadata::musical_tags(tag);
+        }
+    }
+    track
+}
+
+fn read_library_tracks(files: &[(PathBuf, u64, u64)]) -> Vec<Arc<LibraryTrack>> {
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let chunk = files.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|(p, size, modified)| Arc::new(read_library_track(p, *size, *modified)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
+/// Size and mtime from the directory listing itself (no extra disk access per file on Windows);
+/// symlinks are followed.
+fn entry_file_meta(entry: &std::fs::DirEntry) -> Option<std::fs::Metadata> {
+    let meta = entry.metadata().ok()?;
+    if meta.is_symlink() {
+        std::fs::metadata(entry.path()).ok()
+    } else {
+        Some(meta)
+    }
+}
+
+/// Thumbnail of an embedded cover for library rows and the mini player.
+#[tauri::command]
+async fn get_library_cover(path: String) -> Result<Option<String>, String> {
+    // Scrolling fast asks for many covers at once; decode only a few at a time
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        crate::downloader::metadata::read_cover_thumbnail(std::path::Path::new(&path), 160)
+            .map(|jpeg| format!("data:image/jpeg;base64,{}", encode_base64(&jpeg)))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -952,17 +986,17 @@ async fn read_local_audio(path: String) -> Result<tauri::ipc::Response, String> 
     let p = PathBuf::from(path.trim());
     let meta = tokio::fs::metadata(&p)
         .await
-        .map_err(|e| format!("Nie można otworzyć pliku: {}", e))?;
+        .map_err(|e| format!("Could not open the file: {}", e))?;
     if !meta.is_file() {
-        return Err("Wybrana ścieżka nie jest plikiem.".into());
+        return Err("The selected path is not a file.".into());
     }
     let ext = path_ext_lower(&p);
     if !PLAYABLE_AUDIO_EXTS.contains(&ext.as_str()) {
-        return Err(format!("Nieobsługiwany format audio (.{})", ext));
+        return Err(format!("Unsupported audio format (.{})", ext));
     }
     let bytes = tokio::fs::read(&p)
         .await
-        .map_err(|e| format!("Nie można otworzyć pliku: {}", e))?;
+        .map_err(|e| format!("Could not open the file: {}", e))?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1166,7 +1200,10 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
 
     let (existing_bpm, existing_key) = tokio::task::spawn_blocking({
         let pm = p.clone();
-        move || read_existing_musical_tags(&pm)
+        move || {
+            let t = crate::downloader::metadata::read_existing_tags(&pm).track;
+            (t.bpm, t.initial_key)
+        }
     })
     .await
     .unwrap_or((None, None));
@@ -1203,6 +1240,7 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         permalink_url: p.to_string_lossy().to_string(),
         tracks: vec![track],
         duplicate_count: 0,
+        missing_count: 0,
     })
 }
 
@@ -1412,83 +1450,27 @@ async fn save_file_tags(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let format = match ext.as_str() {
-        "mp3" => crate::models::AudioFormat::Mp3,
-        "flac" => crate::models::AudioFormat::Flac,
-        "opus" | "ogg" => crate::models::AudioFormat::Opus,
-        "m4a" | "mp4" | "aac" => crate::models::AudioFormat::M4a,
-        other => {
-            return Err(format!(
-                "Lossless tag editing is not supported for .{} files.",
-                other
-            ));
-        }
-    };
+    let format = format_for_ext(&ext)
+        .filter(|f| *f != AudioFormat::Wav)
+        .ok_or_else(|| format!("Lossless tag editing is not supported for .{} files.", ext))?;
 
     let p_clone = p.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-
-        // Read existing tags to preserve genre, track_number, track_total & cover art
-        let mut existing_genre: Option<String> = None;
-        let mut existing_track_num: Option<u32> = None;
-        let mut existing_track_total: Option<u32> = None;
-        let mut existing_art: Option<Vec<u8>> = None;
-        if let Ok(tf) = Probe::open(&p_clone).and_then(|pr| pr.read()) {
-            if let Some(t) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                existing_genre = t.genre().map(|s| s.into_owned());
-                existing_track_num = t.track();
-                existing_track_total = t.track_total();
-                existing_art = t.pictures().first().map(|pic| pic.data().to_vec());
-            }
-        }
-
-        let artwork_bytes: Option<Vec<u8>> = if let Some(ref cpath) = custom_cover_path {
-            let cp = PathBuf::from(cpath);
-            let bytes = std::fs::read(&cp).map_err(|e| format!("Failed reading cover: {}", e))?;
+        // Keeps genre, track numbers, BPM/key and the current cover unless replaced below
+        let ExistingTags { mut track, mut artwork, .. } = read_existing_tags(&p_clone);
+        if let Some(ref cpath) = custom_cover_path {
+            let bytes = std::fs::read(cpath).map_err(|e| format!("Failed reading cover: {}", e))?;
             if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
                 return Err("Cover image must be under 8 MB.".into());
             }
-            Some(bytes)
-        } else {
-            existing_art
-        };
+            artwork = Some(bytes);
+        }
+        track.title = title.trim().to_string();
+        track.artist = artist.trim().to_string();
+        track.album = album.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        track.year = year;
 
-        let track = TrackInfo {
-            id: 0,
-            title: title.trim().to_string(),
-            raw_title: title.trim().to_string(),
-            artist: artist.trim().to_string(),
-            uploader: artist.trim().to_string(),
-            album: album.and_then(|a| {
-                let s = a.trim().to_string();
-                if s.is_empty() { None } else { Some(s) }
-            }),
-            genre: existing_genre,
-            year,
-            duration_ms: 0,
-            playback_count: None,
-            permalink_url: String::new(),
-            artwork_url: None,
-            artwork_url_hi_res: None,
-            waveform_url: None,
-            track_number: existing_track_num,
-            track_total: existing_track_total,
-            best_stream: None,
-            streams: vec![],
-            duplicate_status: crate::models::DuplicateStatus::None,
-            suggested_filename: String::new(),
-            bpm: read_existing_musical_tags(&p_clone).0,
-            initial_key: read_existing_musical_tags(&p_clone).1,
-        };
-
-        crate::downloader::metadata::update_metadata(
-            &p_clone,
-            &format,
-            &track,
-            artwork_bytes.as_deref(),
-        )
+        update_metadata(&p_clone, &format, &track, artwork.as_deref())
         .map_err(|e| e.to_string())
     })
     .await
@@ -1564,86 +1546,17 @@ async fn trim_local_file(
     let ext = path_ext_lower(&src);
     let is_wav = ext == "wav";
     let is_ogg = ext == "ogg";
-    let format = match ext.as_str() {
-        "mp3" => crate::models::AudioFormat::Mp3,
-        "flac" => crate::models::AudioFormat::Flac,
-        "opus" | "ogg" => crate::models::AudioFormat::Opus,
-        _ => crate::models::AudioFormat::M4a,
-    };
+    // WAV is re-encoded separately below; M4A here only selects the tag path (ID3 chunk by extension)
+    let format = format_for_ext(&ext)
+        .filter(|f| *f != AudioFormat::Wav)
+        .unwrap_or(AudioFormat::M4a);
 
     // Snapshot existing tags, cover art, and duration before trimming
     let src_probe = src.clone();
-    let (total_dur, existing_track, existing_art) = tokio::task::spawn_blocking(move || {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        let stem = src_probe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled")
-            .to_string();
-        let mut dur = end_sec;
-        let mut title = stem.clone();
-        let mut artist = String::new();
-        let mut album = None;
-        let mut genre = None;
-        let mut year = None;
-        let mut track_number = None;
-        let mut track_total = None;
-        let mut art: Option<Vec<u8>> = None;
-        if let Ok(tf) = Probe::open(&src_probe).and_then(|pr| pr.read()) {
-            let d = tf.properties().duration().as_secs_f64();
-            if d > 0.0 {
-                dur = d;
-            }
-            if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                if let Some(t) = tag.title() {
-                    if !t.trim().is_empty() {
-                        title = t.into_owned();
-                    }
-                }
-                if let Some(a) = tag.artist() {
-                    artist = a.into_owned();
-                }
-                album = tag.album().map(|s| s.into_owned());
-                genre = tag.genre().map(|s| s.into_owned());
-                year = tag.year();
-                track_number = tag.track();
-                track_total = tag.track_total();
-                if let Some(pic) = tag.pictures().first() {
-                    if !pic.data().is_empty() {
-                        art = Some(pic.data().to_vec());
-                    }
-                }
-            }
-        }
-        let tr = TrackInfo {
-            id: 0,
-            title: title.clone(),
-            raw_title: stem,
-            artist: artist.clone(),
-            uploader: artist,
-            album,
-            genre,
-            year,
-            duration_ms: ((end_sec - start_sec) * 1000.0) as u64,
-            playback_count: None,
-            permalink_url: String::new(),
-            artwork_url: None,
-            artwork_url_hi_res: None,
-            waveform_url: None,
-            track_number,
-            track_total,
-            best_stream: None,
-            streams: vec![],
-            duplicate_status: crate::models::DuplicateStatus::None,
-            suggested_filename: title,
-            bpm: read_existing_musical_tags(&src_probe).0,
-            initial_key: read_existing_musical_tags(&src_probe).1,
-        };
-        (dur, tr, art)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let existing = tokio::task::spawn_blocking(move || read_existing_tags(&src_probe))
+        .await
+        .map_err(|e| e.to_string())?;
+    let total_dur = if existing.duration_sec > 0.0 { existing.duration_sec } else { end_sec };
 
     let parent = src.parent().unwrap_or_else(|| std::path::Path::new("."));
     let stem = src
@@ -1745,12 +1658,7 @@ async fn trim_local_file(
     let tmp_tag = tmp_out.clone();
     let fmt_tag = format.clone();
     let tag_res = tokio::task::spawn_blocking(move || {
-        crate::downloader::metadata::update_metadata(
-            &tmp_tag,
-            &fmt_tag,
-            &existing_track,
-            existing_art.as_deref(),
-        )
+        update_metadata(&tmp_tag, &fmt_tag, &existing.track, existing.artwork.as_deref())
     })
     .await
     .map_err(|e| e.to_string());
@@ -1822,83 +1730,17 @@ async fn normalize_local_file(
         return Err(format!("Normalizing .{} files is not supported.", ext));
     }
 
-    let format = match ext.as_str() {
-        "mp3" => crate::models::AudioFormat::Mp3,
-        "flac" => crate::models::AudioFormat::Flac,
-        "opus" | "ogg" => crate::models::AudioFormat::Opus,
-        _ => crate::models::AudioFormat::M4a,
-    };
+    // WAV is re-encoded separately below; M4A here only selects the tag path (ID3 chunk by extension)
+    let format = format_for_ext(&ext)
+        .filter(|f| *f != AudioFormat::Wav)
+        .unwrap_or(AudioFormat::M4a);
 
     // Preserve existing tags & cover art before re-encoding
     let src_probe = src.clone();
-    let (total_dur, existing_track, existing_art) = tokio::task::spawn_blocking(move || {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        let mut title = src_probe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("track")
-            .to_string();
-        let mut artist = String::new();
-        let mut album = None;
-        let mut genre = None;
-        let mut year = None;
-        let mut track_number = None;
-        let mut track_total = None;
-        let mut art: Option<Vec<u8>> = None;
-        let mut dur = 0.0_f64;
-
-        if let Ok(tf) = Probe::open(&src_probe).and_then(|pr| Ok(pr.guess_file_type()?)).and_then(|pr| pr.read()) {
-            dur = tf.properties().duration().as_secs_f64();
-            if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                if let Some(t) = tag.title() {
-                    if !t.trim().is_empty() {
-                        title = t.into_owned();
-                    }
-                }
-                if let Some(a) = tag.artist() {
-                    artist = a.into_owned();
-                }
-                album = tag.album().map(|s| s.into_owned());
-                genre = tag.genre().map(|s| s.into_owned());
-                year = tag.year();
-                track_number = tag.track();
-                track_total = tag.track_total();
-                if let Some(pic) = tag.pictures().first() {
-                    if !pic.data().is_empty() {
-                        art = Some(pic.data().to_vec());
-                    }
-                }
-            }
-        }
-        let tr = TrackInfo {
-            id: 0,
-            title: title.clone(),
-            raw_title: title.clone(),
-            artist: artist.clone(),
-            uploader: artist,
-            album,
-            genre,
-            year,
-            duration_ms: (dur * 1000.0) as u64,
-            playback_count: None,
-            permalink_url: String::new(),
-            artwork_url: None,
-            artwork_url_hi_res: None,
-            waveform_url: None,
-            track_number,
-            track_total,
-            best_stream: None,
-            streams: vec![],
-            duplicate_status: crate::models::DuplicateStatus::None,
-            suggested_filename: title,
-            bpm: read_existing_musical_tags(&src_probe).0,
-            initial_key: read_existing_musical_tags(&src_probe).1,
-        };
-        (dur, tr, art)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let existing = tokio::task::spawn_blocking(move || read_existing_tags(&src_probe))
+        .await
+        .map_err(|e| e.to_string())?;
+    let total_dur = existing.duration_sec;
 
     let parent = src.parent().unwrap_or_else(|| std::path::Path::new("."));
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
@@ -1951,19 +1793,18 @@ async fn normalize_local_file(
     }
 
     // Re-apply preserved metadata & cover art
+    let src_tag = src.clone();
     let tmp_tag = tmp_out.clone();
     let fmt_tag = format.clone();
     let tag_res = tokio::task::spawn_blocking(move || {
-        crate::downloader::metadata::update_metadata(
-            &tmp_tag,
-            &fmt_tag,
-            &existing_track,
-            existing_art.as_deref(),
-        )
+        if fmt_tag == AudioFormat::Mp3 {
+            carry_over_id3v2(&src_tag, &tmp_tag)?;
+        }
+        update_metadata(&tmp_tag, &fmt_tag, &existing.track, existing.artwork.as_deref())
     })
     .await
     .map_err(|e| e.to_string());
-    if let Ok(Err(e)) = tag_res {
+    if let Err(e) = tag_res.and_then(|r| r.map_err(|e| e.to_string())) {
         let _ = tokio::fs::remove_file(&tmp_out).await;
         return Err(format!("Failed writing metadata to normalized file: {}", e));
     }
@@ -2106,6 +1947,12 @@ fn format_stem_from_tags(
 struct BatchTagsResult {
     updated: usize,
     skipped: usize,
+    failed: usize,
+}
+
+/// Write the edited tags of one file; batch commands count failures instead of stopping halfway.
+fn write_back(path: &std::path::Path, format: &AudioFormat, tags: &ExistingTags) -> bool {
+    update_metadata(path, format, &tags.track, tags.artwork.as_deref()).is_ok()
 }
 
 #[tauri::command]
@@ -2115,130 +1962,49 @@ async fn batch_tags_from_filename(
     template: String,
 ) -> Result<BatchTagsResult, String> {
     let paths_clone = paths.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<BatchTagsResult, String> {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        let mut count = 0usize;
-        let mut skipped = 0usize;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut res = BatchTagsResult { updated: 0, skipped: 0, failed: 0 };
         for path_str in paths_clone {
             let p = PathBuf::from(&path_str);
-            if !p.exists() || !p.is_file() {
-                skipped += 1;
-                continue;
-            }
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let parsed = parse_filename_by_template(stem, &template);
-            if parsed.is_empty() {
-                skipped += 1;
-                continue;
-            }
-            let ext = path_ext_lower(&p);
-            let format = match ext.as_str() {
-                "mp3" => crate::models::AudioFormat::Mp3,
-                "flac" => crate::models::AudioFormat::Flac,
-                "opus" | "ogg" => crate::models::AudioFormat::Opus,
-                "m4a" | "mp4" | "aac" => crate::models::AudioFormat::M4a,
-                "wav" => crate::models::AudioFormat::Wav,
+            let format = match format_for_ext(&path_ext_lower(&p)) {
+                Some(f) if p.is_file() && !parsed.is_empty() => f,
                 _ => {
-                    skipped += 1;
+                    res.skipped += 1;
                     continue;
                 }
             };
 
-            let mut title = stem.to_string();
-            let mut artist = String::new();
-            let mut album = None;
-            let mut genre = None;
-            let mut year = None;
-            let mut track_number = None;
-            let mut track_total = None;
-            let mut artwork_bytes: Option<Vec<u8>> = None;
-
-            if let Ok(tf) = Probe::open(&p).and_then(|pr| pr.read()) {
-                if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        if !t.trim().is_empty() {
-                            title = t.into_owned();
-                        }
-                    }
-                    if let Some(a) = tag.artist() {
-                        artist = a.into_owned();
-                    }
-                    album = tag.album().map(|s| s.into_owned());
-                    genre = tag.genre().map(|s| s.into_owned());
-                    year = tag.year();
-                    track_number = tag.track();
-                    track_total = tag.track_total();
-                    if let Some(pic) = tag.pictures().first() {
-                        if !pic.data().is_empty() {
-                            artwork_bytes = Some(pic.data().to_vec());
-                        }
-                    }
-                }
-            }
-
+            let mut tags = read_existing_tags(&p);
+            let tr = &mut tags.track;
             if let Some(v) = parsed.get("title") {
-                title = v.clone();
+                tr.title = v.clone();
             }
             if let Some(v) = parsed.get("artist") {
-                artist = v.clone();
+                tr.artist = v.clone();
             }
             if let Some(v) = parsed.get("album") {
-                album = Some(v.clone());
+                tr.album = Some(v.clone());
             }
             if let Some(v) = parsed.get("year").and_then(|s| s.parse::<u32>().ok()) {
-                year = Some(v);
+                tr.year = Some(v);
             }
             if let Some(v) = parsed.get("track").and_then(|s| s.parse::<u32>().ok()) {
-                track_number = Some(v);
+                tr.track_number = Some(v);
             }
-
-            let tr = TrackInfo {
-                id: 0,
-                title: title.clone(),
-                raw_title: stem.to_string(),
-                artist: artist.clone(),
-                uploader: artist,
-                album,
-                genre,
-                year,
-                duration_ms: 0,
-                playback_count: None,
-                permalink_url: String::new(),
-                artwork_url: None,
-                artwork_url_hi_res: None,
-                waveform_url: None,
-                track_number,
-                track_total,
-                best_stream: None,
-                streams: vec![],
-                duplicate_status: crate::models::DuplicateStatus::None,
-                suggested_filename: title,
-                bpm: read_existing_musical_tags(&p).0,
-                initial_key: read_existing_musical_tags(&p).1,
-            };
-
-            crate::downloader::metadata::update_metadata(
-                &p,
-                &format,
-                &tr,
-                artwork_bytes.as_deref(),
-            )
-            .map_err(|e| format!("Failed writing tags for {}: {}", stem, e))?;
-            count += 1;
+            if write_back(&p, &format, &tags) {
+                res.updated += 1;
+            } else {
+                res.failed += 1;
+            }
         }
-        Ok(BatchTagsResult {
-            updated: count,
-            skipped,
-        })
+        res
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
 
-    let mut cache = state.library_cache.write().await;
-    for p in paths {
-        cache.remove(&p);
-    }
+    state.forget_library_entries(&paths).await;
     Ok(res)
 }
 
@@ -2250,8 +2016,6 @@ async fn batch_rename_from_tags(
 ) -> Result<usize, String> {
     let paths_clone = paths.clone();
     let renamed = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
         let mut count = 0usize;
         for path_str in paths_clone {
             let p = PathBuf::from(&path_str);
@@ -2262,31 +2026,15 @@ async fn batch_rename_from_tags(
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
 
-            let mut title = stem.to_string();
-            let mut artist = String::new();
-            let mut album = String::new();
-            let mut year = None;
-            let mut track_num = None;
-
-            if let Ok(tf) = Probe::open(&p).and_then(|pr| pr.read()) {
-                if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        if !t.trim().is_empty() {
-                            title = t.into_owned();
-                        }
-                    }
-                    if let Some(a) = tag.artist() {
-                        artist = a.into_owned();
-                    }
-                    if let Some(al) = tag.album() {
-                        album = al.into_owned();
-                    }
-                    year = tag.year();
-                    track_num = tag.track();
-                }
-            }
-
-            let new_stem = format_stem_from_tags(&template, &title, &artist, &album, year, track_num);
+            let t = read_existing_tags(&p).track;
+            let new_stem = format_stem_from_tags(
+                &template,
+                &t.title,
+                &t.artist,
+                t.album.as_deref().unwrap_or(""),
+                t.year,
+                t.track_number,
+            );
             if new_stem.is_empty() || new_stem == stem {
                 continue;
             }
@@ -2328,10 +2076,7 @@ async fn batch_rename_from_tags(
     .await
     .map_err(|e| e.to_string())??;
 
-    let mut cache = state.library_cache.write().await;
-    for p in paths {
-        cache.remove(&p);
-    }
+    state.forget_library_entries(&paths).await;
     Ok(renamed)
 }
 
@@ -2342,118 +2087,44 @@ async fn batch_set_common_tags(
     artist: Option<String>,
     album: Option<String>,
     year: Option<u32>,
-) -> Result<usize, String> {
+) -> Result<BatchTagsResult, String> {
     let paths_clone = paths.clone();
-    let updated = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        let mut count = 0usize;
+    let res = tokio::task::spawn_blocking(move || {
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (artist, album) = (clean(artist), clean(album));
+        let mut res = BatchTagsResult { updated: 0, skipped: 0, failed: 0 };
         for path_str in paths_clone {
             let p = PathBuf::from(&path_str);
-            if !p.exists() || !p.is_file() {
-                continue;
-            }
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
-            let ext = path_ext_lower(&p);
-            let format = match ext.as_str() {
-                "mp3" => crate::models::AudioFormat::Mp3,
-                "flac" => crate::models::AudioFormat::Flac,
-                "opus" | "ogg" => crate::models::AudioFormat::Opus,
-                "m4a" | "mp4" | "aac" => crate::models::AudioFormat::M4a,
-                "wav" => crate::models::AudioFormat::Wav,
-                _ => continue,
-            };
-
-            let mut cur_title = stem.to_string();
-            let mut cur_artist = String::new();
-            let mut cur_album = None;
-            let mut cur_genre = None;
-            let mut cur_year = None;
-            let mut cur_track = None;
-            let mut cur_track_total = None;
-            let mut artwork_bytes: Option<Vec<u8>> = None;
-
-            if let Ok(tf) = Probe::open(&p).and_then(|pr| pr.read()) {
-                if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        if !t.trim().is_empty() {
-                            cur_title = t.into_owned();
-                        }
-                    }
-                    if let Some(a) = tag.artist() {
-                        cur_artist = a.into_owned();
-                    }
-                    cur_album = tag.album().map(|s| s.into_owned());
-                    cur_genre = tag.genre().map(|s| s.into_owned());
-                    cur_year = tag.year();
-                    cur_track = tag.track();
-                    cur_track_total = tag.track_total();
-                    if let Some(pic) = tag.pictures().first() {
-                        if !pic.data().is_empty() {
-                            artwork_bytes = Some(pic.data().to_vec());
-                        }
-                    }
+            let format = match format_for_ext(&path_ext_lower(&p)) {
+                Some(f) if p.is_file() => f,
+                _ => {
+                    res.skipped += 1;
+                    continue;
                 }
-            }
-
+            };
+            let mut tags = read_existing_tags(&p);
             if let Some(ref a) = artist {
-                if !a.trim().is_empty() {
-                    cur_artist = a.trim().to_string();
-                }
+                tags.track.artist = a.clone();
             }
-            if let Some(ref al) = album {
-                if !al.trim().is_empty() {
-                    cur_album = Some(al.trim().to_string());
-                }
+            if album.is_some() {
+                tags.track.album = album.clone();
             }
-            if let Some(y) = year {
-                cur_year = Some(y);
+            if year.is_some() {
+                tags.track.year = year;
             }
-
-            let tr = TrackInfo {
-                id: 0,
-                title: cur_title.clone(),
-                raw_title: stem.to_string(),
-                artist: cur_artist.clone(),
-                uploader: cur_artist,
-                album: cur_album,
-                genre: cur_genre,
-                year: cur_year,
-                duration_ms: 0,
-                playback_count: None,
-                permalink_url: String::new(),
-                artwork_url: None,
-                artwork_url_hi_res: None,
-                waveform_url: None,
-                track_number: cur_track,
-                track_total: cur_track_total,
-                best_stream: None,
-                streams: vec![],
-                duplicate_status: crate::models::DuplicateStatus::None,
-                suggested_filename: cur_title,
-                bpm: read_existing_musical_tags(&p).0,
-                initial_key: read_existing_musical_tags(&p).1,
-            };
-
-            crate::downloader::metadata::update_metadata(
-                &p,
-                &format,
-                &tr,
-                artwork_bytes.as_deref(),
-            )
-            .map_err(|e| format!("Failed writing tags for {}: {}", stem, e))?;
-            count += 1;
+            if write_back(&p, &format, &tags) {
+                res.updated += 1;
+            } else {
+                res.failed += 1;
+            }
         }
-        Ok(count)
+        res
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
 
-    let mut cache = state.library_cache.write().await;
-    for p in paths {
-        cache.remove(&p);
-    }
-    Ok(updated)
+    state.forget_library_entries(&paths).await;
+    Ok(res)
 }
 
 pub fn clean_music_title(raw: &str) -> String {
@@ -2475,98 +2146,38 @@ async fn batch_clean_titles(
     state: State<'_, AppState>,
     paths: Vec<String>,
     rename_files: bool,
-) -> Result<usize, String> {
+) -> Result<BatchTagsResult, String> {
     let paths_clone = paths.clone();
-    let updated = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        let mut count = 0usize;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut res = BatchTagsResult { updated: 0, skipped: 0, failed: 0 };
         for raw_path in &paths_clone {
             let p = PathBuf::from(raw_path);
-            if !p.exists() || !p.is_file() {
-                continue;
-            }
             let ext = path_ext_lower(&p);
-            let format = match ext.as_str() {
-                "m4a" | "mp4" | "aac" => crate::models::AudioFormat::M4a,
-                "mp3" => crate::models::AudioFormat::Mp3,
-                "flac" => crate::models::AudioFormat::Flac,
-                "opus" | "ogg" => crate::models::AudioFormat::Opus,
-                _ => continue,
+            let format = match format_for_ext(&ext) {
+                Some(f) if f != AudioFormat::Wav && p.is_file() => f,
+                _ => {
+                    res.skipped += 1;
+                    continue;
+                }
             };
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let mut cur_title = stem.clone();
-            let mut cur_artist = String::new();
-            let mut cur_album = None;
-            let mut cur_year = None;
-            let mut cur_genre = None;
-            let mut cur_track = None;
-            let mut cur_track_total = None;
-            let mut artwork_bytes: Option<Vec<u8>> = None;
-
-            if let Ok(tagged) = Probe::open(&p).and_then(|pr| pr.read()) {
-                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        if !t.trim().is_empty() {
-                            cur_title = t.to_string();
-                        }
-                    }
-                    if let Some(a) = tag.artist() {
-                        cur_artist = a.to_string();
-                    }
-                    cur_album = tag.album().map(|s| s.to_string());
-                    cur_year = tag.year();
-                    cur_genre = tag.genre().map(|s| s.to_string());
-                    cur_track = tag.track();
-                    cur_track_total = tag.track_total();
-                    artwork_bytes = tag.pictures().first().map(|pic| pic.data().to_vec());
-                }
-            }
-
-            let cleaned_title = clean_music_title(&cur_title);
+            let mut tags = read_existing_tags(&p);
+            let cleaned_title = clean_music_title(&tags.track.title);
             let cleaned_stem = clean_music_title(&stem);
-            let title_changed = !cleaned_title.is_empty() && cleaned_title != cur_title;
+            let title_changed = !cleaned_title.is_empty() && cleaned_title != tags.track.title;
             let stem_changed = rename_files && !cleaned_stem.is_empty() && cleaned_stem != stem;
-
             if !title_changed && !stem_changed {
+                res.skipped += 1;
                 continue;
             }
 
-            let final_title = if title_changed { cleaned_title } else { cur_title };
             if title_changed {
-                let tr = TrackInfo {
-                    id: 0,
-                    title: final_title.clone(),
-                    raw_title: stem.clone(),
-                    artist: cur_artist.clone(),
-                    uploader: cur_artist,
-                    album: cur_album,
-                    genre: cur_genre,
-                    year: cur_year,
-                    duration_ms: 0,
-                    playback_count: None,
-                    permalink_url: String::new(),
-                    artwork_url: None,
-                    artwork_url_hi_res: None,
-                    waveform_url: None,
-                    track_number: cur_track,
-                    track_total: cur_track_total,
-                    best_stream: None,
-                    streams: vec![],
-                    duplicate_status: crate::models::DuplicateStatus::None,
-                    suggested_filename: final_title,
-                    bpm: read_existing_musical_tags(&p).0,
-                    initial_key: read_existing_musical_tags(&p).1,
-                };
-                crate::downloader::metadata::update_metadata(
-                    &p,
-                    &format,
-                    &tr,
-                    artwork_bytes.as_deref(),
-                )
-                .map_err(|e| format!("Failed cleaning tags for {}: {}", stem, e))?;
+                tags.track.title = cleaned_title;
+                if !write_back(&p, &format, &tags) {
+                    res.failed += 1;
+                    continue;
+                }
             }
-
             if stem_changed {
                 let safe_stem = crate::soundcloud::api::sanitize_filename(&cleaned_stem);
                 if let Some(parent) = p.parent() {
@@ -2576,18 +2187,15 @@ async fn batch_clean_titles(
                     }
                 }
             }
-            count += 1;
+            res.updated += 1;
         }
-        Ok(count)
+        res
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
 
-    let mut cache = state.library_cache.write().await;
-    for p in paths {
-        cache.remove(&p);
-    }
-    Ok(updated)
+    state.forget_library_entries(&paths).await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2618,76 +2226,18 @@ async fn analyze_bpm_key(
         let p_c = p.clone();
         let bpm_val = res.bpm.round() as u32;
         let key_str = format!("{} ({})", res.camelot, res.key);
-        let ext = path_ext_lower(&p_c);
-        let _ = tokio::task::spawn_blocking(move || {
-            use lofty::config::WriteOptions;
-            use lofty::prelude::*;
-            use lofty::probe::Probe;
-            use lofty::tag::ItemKey;
-            if ext == "mp3" {
-                if let Ok(tf) = Probe::open(&p_c).and_then(|pr| pr.read()) {
-                    let tag_ref = tf.primary_tag().or_else(|| tf.first_tag());
-                    let title = tag_ref.and_then(|t| t.title().map(|s| s.to_string())).unwrap_or_else(|| {
-                        p_c.file_stem().and_then(|s| s.to_str()).unwrap_or("Track").to_string()
-                    });
-                    let artist = tag_ref.and_then(|t| t.artist().map(|s| s.to_string())).unwrap_or_default();
-                    let album = tag_ref.and_then(|t| t.album().map(|s| s.to_string()));
-                    let genre = tag_ref.and_then(|t| t.genre().map(|s| s.to_string()));
-                    let year = tag_ref.and_then(|t| t.year());
-                    let track_number = tag_ref.and_then(|t| t.track());
-                    let track_total = tag_ref.and_then(|t| t.track_total());
-                    let art = tag_ref.and_then(|t| t.pictures().first().map(|pic| pic.data().to_vec()));
-                    let tr = TrackInfo {
-                        id: 0,
-                        title: title.clone(),
-                        raw_title: title,
-                        artist: artist.clone(),
-                        uploader: artist,
-                        album,
-                        genre,
-                        year,
-                        duration_ms: 0,
-                        playback_count: None,
-                        permalink_url: String::new(),
-                        artwork_url: None,
-                        artwork_url_hi_res: None,
-                        waveform_url: None,
-                        track_number,
-                        track_total,
-                        best_stream: None,
-                        streams: vec![],
-                        duplicate_status: crate::models::DuplicateStatus::None,
-                        suggested_filename: String::new(),
-                        bpm: Some(bpm_val),
-                        initial_key: Some(key_str),
-                    };
-                    let _ = crate::downloader::metadata::update_metadata(
-                        &p_c,
-                        &AudioFormat::Mp3,
-                        &tr,
-                        art.as_deref(),
-                    );
-                }
-            } else if let Ok(mut tagged) = Probe::open(&p_c).and_then(|pr| pr.read()) {
-                if tagged.first_tag().is_none() {
-                    let tag_type = tagged.primary_tag_type();
-                    tagged.insert_tag(lofty::tag::Tag::new(tag_type));
-                }
-                let tag_opt = if tagged.primary_tag().is_some() {
-                    tagged.primary_tag_mut()
-                } else {
-                    tagged.first_tag_mut()
-                };
-                if let Some(tag) = tag_opt {
-                    tag.insert_text(ItemKey::Bpm, bpm_val.to_string());
-                    tag.insert_text(ItemKey::InitialKey, key_str);
-                    let _ = tagged.save_to_path(&p_c, WriteOptions::default());
-                }
-            }
+        tokio::task::spawn_blocking(move || {
+            let format = format_for_ext(&path_ext_lower(&p_c))
+                .ok_or_else(|| "this file type has no BPM tag".to_string())?;
+            let mut tags = read_existing_tags(&p_c);
+            tags.track.bpm = Some(bpm_val);
+            tags.track.initial_key = Some(key_str);
+            update_metadata(&p_c, &format, &tags.track, tags.artwork.as_deref()).map_err(|e| e.to_string())
         })
-        .await;
-        let path_key = p.to_string_lossy().to_string();
-        state.library_cache.write().await.remove(&path_key);
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Analyzed, but saving the tags failed: {}", e))?;
+        state.forget_library_entries(&[p.to_string_lossy().to_string()]).await;
     }
     Ok(res)
 }
@@ -3091,7 +2641,7 @@ async fn export_library_playlist(
         };
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         xml.push_str("<DJ_PLAYLISTS Version=\"1.0.0\">\n");
-        xml.push_str("  <PRODUCT Name=\"Phazmo\" Version=\"0.6.0\" Company=\"Phazmo\"/>\n");
+        xml.push_str(concat!("  <PRODUCT Name=\"Phazmo\" Version=\"", env!("CARGO_PKG_VERSION"), "\" Company=\"Phazmo\"/>\n"));
         xml.push_str(&format!("  <COLLECTION Entries=\"{}\">\n", count));
         for (idx, tr) in tracks.iter().enumerate() {
             let tid = idx + 1;
@@ -3357,7 +2907,7 @@ pub fn run() {
         daemon,
         config: Arc::new(RwLock::new(cfg)),
         archive,
-        active_cancel_flags: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        active_batches: Arc::new(std::sync::Mutex::new(Vec::new())),
         tray_notified: Arc::new(AtomicBool::new(false)),
         library_cache: Arc::new(RwLock::new(HashMap::new())),
         beam: Arc::new(beam::BeamServerState::new()),
@@ -3379,6 +2929,8 @@ pub fn run() {
     }));
 
     tauri::Builder::default()
+        // Must stay first: a second launch only brings the running window to the front and exits
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -3415,27 +2967,8 @@ pub fn run() {
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
-                        "tray_open" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.unminimize();
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
-                        }
-                        "tray_quit" => {
-                            let app_c = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let st = app_c.state::<AppState>();
-                                {
-                                    let mut flags = st.active_cancel_flags.lock().await;
-                                    for f in flags.drain(..) {
-                                        f.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                                st.daemon.shutdown().await;
-                                app_c.exit(0);
-                            });
-                        }
+                        "tray_open" => show_main_window(app),
+                        "tray_quit" => quit_app(app.clone()),
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
@@ -3445,12 +2978,7 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.unminimize();
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(tray.app_handle());
                         }
                     });
                 if let Some(icon) = app.default_window_icon().cloned() {
@@ -3530,18 +3058,15 @@ pub fn run() {
                     .try_read()
                     .map(|c| c.minimize_to_tray)
                     .unwrap_or(true);
+                api.prevent_close();
+                let _ = window.hide();
                 if minimize_to_tray {
-                    api.prevent_close();
-                    let _ = window.hide();
                     #[cfg(target_os = "windows")]
                     if !st.tray_notified.swap(true, Ordering::Relaxed) {
                         show_tray_background_notification();
                     }
                 } else {
-                    let daemon = st.daemon.clone();
-                    tauri::async_runtime::spawn(async move {
-                        daemon.shutdown().await;
-                    });
+                    quit_app(window.app_handle().clone());
                 }
             }
         })
@@ -3555,6 +3080,8 @@ pub fn run() {
             resolve_url,
             start_download,
             cancel_downloads,
+            cancel_track,
+            get_library_cover,
             clear_duplicate_archive,
             fetch_waveform,
             compute_waveform_peaks,
