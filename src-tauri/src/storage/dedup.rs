@@ -1,4 +1,5 @@
 use crate::models::{DuplicateStatus, TrackInfo};
+use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::config::app_config_dir;
 use crate::storage::json_file::{self, Loaded};
@@ -119,22 +120,24 @@ impl DuplicateArchive {
             scan_folder_stems(&sub_path, &mut folder_stems);
         }
 
+        // Files have to be opened when only the title is in their name, so this is done for many at once
+        let checked = parallel::map(tracks, |track| {
+            let key = normalize_key(&track.artist, &track.title);
+            let in_folder = (!key.is_empty() && folder_stems.contains_key(&key))
+                || folder_stems
+                    .get(&normalize_text(&track.suggested_filename))
+                    .is_some_and(|files| files.iter().any(|f| file_artist_matches(f, &track.artist)));
+            (key, in_folder)
+        });
         let mut dup_count = 0usize;
 
-        for track in tracks.iter_mut() {
-            let key = normalize_key(&track.artist, &track.title);
-            let stem_key = normalize_text(&track.suggested_filename);
-
+        for (track, (key, in_folder)) in tracks.iter_mut().zip(checked) {
             if (track.id > 0 && seen_ids.contains(&track.id))
                 || (!key.is_empty() && seen_keys.contains(&key))
             {
                 track.duplicate_status = DuplicateStatus::InPlaylist;
                 dup_count += 1;
-            } else if (!key.is_empty() && folder_stems.contains_key(&key))
-                || folder_stems
-                    .get(&stem_key)
-                    .is_some_and(|files| files.iter().any(|f| file_artist_matches(f, &track.artist)))
-            {
+            } else if in_folder {
                 track.duplicate_status = DuplicateStatus::InFolder;
                 dup_count += 1;
             } else if (track.id > 0 && self.track_ids.contains(&track.id))

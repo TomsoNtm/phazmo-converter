@@ -1,6 +1,7 @@
 //! Batch Tag Tools. The preview and the real change use the same plan, so they cannot differ.
 
 use crate::downloader::metadata::{edit_tags, read_tag_values, TagEdit};
+use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
 use crate::tag_journal::{self, FileChange};
 use crate::AppState;
@@ -247,11 +248,19 @@ pub fn plan(paths: &[String], op: &BatchOp) -> Result<Vec<PlannedFile>, String> 
     };
     let mut names = Names::default();
     let mut seen = HashSet::new();
-    let unique = paths.iter().filter(|p| seen.insert(p.to_lowercase()));
-    Ok(unique.map(|path| plan_file(path, op, &template, &mut names)).collect())
+    let unique: Vec<&String> = paths.iter().filter(|p| seen.insert(p.to_lowercase())).collect();
+    let tags = parallel::map(&unique, |path| current_tags(Path::new(path)));
+    Ok(unique.into_iter().zip(tags).map(|(path, tags)| plan_file(path, tags, op, &template, &mut names)).collect())
 }
 
-fn plan_file(path_text: &str, op: &BatchOp, template: &[Part], names: &mut Names) -> PlannedFile {
+fn current_tags(path: &Path) -> Result<TagEdit, String> {
+    if !path.is_file() {
+        return Err("The file no longer exists.".into());
+    }
+    read_tag_values(path).map_err(|e| e.to_string())
+}
+
+fn plan_file(path_text: &str, tags: Result<TagEdit, String>, op: &BatchOp, template: &[Part], names: &mut Names) -> PlannedFile {
     let path = Path::new(path_text);
     let mut file = PlannedFile {
         path: path_text.into(),
@@ -266,12 +275,9 @@ fn plan_file(path_text: &str, op: &BatchOp, template: &[Part], names: &mut Names
         file.reason = Some(reason.into());
         file
     };
-    if !path.is_file() {
-        return skip(file, "The file no longer exists.");
-    }
-    let tags = match read_tag_values(path) {
+    let tags = match tags {
         Ok(tags) => tags,
-        Err(e) => return skip(file, &e.to_string()),
+        Err(reason) => return skip(file, &reason),
     };
     let stem = text(path.file_stem());
     let clean = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -419,7 +425,11 @@ fn apply_in(dir: &Path, paths: &[String], op: &BatchOp) -> Result<BatchReport, S
     Ok(report)
 }
 
-async fn forget(state: &AppState, report: &BatchReport) {
+/// Tell the rest of the app about changed and renamed files.
+async fn finish(state: &AppState, report: &BatchReport) {
+    let renamed = report.files.iter().filter(|f| f.path != f.new_path);
+    let moved: Vec<(PathBuf, PathBuf)> = renamed.map(|f| (PathBuf::from(&f.path), PathBuf::from(&f.new_path))).collect();
+    let _ = tokio::task::spawn_blocking(move || crate::audio_undo::files_moved(&moved)).await;
     let paths: Vec<String> = report.files.iter().flat_map(|f| [f.path.clone(), f.new_path.clone()]).collect();
     state.forget_library_entries(&paths).await;
 }
@@ -434,7 +444,7 @@ pub async fn apply_batch_tags(state: State<'_, AppState>, paths: Vec<String>, op
     let report = tokio::task::spawn_blocking(move || apply_in(&tag_journal::app_dir(), &paths, &op))
         .await
         .map_err(|e| e.to_string())??;
-    forget(&state, &report).await;
+    finish(&state, &report).await;
     Ok(report)
 }
 
@@ -457,7 +467,7 @@ pub async fn undo_batch_tags(state: State<'_, AppState>, id: String) -> Result<B
     })
     .await
     .map_err(|e| e.to_string())??;
-    forget(&state, &report).await;
+    finish(&state, &report).await;
     Ok(report)
 }
 
