@@ -1493,7 +1493,12 @@ body.win-maximized .app-shell {
 }
 .beam-addresses .fmt-btn {
   flex: 1;
+}
+.beam-addresses .fmt-name {
   font-size: 11px;
+}
+.beam-card .win-btn {
+  flex-shrink: 0;
 }
 .beam-qr-wrap {
   display: flex;

@@ -68,7 +68,10 @@ function renderAddresses(addresses: BeamAddress[]) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `fmt-btn${i === 0 ? " active" : ""}`;
-    btn.textContent = `${address.label} · ${new URL(address.url).hostname}`;
+    const name = document.createElement("span");
+    name.className = "fmt-name";
+    name.textContent = `${address.label} · ${new URL(address.url).hostname}`;
+    btn.appendChild(name);
     btn.addEventListener("click", () => {
       beamAddresses.querySelectorAll(".fmt-btn").forEach((el) => el.classList.toggle("active", el === btn));
       showAddress(address);
