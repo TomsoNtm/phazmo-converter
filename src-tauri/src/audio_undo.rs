@@ -10,6 +10,7 @@ use crate::storage::config::app_config_dir;
 use crate::storage::json_file::{self, Loaded};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -45,8 +46,9 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-fn same_path(a: &str, b: &str) -> bool {
-    a.replace('/', "\\").to_lowercase() == b.replace('/', "\\").to_lowercase()
+/// The same for every way to write one path.
+fn path_key(path: &str) -> String {
+    path.replace('/', "\\").to_lowercase()
 }
 
 type Recycler = fn(&Path) -> Result<Option<PathBuf>, String>;
@@ -142,11 +144,27 @@ impl Store {
         Ok(())
     }
 
+    /// Files got new names: their originals have to be found under those.
+    fn files_moved(&self, moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+        let new_places: HashMap<String, &PathBuf> = moved.iter().map(|(from, to)| (path_key(&from.to_string_lossy()), to)).collect();
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.load()?;
+        let mut changed = false;
+        for entry in &mut entries {
+            if let Some(to) = new_places.get(&path_key(&entry.path)) {
+                entry.path = to.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
+        if changed { self.save(&mut entries) } else { Ok(()) }
+    }
+
     /// Bring back what was in `path` before its last change.
     fn undo(&self, path: &str) -> Result<(), String> {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = self.load()?;
-        let Some(index) = entries.iter().rposition(|e| same_path(&e.path, path)) else {
+        let key = path_key(path);
+        let Some(index) = entries.iter().rposition(|e| path_key(&e.path) == key) else {
             return Err("There is nothing to undo for this file.".into());
         };
         let entry = entries[index].clone();
@@ -211,6 +229,13 @@ fn put_copy_back(copy: &Path, target: &Path) -> std::io::Result<()> {
 /// Replace `old` with the finished file `new`; the original can be brought back with Undo.
 pub fn replace_with_undo(new: &Path, old: &Path, action: &str) -> Result<(), String> {
     Store::app().replace(new, old, action)
+}
+
+/// After renaming, so that Undo still works for these files.
+pub fn files_moved(moved: &[(PathBuf, PathBuf)]) {
+    if !moved.is_empty() {
+        let _ = Store::app().files_moved(moved);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -290,6 +315,21 @@ mod tests {
             assert!(store.undo(&path).is_err());
             assert_eq!(read(&song), "original");
         }
+    }
+
+    #[test]
+    fn a_renamed_file_can_still_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store { dir: dir.path().join("app"), recycle: fake_bin };
+        let (song, renamed, work) = (dir.path().join("song.mp3"), dir.path().join("new name.mp3"), dir.path().join("work.mp3"));
+        std::fs::write(&song, "original").unwrap();
+        std::fs::write(&work, "trimmed").unwrap();
+        store.replace(&work, &song, "trim").unwrap();
+        std::fs::rename(&song, &renamed).unwrap();
+        store.files_moved(&[(song.clone(), renamed.clone())]).unwrap();
+        store.undo(&renamed.to_string_lossy()).unwrap();
+        assert_eq!(read(&renamed), "original");
+        assert!(!song.exists());
     }
 
     #[test]

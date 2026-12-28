@@ -40,7 +40,7 @@ pub fn validate_playable(path: &Path, meta: &Metadata) -> Result<(), String> {
 /// Audio downloaded for the deck. Its name says nothing about the format.
 fn is_preview_cache(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    path.parent() == Some(std::env::temp_dir().join("sounddrop_tmp").as_path())
+    path.parent() == Some(crate::temp_files::temp_dir().as_path())
         && name.starts_with("cache_v2_")
         && name.ends_with(".raw")
 }
@@ -113,7 +113,7 @@ pub fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
 }
 
 /// Decodes one `encodeURIComponent` value. Form decoding differs only in `+` and `&`.
-fn decode_component(raw: &str) -> String {
+pub fn decode_component(raw: &str) -> String {
     let escaped = format!("n={}", raw.replace('+', "%2B").replace('&', "%26"));
     url::form_urlencoded::parse(escaped.as_bytes())
         .next()
