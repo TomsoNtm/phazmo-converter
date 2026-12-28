@@ -1,35 +1,49 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
+import { startAsciiArt } from "./asciiArt";
 import { bindBeam, closeBeam, isBeamOpen } from "./beam";
 import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } from "./analyze";
 import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
 import { bindChapters, canHaveChapters, openChapters, pageUrlOf, type Chapter } from "./chapters";
-import { $ } from "./dom";
+import { fitCanvas } from "./canvas";
+import { bindCommandPalette, closeCommandPalette, isCommandPaletteOpen, toggleCommandPalette, type PaletteCommand } from "./commandPalette";
+import { enhanceCustomSelects, syncCustomSelects } from "./customSelect";
+import { $, setText } from "./dom";
 import {
   bindQueue, closeQueueDrawer, createQueueBatch, listenToQueue, openQueueDrawer, playlistOrder, pumpBackgroundQueue, queue, queueDrawer,
   renderQueueDrawer, restoreQueue, writePlaylistFile,
   type QueueHost,
 } from "./queue";
 import { friendlyError, NOT_A_LINK, resultText } from "./errors";
+import {
+  camelotOf, duplicateGroups, lowerQualityDuplicates, mixNoteFor, sortsByTempo, visibleTracks,
+  type HarmonicMix, type LibrarySort, type LibraryView,
+} from "./libraryView";
+import {
+  createAudioBlobUrl, createStreamedAudio, decodePeaks, localStreamUrl, PLAY_AGAIN_SEC, shouldStream, STREAM_MIN_BYTES, type DiskAudio,
+} from "./localAudio";
 import { bindReport } from "./report";
 import { bindShortcuts, closeShortcuts, isShortcutsOpen, openShortcuts } from "./shortcuts";
 import { autoIdentify, bindTagEditor, closeTagEditor, isEditingTagsOf, isTagEditorOpen, openTagEditor, requestCloseTagEditor } from "./tagEditor";
-import { formatBpm, isInTempoRange, keyRelation, matchTempo, mixNote, TEMPO_RANGES } from "./tempo";
+import { formatBpm, TEMPO_RANGES } from "./tempo";
 import {
   cleanMusicTitleClient, dupLabel, foldText, formatBytes, formatDuration, formatMs, formatSec, isSupportedStreamingUrl,
   linksInText, sanitizeFilenameClient, toLink,
 } from "./text";
 import { resolveTracklist, songTextOf, takeTracklist } from "./tracklist";
 import { MIN_CLIP_SEC, bindTimeEdit, clampEnd, clampStart, isTrimmed, nudgeSeconds, trimPoints, type TrimEdits } from "./trim";
+import { bindTrimWindow, closeTrimWindow, handleTrimWindowKey, isTrimmingFile, isTrimWindowOpen, openTrimWindow, pauseTrimWindow, setTrimWindowVolume } from "./trimWindow";
+import { bindUpdateWindow, closeUpdateWindow, isUpdateWindowOpen } from "./updateWindow";
 import { bindUsbCopy, closeUsbCopy, isUsbCopyOpen } from "./usbCopy";
 import type {
   AudioFormat, AudioQuality, EncodingSpeed, StreamCandidate, TrackInfo, SourceMatch, SourceCandidate, ResolveResult,
   WatchedPlaylist, AppConfig, FfmpegStatus, FfmpegDownloadEvent, LibraryTrack, LibraryFolder, LibraryBrowseResult,
-  AudioQualityReport, CoreDepsInfo, UpdateCheckResult, BgQueueItem, PlaylistEntry,
+  AudioQualityReport, CoreDepsInfo, BgQueueItem, PlaylistEntry,
 } from "./types";
+import { drawFade, drawPlayhead, drawWaveBars, withoutSilence } from "./waveform";
 
 let config: AppConfig;
 let resolved: ResolveResult | null = null;
@@ -55,7 +69,7 @@ let lastSavedOutputPath: string | null = null;
 let currentTab: "home" | "library" | "settings" = "home";
 // Library filter, sort & multi-select state
 let libFilterExt = "all";
-let libSortBy: "newest" | "name" | "artist" | "bpm" | "key" | "size" = "newest";
+let libSortBy: LibrarySort = "newest";
 let libSubfolders = localStorage.getItem("phazmo_lib_subfolders") === "1";
 let confirmingDeletePath: string | null = null;
 const selectedLibPaths = new Set<string>();
@@ -105,6 +119,8 @@ function attachAudioToVisualizer(el: HTMLAudioElement) {
     }
   } catch {}
 }
+
+const isPlayerRunning = () => [previewAudio, libAudio].some((audio) => audio && !audio.paused);
 
 function disconnectAudioFromVisualizer(el: HTMLAudioElement | null) {
   if (!el) return;
@@ -186,15 +202,12 @@ const btnInstallFfmpeg = $<HTMLButtonElement>("btn-install-ffmpeg");
 const ffmpegProgressTrack = $<HTMLDivElement>("ffmpeg-progress-track");
 const ffmpegProgressFill = $<HTMLDivElement>("ffmpeg-progress-fill");
 
-const bgAsciiCanvas = $<HTMLCanvasElement>("bg-ascii-canvas");
 const idleStage = $<HTMLDivElement>("idle-stage");
-const asciiCd3d = $<HTMLCanvasElement>("ascii-cd-3d");
 const btnBackPlaylist = $<HTMLButtonElement>("btn-back-playlist");
 const plStepEl = $<HTMLSpanElement>("pl-step");
 const btnPrevTrack = $<HTMLButtonElement>("btn-prev-track");
 const btnNextTrack = $<HTMLButtonElement>("btn-next-track");
 const miniCdStrip = $<HTMLDivElement>("mini-cd-strip");
-const miniEqCanvas = $<HTMLCanvasElement>("mini-eq-canvas");
 const deckRangeReadout = $<HTMLSpanElement>("deck-range-readout");
 
 const previewSection = $<HTMLDivElement>("preview-section");
@@ -303,9 +316,6 @@ const chkWavMarkers = $<HTMLInputElement>("chk-wav-markers");
 const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
 const ghostSyncCount = $<HTMLSpanElement>("ghost-sync-count");
 const btnGhostSyncNow = $<HTMLButtonElement>("btn-ghost-sync-now");
-const cmdModal = $<HTMLDivElement>("cmd-modal");
-const cmdInput = $<HTMLInputElement>("cmd-input");
-const cmdList = $<HTMLDivElement>("cmd-list");
 const chaptersModal = $<HTMLDivElement>("chapters-modal");
 let trimLoopEnabled = false;
 /** By recording and chapter: another source or part of a set has its own BPM and key. */
@@ -463,20 +473,6 @@ const depYtdlpVer = $<HTMLSpanElement>("dep-ytdlp-ver");
 const depFfmpegVer = $<HTMLSpanElement>("dep-ffmpeg-ver");
 const depFfmpegState = $<HTMLSpanElement>("dep-ffmpeg-state");
 const btnUpdateYtdlp = $<HTMLButtonElement>("btn-update-ytdlp");
-const btnUpdatePill = $<HTMLButtonElement>("btn-update-pill");
-const updatePillText = $<HTMLSpanElement>("update-pill-text");
-const depAppVer = $<HTMLSpanElement>("dep-app-ver");
-const depUpdateState = $<HTMLSpanElement>("dep-update-state");
-const btnCheckUpdate = $<HTMLButtonElement>("btn-check-update");
-let latestUpdateUrl: string | null = null;
-let latestUpdateInfo: UpdateCheckResult | null = null;
-const updateModal = $<HTMLDivElement>("update-modal");
-const updateModalTitle = $<HTMLDivElement>("update-modal-title");
-const updateModalSub = $<HTMLDivElement>("update-modal-sub");
-const updateChangelogBody = $<HTMLDivElement>("update-changelog-body");
-const btnUpdateClose = $<HTMLButtonElement>("btn-update-close");
-const btnUpdateLater = $<HTMLButtonElement>("btn-update-later");
-const btnUpdateDownload = $<HTMLButtonElement>("btn-update-download");
 
 let volTipTimer: number | undefined;
 
@@ -485,42 +481,6 @@ const btnLibFolder = $<HTMLButtonElement>("btn-lib-folder");
 const libFolderPath = $<HTMLSpanElement>("lib-folder-path");
 const filenameLabel = $<HTMLLabelElement>("filename-label");
 const btnOpenOnboarding = $<HTMLButtonElement>("btn-open-onboarding");
-
-// Standalone Library Trim Modal elements & state
-const trimModal = $<HTMLDivElement>("trim-modal");
-const ltTitle = $<HTMLDivElement>("lt-title");
-const ltSub = $<HTMLDivElement>("lt-sub");
-const btnLtClose = $<HTMLButtonElement>("btn-lt-close");
-const btnLtPlay = $<HTMLButtonElement>("btn-lt-play");
-const ltIconPlay = $<SVGElement>("lt-icon-play");
-const ltIconPause = $<SVGElement>("lt-icon-pause");
-const ltPlayhead = $<HTMLSpanElement>("lt-playhead");
-const ltHint = $<HTMLSpanElement>("lt-hint");
-const ltFadeIn = $<HTMLSelectElement>("lt-fade-in");
-const ltFadeOut = $<HTMLSelectElement>("lt-fade-out");
-const btnLtSilence = $<HTMLButtonElement>("btn-lt-silence");
-const btnLtReset = $<HTMLButtonElement>("btn-lt-reset");
-const ltWaveWrap = $<HTMLDivElement>("lt-wave-wrap");
-const ltWaveCanvas = $<HTMLCanvasElement>("lt-wave-canvas");
-const ltHandleStart = $<HTMLDivElement>("lt-handle-start");
-const ltHandleEnd = $<HTMLDivElement>("lt-handle-end");
-const ltStartLbl = $<HTMLElement>("lt-start-lbl");
-const ltEndLbl = $<HTMLElement>("lt-end-lbl");
-const ltClipDuration = $<HTMLSpanElement>("lt-clip-duration");
-const btnLtCancel = $<HTMLButtonElement>("btn-lt-cancel");
-const btnLtCopy = $<HTMLButtonElement>("btn-lt-copy");
-const btnLtOverwrite = $<HTMLButtonElement>("btn-lt-overwrite");
-let ltPath: string | null = null;
-let ltAudio: HTMLAudioElement | null = null;
-let ltAudioUrl: string | null = null;
-let ltBars: number[] = [];
-let ltDur = 0;
-let ltStart = 0;
-let ltEnd = 0;
-let ltLastHandle: "start" | "end" = "start";
-let ltRafId: number | null = null;
-let ltScrubbing = false;
-let ltScrubSec: number | null = null;
 
 // First-Run Onboarding Modal elements
 const onboardingModal = $<HTMLDivElement>("onboarding-modal");
@@ -558,7 +518,7 @@ function applyGlobalVolume(rawVal: number, flashTip = false) {
   const gain = Math.pow(clamped, 2.2);
   if (previewAudio) previewAudio.volume = gain;
   if (libAudio) libAudio.volume = gain;
-  if (ltAudio) ltAudio.volume = gain;
+  setTrimWindowVolume(gain);
 
   const pct = `${Math.round(clamped * 100)}%`;
   const muted = clamped <= 0.005;
@@ -983,12 +943,14 @@ async function openSpekModal(title: string, path: string) {
     }
     spekLoading.classList.add("hidden");
   } catch (err) {
+    if (spekCurrentPath !== path) return;
     spekLoading.classList.add("hidden");
     spekMeta.textContent = `Analysis failed: ${friendlyError(err).text}`;
   }
 }
 
 function updateEstimatedFileSize() {
+  const seq = ++estSizeSeq;
   if (!resolved) {
     estSizeEl.textContent = "";
     return;
@@ -1008,7 +970,6 @@ function updateEstimatedFileSize() {
     estSizeEl.textContent = "";
     return;
   }
-  const seq = ++estSizeSeq;
   estimateDownloadSize(totalSec)
     .then((est) => { if (seq === estSizeSeq) estSizeEl.textContent = `~${formatBytes(est.neededBytes)}`; })
     .catch(() => {});
@@ -1050,257 +1011,6 @@ async function confirmDiskSpace(items: BgQueueItem[]): Promise<boolean> {
     detail: `This download needs about ${formatBytes(est.neededBytes)}, the drive has ${formatBytes(est.freeBytes)} free. You can start anyway: the queue waits when the drive gets full.`,
     confirmLabel: "Start Anyway",
   });
-}
-
-// ============================================================
-// SEMI-3D PERSPECTIVE-TILTED SPINNING ASCII ART CD ENGINE
-// Renders a true 3D-projected compact disc (tilted in X, gentle
-// wobble in Y, continuous spin in Z, specular light reflections)
-// on both the large Idle Stage and the Mini Deck Turntable!
-// ============================================================
-function startSemi3dAsciiCd() {
-  const ramp = " .:-=+*#%@";
-  let spinZ = 0;
-  let speed = 0.42;
-  let lastT = performance.now();
-
-  const drawDiscOn = (canvas: HTMLCanvasElement, isMini: boolean, now: number) => {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.round(rect.width * dpr);
-    const h = Math.round(rect.height * dpr);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    // 3D tilt angles (semi-3D perspective turntable feel!)
-    const tiltX = isMini ? 0.96 : 0.88 + Math.sin(now * 0.00055) * 0.14;
-    const tiltY = Math.sin(now * 0.0008) * (isMini ? 0.22 : 0.28);
-    const cosX = Math.cos(tiltX), sinX = Math.sin(tiltX);
-    const cosY = Math.cos(tiltY), sinY = Math.sin(tiltY);
-
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const scale = isMini ? Math.min(w, h) * 0.72 : Math.min(w, h) * 0.44;
-    const cellX = isMini ? 5.2 * dpr : 7.8 * dpr;
-    const cellY = cellX * 1.24;
-
-    ctx.font = `600 ${Math.round(cellY * 0.9)}px "Cascadia Mono", "Consolas", monospace`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    // Sample disc surface in polar grid and project into 3D with perspective
-    const rSteps = isMini ? 9 : 20;
-    const aSteps = isMini ? 36 : 72;
-    const cells = new Map<string, { z: number; ch: string; lum: number; isRim: boolean }>();
-
-    for (let ri = 0; ri <= rSteps; ri++) {
-      const r = 0.18 + (ri / rSteps) * 0.82; // 0.18 = center hole, 1.0 = outer edge
-      const isInner = r < 0.34;
-      const isRim = ri === rSteps || ri === 0;
-      for (let ai = 0; ai < aSteps; ai++) {
-        const theta = (ai / aSteps) * Math.PI * 2;
-        const x0 = r * Math.cos(theta);
-        const y0 = r * Math.sin(theta);
-        const z0 = 0;
-
-        // Rotate Y then X for semi-3D tilt
-        const x1 = x0 * cosY + z0 * sinY;
-        const z1 = -x0 * sinY + z0 * cosY;
-        const y2 = y0 * cosX - z1 * sinX;
-        const z2 = y0 * sinX + z1 * cosX;
-
-        const persp = 2.6 / (2.6 - z2 * 0.75);
-        const sx = cx + x1 * scale * persp;
-        const sy = cy + y2 * scale * persp;
-
-        const gx = Math.round(sx / cellX);
-        const gy = Math.round(sy / cellY);
-        const key = `${gx},${gy}`;
-
-        // Iridescent rotating specular reflection + concentric grooves
-        const sheen1 = Math.pow(0.5 + 0.5 * Math.cos(2 * (theta - spinZ)), 2.4);
-        const sheen2 = Math.pow(0.5 + 0.5 * Math.cos(2 * (theta + spinZ * 0.4 + 1.2)), 3.0) * 0.45;
-        const groove = 0.5 + 0.5 * Math.sin(r * 28.0 - spinZ * 1.6);
-        let lum = 0.18 + sheen1 * 0.62 + sheen2 * 0.24 + groove * 0.10;
-        if (isInner) lum *= 0.5;
-        if (isRim) lum = Math.min(1, lum + 0.25);
-
-        const prev = cells.get(key);
-        if (!prev || z2 > prev.z) {
-          const idx = Math.min(ramp.length - 1, Math.max(1, Math.floor(lum * (ramp.length - 1))));
-          cells.set(key, { z: z2, ch: ramp[idx], lum, isRim });
-        }
-      }
-    }
-
-    cells.forEach((cell, key) => {
-      const [gx, gy] = key.split(",").map(Number);
-      const px = gx * cellX;
-      const py = gy * cellY;
-      // Darkmatter Amber + Teal iridescent highlight palette
-      if (cell.lum > 0.78) {
-        ctx.fillStyle = `rgba(255, 232, 214, ${(0.82 + cell.lum * 0.18).toFixed(2)})`;
-      } else if (cell.lum > 0.52) {
-        ctx.fillStyle = `rgba(231, 138, 83, ${(0.65 + cell.lum * 0.30).toFixed(2)})`;
-      } else {
-        ctx.fillStyle = `rgba(95, 135, 135, ${(0.42 + cell.lum * 0.48).toFixed(2)})`;
-      }
-      ctx.fillText(cell.ch, px, py);
-    });
-  };
-
-  const drawAmbientBg = (now: number) => {
-    const rect = bgAsciiCanvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.round(rect.width * dpr);
-    const h = Math.round(rect.height * dpr);
-    if (bgAsciiCanvas.width !== w || bgAsciiCanvas.height !== h) {
-      bgAsciiCanvas.width = w;
-      bgAsciiCanvas.height = h;
-    }
-    const ctx = bgAsciiCanvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    const chars = " .·:-=+*";
-    const stepX = Math.round(16 * dpr);
-    const stepY = Math.round(18 * dpr);
-    const cols = Math.ceil(w / stepX);
-    const rows = Math.ceil(h / stepY);
-    const t = now * 0.00075;
-
-    ctx.font = `500 ${Math.round(11 * dpr)}px "Cascadia Mono", "Consolas", monospace`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    for (let r = 0; r < rows; r++) {
-      const ny = r / rows;
-      // Stronger gently along the lower half & subtle ambient drift across the whole window
-      const verticalFade = 0.35 + ny * 0.65;
-      for (let c = 0; c < cols; c++) {
-        const nx = c / cols;
-        const w1 = Math.sin(nx * 5.2 - t * 1.15 + Math.cos(ny * 3.4 + t * 0.6));
-        const w2 = Math.cos((nx * 3.1 + ny * 4.2) + t * 0.8);
-        const val = (w1 + w2) * 0.25 + 0.5; // 0..1
-        if (val < 0.42) continue;
-        const norm = (val - 0.42) / 0.58;
-        const ci = Math.min(chars.length - 1, Math.max(1, Math.floor(norm * (chars.length - 1))));
-        const alpha = (0.04 + norm * 0.13) * verticalFade;
-        // Blend between Darkmatter teal and amber ribbons
-        if (w1 > 0.25) {
-          ctx.fillStyle = `rgba(231, 138, 83, ${alpha.toFixed(3)})`;
-        } else {
-          ctx.fillStyle = `rgba(95, 135, 135, ${alpha.toFixed(3)})`;
-        }
-        ctx.fillText(chars[ci], c * stepX + stepX * 0.5, r * stepY + stepY * 0.5);
-      }
-    }
-  };
-
-  const eqCols = 28;
-  const eqSmooth = new Float32Array(eqCols).fill(0.05);
-
-  const drawSolidEq = (now: number, playing: boolean) => {
-    const rect = miniEqCanvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.round(rect.width * dpr);
-    const h = Math.round(rect.height * dpr);
-    if (miniEqCanvas.width !== w || miniEqCanvas.height !== h) {
-      miniEqCanvas.width = w;
-      miniEqCanvas.height = h;
-    }
-    const ctx = miniEqCanvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    let hasLiveFft = false;
-    if (playing && vizAnalyser && vizDataArray) {
-      vizAnalyser.getByteFrequencyData(vizDataArray);
-      for (let k = 0; k < vizDataArray.length; k++) {
-        if (vizDataArray[k] > 2) { hasLiveFft = true; break; }
-      }
-    }
-
-    const gap = Math.max(2, Math.round(2.5 * dpr));
-    const barW = Math.max(2, (w - gap * (eqCols - 1)) / eqCols);
-
-    let eqGrad: CanvasGradient | null = null;
-    if (playing || isDownloading) {
-      eqGrad = ctx.createLinearGradient(0, h, 0, 0);
-      eqGrad.addColorStop(0, "#5f8787");
-      eqGrad.addColorStop(0.62, "#5f8787");
-      eqGrad.addColorStop(0.85, "#e78a53");
-      eqGrad.addColorStop(1, "#ffb07c");
-    }
-    for (let i = 0; i < eqCols; i++) {
-      let target = 0.06;
-      if (isDownloading) {
-        target = 0.22 + 0.58 * (0.5 + 0.5 * Math.sin(now * 0.009 - i * 0.35));
-      } else if (playing && hasLiveFft && vizDataArray) {
-        const bin = Math.min(vizDataArray.length - 1, Math.floor((i / eqCols) * (vizDataArray.length * 0.88)));
-        target = Math.pow(vizDataArray[bin] / 255, 0.9);
-      } else if (playing) {
-        target = 0.16 + 0.48 * (0.5 + 0.5 * Math.sin(now * 0.008 + i * 0.55));
-      }
-      const rate = target > eqSmooth[i] ? 0.45 : 0.16;
-      eqSmooth[i] += (target - eqSmooth[i]) * rate;
-
-      const bh = Math.max(2 * dpr, eqSmooth[i] * h);
-      const x = i * (barW + gap);
-      const y = h - bh;
-      ctx.fillStyle = eqGrad ?? "rgba(95, 135, 135, 0.32)";
-      ctx.fillRect(x, y, barW, bh);
-    }
-  };
-
-  let bgTick = 0;
-  let rafActive = false;
-  const frame = (now: number) => {
-    if (document.hidden) {
-      rafActive = false;
-      return;
-    }
-    // Extra frames on high-refresh monitors (120/144/240 Hz) only burn CPU and GPU here
-    if (now - lastT < 12) {
-      requestAnimationFrame(frame);
-      return;
-    }
-    const dt = Math.min(0.05, (now - lastT) / 1000);
-    lastT = now;
-    const playing = !!(previewAudio && !previewAudio.paused) || !!(libAudio && !libAudio.paused);
-    const target = isDownloading ? 2.6 : playing ? 1.15 : 0.42;
-    speed += (target - speed) * 0.06;
-    spinZ += speed * dt;
-
-    if ((bgTick++ % 4) === 0) {
-      drawAmbientBg(now);
-    }
-    if (!idleStage.classList.contains("hidden")) {
-      drawDiscOn(asciiCd3d, false, now);
-    }
-    if (!miniCdStrip.classList.contains("hidden")) {
-      drawSolidEq(now, playing);
-    }
-    requestAnimationFrame(frame);
-  };
-  const startRaf = () => {
-    if (rafActive || document.hidden) return;
-    rafActive = true;
-    lastT = performance.now();
-    requestAnimationFrame(frame);
-  };
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) startRaf();
-  });
-  startRaf();
 }
 
 // ============================================================
@@ -1494,16 +1204,9 @@ const waveZoomTrack = $<HTMLDivElement>("wave-zoom-track");
 const waveZoomThumb = $<HTMLDivElement>("wave-zoom-thumb");
 
 function drawWaveform() {
-  const rect = waveformWrap.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.round(rect.width * dpr);
-  const h = Math.round(rect.height * dpr);
-  if (waveformCanvas.width !== w || waveformCanvas.height !== h) {
-    waveformCanvas.width = w; waveformCanvas.height = h;
-  }
-  const ctx = waveformCanvas.getContext("2d");
-  if (!ctx) return;
+  const canvas = fitCanvas(waveformCanvas, waveformWrap);
+  if (!canvas) return;
+  const { ctx, w, h, dpr } = canvas;
   ctx.clearRect(0, 0, w, h);
 
   const { viewStart, viewEnd } = getViewWindow();
@@ -1521,8 +1224,6 @@ function drawWaveform() {
   const bars = waveformBars.length > 0 ? waveformBars : Array(140).fill(35);
   const totalBars = bars.length;
   const displayBars = 128;
-  const gap = Math.max(1, Math.round(1.6 * dpr));
-  const barW = Math.max(1, (w - gap * (displayBars - 1)) / displayBars);
   const currentSec =
     isWaveScrubbing && scrubPreviewSec !== null
       ? scrubPreviewSec
@@ -1530,33 +1231,16 @@ function drawWaveform() {
         ? previewAudio.currentTime
         : trimStartSec;
 
-  for (let i = 0; i < displayBars; i++) {
+  drawWaveBars(canvas, displayBars, 1.6, { start: trimStartSec, end: trimEndSec, now: currentSec }, (i) => {
     const tSec = viewStart + ((i + 0.5) / displayBars) * viewSpan;
     const srcIdx = Math.min(totalBars - 1, Math.max(0, Math.floor((tSec / Math.max(0.01, trackDurationSec)) * totalBars)));
     const amp = Math.max(4, bars[srcIdx]) / 100;
+    if (waveRevealT >= 1) return [tSec, amp];
     // Left-to-right staggered spring pop-up on reveal
-    let revealScale = 1;
-    if (waveRevealT < 1) {
-      const barDelay = (i / displayBars) * 0.45;
-      const local = Math.max(0, Math.min(1, (waveRevealT - barDelay) / 0.55));
-      // Spring backOut easing
-      const c1 = 1.70158;
-      const c3 = c1 + 1;
-      revealScale = local <= 0 ? 0 : Math.max(0, 1 + c3 * Math.pow(local - 1, 3) + c1 * Math.pow(local - 1, 2));
-    }
-    const bh = Math.max(2 * dpr, amp * (h * 0.74) * revealScale);
-    const x = i * (barW + gap);
-    const y = (h - bh) / 2;
-
-    if (tSec < trimStartSec || tSec > trimEndSec) {
-      ctx.fillStyle = "rgba(255, 255, 255, 0.10)";
-    } else if (tSec <= currentSec) {
-      ctx.fillStyle = "#e78a53";
-    } else {
-      ctx.fillStyle = "#5f8787";
-    }
-    ctx.fillRect(x, y, barW, bh);
-  }
+    const local = Math.max(0, Math.min(1, (waveRevealT - (i / displayBars) * 0.45) / 0.55));
+    const c1 = 1.70158;
+    return [tSec, local <= 0 ? 0 : amp * Math.max(0, 1 + (c1 + 1) * Math.pow(local - 1, 3) + c1 * Math.pow(local - 1, 2))];
+  });
 
   if (zoomed) {
     const stepSec = viewSpan <= 15 ? 1 : viewSpan <= 40 ? 2 : 5;
@@ -1568,62 +1252,22 @@ function drawWaveform() {
     }
   }
 
-  // Draw translucent Bezier Fade In / Fade Out curves directly over the trimmed waveform
-  const fiSec = Number(selectFadeIn.value || 0);
-  const foSec = Number(selectFadeOut.value || 0);
-  const clipLen = Math.max(0.1, trimEndSec - trimStartSec);
-  if (fiSec > 0.05) {
-    const d = Math.min(fiSec, clipLen * 0.5);
-    const x0 = ((trimStartSec - viewStart) / viewSpan) * w;
-    const x1 = ((trimStartSec + d - viewStart) / viewSpan) * w;
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(x0, h);
-    ctx.quadraticCurveTo(x0 + (x1 - x0) * 0.35, h * 0.25, x1, 0);
-    ctx.lineTo(x0, 0);
-    ctx.closePath();
-    ctx.fillStyle = "rgba(13, 12, 16, 0.52)";
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(x0, h);
-    ctx.quadraticCurveTo(x0 + (x1 - x0) * 0.35, h * 0.25, x1, 0);
-    ctx.strokeStyle = "rgba(231, 138, 83, 0.85)";
-    ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
-    ctx.stroke();
-    ctx.restore();
-  }
-  if (foSec > 0.05) {
-    const d = Math.min(foSec, clipLen * 0.5);
-    const x0 = ((trimEndSec - d - viewStart) / viewSpan) * w;
-    const x1 = ((trimEndSec - viewStart) / viewSpan) * w;
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(x0, 0);
-    ctx.quadraticCurveTo(x0 + (x1 - x0) * 0.65, h * 0.25, x1, h);
-    ctx.lineTo(x1, 0);
-    ctx.closePath();
-    ctx.fillStyle = "rgba(13, 12, 16, 0.52)";
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(x0, 0);
-    ctx.quadraticCurveTo(x0 + (x1 - x0) * 0.65, h * 0.25, x1, h);
-    ctx.strokeStyle = "rgba(231, 138, 83, 0.85)";
-    ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
-    ctx.stroke();
-    ctx.restore();
-  }
+  const xOf = (sec: number) => ((sec - viewStart) / viewSpan) * w;
+  const longestFade = Math.max(0.1, trimEndSec - trimStartSec) * 0.5;
+  const fadeInSec = Math.min(Number(selectFadeIn.value), longestFade);
+  const fadeOutSec = Math.min(Number(selectFadeOut.value), longestFade);
+  if (Number(selectFadeIn.value) > 0.05) drawFade(canvas, xOf(trimStartSec), xOf(trimStartSec + fadeInSec), true);
+  if (Number(selectFadeOut.value) > 0.05) drawFade(canvas, xOf(trimEndSec - fadeOutSec), xOf(trimEndSec), false);
 
   // Draw subtle hover crosshair hairline when hovering over waveform
   if (!isWaveScrubbing && waveHoverSec !== null && waveHoverSec >= viewStart && waveHoverSec <= viewEnd) {
-    const hx = Math.round(((waveHoverSec - viewStart) / viewSpan) * w);
+    const hx = Math.round(xOf(waveHoverSec));
     ctx.fillStyle = "rgba(244, 244, 246, 0.28)";
     ctx.fillRect(hx, 0, Math.max(1, dpr), h);
   }
 
   if (currentSec >= viewStart && currentSec <= viewEnd) {
-    const px = Math.round(((currentSec - viewStart) / viewSpan) * w);
-    ctx.fillStyle = "#f4f4f6";
-    ctx.fillRect(px, 0, Math.max(1.5, 1.5 * dpr), h);
+    drawPlayhead(canvas, xOf(currentSec));
   }
 
   const startPct = ((trimStartSec - viewStart) / viewSpan) * 100;
@@ -1638,13 +1282,13 @@ function drawWaveform() {
   const precise = zoomed || isTrimActive();
   const time = precise ? formatMs : formatSec;
   // Do not remove the input of a time that is being typed
-  if (!trimStartLabel.querySelector("input")) trimStartLabel.textContent = time(trimStartSec);
-  if (!trimEndLabel.querySelector("input")) trimEndLabel.textContent = time(trimEndSec);
-  trimPlayheadEl.textContent = time(currentSec);
+  if (!trimStartLabel.querySelector("input")) setText(trimStartLabel, time(trimStartSec));
+  if (!trimEndLabel.querySelector("input")) setText(trimEndLabel, time(trimEndSec));
+  setText(trimPlayheadEl, time(currentSec));
   trimPlayheadEl.style.minWidth = `${formatMs(trackDurationSec).length}ch`;
   const clipSec = Math.max(0, trimEndSec - trimStartSec);
-  trimClipDuration.textContent = `Clip: ${time(clipSec)}`;
-  deckRangeReadout.textContent = `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}`;
+  setText(trimClipDuration, `Clip: ${time(clipSec)}`);
+  setText(deckRangeReadout, `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}`);
 
   const trimmed = isTrimActive();
   btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed);
@@ -1722,8 +1366,22 @@ function closePreview(opened: OpenedPreview | null) {
   if (opened.objectUrl) URL.revokeObjectURL(opened.objectUrl);
 }
 
-/** Play starts from the beginning of the selection when less than this is left. */
-const PLAY_AGAIN_SEC = 0.02;
+/** Bars from the Rust side (~100 ms); decoding here is only the way out when that fails. */
+async function loadWaveform(track: TrackInfo, localPath: string | null, mySeq: number) {
+  const isOnDeck = () => getActiveDeckTrack()?.id === track.id;
+  syncWaveformSkeleton(true, "Generating waveform…");
+  try {
+    let peaks = await invoke<number[]>("compute_waveform_peaks", { path: localPath, trackId: localPath ? null : track.id }).catch(() => []);
+    if (!isOnDeck()) return;
+    if (peaks.length === 0 || mySeq !== previewLoadSeq) peaks = await decodePeaks(await invoke<ArrayBuffer>("load_audio_preview", { track }), 200);
+    if (!isOnDeck()) return;
+    waveformBars = peaks;
+    syncWaveformSkeleton(false);
+    triggerWaveformReveal();
+  } catch {
+    if (isOnDeck()) syncWaveformSkeleton(false);
+  }
+}
 
 async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = false): Promise<HTMLAudioElement | null> {
   if (previewAudio && previewTrackId === track.id) return previewAudio;
@@ -1731,7 +1389,6 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
   if (previewLoading && previewLoadingTrackId === track.id && previewInflightPromise) {
     return previewInflightPromise;
   }
-  if (previewLoading) return null;
   stopAndResetPreviewAudio();
   const mySeq = ++previewLoadSeq;
   previewLoading = true;
@@ -1803,8 +1460,6 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
       if (!allowPlaylistInline && trimStartSec > 0) audio.currentTime = trimStartSec;
       adopt(opened);
 
-      // Fast Rust waveform peak extraction (~60-120ms via 8kHz mono pipe, zero WebView2 AudioContext stall!)
-      const targetId = track.id;
       const localPath = track.bestStream?.url.startsWith("local::")
         ? track.bestStream.url.slice("local::".length)
         : null;
@@ -1813,48 +1468,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
         autoAnalyzeSingleTrackMusical(track, localPath);
       }
       if (!allowPlaylistInline && waveformBars.length === 0) {
-        syncWaveformSkeleton(true, "Generating waveform…");
-        (async () => {
-          try {
-            const rustPeaks = await invoke<number[]>("compute_waveform_peaks", {
-              path: localPath,
-              trackId: localPath ? null : targetId,
-            });
-            if (mySeq === previewLoadSeq && getActiveDeckTrack()?.id === targetId && rustPeaks.length > 0) {
-              waveformBars = rustPeaks;
-              syncWaveformSkeleton(false);
-              triggerWaveformReveal();
-              return;
-            }
-          } catch {}
-          // Fallback to Web Audio API decode only if Rust peak extraction failed
-          let ac: AudioContext | null = null;
-          try {
-            ac = new AudioContext();
-            const decoded = await ac.decodeAudioData(await invoke<ArrayBuffer>("load_audio_preview", { track }));
-            const ch = decoded.getChannelData(0);
-            const targetBars = 200;
-            const step = Math.max(1, Math.floor(ch.length / targetBars));
-            const stride = Math.max(4, Math.floor(step / 48));
-            const peaks: number[] = [];
-            let maxP = 0.001;
-            for (let i = 0; i < targetBars; i++) {
-              let p = 0;
-              const st = i * step, en = Math.min(ch.length, st + step);
-              for (let j = st; j < en; j += stride) { const v = Math.abs(ch[j]); if (v > p) p = v; }
-              peaks.push(p); if (p > maxP) maxP = p;
-            }
-            if (getActiveDeckTrack()?.id === targetId) {
-              waveformBars = peaks.map((p) => Math.round((p / maxP) * 100));
-              syncWaveformSkeleton(false);
-              triggerWaveformReveal();
-            }
-          } catch {
-            if (getActiveDeckTrack()?.id === targetId) syncWaveformSkeleton(false);
-          } finally {
-            if (ac) await ac.close().catch(() => {});
-          }
-        })();
+        loadWaveform(track, localPath, mySeq);
       }
 
       return audio;
@@ -1886,13 +1500,9 @@ function autoTrimSilence() {
   if (waveformBars.length === 0 || trackDurationSec <= 0) {
     showToast("No waveform data yet"); return;
   }
-  const threshold = 6;
-  const firstIdx = waveformBars.findIndex((v) => v > threshold);
-  let lastIdx = waveformBars.length - 1;
-  while (lastIdx > 0 && waveformBars[lastIdx] <= threshold) lastIdx--;
-  if (firstIdx < 0 || lastIdx <= firstIdx) { showToast("No silence detected"); return; }
-  const newStart = Math.max(0, (firstIdx / waveformBars.length) * trackDurationSec - 0.3);
-  const newEnd = Math.min(trackDurationSec, ((lastIdx + 1) / waveformBars.length) * trackDurationSec + 0.4);
+  const loud = withoutSilence(waveformBars, trackDurationSec);
+  if (!loud) { showToast("No silence detected"); return; }
+  const { start: newStart, end: newEnd } = loud;
   if (newStart < 0.5 && trackDurationSec - newEnd < 0.5) { showToast("Track has no leading or trailing silence"); return; }
   if (previewAudio) previewAudio.currentTime = newStart;
   setTrim(newStart, newEnd);
@@ -2149,26 +1759,26 @@ function syncTrackRowJob(r: TrackRowRefs) {
   r.wrap.classList.toggle("is-done", job?.stage === "done");
   r.wrap.classList.toggle("is-error", job?.stage === "error");
 
-  let status: HTMLElement | undefined;
+  let status = r.status;
   if (job) {
-    status = document.createElement("span");
+    status ??= document.createElement("span");
+    status.title = "";
     status.className = `track-status-pill${job.stage === "done" ? " done" : job.stage === "error" ? " error" : " active"}`;
     if (job.stage === "done") status.textContent = "SAVED ✓";
     else if (job.stage === "error") { status.textContent = "ERROR"; status.title = job.error ? `${friendlyError(job.error).text}\n${job.error}` : "Failed"; }
     else if (job.stage === "queued") status.textContent = "QUEUED";
     else status.textContent = `${Math.round(job.progress)}%`;
-  } else if (r.isDup) {
-    status = document.createElement("span");
+  } else if (r.isDup || r.track.skipReason) {
+    status ??= document.createElement("span");
+    status.title = "";
     status.className = "badge-dup";
-    status.textContent = dupLabel(r.track.duplicateStatus);
-  } else if (r.track.skipReason) {
-    status = document.createElement("span");
-    status.className = "badge-dup";
-    status.textContent = r.track.skipReason;
+    status.textContent = r.isDup ? dupLabel(r.track.duplicateStatus) : r.track.skipReason!;
+  } else {
+    status?.remove();
+    status = undefined;
   }
-  r.status?.remove();
+  if (status && !r.status) r.right.prepend(status);
   r.status = status;
-  if (status) r.right.prepend(status);
 
   if (!job) {
     r.bar?.remove();
@@ -2358,6 +1968,18 @@ function buildTrackRows() {
   tracklistEl.appendChild(rows);
 }
 
+const watchUrlOf = (list: ResolveResult) => urlInput.value.trim() || list.permalinkUrl;
+
+/** Ghost Sync: the number of watched playlists, and whether the open one is among them. */
+function syncWatched() {
+  const watched = config?.watchedPlaylists || [];
+  ghostSyncCount.textContent = `(${watched.length} watched)`;
+  if (resolved) {
+    const url = watchUrlOf(resolved);
+    btnWatchPlaylist.textContent = watched.some((w) => w.url === url) ? "Watching ✓" : "Watch";
+  }
+}
+
 function renderPreview() {
   stopAndResetPreviewAudio();
   if (!resolved) {
@@ -2457,10 +2079,9 @@ function renderPreview() {
     previewArt.src = resolved.artworkUrl || resolved.tracks[0]?.artworkUrl || "";
     previewTitle.textContent = resolved.title;
     previewArtist.textContent = resolved.artist;
-    const watchUrl = urlInput.value.trim() || resolved.permalinkUrl;
-    btnWatchPlaylist.textContent = config?.watchedPlaylists?.some((w) => w.url === watchUrl) ? "Watching ✓" : "Watch";
+    syncWatched();
     // Only a single link can be checked again later
-    btnWatchPlaylist.classList.toggle("hidden", !/^https?:\/\/\S+$/.test(watchUrl));
+    btnWatchPlaylist.classList.toggle("hidden", !/^https?:\/\/\S+$/.test(watchUrlOf(resolved)));
     btnSelectNew.classList.toggle("hidden", isLocalDeck());
     const totalMs = resolved.tracks.reduce((a, b) => a + b.durationMs, 0);
     previewStats.textContent = `${resolved.tracks.length} tracks${totalMs > 0 ? ` · ${formatDuration(totalMs)}` : ""}`;
@@ -2558,7 +2179,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
     renderPreview();
     showToast(`Loaded ${resolvedTracks.length} local files for batch conversion`, { type: "ok", key: "load-files" });
   } catch (err) {
-    showUrlError(friendlyError(err).text, String(err));
+    if (mySeq === resolveSeq) showUrlError(friendlyError(err).text, String(err));
   }
 }
 
@@ -2585,7 +2206,7 @@ async function loadLocalFileToDeck(filePath: string) {
     switchTab("home");
     renderPreview();
   } catch (err) {
-    showUrlError(friendlyError(err).text, String(err));
+    if (mySeq === resolveSeq) showUrlError(friendlyError(err).text, String(err));
   }
 }
 
@@ -2663,7 +2284,7 @@ function showAudioUndoToast(msg: string, paths: string[], key = "audio-edit", ty
 /** Bring back the audio from before Trim, Normalize or Replace Audio. */
 async function undoAudioEdits(paths: string[]) {
   if (playingLibPath && paths.includes(playingLibPath)) stopLibraryAudio();
-  if (ltPath && paths.includes(ltPath)) closeLibraryTrimModal();
+  if (paths.some(isTrimmingFile)) closeTrimWindow();
   const editDone = beginLibFileEdit();
   try {
     if (spekScan && paths.includes(spekScan.path)) {
@@ -2733,11 +2354,11 @@ async function openSourcePicker(opts: {
   }
 }
 
-let progressUiTimer: number | null = null;
-function scheduleProgressUiRefresh() {
-  if (progressUiTimer !== null) return;
-  progressUiTimer = window.setTimeout(() => {
-    progressUiTimer = null;
+let progressTimer: number | null = null;
+/** The engine reports many times a second; the screen follows a few times a second. */
+function scheduleProgress() {
+  progressTimer ??= window.setTimeout(() => {
+    showProgress();
     if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null && !viewHome.classList.contains("hidden")) {
       trackRowRefs.forEach(syncTrackRowJob);
     }
@@ -2771,7 +2392,10 @@ function finishTaskbarProgress() {
   taskbarErrorTimer = window.setTimeout(() => setTaskbarProgress(ProgressBarStatus.None), TASKBAR_ERROR_MS);
 }
 
-function updateExportProgressFromQueue() {
+/** Brings the rows, the export button and the taskbar up to date with the last events. */
+function showProgress() {
+  if (progressTimer !== null) clearTimeout(progressTimer);
+  progressTimer = null;
   if (queue.jobs.size === 0) return;
   let sum = 0;
   let counted = 0;
@@ -2793,7 +2417,6 @@ function updateExportProgressFromQueue() {
     updateDownloadButton(own ? Math.round(own.progress) : avg);
   }
   if (queue.activeId !== null) setTaskbarProgress(ProgressBarStatus.Normal, avg);
-  scheduleProgressUiRefresh();
 }
 
 let resolveSeq = 0;
@@ -3057,37 +2680,6 @@ function releaseMediaSession(owner: MediaOwner) {
   ms.setPositionState();
 }
 
-// Local audio: small files play from a Blob, which later edits of the file cannot touch.
-// Large ones are streamed in parts by the Rust `phazmo-media` scheme (local_media.rs).
-const STREAM_MIN_BYTES = 24 * 1024 * 1024;
-const shouldStream = (item: LibraryTrack) => item.sizeBytes >= STREAM_MIN_BYTES;
-
-/** `v` pins the file version: after a change on disk the old URL fails instead of mixing two versions. */
-type DiskAudio = Pick<LibraryTrack, "path" | "sizeBytes" | "modifiedMs">;
-const localStreamUrl = (item: DiskAudio) =>
-  `${convertFileSrc(item.path, "phazmo-media")}?v=${item.modifiedMs}-${item.sizeBytes}`;
-
-function createStreamedAudio(item: DiskAudio): HTMLAudioElement {
-  const audio = new Audio();
-  audio.crossOrigin = "anonymous"; // Must precede src: Web Audio plays silence for media without CORS
-  audio.src = localStreamUrl(item);
-  return audio;
-}
-
-function createAudioBlobUrl(buf: ArrayBuffer, ext: string): string {
-  const mime =
-    ext === "mp3"
-      ? "audio/mpeg"
-      : ext === "flac"
-        ? "audio/flac"
-        : ext === "wav"
-          ? "audio/wav"
-          : ext === "opus" || ext === "ogg"
-            ? "audio/ogg"
-            : "audio/mp4";
-  return URL.createObjectURL(new Blob([buf], { type: mime }));
-}
-
 // Library
 function pauseAllOtherPlayers(except: "preview" | "library" | "trim") {
   if (except !== "preview" && previewAudio && !previewAudio.paused) {
@@ -3098,11 +2690,7 @@ function pauseAllOtherPlayers(except: "preview" | "library" | "trim") {
     libAudio.pause();
     syncMiniPlayerUI();
   }
-  if (except !== "trim" && ltAudio && !ltAudio.paused) {
-    ltAudio.pause();
-    ltIconPlay.classList.remove("hidden");
-    ltIconPause.classList.add("hidden");
-  }
+  if (except !== "trim") pauseTrimWindow();
   // The trim player has no overlay of its own, so media keys must not resume the paused player
   if (except === "trim" && mediaOwner) releaseMediaSession(mediaOwner);
 }
@@ -3112,9 +2700,7 @@ function pauseLibraryIfPlaying() {
 }
 
 function closeModalsForDeletedPath(path: string) {
-  if (ltPath === path && !trimModal.classList.contains("hidden")) {
-    closeLibraryTrimModal();
-  }
+  if (isTrimmingFile(path)) closeTrimWindow();
   if (isEditingTagsOf(path)) closeTagEditor();
 }
 
@@ -3136,6 +2722,8 @@ function syncMiniPlayerUI() {
   const playing = libAudio !== null && !libAudio.paused;
   miniIconPlay.classList.toggle("hidden", playing);
   miniIconPause.classList.toggle("hidden", !playing);
+  const row = playingLibPath ? libNodes.get(playingLibPath)?.el : undefined;
+  row?.querySelector(".lib-eq-overlay")?.classList.toggle("is-paused", !playing);
 }
 
 function syncShuffleLoopUI() {
@@ -3188,15 +2776,11 @@ function playAdjacentLibraryTrack(delta: number, fromAutoEnd = false) {
   }
 
   if (shuffleEnabled) {
-    // Keep shuffle queue valid if folder changed
-    const validSet = new Set(libraryTracks.map((t) => t.path));
-    if (shuffleQueue.length === 0 || !shuffleQueue.some((p) => validSet.has(p))) {
-      rebuildShuffleQueue(playingLibPath);
-    } else if (shufflePos < 0 || shuffleQueue[shufflePos] !== playingLibPath) {
-      const found = shuffleQueue.indexOf(playingLibPath);
-      if (found >= 0) shufflePos = found;
-      else rebuildShuffleQueue(playingLibPath);
-    }
+    // Files may have been deleted, or another folder opened
+    const byPath = new Map(libraryTracks.map((t) => [t.path, t]));
+    shuffleQueue = shuffleQueue.filter((p) => byPath.has(p) || p === playingLibPath);
+    shufflePos = shuffleQueue.indexOf(playingLibPath);
+    if (shufflePos < 0 || !shuffleQueue.some((p) => byPath.has(p))) rebuildShuffleQueue(playingLibPath);
 
     let nextPos = shufflePos + delta;
     if (nextPos >= shuffleQueue.length) {
@@ -3212,8 +2796,7 @@ function playAdjacentLibraryTrack(delta: number, fromAutoEnd = false) {
     }
 
     shufflePos = nextPos;
-    const nextPath = shuffleQueue[shufflePos];
-    const nextItem = libraryTracks.find((t) => t.path === nextPath);
+    const nextItem = byPath.get(shuffleQueue[shufflePos]);
     if (nextItem) playLibraryTrack(nextItem, true);
     return;
   }
@@ -3379,37 +2962,6 @@ function syncPlayingLibraryTrack() {
   if (libStreamUrl && libStreamUrl !== localStreamUrl(item)) reopenLibraryAudio(item, shouldStream(item));
 }
 
-const DUP_MAX_LENGTH_DIFF_SEC = 3;
-
-/** Path -> duplicate group. Same title, artist and length: a trimmed copy or another version is not a duplicate. */
-function computeLibraryDuplicateGroups(): Map<string, string> {
-  const byName = new Map<string, LibraryTrack[]>();
-  for (const it of libraryTracks) {
-    if (it.durationSec <= 0) continue; // unknown length: nothing to compare
-    const key = `${foldText(cleanMusicTitleClient(it.title))}|${foldText(it.artist)}`;
-    const arr = byName.get(key);
-    if (arr) arr.push(it);
-    else byName.set(key, [it]);
-  }
-  const groups = new Map<string, string>();
-  byName.forEach((items, key) => {
-    if (items.length < 2) return;
-    items.sort((a, b) => a.durationSec - b.durationSec);
-    for (let i = 0; i < items.length; ) {
-      let end = i + 1;
-      while (end < items.length && items[end].durationSec - items[i].durationSec <= DUP_MAX_LENGTH_DIFF_SEC) end++;
-      if (end - i > 1) {
-        for (const it of items.slice(i, end)) groups.set(it.path, `${key}|${items[i].durationSec}`);
-      }
-      i = end;
-    }
-  });
-  return groups;
-}
-
-/** Copies made on purpose with Trim or Normalize are never marked for deletion automatically. */
-const isPhazmoCopy = (it: LibraryTrack) => /\((trimmed|-14 LUFS)( \d+)?\)\.[^.]+$/i.test(it.filename);
-
 /** Move files to the Recycle Bin; asks before a permanent delete when the drive has no bin. */
 async function deleteLibraryFiles(paths: string[]) {
   let deleted = 0;
@@ -3504,8 +3056,7 @@ async function scaleBpm(tracks: LibraryTrack[], factor: number) {
   }
 }
 
-/** Harmonic Mix: the track the others have to fit. */
-let harmonicFor: { path: string; key: string; bpm?: number } | null = null;
+let harmonicFor: HarmonicMix | null = null;
 const TEMPO_RANGE_KEY = "phazmo_mix_range";
 /** Shows only tracks within this many percent of the tempo; 0 shows all. */
 let harmonicRange = Number(localStorage.getItem(TEMPO_RANGE_KEY)) || 0;
@@ -3529,6 +3080,7 @@ function syncTempoRange(byTempo: boolean) {
 }
 
 function closeLibCtxMenu() {
+  libCtxSeq++;
   libCtxMenu.classList.add("hidden");
   libCtxMenu.innerHTML = "";
 }
@@ -3574,7 +3126,7 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   e.preventDefault();
   e.stopPropagation();
   closeLibCtxMenu();
-  const seq = ++libCtxSeq;
+  const seq = libCtxSeq;
   // Reading the tag takes a few ms; a slow drive must not hold the menu back
   const inTime = <T,>(work: Promise<T>) => Promise.race([work.catch(() => null), new Promise<null>((r) => window.setTimeout(() => r(null), 250))]);
   const [link, undoable] = await Promise.all([
@@ -3592,7 +3144,7 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
     { label: isPlaying ? "Pause" : "Play", run: () => playLibraryTrack(item) },
     { label: "Edit Tags (Lossless)", run: () => openTagEditor(item) },
     { label: "Auto-ID Track (Fingerprint)", run: async () => { await openTagEditor(item); autoIdentify(); } },
-    { label: "Quick Trim Audio", run: () => openLibraryTrimModal(item) },
+    { label: "Quick Trim Audio", run: () => openTrimWindow(item) },
     { label: "Mini-Spek & LUFS", run: () => openSpekModal(item.title, item.path) },
     { label: "Analyze BPM & Key", run: () => analyzeTrack(item) },
     ...(scaled.some((t) => t.bpm)
@@ -3705,82 +3257,102 @@ function syncLibraryBulkBar(dupTrackCount: number) {
       ? `${selCount} selected${hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ""}`
       : `${dupTrackCount} duplicate files`;
   btnKeepBest.classList.toggle("hidden", !showKeepBest);
-  btnBulkBpm.classList.toggle("hidden", selCount === 0);
-  btnBulkConvert.classList.toggle("hidden", selCount === 0);
-  btnBulkNormalize.classList.toggle("hidden", selCount === 0);
-  btnBulkUsb.classList.toggle("hidden", selCount === 0);
-  btnBulkDelete.classList.toggle("hidden", selCount === 0);
+  [btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkUsb, btnBulkDelete].forEach((b) => b.classList.toggle("hidden", selCount === 0));
   bulkDeleteCount.data = ` (${selCount})`;
   btnBulkAll.textContent = `Select All (${renderedLibPaths.length})`;
   btnBulkAll.classList.toggle("hidden", selCount === 0 || selCount - hiddenCount === renderedLibPaths.length);
   btnBulkClear.classList.toggle("hidden", selCount === 0 && libBulkJob === null);
 }
 
-function qualityRankForTrack(it: LibraryTrack): number {
-  const e = it.ext.toLowerCase();
-  if (e === "flac") return 5;
-  if (e === "wav") return 4;
-  if (e === "m4a") return 3;
-  if (e === "opus") return 2;
-  if (e === "mp3") return 1;
-  return 0;
-}
-
 function selectLowerQualityDuplicates() {
-  const groups = new Map<string, LibraryTrack[]>();
-  const { dupGroups } = getLibraryDuplicatesCached();
-  for (const it of libraryTracks) {
-    const key = dupGroups.get(it.path);
-    if (!key) continue;
-    const arr = groups.get(key) || [];
-    arr.push(it);
-    groups.set(key, arr);
-  }
+  const worse = lowerQualityDuplicates(libraryTracks, getLibraryDuplicatesCached());
   selectedLibPaths.clear();
-  let marked = 0;
-  groups.forEach((items) => {
-    if (items.length < 2) return;
-    const sorted = [...items].sort((a, b) => {
-      const qr = qualityRankForTrack(b) - qualityRankForTrack(a);
-      if (qr !== 0) return qr;
-      return b.sizeBytes - a.sizeBytes;
-    });
-    // Keep sorted[0] (highest quality / largest), mark the rest for deletion
-    for (let i = 1; i < sorted.length; i++) {
-      if (isPhazmoCopy(sorted[i])) continue;
-      selectedLibPaths.add(sorted[i].path);
-      marked++;
-    }
-  });
+  worse.forEach((p) => selectedLibPaths.add(p));
   syncLibrarySelection();
-  showToast(marked > 0 ? `Selected ${marked} lower-quality duplicate${marked === 1 ? "" : "s"}` : "No duplicates found");
+  showToast(worse.length > 0 ? `Selected ${worse.length} lower-quality duplicate${worse.length === 1 ? "" : "s"}` : "No duplicates found");
 }
 
 let cachedLibDupGroups: Map<string, string> | null = null;
 
-function getLibraryDuplicatesCached(): { dupGroups: Map<string, string>; dupTrackCount: number } {
-  cachedLibDupGroups ??= computeLibraryDuplicateGroups();
-  return { dupGroups: cachedLibDupGroups, dupTrackCount: cachedLibDupGroups.size };
-}
+const getLibraryDuplicatesCached = () => (cachedLibDupGroups ??= duplicateGroups(libraryTracks));
 
 // Rows are appended in chunks while scrolling, so big folders open and refresh quickly
 const LIB_CHUNK = 120;
 let libRowsShown = LIB_CHUNK;
 let libViewKey = "";
-let appendLibRows: (() => void) | null = null;
-let hasMoreLibRows = false;
-let buildLibRow: ((item: LibraryTrack, rowIdx: number) => HTMLElement) | null = null;
-const libRowEls = new Map<string, { row: HTMLElement; item: LibraryTrack; rowIdx: number }>();
+/** The tracks of the current view; the first `libRowsShown` of them have a row. */
+let libTracksInView: LibraryTrack[] = [];
+/** Rows, folders and group headings on the screen. An element stays as long as its signature, which covers everything it shows. */
+const libNodes = new Map<string, { el: HTMLElement; signature: string }>();
 
-/** Rebuild one visible row after its state changed; the rest of the list stays as it is. */
+function libNode(key: string, signature: string, build: () => HTMLElement): HTMLElement {
+  let node = libNodes.get(key);
+  if (node?.signature !== signature) libNodes.set(key, (node = { el: build(), signature }));
+  return node.el;
+}
+
+function libRowFor(item: LibraryTrack): HTMLElement {
+  const isPlaying = playingLibPath === item.path;
+  const isConfirming = confirmingDeletePath === item.path;
+  const isDup = getLibraryDuplicatesCached().has(item.path);
+  const showMusical = config?.autoBpmKey !== false;
+  const note = harmonicFor && item.path !== harmonicFor.path ? mixNoteFor(harmonicFor, item) : null;
+  const folder = subfolderLabel(item);
+  const signature = JSON.stringify([item, isPlaying, isConfirming, isDup, showMusical, note, folder]);
+  const row = libNode(item.path, signature, () => buildLibRow(item, { isPlaying, isConfirming, isDup, showMusical, note, folder }));
+  showRowSelected(row, selectedLibPaths.has(item.path));
+  return row;
+}
+
+/** Elements for the tracks from `start` to `end` of the view, with a heading above each duplicate group. */
+function libRowsFor(start: number, end: number): HTMLElement[] {
+  const dupGroups = getLibraryDuplicatesCached();
+  return libTracksInView.slice(start, end).flatMap((item, i) => {
+    const row = libRowFor(item);
+    const group = dupGroups.get(item.path);
+    const before = libTracksInView[start + i - 1];
+    if (libFilterExt !== "dups" || !group || (before && dupGroups.get(before.path) === group)) return [row];
+    const title = `${item.title}${item.artist ? ` — ${item.artist}` : ""}`;
+    return [libNode(`group|${group}`, title, () => buildLibGroupHead(title)), row];
+  });
+}
+
+function buildLibGroupHead(title: string): HTMLElement {
+  const head = document.createElement("div");
+  head.className = "lib-dup-group-head";
+  head.innerHTML = `<span></span><span>DUPLICATE GROUP</span>`;
+  (head.firstElementChild as HTMLElement).textContent = title;
+  return head;
+}
+
+/** Makes these elements the content of the list. Those already in place are not touched. */
+function placeInLibList(els: HTMLElement[]) {
+  const wanted = new Set<Element>(els);
+  for (const el of [...libListEl.children]) if (!wanted.has(el)) el.remove();
+  libNodes.forEach(({ el }, key) => { if (!wanted.has(el)) libNodes.delete(key); });
+  let next = libListEl.firstElementChild;
+  for (const el of els) {
+    if (el === next) next = next.nextElementSibling;
+    else libListEl.insertBefore(el, next);
+  }
+}
+
+/** The next rows are added when the last one comes near. */
+function watchLibListEnd() {
+  const hasMore = libRowsShown < libTracksInView.length;
+  libEndObserver.disconnect();
+  if (hasMore && libListEl.lastElementChild) libEndObserver.observe(libListEl.lastElementChild);
+}
+
+/** Show one visible row again after its state changed; the rest of the list stays as it is. */
 function refreshLibRow(path: string) {
-  const old = libRowEls.get(path);
-  if (!old || !buildLibRow) return;
-  const wasLast = old.row === libListEl.lastElementChild;
-  libRowObserver.unobserve(old.row);
-  const row = buildLibRow(old.item, old.rowIdx);
-  old.row.replaceWith(row);
-  if (wasLast && hasMoreLibRows) libRowObserver.observe(row);
+  const old = libNodes.get(path)?.el;
+  const item = old && libTracksInView.find((t) => t.path === path);
+  if (!item) return;
+  const row = libRowFor(item);
+  if (row === old) return;
+  old.replaceWith(row);
+  watchLibListEnd();
 }
 
 /** New BPM or key: sorting and filters may depend on it, otherwise one row is enough. */
@@ -3790,27 +3362,30 @@ function refreshLibRowMusical(path: string) {
   } else refreshLibRow(path);
 }
 
+function showRowSelected(row: HTMLElement, selected: boolean) {
+  if (row.classList.contains("is-selected") === selected) return;
+  row.classList.toggle("is-selected", selected);
+  row.querySelector<HTMLInputElement>(".lib-select-cb input")!.checked = selected;
+}
+
 /** Show the current selection on the rows and in the bulk bar. */
 function syncLibrarySelection() {
-  libRowEls.forEach(({ row }, path) => {
-    const selected = selectedLibPaths.has(path);
-    if (row.classList.contains("is-selected") === selected) return;
-    row.classList.toggle("is-selected", selected);
-    const cb = row.querySelector<HTMLInputElement>(".lib-select-cb input");
-    if (cb) cb.checked = selected;
-  });
-  syncLibraryBulkBar(getLibraryDuplicatesCached().dupTrackCount);
+  for (const { path } of libTracksInView.slice(0, libRowsShown)) {
+    const node = libNodes.get(path);
+    if (node) showRowSelected(node.el, selectedLibPaths.has(path));
+  }
+  syncLibraryBulkBar(getLibraryDuplicatesCached().size);
 }
 
 /** Scroll to a track of the current list and flash it. False when the list does not show it. */
 function locateLibraryRow(path: string): boolean {
   const idx = renderedLibPaths.indexOf(path);
   if (idx < 0) return false;
-  if (!libRowEls.has(path)) {
+  if (!libNodes.has(path)) {
     libRowsShown = idx + LIB_CHUNK;
     renderLibraryList();
   }
-  const el = libRowEls.get(path)?.row;
+  const el = libNodes.get(path)?.el;
   if (!el) return false;
   el.scrollIntoView({ behavior: "smooth", block: "center" });
   el.classList.add("setting-row-flash");
@@ -3825,25 +3400,23 @@ function clearLibraryFilters() {
   document.querySelectorAll<HTMLButtonElement>(".filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
 }
 const libCoverTargets = new WeakMap<Element, LibraryTrack>();
-const libRowObserver = new IntersectionObserver(
-  (entries) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      libRowObserver.unobserve(entry.target);
-      const item = libCoverTargets.get(entry.target);
-      if (!item) {
-        appendLibRows?.();
-        continue;
-      }
-      const placeholder = entry.target;
-      getLibraryCover(item).then((cover) => {
-        if (!cover || !placeholder.isConnected) return;
-        placeholder.replaceWith(createLibArt(cover));
-      });
-    }
-  },
-  { root: viewLibrary.querySelector(".tab-scroll"), rootMargin: "600px 0px" }
-);
+const LIB_OBSERVER_AREA = { root: viewLibrary.querySelector(".tab-scroll"), rootMargin: "600px 0px" };
+const libCoverObserver = new IntersectionObserver((entries) => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue;
+    libCoverObserver.unobserve(target);
+    getLibraryCover(libCoverTargets.get(target)!).then((cover) => {
+      if (cover && target.isConnected) target.replaceWith(createLibArt(cover));
+    });
+  }
+}, LIB_OBSERVER_AREA);
+const libEndObserver = new IntersectionObserver((entries) => {
+  if (!entries.some((e) => e.isIntersecting)) return;
+  const start = libRowsShown;
+  libRowsShown += LIB_CHUNK;
+  libListEl.append(...libRowsFor(start, libRowsShown));
+  watchLibListEnd();
+}, LIB_OBSERVER_AREA);
 
 /** " · Folder" for tracks from a subfolder of the open one. */
 function subfolderLabel(item: LibraryTrack): string {
@@ -3852,26 +3425,12 @@ function subfolderLabel(item: LibraryTrack): string {
   return dir.length > libCurrentDir.length + 1 ? ` · ${dir.slice(dir.lastIndexOf("\\") + 1)}` : "";
 }
 
-/** Ascending by a number; tracks without a value (Infinity) go last. */
-function sortLibraryBy(tracks: LibraryTrack[], value: (t: LibraryTrack) => number): LibraryTrack[] {
-  return tracks
-    .map((t) => ({ t, v: value(t) }))
-    .sort((a, b) => (a.v === b.v ? a.t.title.localeCompare(b.t.title) : a.v - b.v))
-    .map(({ t }) => t);
-}
-
 function renderLibraryList() {
-  const focusedRow = document.activeElement?.matches(".lib-select-cb input") ? document.activeElement.closest(".lib-item") : null;
-  const focusedPath = focusedRow && [...libRowEls].find(([, { row }]) => row === focusedRow)?.[0];
+  const dupGroups = getLibraryDuplicatesCached();
   libCountEl.textContent = String(libraryTracks.length);
-  libRowObserver.disconnect();
-  libListEl.innerHTML = "";
-  libRowEls.clear();
-  hasMoreLibRows = false;
-  const { dupGroups, dupTrackCount } = getLibraryDuplicatesCached();
-  libDupCount.textContent = String(dupTrackCount);
-  pillDups.classList.toggle("hidden", dupTrackCount === 0);
-  if (libFilterExt === "dups" && dupTrackCount === 0) {
+  libDupCount.textContent = String(dupGroups.size);
+  pillDups.classList.toggle("hidden", dupGroups.size === 0);
+  if (libFilterExt === "dups" && dupGroups.size === 0) {
     libFilterExt = "all";
     document.querySelectorAll<HTMLButtonElement>(".filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
   }
@@ -3879,567 +3438,292 @@ function renderLibraryList() {
   if (harmonicFor) {
     // Its BPM or key may have been corrected since the click
     const now = libraryTracks.find((t) => t.path === harmonicFor?.path);
-    if (now) harmonicFor = { path: now.path, key: parseCamelotLabel(now.initialKey ?? "").camelot || harmonicFor.key, bpm: now.bpm };
+    if (now) harmonicFor = { path: now.path, key: camelotOf(now) || harmonicFor.key, bpm: now.bpm };
+    pillHarmonic.textContent = `Harmonic ${harmonicFor.key} (${Array.from(getHarmonicCompatibleKeys(harmonicFor.key)).join("·")}) ×`;
   }
-  const mix = harmonicFor;
-  const compatibleKeys = mix ? getHarmonicCompatibleKeys(mix.key) : null;
-  if (mix && compatibleKeys) {
-    pillHarmonic.textContent = `Harmonic ${mix.key} (${Array.from(compatibleKeys).join("·")}) ×`;
-    pillHarmonic.classList.remove("hidden");
-  } else {
-    pillHarmonic.classList.add("hidden");
-  }
-  const tempoFit = (t: LibraryTrack) => (mix?.bpm && t.bpm ? matchTempo(mix.bpm, t.bpm) : null);
-  const sortsByTempo = Boolean(mix?.bpm) && libFilterExt !== "dups";
-  syncTempoRange(sortsByTempo);
+  pillHarmonic.classList.toggle("hidden", !harmonicFor);
 
   const q = foldText(libSearchInput.value);
-  const matchingFolders =
-    libFilterExt === "all" && !mix
-      ? libraryFolders.filter((f) => !q || foldText(f.name).includes(q))
-      : [];
-  let filtered = libraryTracks.filter((it) => {
-    if (libFilterExt === "dups") {
-      if (!dupGroups.has(it.path)) return false;
-    } else if (libFilterExt !== "all" && it.ext.toLowerCase() !== libFilterExt) {
-      return false;
-    }
-    if (compatibleKeys) {
-      const cam = parseCamelotLabel(it.initialKey ?? "").camelot;
-      if (!cam || !compatibleKeys.has(cam)) return false;
-      // Tracks without BPM stay in the list, at its end
-      const fit = tempoFit(it);
-      if (sortsByTempo && harmonicRange && fit && !isInTempoRange(fit, harmonicRange)) return false;
-    }
-    if (q) {
-      const keyStr = (it.initialKey ?? "").toLowerCase();
-      const bpmStr = it.bpm ? formatBpm(it.bpm) : "";
-      if (
-        !foldText(it.title).includes(q) &&
-        !foldText(it.artist).includes(q) &&
-        !foldText(it.album ?? "").includes(q) &&
-        !keyStr.includes(q) &&
-        !(bpmStr && bpmStr.includes(q))
-      ) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  if (libFilterExt === "dups") {
-    // Group duplicates together cleanly by title|artist, best quality first
-    filtered = [...filtered].sort((a, b) => {
-      const ka = dupGroups.get(a.path) ?? "";
-      const kb = dupGroups.get(b.path) ?? "";
-      if (ka !== kb) return ka.localeCompare(kb);
-      const qr = qualityRankForTrack(b) - qualityRankForTrack(a);
-      return qr !== 0 ? qr : b.sizeBytes - a.sizeBytes;
-    });
-  } else if (sortsByTempo) {
-    filtered = sortLibraryBy(filtered, (t) => {
-      const fit = tempoFit(t);
-      return t.path === mix?.path ? -1 : fit ? Math.abs(fit.percent) : Infinity;
-    });
-  } else if (libSortBy === "name") {
-    filtered = [...filtered].sort((a, b) => a.title.localeCompare(b.title));
-  } else if (libSortBy === "artist") {
-    filtered = [...filtered].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
-  } else if (libSortBy === "bpm") {
-    filtered = sortLibraryBy(filtered, (t) => t.bpm || Infinity);
-  } else if (libSortBy === "key") {
-    // Camelot wheel order: 1A, 1B, 2A…
-    filtered = sortLibraryBy(filtered, (t) => {
-      const cam = parseCamelotLabel(t.initialKey ?? "").camelot;
-      return cam ? parseInt(cam, 10) * 2 + (cam.endsWith("B") ? 1 : 0) : Infinity;
-    });
-  } else if (libSortBy === "size") {
-    filtered = [...filtered].sort((a, b) => b.sizeBytes - a.sizeBytes);
-  } else {
-    filtered = [...filtered].sort((a, b) => b.modifiedMs - a.modifiedMs);
-  }
-
-  renderedLibPaths = filtered.map((t) => t.path);
+  const view: LibraryView = { ext: libFilterExt, sort: libSortBy, text: q, mix: harmonicFor, tempoRange: harmonicRange };
+  syncTempoRange(sortsByTempo(view));
+  libTracksInView = visibleTracks(libraryTracks, view, dupGroups);
+  renderedLibPaths = libTracksInView.map((t) => t.path);
+  const folders = libFilterExt === "all" && !harmonicFor ? libraryFolders.filter((f) => !q || foldText(f.name).includes(q)) : [];
   // BPM and Key get their own columns as soon as one track of the list has them
   libListEl.classList.toggle(
     "has-musical",
-    config?.autoBpmKey !== false && filtered.some((t) => t.bpm || t.initialKey)
+    config?.autoBpmKey !== false && libTracksInView.some((t) => t.bpm || t.initialKey)
   );
-  syncLibraryBulkBar(dupTrackCount);
-
-  if (filtered.length === 0 && matchingFolders.length === 0) {
-    if (libLoadError) {
-      const failed = createEmptyState("Could not open this folder.", "Retry", refreshLibrary);
-      failed.title = libLoadError;
-      libListEl.appendChild(failed);
-    } else if (q) {
-      libListEl.appendChild(createEmptyState("No matching tracks or folders.", "Clear Search", () => {
-        libSearchInput.value = "";
-        renderLibraryList();
-      }));
-    } else if (libFilterExt !== "all" || mix) {
-      libListEl.appendChild(createEmptyState("No matching tracks.", "Show All", () => {
-        clearLibraryFilters();
-        renderLibraryList();
-      }));
-    } else {
-      libListEl.innerHTML = `<div class="lib-empty">This folder is empty.</div>`;
-    }
-    return;
-  }
-
-  // Render subfolders first so playlists/albums are neatly grouped and browsable
-  matchingFolders.forEach((folder) => {
-    const frow = document.createElement("div");
-    frow.className = "lib-folder-item";
-    frow.title = `Open folder: ${folder.name}`;
-    frow.addEventListener("click", () => {
-      libCurrentDir = folder.path;
-      libSearchInput.value = "";
-      selectedLibPaths.clear();
-      refreshLibrary();
-    });
-
-    const ficon = document.createElement("div");
-    ficon.className = "lib-folder-icon";
-    ficon.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
-
-    const fmeta = document.createElement("div");
-    fmeta.className = "lib-item-meta";
-    const ftitle = document.createElement("div");
-    ftitle.className = "lib-item-title";
-    ftitle.textContent = folder.name;
-    const fsub = document.createElement("div");
-    fsub.className = "lib-item-sub";
-    fsub.textContent = `${folder.trackCount} ${folder.trackCount === 1 ? "track" : "tracks"} · Folder`;
-    fmeta.append(ftitle, fsub);
-
-    const chev = document.createElement("span");
-    chev.className = "lib-folder-chevron";
-    chev.textContent = "›";
-
-    frow.append(ficon, fmeta, chev);
-    libListEl.appendChild(frow);
-  });
+  syncLibraryBulkBar(dupGroups.size);
 
   // Keep the scrolled depth when only row state changed; start over for a different view
-  const viewKey = [libCurrentDir, libSubfolders, libFilterExt, libSortBy, mix?.path, harmonicRange, q].join("|");
+  const viewKey = [libCurrentDir, libSubfolders, libFilterExt, libSortBy, harmonicFor?.path, harmonicRange, q].join("|");
   if (viewKey !== libViewKey) {
     libViewKey = viewKey;
     libRowsShown = LIB_CHUNK;
   }
 
-  let lastDupGroupKey = "";
-  const appendRow = (item: LibraryTrack, rowIdx: number) => {
-    const dupKey = dupGroups.get(item.path);
-    if (libFilterExt === "dups" && dupKey && dupKey !== lastDupGroupKey) {
-      lastDupGroupKey = dupKey;
-      const groupHead = document.createElement("div");
-      groupHead.className = "lib-dup-group-head";
-      groupHead.innerHTML = `<span></span><span>DUPLICATE GROUP</span>`;
-      (groupHead.firstElementChild as HTMLElement).textContent = `${item.title}${item.artist ? ` — ${item.artist}` : ""}`;
-      libListEl.appendChild(groupHead);
-    }
-    libListEl.appendChild(buildRow(item, rowIdx));
-  };
+  const focused = document.activeElement?.closest(".lib-select-cb input") ?? null;
+  const focusedPath = focused && libTracksInView.find((t) => libNodes.get(t.path)?.el.contains(focused))?.path;
+  // Subfolders first so playlists/albums are neatly grouped and browsable
+  const els = [
+    ...folders.map((f) => libNode(`folder|${f.path}`, JSON.stringify(f), () => buildLibFolder(f))),
+    ...libRowsFor(0, libRowsShown),
+  ];
+  placeInLibList(els.length > 0 ? els : [buildLibEmptyState(q)]);
+  watchLibListEnd();
+  // A moved or new row does not have the keyboard focus of the old one
+  if (focusedPath) libNodes.get(focusedPath)?.el.querySelector<HTMLInputElement>(".lib-select-cb input")?.focus({ preventScroll: true });
+}
 
-  const buildRow = (item: LibraryTrack, rowIdx: number): HTMLElement => {
-    const dupKey = dupGroups.get(item.path);
-    const isSelected = selectedLibPaths.has(item.path);
-    const row = document.createElement("div");
-    row.className = `lib-item${playingLibPath === item.path ? " playing" : ""}${isSelected ? " is-selected" : ""}`;
-    row.draggable = true;
-    row.title = "Click to play · Shift+Click checkbox for range select · Drag out to DAW/Desktop";
-    row.addEventListener("dragstart", (e) => {
-      startFileDrag(e, item.path);
+function buildLibEmptyState(q: string): HTMLElement {
+  if (libLoadError) {
+    const failed = createEmptyState("Could not open this folder.", "Retry", refreshLibrary);
+    failed.title = libLoadError;
+    return failed;
+  }
+  if (q) {
+    return createEmptyState("No matching tracks or folders.", "Clear Search", () => {
+      libSearchInput.value = "";
+      renderLibraryList();
     });
-    row.addEventListener("click", () => playLibraryTrack(item));
-    row.addEventListener("contextmenu", (e) => openLibCtxMenu(e, item));
+  }
+  if (libFilterExt !== "all" || harmonicFor) {
+    return createEmptyState("No matching tracks.", "Show All", () => {
+      clearLibraryFilters();
+      renderLibraryList();
+    });
+  }
+  const empty = document.createElement("div");
+  empty.className = "lib-empty";
+  empty.textContent = "This folder is empty.";
+  return empty;
+}
 
-    // Multi-select checkbox with Shift+Click range support
-    const cbWrap = document.createElement("label");
-    cbWrap.className = "check-row lib-select-cb";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.checked = isSelected;
-    const cbBox = document.createElement("span");
-    cbBox.className = "check-box";
-    cbWrap.addEventListener("click", (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      const willSelect = !selectedLibPaths.has(item.path);
-      if (e.shiftKey && lastClickedLibIdx !== null) {
-        const lo = Math.min(lastClickedLibIdx, rowIdx);
-        const hi = Math.max(lastClickedLibIdx, rowIdx);
-        for (let i = lo; i <= hi; i++) {
-          const p = renderedLibPaths[i];
-          if (p) {
-            if (willSelect) selectedLibPaths.add(p);
-            else selectedLibPaths.delete(p);
-          }
+function buildLibFolder(folder: LibraryFolder): HTMLElement {
+  const frow = document.createElement("div");
+  frow.className = "lib-folder-item";
+  frow.title = `Open folder: ${folder.name}`;
+  frow.addEventListener("click", () => {
+    libCurrentDir = folder.path;
+    libSearchInput.value = "";
+    selectedLibPaths.clear();
+    refreshLibrary();
+  });
+
+  const ficon = document.createElement("div");
+  ficon.className = "lib-folder-icon";
+  ficon.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
+
+  const fmeta = document.createElement("div");
+  fmeta.className = "lib-item-meta";
+  const ftitle = document.createElement("div");
+  ftitle.className = "lib-item-title";
+  ftitle.textContent = folder.name;
+  const fsub = document.createElement("div");
+  fsub.className = "lib-item-sub";
+  fsub.textContent = `${folder.trackCount} ${folder.trackCount === 1 ? "track" : "tracks"} · Folder`;
+  fmeta.append(ftitle, fsub);
+
+  const chev = document.createElement("span");
+  chev.className = "lib-folder-chevron";
+  chev.textContent = "›";
+
+  frow.append(ficon, fmeta, chev);
+  return frow;
+}
+
+interface LibRowState {
+  isPlaying: boolean;
+  isConfirming: boolean;
+  isDup: boolean;
+  showMusical: boolean;
+  /** How the track fits in Harmonic Mix */
+  note: string | null;
+  folder: string;
+}
+
+function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showMusical, note, folder }: LibRowState): HTMLElement {
+  const row = document.createElement("div");
+  row.className = `lib-item${isPlaying ? " playing" : ""}`;
+  row.draggable = true;
+  row.title = "Click to play · Shift+Click checkbox for range select · Drag out to DAW/Desktop";
+  row.addEventListener("dragstart", (e) => {
+    startFileDrag(e, item.path);
+  });
+  row.addEventListener("click", () => playLibraryTrack(item));
+  row.addEventListener("contextmenu", (e) => openLibCtxMenu(e, item));
+
+  // Multi-select checkbox with Shift+Click range support
+  const cbWrap = document.createElement("label");
+  cbWrap.className = "check-row lib-select-cb";
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  const cbBox = document.createElement("span");
+  cbBox.className = "check-box";
+  cbWrap.addEventListener("click", (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const willSelect = !selectedLibPaths.has(item.path);
+    const rowIdx = renderedLibPaths.indexOf(item.path);
+    if (e.shiftKey && lastClickedLibIdx !== null) {
+      const lo = Math.min(lastClickedLibIdx, rowIdx);
+      const hi = Math.max(lastClickedLibIdx, rowIdx);
+      for (let i = lo; i <= hi; i++) {
+        const p = renderedLibPaths[i];
+        if (p) {
+          if (willSelect) selectedLibPaths.add(p);
+          else selectedLibPaths.delete(p);
         }
-      } else {
-        if (willSelect) selectedLibPaths.add(item.path);
-        else selectedLibPaths.delete(item.path);
       }
-      lastClickedLibIdx = rowIdx;
-      syncLibrarySelection();
-      // Space on the checkbox itself: the browser takes its change back after preventDefault
-      if (e.target === cb) setTimeout(() => { cb.checked = selectedLibPaths.has(item.path); });
-    });
-    cbWrap.append(cb, cbBox);
-    row.appendChild(cbWrap);
-
-    const artWrap = document.createElement("div");
-    artWrap.className = "lib-art-wrap";
-    const knownCover = libCoverCache.get(libCoverKey(item))?.url;
-    if (knownCover) {
-      artWrap.appendChild(createLibArt(knownCover));
     } else {
-      const ph = document.createElement("div");
-      ph.className = "lib-art-placeholder";
-      ph.innerHTML = NOTE_ICON;
-      artWrap.appendChild(ph);
-      libCoverTargets.set(ph, item);
-      libRowObserver.observe(ph);
+      if (willSelect) selectedLibPaths.add(item.path);
+      else selectedLibPaths.delete(item.path);
     }
-    if (playingLibPath === item.path) {
-      const eq = document.createElement("div");
-      eq.className = `lib-eq-overlay${!libAudio || libAudio.paused ? " is-paused" : ""}`;
-      eq.innerHTML = "<span></span><span></span><span></span>";
-      artWrap.appendChild(eq);
-    }
-    row.appendChild(artWrap);
+    lastClickedLibIdx = rowIdx;
+    syncLibrarySelection();
+    // Space on the checkbox itself: the browser takes its change back after preventDefault
+    if (e.target === cb) setTimeout(() => { cb.checked = selectedLibPaths.has(item.path); });
+  });
+  cbWrap.append(cb, cbBox);
+  row.appendChild(cbWrap);
 
-    const meta = document.createElement("div"); meta.className = "lib-item-meta";
-    const t = document.createElement("div"); t.className = "lib-item-title"; t.textContent = item.title;
-    if (dupKey) {
-      const tag = document.createElement("span");
-      tag.className = "lib-dup-tag";
-      tag.textContent = "DUP";
-      t.appendChild(tag);
-    }
-    const sizeMb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
-    const sub = document.createElement("div"); sub.className = "lib-item-sub";
-    sub.textContent = `${item.artist || item.ext.toUpperCase()}${item.durationSec > 0 ? ` · ${formatSec(item.durationSec)}` : ""} · ${item.ext.toUpperCase()} · ${sizeMb} MB${subfolderLabel(item)}`;
-    if (mix && item.path !== mix.path) {
-      const note = document.createElement("span");
-      note.className = "lib-mix-note";
-      note.textContent = mix.bpm ? mixNote(tempoFit(item), keyRelation(mix.key, parseCamelotLabel(item.initialKey ?? "").camelot)) : keyRelation(mix.key, parseCamelotLabel(item.initialKey ?? "").camelot);
-      sub.prepend(note, " · ");
-    }
-    meta.append(t, sub);
-
-    const actions = document.createElement("div");
-    actions.className = "lib-row-actions";
-
-    const showMusical = config?.autoBpmKey !== false;
-    const displayBpm = showMusical ? item.bpm : undefined;
-    const displayKeyRaw = showMusical ? item.initialKey : undefined;
-
-    const musicalTags = document.createElement("div");
-    musicalTags.className = "lib-musical-tags";
-    const bpmSlot = document.createElement("span");
-    const keySlot = document.createElement("span");
-    musicalTags.append(bpmSlot, keySlot);
-    if (displayBpm) {
-      const bpmPill = document.createElement("span");
-      bpmPill.className = "musical-pill";
-      applyPillPalette(bpmPill, getBpmPalette(displayBpm));
-      bpmPill.textContent = `${formatBpm(displayBpm)} BPM`;
-      bpmPill.title = `Tempo: ${formatBpm(displayBpm)} BPM`;
-      bpmSlot.appendChild(bpmPill);
-    }
-    if (displayKeyRaw) {
-      const parsedKey = parseCamelotLabel(displayKeyRaw);
-      const keyPill = document.createElement("button");
-      keyPill.type = "button";
-      keyPill.className = "bpm-badge";
-      applyPillPalette(keyPill, getCamelotPalette(parsedKey.camelot));
-      keyPill.textContent = parsedKey.shortLabel;
-      keyPill.title = `Key: ${displayKeyRaw} · click for Harmonic Mix Match`;
-      keyPill.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (parsedKey.camelot) {
-          harmonicFor = harmonicFor?.path === item.path ? null : { path: item.path, key: parsedKey.camelot, bpm: item.bpm };
-          renderLibraryList();
-        } else {
-          libSearchInput.value = displayKeyRaw;
-          renderLibraryList();
-        }
-      });
-      keySlot.appendChild(keyPill);
-    }
-
-    const btnTags = document.createElement("button");
-    btnTags.type = "button"; btnTags.className = "lib-action-btn"; btnTags.textContent = "Tags";
-    btnTags.title = "Edit metadata & cover art (lossless)";
-    btnTags.addEventListener("click", (e) => { e.stopPropagation(); openTagEditor(item); });
-
-    const btnTrim = document.createElement("button");
-    btnTrim.type = "button"; btnTrim.className = "lib-action-btn"; btnTrim.textContent = "Trim";
-    btnTrim.title = "Quick trim audio file";
-    btnTrim.addEventListener("click", (e) => { e.stopPropagation(); openLibraryTrimModal(item); });
-
-    const btnBpm = document.createElement("button");
-    btnBpm.type = "button";
-    btnBpm.className = "lib-action-btn";
-    btnBpm.textContent = "BPM";
-    btnBpm.title = "Analyze BPM & Camelot Key (writes TBPM/TKEY tags)";
-    if (!showMusical || (displayBpm && displayKeyRaw)) btnBpm.classList.add("hidden");
-    btnBpm.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      btnBpm.disabled = true;
-      btnBpm.textContent = "…";
-      await analyzeTrack(item);
-      btnBpm.textContent = "BPM";
-      btnBpm.disabled = false;
-    });
-
-    const btnSpek = document.createElement("button");
-    btnSpek.type = "button"; btnSpek.className = "lib-action-btn"; btnSpek.textContent = "Spek";
-    btnSpek.title = "Inspect real frequency cutoff & spectrogram";
-    btnSpek.addEventListener("click", (e) => { e.stopPropagation(); openSpekModal(item.title, item.path); });
-
-    const btnRev = document.createElement("button");
-    btnRev.type = "button"; btnRev.className = "lib-action-btn"; btnRev.textContent = "Folder";
-    btnRev.title = "Reveal in Explorer";
-    btnRev.addEventListener("click", (e) => { e.stopPropagation(); invoke("reveal_in_explorer", { path: item.path }).catch(() => {}); });
-
-    const isConfirming = confirmingDeletePath === item.path;
-    const btnDel = document.createElement("button");
-    btnDel.type = "button";
-    btnDel.className = `lib-action-btn danger${isConfirming ? " confirming" : ""}`;
-    btnDel.textContent = isConfirming ? "Confirm?" : "Del";
-    btnDel.title = "Move file to the Recycle Bin";
-    btnDel.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      if (confirmingDeletePath !== item.path) {
-        const previous = confirmingDeletePath;
-        confirmingDeletePath = item.path;
-        if (previous) refreshLibRow(previous);
-        refreshLibRow(item.path);
-        return;
-      }
-      confirmingDeletePath = null;
-      await deleteLibraryFiles([item.path]);
-    });
-
-    actions.append(btnBpm, btnTags, btnTrim, btnSpek, btnRev, btnDel);
-    row.append(meta, musicalTags, actions);
-    libRowEls.set(item.path, { row, item, rowIdx });
-    return row;
-  };
-  buildLibRow = buildRow;
-
-  let shown = 0;
-  const appendUpTo = (count: number) => {
-    const end = Math.min(count, filtered.length);
-    for (; shown < end; shown++) appendRow(filtered[shown], shown);
-    const last = libListEl.lastElementChild;
-    hasMoreLibRows = shown < filtered.length;
-    if (hasMoreLibRows && last) libRowObserver.observe(last);
-  };
-  appendLibRows = () => {
-    libRowsShown = shown + LIB_CHUNK;
-    appendUpTo(libRowsShown);
-  };
-  appendUpTo(libRowsShown);
-  if (focusedPath) libRowEls.get(focusedPath)?.row.querySelector<HTMLInputElement>(".lib-select-cb input")?.focus({ preventScroll: true });
-}
-
-function stopLibraryTrimAudio() {
-  if (ltRafId !== null) { cancelAnimationFrame(ltRafId); ltRafId = null; }
-  if (ltAudio) { ltAudio.pause(); ltAudio.src = ""; ltAudio = null; }
-  if (ltAudioUrl) { URL.revokeObjectURL(ltAudioUrl); ltAudioUrl = null; }
-  ltIconPlay.classList.remove("hidden");
-  ltIconPause.classList.add("hidden");
-}
-
-function closeLibraryTrimModal() {
-  stopLibraryTrimAudio();
-  ltPath = null;
-  trimModal.classList.add("hidden");
-}
-
-function drawLibraryTrimWave() {
-  const rect = ltWaveWrap.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.round(rect.width * dpr);
-  const h = Math.round(rect.height * dpr);
-  if (ltWaveCanvas.width !== w || ltWaveCanvas.height !== h) {
-    ltWaveCanvas.width = w; ltWaveCanvas.height = h;
-  }
-  const ctx = ltWaveCanvas.getContext("2d");
-  if (!ctx) return;
-  ctx.clearRect(0, 0, w, h);
-
-  const bars = ltBars.length > 0 ? ltBars : Array(120).fill(32);
-  const n = bars.length;
-  const gap = Math.max(1, Math.round(1.5 * dpr));
-  const bw = Math.max(1, (w - gap * (n - 1)) / n);
-  const cur = ltScrubbing && ltScrubSec !== null ? ltScrubSec : ltAudio ? ltAudio.currentTime : ltStart;
-  const dur = Math.max(0.1, ltDur);
-
-  for (let i = 0; i < n; i++) {
-    const tSec = ((i + 0.5) / n) * dur;
-    const amp = Math.max(4, bars[i]) / 100;
-    const bh = Math.max(2 * dpr, amp * h * 0.74);
-    const x = i * (bw + gap);
-    const y = (h - bh) / 2;
-    if (tSec < ltStart || tSec > ltEnd) ctx.fillStyle = "rgba(255,255,255,0.10)";
-    else if (tSec <= cur) ctx.fillStyle = "#e78a53";
-    else ctx.fillStyle = "#5f8787";
-    ctx.fillRect(x, y, bw, bh);
-  }
-  const px = Math.round((cur / dur) * w);
-  ctx.fillStyle = "#f4f4f6";
-  ctx.fillRect(px, 0, Math.max(1.5, 1.5 * dpr), h);
-
-  ltHandleStart.style.left = `${(ltStart / dur) * 100}%`;
-  ltHandleEnd.style.left = `${(ltEnd / dur) * 100}%`;
-  ltStartLbl.textContent = formatMs(ltStart);
-  ltEndLbl.textContent = formatMs(ltEnd);
-  ltPlayhead.textContent = formatMs(cur);
-  const clipLen = Math.max(0, ltEnd - ltStart);
-  ltClipDuration.textContent = `Clip: ${formatMs(clipLen)}`;
-  ltHint.classList.toggle("hidden", isTrimmed(ltStart, ltEnd, dur));
-}
-
-function moveLibraryTrimHandle(which: "start" | "end", sec: number) {
-  ltLastHandle = which;
-  if (which === "start") {
-    ltStart = clampStart(sec, ltEnd);
-    if (ltAudio) ltAudio.currentTime = ltStart;
+  const artWrap = document.createElement("div");
+  artWrap.className = "lib-art-wrap";
+  const knownCover = libCoverCache.get(libCoverKey(item))?.url;
+  if (knownCover) {
+    artWrap.appendChild(createLibArt(knownCover));
   } else {
-    ltEnd = clampEnd(sec, ltStart, ltDur);
+    const ph = document.createElement("div");
+    ph.className = "lib-art-placeholder";
+    ph.innerHTML = NOTE_ICON;
+    artWrap.appendChild(ph);
+    libCoverTargets.set(ph, item);
+    libCoverObserver.observe(ph);
   }
-  drawLibraryTrimWave();
-}
-
-function startLibraryTrimLoop() {
-  if (ltRafId !== null) cancelAnimationFrame(ltRafId);
-  const tick = () => {
-    if (ltAudio && !ltAudio.paused) {
-      if (ltAudio.currentTime >= ltEnd) {
-        ltAudio.pause(); ltAudio.currentTime = ltStart;
-        ltIconPlay.classList.remove("hidden"); ltIconPause.classList.add("hidden");
-        drawLibraryTrimWave(); ltRafId = null; return;
-      }
-      drawLibraryTrimWave();
-      ltRafId = requestAnimationFrame(tick);
-    } else { ltRafId = null; }
-  };
-  ltRafId = requestAnimationFrame(tick);
-}
-
-let ltLoadSeq = 0;
-
-async function openLibraryTrimModal(item: LibraryTrack) {
-  const mySeq = ++ltLoadSeq;
-  stopLibraryTrimAudio();
-  ltPath = item.path;
-  ltTitle.textContent = item.title;
-  ltSub.textContent = `${item.filename} · preserves tags & cover art`;
-  ltFadeIn.value = "0";
-  ltFadeOut.value = "0";
-  ltDur = Math.max(1, item.durationSec || 1);
-  ltStart = 0;
-  ltEnd = ltDur;
-  ltLastHandle = "start";
-  ltBars = [];
-  trimModal.classList.remove("hidden");
-  requestAnimationFrame(drawLibraryTrimWave);
-
-  try {
-    let buf: ArrayBuffer | null = null;
-    const readBuf = async () => (buf ??= await invoke<ArrayBuffer>("read_local_audio", { path: item.path }));
-    const isStale = () => mySeq !== ltLoadSeq || ltPath !== item.path;
-    const load = async (streamed: boolean): Promise<HTMLAudioElement | null> => {
-      const blobUrl = streamed ? null : createAudioBlobUrl(await readBuf(), item.ext);
-      const el = blobUrl ? new Audio(blobUrl) : createStreamedAudio(item);
-      el.volume = Math.pow(globalVolume, 2.2);
-      try {
-        await new Promise<void>((res, rej) => {
-          el.onloadedmetadata = () => res();
-          el.onerror = () => rej(new Error("Audio load failed"));
-        });
-      } catch (e) {
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
-        throw e;
-      }
-      if (isStale()) {
-        el.src = "";
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
-        return null;
-      }
-      ltAudioUrl = blobUrl;
-      ltAudio = el;
-      return el;
-    };
-    const audio = shouldStream(item) ? await load(true).catch(() => load(false)) : await load(false);
-    if (!audio) return;
-    if (!ltAudioUrl) {
-      // The file changed under a running stream: continue from a Blob at the same position
-      audio.onerror = async () => {
-        if (ltAudio !== audio) return;
-        const sec = audio.currentTime;
-        const wasPlaying = !audio.paused;
-        try {
-          const el = await load(false);
-          if (!el) return;
-          el.currentTime = sec;
-          if (wasPlaying) { await el.play(); startLibraryTrimLoop(); }
-        } catch (err) {
-          if (!isStale()) showToast(`Trim load failed: ${err}`);
-        }
-      };
-    }
-    if (audio.duration && Number.isFinite(audio.duration)) {
-      const wasFull = !isTrimmed(0, ltEnd, ltDur);
-      ltDur = audio.duration;
-      ltEnd = wasFull ? ltDur : Math.min(ltEnd, ltDur);
-    }
-    drawLibraryTrimWave();
-
-    // Fast Rust waveform peaks (~70ms) with Web Audio fallback
-    try {
-      const rustPeaks = await invoke<number[]>("compute_waveform_peaks", { path: item.path, trackId: null });
-      if (mySeq === ltLoadSeq && ltPath === item.path && rustPeaks.length > 0) {
-        ltBars = rustPeaks;
-        drawLibraryTrimWave();
-        return;
-      }
-    } catch {}
-    if (mySeq !== ltLoadSeq || ltPath !== item.path) return;
-
-    let ac: AudioContext | null = null;
-    try {
-      ac = new AudioContext();
-      const decoded = await ac.decodeAudioData((await readBuf()).slice(0));
-      const ch = decoded.getChannelData(0);
-      const totalBars = 140;
-      const step = Math.max(1, Math.floor(ch.length / totalBars));
-      const stride = Math.max(4, Math.floor(step / 48));
-      const peaks: number[] = [];
-      let maxP = 0.001;
-      for (let i = 0; i < totalBars; i++) {
-        let p = 0;
-        const st = i * step, en = Math.min(ch.length, st + step);
-        for (let j = st; j < en; j += stride) { const v = Math.abs(ch[j]); if (v > p) p = v; }
-        peaks.push(p); if (p > maxP) maxP = p;
-      }
-      if (mySeq === ltLoadSeq && ltPath === item.path) {
-        ltBars = peaks.map((p) => Math.round((p / maxP) * 100));
-        drawLibraryTrimWave();
-      }
-    } finally {
-      if (ac) await ac.close().catch(() => {});
-    }
-  } catch (err) {
-    if (mySeq === ltLoadSeq) showToast(`Trim load failed: ${err}`);
+  if (isPlaying) {
+    const eq = document.createElement("div");
+    eq.className = `lib-eq-overlay${!libAudio || libAudio.paused ? " is-paused" : ""}`;
+    eq.innerHTML = "<span></span><span></span><span></span>";
+    artWrap.appendChild(eq);
   }
+  row.appendChild(artWrap);
+
+  const meta = document.createElement("div"); meta.className = "lib-item-meta";
+  const t = document.createElement("div"); t.className = "lib-item-title"; t.textContent = item.title;
+  if (isDup) {
+    const tag = document.createElement("span");
+    tag.className = "lib-dup-tag";
+    tag.textContent = "DUP";
+    t.appendChild(tag);
+  }
+  const sizeMb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
+  const sub = document.createElement("div"); sub.className = "lib-item-sub";
+  sub.textContent = `${item.artist || item.ext.toUpperCase()}${item.durationSec > 0 ? ` · ${formatSec(item.durationSec)}` : ""} · ${item.ext.toUpperCase()} · ${sizeMb} MB${folder}`;
+  if (note !== null) {
+    const noteEl = document.createElement("span");
+    noteEl.className = "lib-mix-note";
+    noteEl.textContent = note;
+    sub.prepend(noteEl, " · ");
+  }
+  meta.append(t, sub);
+
+  const actions = document.createElement("div");
+  actions.className = "lib-row-actions";
+
+  const displayBpm = showMusical ? item.bpm : undefined;
+  const displayKeyRaw = showMusical ? item.initialKey : undefined;
+
+  const musicalTags = document.createElement("div");
+  musicalTags.className = "lib-musical-tags";
+  const bpmSlot = document.createElement("span");
+  const keySlot = document.createElement("span");
+  musicalTags.append(bpmSlot, keySlot);
+  if (displayBpm) {
+    const bpmPill = document.createElement("span");
+    bpmPill.className = "musical-pill";
+    applyPillPalette(bpmPill, getBpmPalette(displayBpm));
+    bpmPill.textContent = `${formatBpm(displayBpm)} BPM`;
+    bpmPill.title = `Tempo: ${formatBpm(displayBpm)} BPM`;
+    bpmSlot.appendChild(bpmPill);
+  }
+  if (displayKeyRaw) {
+    const parsedKey = parseCamelotLabel(displayKeyRaw);
+    const keyPill = document.createElement("button");
+    keyPill.type = "button";
+    keyPill.className = "bpm-badge";
+    applyPillPalette(keyPill, getCamelotPalette(parsedKey.camelot));
+    keyPill.textContent = parsedKey.shortLabel;
+    keyPill.title = `Key: ${displayKeyRaw} · click for Harmonic Mix Match`;
+    keyPill.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (parsedKey.camelot) {
+        harmonicFor = harmonicFor?.path === item.path ? null : { path: item.path, key: parsedKey.camelot, bpm: item.bpm };
+        renderLibraryList();
+      } else {
+        libSearchInput.value = displayKeyRaw;
+        renderLibraryList();
+      }
+    });
+    keySlot.appendChild(keyPill);
+  }
+
+  const btnTags = document.createElement("button");
+  btnTags.type = "button"; btnTags.className = "lib-action-btn"; btnTags.textContent = "Tags";
+  btnTags.title = "Edit metadata & cover art (lossless)";
+  btnTags.addEventListener("click", (e) => { e.stopPropagation(); openTagEditor(item); });
+
+  const btnTrim = document.createElement("button");
+  btnTrim.type = "button"; btnTrim.className = "lib-action-btn"; btnTrim.textContent = "Trim";
+  btnTrim.title = "Quick trim audio file";
+  btnTrim.addEventListener("click", (e) => { e.stopPropagation(); openTrimWindow(item); });
+
+  const btnBpm = document.createElement("button");
+  btnBpm.type = "button";
+  btnBpm.className = "lib-action-btn";
+  btnBpm.textContent = "BPM";
+  btnBpm.title = "Analyze BPM & Camelot Key (writes TBPM/TKEY tags)";
+  if (!showMusical || (displayBpm && displayKeyRaw)) btnBpm.classList.add("hidden");
+  btnBpm.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    btnBpm.disabled = true;
+    btnBpm.textContent = "…";
+    await analyzeTrack(item);
+    btnBpm.textContent = "BPM";
+    btnBpm.disabled = false;
+  });
+
+  const btnSpek = document.createElement("button");
+  btnSpek.type = "button"; btnSpek.className = "lib-action-btn"; btnSpek.textContent = "Spek";
+  btnSpek.title = "Inspect real frequency cutoff & spectrogram";
+  btnSpek.addEventListener("click", (e) => { e.stopPropagation(); openSpekModal(item.title, item.path); });
+
+  const btnRev = document.createElement("button");
+  btnRev.type = "button"; btnRev.className = "lib-action-btn"; btnRev.textContent = "Folder";
+  btnRev.title = "Reveal in Explorer";
+  btnRev.addEventListener("click", (e) => { e.stopPropagation(); invoke("reveal_in_explorer", { path: item.path }).catch(() => {}); });
+
+  const btnDel = document.createElement("button");
+  btnDel.type = "button";
+  btnDel.className = `lib-action-btn danger${isConfirming ? " confirming" : ""}`;
+  btnDel.textContent = isConfirming ? "Confirm?" : "Del";
+  btnDel.title = "Move file to the Recycle Bin";
+  btnDel.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (confirmingDeletePath !== item.path) {
+      const previous = confirmingDeletePath;
+      confirmingDeletePath = item.path;
+      if (previous) refreshLibRow(previous);
+      refreshLibRow(item.path);
+      return;
+    }
+    confirmingDeletePath = null;
+    await deleteLibraryFiles([item.path]);
+  });
+
+  actions.append(btnBpm, btnTags, btnTrim, btnSpek, btnRev, btnDel);
+  row.append(meta, musicalTags, actions);
+  return row;
 }
 
 async function openOnboardingModal() {
@@ -4628,127 +3912,6 @@ async function refreshFfmpegStatus() {
   updateDownloadButton();
 }
 
-// Custom Darkmatter Dropdown enhancer (eliminates ugly native OS grey <select> popups)
-const dmSelectRefreshers: Array<() => void> = [];
-let activeDmMenu: { el: HTMLDivElement; btn: HTMLButtonElement } | null = null;
-
-function closeActiveDmMenu() {
-  if (!activeDmMenu) return;
-  activeDmMenu.el.remove();
-  activeDmMenu.btn.classList.remove("is-open");
-  activeDmMenu = null;
-}
-
-function syncCustomSelects() {
-  dmSelectRefreshers.forEach((fn) => fn());
-}
-
-let dmSelectsGlobalBound = false;
-function enhanceCustomSelects() {
-  if (!dmSelectsGlobalBound) {
-    dmSelectsGlobalBound = true;
-    document.addEventListener("pointerdown", (e) => {
-      if (!activeDmMenu) return;
-      const target = e.target as Node;
-      if (!activeDmMenu.el.contains(target) && !activeDmMenu.btn.contains(target)) {
-        closeActiveDmMenu();
-      }
-    });
-    window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && activeDmMenu) closeActiveDmMenu();
-    });
-    window.addEventListener("resize", closeActiveDmMenu);
-    window.addEventListener("resize", placeToasts);
-  }
-
-  document.querySelectorAll<HTMLSelectElement>("select.studio-select, select.fade-select").forEach((sel) => {
-    if (sel.dataset.dmEnhanced === "1") return;
-    sel.dataset.dmEnhanced = "1";
-    const isCompact = sel.classList.contains("fade-select");
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `dm-select-btn${isCompact ? " is-compact" : ""}`;
-    const labelSpan = document.createElement("span");
-    const chev = document.createElement("span");
-    chev.className = "dm-select-chev";
-    chev.innerHTML = `<svg width="${isCompact ? 9 : 11}" height="${isCompact ? 9 : 11}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
-    btn.append(labelSpan, chev);
-
-    sel.classList.add("dm-native-hidden");
-    sel.insertAdjacentElement("afterend", btn);
-
-    const refresh = () => {
-      btn.classList.toggle("hidden", sel.classList.contains("hidden"));
-      btn.disabled = sel.disabled;
-      const opt = sel.options[sel.selectedIndex];
-      labelSpan.textContent = opt ? opt.textContent : sel.value;
-    };
-    dmSelectRefreshers.push(refresh);
-    refresh();
-
-    const obs = new MutationObserver(refresh);
-    obs.observe(sel, { attributes: true, attributeFilter: ["class", "disabled"] });
-    sel.addEventListener("change", refresh);
-
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      if (activeDmMenu?.btn === btn) {
-        closeActiveDmMenu();
-        return;
-      }
-      closeActiveDmMenu();
-
-      const menu = document.createElement("div");
-      menu.className = "dm-select-menu";
-      if (isCompact) menu.style.minWidth = "78px";
-
-      Array.from(sel.options).forEach((opt) => {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = `dm-select-opt${opt.value === sel.value ? " is-selected" : ""}`;
-        item.innerHTML = `<span></span><span class="dm-select-check">✓</span>`;
-        (item.firstElementChild as HTMLElement).textContent = opt.textContent || opt.value;
-        item.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          sel.value = opt.value;
-          sel.dispatchEvent(new Event("change", { bubbles: true }));
-          refresh();
-          closeActiveDmMenu();
-          if (ev.detail === 0) btn.focus();
-        });
-        menu.appendChild(item);
-      });
-
-      document.body.appendChild(menu);
-      const r = btn.getBoundingClientRect();
-      const mw = Math.max(r.width, isCompact ? 78 : 176);
-      menu.style.minWidth = `${mw}px`;
-      const mh = menu.offsetHeight || 160;
-      const spaceBelow = window.innerHeight - r.bottom - 10;
-      const top = spaceBelow >= mh ? r.bottom + 5 : Math.max(8, r.top - mh - 5);
-      const left = Math.min(window.innerWidth - mw - 10, Math.max(8, r.right - mw));
-      menu.style.top = `${top}px`;
-      menu.style.left = `${left}px`;
-
-      btn.classList.add("is-open");
-      activeDmMenu = { el: menu, btn };
-
-      // Opened with the keyboard: arrows move, Enter picks, Escape or Tab goes back to the button
-      const opts = Array.from(menu.querySelectorAll<HTMLButtonElement>(".dm-select-opt"));
-      menu.addEventListener("keydown", (ev) => {
-        const step = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
-        if (!step && ev.key !== "Escape" && ev.key !== "Tab") return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (step) opts[(opts.indexOf(document.activeElement as HTMLButtonElement) + step + opts.length) % opts.length].focus();
-        else { closeActiveDmMenu(); btn.focus(); }
-      });
-      if (e.detail === 0) (opts.find((o) => o.classList.contains("is-selected")) ?? opts[0])?.focus();
-    });
-  });
-}
-
 /** What the queue module calls back into the app for. */
 const queueHost: QueueHost = {
   concurrency: () => Number(rangeConcurrency.value || config?.concurrency || 4),
@@ -4758,7 +3921,11 @@ const queueHost: QueueHost = {
     setTaskbarProgress(ProgressBarStatus.Normal, 0);
     syncAnalyzeWithQueue();
   },
-  onProgress: updateExportProgressFromQueue,
+  onProgress: scheduleProgress,
+  onBatchEnd: () => {
+    showProgress();
+    scheduleProgress(); // the rows and the drawer
+  },
   onFailed: () => { taskbarFailed = true; },
   onSaved: (paths) => {
     analyzeDownloaded(paths);
@@ -4794,6 +3961,8 @@ const isTextField = (el: Element | null) =>
   el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ||
   (el instanceof HTMLInputElement && !["checkbox", "range", "button"].includes(el.type));
 
+const isShown = (el: Element) => !el.classList.contains("hidden");
+const hide = (el: Element) => el.classList.add("hidden");
 const isModalOpen = () => document.querySelector(".spek-modal:not(.hidden)") !== null;
 
 /** Short text with one button that leads out of an empty list. */
@@ -4807,8 +3976,15 @@ function createEmptyState(text: string, button: string, run: () => void): HTMLDi
   return el;
 }
 
-async function init() {
-  config = await invoke<AppConfig>("get_config");
+function pickFormat(format: AudioFormat, quality: AudioQuality) {
+  selectFormat.value = format;
+  selectQuality.value = quality;
+  syncFormatButtonsUI();
+  return persistConfig();
+}
+
+/** Fills the settings and the export panel from the saved configuration. */
+function showSettings() {
   folderInput.value = config.outputDir;
   showLibraryPath(config.outputDir);
   selectFormat.value = config.format;
@@ -4832,11 +4008,7 @@ async function init() {
   selectKeyTag.value = config.keyTag || "Am";
   chkSponsorblock.checked = config.sponsorblockEnabled === true;
   chkWavMarkers.checked = config.embedWavMarkers === true;
-  const syncGhostSyncLabel = () => {
-    const n = (config?.watchedPlaylists || []).length;
-    ghostSyncCount.textContent = `(${n} watched)`;
-  };
-  syncGhostSyncLabel();
+  syncWatched();
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
   chkSkipDups.checked = config.skipDuplicates;
   chkSubfolder.checked = config.createPlaylistSubfolder;
@@ -4847,6 +4019,10 @@ async function init() {
   rangeConcurrency.value = String(config.concurrency);
   concurrencyVal.textContent = String(config.concurrency);
   selectEncodingSpeed.value = config.encodingSpeed || "balanced";
+}
+
+/** Browsers found on this computer, for the YouTube cookies setting. The fixed list stays when none is found. */
+async function listBrowsers() {
   try {
     const browsers = await invoke<{ id: string; label: string }[]>("detect_installed_browsers");
     if (Array.isArray(browsers) && browsers.length > 0) {
@@ -4876,26 +4052,10 @@ async function init() {
   } catch {
     // Keep static fallback list if browser detection fails
   }
-  selectYtCookies.value = config.ytCookiesBrowser || "";
-  oauthInput.value = config.oauthToken;
-  syncFormatButtonsUI();
-  enhanceCustomSelects();
+}
 
-  const applyWindowGlass = async (enabled: boolean) => {
-    try {
-      const glassSupported = await invoke<boolean>("set_window_glass", { enabled });
-      document.body.classList.toggle("solid-mode", !glassSupported);
-    } catch {
-      document.body.classList.toggle("solid-mode", !enabled);
-    }
-  };
-  await applyWindowGlass(chkWindowGlass.checked);
-  chkWindowGlass.addEventListener("change", async () => {
-    await persistConfig();
-    await applyWindowGlass(chkWindowGlass.checked);
-  });
-
-  const appWindow = getCurrentWindow();
+/** Own title bar: minimize, maximize, close and double click. */
+async function bindWindowFrame(appWindow: ReturnType<typeof getCurrentWindow>) {
   const syncMaximizeUI = async () => {
     try {
       const isMax = await appWindow.isMaximized();
@@ -4932,6 +4092,78 @@ async function init() {
   }
   await syncMaximizeUI();
   btnWinClose.addEventListener("click", () => appWindow.close());
+}
+
+/** Commands of the palette; `text` is what the user typed, in lower case. */
+function paletteCommands(text: string): PaletteCommand[] {
+  const activeTrack = getActiveDeckTrack();
+  const actions: PaletteCommand[] = [];
+  if (activeTrack) {
+    actions.push(
+      { label: `Export "${activeTrack.title}"`, sub: "Deck", run: () => btnDownload.click() },
+      { label: "Toggle Loop Selection", sub: "Deck", kbd: "L", run: () => btnTrimLoop.click() },
+      { label: "Trim Silence", sub: "Deck", run: () => btnAutoTrim.click() },
+      { label: "Prepare Drag Slice (WAV)", sub: "Deck", run: prepareSlice },
+    );
+    if (canHaveChapters(activeTrack)) actions.push({ label: "Chapters & Split Set", sub: "Deck", run: openChapters });
+    if (!btnSwitchSource.classList.contains("hidden")) {
+      actions.push({ label: "Switch YouTube Audio Source", sub: "Deck", run: () => btnSwitchSource.click() });
+    }
+  }
+  actions.push(
+    { label: "Go to Downloader", sub: "Navigation", run: () => switchTab("home") },
+    { label: "Go to Library", sub: "Navigation", run: () => switchTab("library") },
+    { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
+    { label: "Keyboard Shortcuts", sub: "Help", run: openShortcuts },
+    { label: "Switch Format → M4A (Best)", sub: "Format", run: () => pickFormat("m4a", "best") },
+    { label: "Switch Format → MP3 320k", sub: "Format", run: () => pickFormat("mp3", "320") },
+    { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => pickFormat("flac", "best") },
+    { label: "Switch Format → OPUS Original", sub: "Format", run: () => pickFormat("opus", "best") },
+    { label: "Switch Format → WAV 24-bit (DAW)", sub: "Format", run: () => pickFormat("wav", "best") },
+    { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`, { key: "normalize" }); } },
+    { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
+    { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
+    { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
+    { label: "Open Batch Tag Tools", sub: "Library", run: () => { switchTab("library"); openBatchTags(); } },
+    { label: "Open Queue Drawer", sub: "Queue", run: () => openQueueDrawer() },
+  );
+  const matchingTracks = libraryTracks.filter((t) => !text || `${t.title} — ${t.artist}`.toLowerCase().includes(text)).slice(0, 14);
+  for (const tr of matchingTracks) {
+    actions.push({
+      label: `${tr.title} — ${tr.artist}`,
+      sub: `${tr.ext.toUpperCase()} · Play`,
+      run: () => { switchTab("library"); playLibraryTrack(tr); },
+    });
+  }
+  return actions;
+}
+
+async function init() {
+  config = await invoke<AppConfig>("get_config");
+  showSettings();
+  await listBrowsers();
+  selectYtCookies.value = config.ytCookiesBrowser || "";
+  oauthInput.value = config.oauthToken;
+  syncFormatButtonsUI();
+  enhanceCustomSelects();
+  window.addEventListener("resize", placeToasts);
+
+  const applyWindowGlass = async (enabled: boolean) => {
+    try {
+      const glassSupported = await invoke<boolean>("set_window_glass", { enabled });
+      document.body.classList.toggle("solid-mode", !glassSupported);
+    } catch {
+      document.body.classList.toggle("solid-mode", !enabled);
+    }
+  };
+  await applyWindowGlass(chkWindowGlass.checked);
+  chkWindowGlass.addEventListener("change", async () => {
+    await persistConfig();
+    await applyWindowGlass(chkWindowGlass.checked);
+  });
+
+  const appWindow = getCurrentWindow();
+  await bindWindowFrame(appWindow);
 
   // Native Tauri v2 OS Drag & Drop for local audio/video conversion
   await appWindow.onDragDropEvent((ev) => {
@@ -4973,7 +4205,7 @@ async function init() {
     refreshLibrary();
   });
   libSortSelect.addEventListener("change", () => {
-    libSortBy = libSortSelect.value as typeof libSortBy;
+    libSortBy = libSortSelect.value as LibrarySort;
     renderLibraryList();
   });
 
@@ -5086,124 +4318,13 @@ async function init() {
     }
   });
 
-  // Standalone Library Trim Modal bindings
-  btnLtClose.addEventListener("click", closeLibraryTrimModal);
-  btnLtCancel.addEventListener("click", closeLibraryTrimModal);
-  trimModal.addEventListener("click", (e) => { if (e.target === trimModal) closeLibraryTrimModal(); });
-  btnLtPlay.addEventListener("click", async () => {
-    if (!ltAudio) return;
-    if (ltAudio.paused) {
-      pauseAllOtherPlayers("trim");
-      if (ltAudio.currentTime < ltStart || ltAudio.currentTime >= ltEnd - PLAY_AGAIN_SEC) ltAudio.currentTime = ltStart;
-      await ltAudio.play();
-      ltIconPlay.classList.add("hidden"); ltIconPause.classList.remove("hidden");
-      startLibraryTrimLoop();
-    } else {
-      ltAudio.pause();
-      ltIconPlay.classList.remove("hidden"); ltIconPause.classList.add("hidden");
-      drawLibraryTrimWave();
-    }
+  bindTrimWindow({
+    showToast, showUndoToast: showAudioUndoToast,
+    volume: () => Math.pow(globalVolume, 2.2),
+    pauseOtherPlayers: () => pauseAllOtherPlayers("trim"),
+    releaseFile: (path) => { if (playingLibPath === path) stopLibraryAudio(); },
+    onSaved: refreshLibrary,
   });
-  btnLtSilence.addEventListener("click", () => {
-    if (ltBars.length === 0 || ltDur <= 0) return;
-    const thr = 6;
-    const first = ltBars.findIndex((v) => v > thr);
-    let last = ltBars.length - 1;
-    while (last > 0 && ltBars[last] <= thr) last--;
-    if (first < 0 || last <= first) { showToast("No silence detected"); return; }
-    ltStart = Math.max(0, (first / ltBars.length) * ltDur - 0.3);
-    ltEnd = Math.min(ltDur, ((last + 1) / ltBars.length) * ltDur + 0.4);
-    if (ltAudio) ltAudio.currentTime = ltStart;
-    drawLibraryTrimWave();
-  });
-  btnLtReset.addEventListener("click", () => {
-    ltStart = 0; ltEnd = ltDur;
-    ltFadeIn.value = "0"; ltFadeOut.value = "0";
-    if (ltAudio) ltAudio.currentTime = 0;
-    drawLibraryTrimWave();
-  });
-  const bindLtHandle = (el: HTMLDivElement, which: "start" | "end") => {
-    el.addEventListener("pointerdown", (e) => {
-      e.stopPropagation();
-      el.setPointerCapture(e.pointerId);
-      const onMove = (ev: PointerEvent) => {
-        const rect = ltWaveWrap.getBoundingClientRect();
-        const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
-        const sec = ratio * ltDur;
-        moveLibraryTrimHandle(which, sec);
-      };
-      const onUp = () => {
-        el.removeEventListener("pointermove", onMove);
-        el.removeEventListener("pointerup", onUp);
-        el.removeEventListener("pointercancel", onUp);
-      };
-      el.addEventListener("pointermove", onMove);
-      el.addEventListener("pointerup", onUp);
-      el.addEventListener("pointercancel", onUp);
-    });
-  };
-  bindLtHandle(ltHandleStart, "start");
-  bindLtHandle(ltHandleEnd, "end");
-  ltWaveWrap.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || ltDur <= 0) return;
-    ltWaveWrap.setPointerCapture(e.pointerId);
-    ltScrubbing = true;
-    ltWaveWrap.classList.add("is-scrubbing");
-    const calc = (cx: number) => {
-      const rect = ltWaveWrap.getBoundingClientRect();
-      return Math.max(0, Math.min(ltDur, ((cx - rect.left) / Math.max(1, rect.width)) * ltDur));
-    };
-    const apply = (cx: number) => {
-      const s = calc(cx);
-      ltScrubSec = s;
-      if (ltAudio) ltAudio.currentTime = s;
-      drawLibraryTrimWave();
-    };
-    apply(e.clientX);
-    const onMove = (ev: PointerEvent) => apply(ev.clientX);
-    const onUp = () => {
-      ltScrubbing = false; ltScrubSec = null;
-      ltWaveWrap.classList.remove("is-scrubbing");
-      ltWaveWrap.removeEventListener("pointermove", onMove);
-      ltWaveWrap.removeEventListener("pointerup", onUp);
-      ltWaveWrap.removeEventListener("pointercancel", onUp);
-      drawLibraryTrimWave();
-    };
-    ltWaveWrap.addEventListener("pointermove", onMove);
-    ltWaveWrap.addEventListener("pointerup", onUp);
-    ltWaveWrap.addEventListener("pointercancel", onUp);
-  });
-  const runLibraryTrimSave = async (overwrite: boolean) => {
-    if (!ltPath) return;
-    const targetPath = ltPath;
-    if (overwrite && playingLibPath === targetPath) stopLibraryAudio();
-    stopLibraryTrimAudio();
-    btnLtCopy.disabled = true; btnLtOverwrite.disabled = true;
-    btnLtOverwrite.textContent = "TRIMMING…";
-    try {
-      const fi = Number(ltFadeIn.value || 0);
-      const fo = Number(ltFadeOut.value || 0);
-      await invoke<string>("trim_local_file", {
-        path: targetPath,
-        startSec: ltStart,
-        endSec: ltEnd,
-        fadeInSec: fi > 0 ? fi : null,
-        fadeOutSec: fo > 0 ? fo : null,
-        overwrite,
-      });
-      closeLibraryTrimModal();
-      if (overwrite) showAudioUndoToast("Trimmed & overwritten", [targetPath]);
-      else showToast("Saved trimmed copy");
-      await refreshLibrary();
-    } catch (err) {
-      showToast(`Trim failed: ${friendlyError(err).text}`, { type: "error" });
-    } finally {
-      btnLtCopy.disabled = false; btnLtOverwrite.disabled = false;
-      btnLtOverwrite.textContent = "OVERWRITE FILE";
-    }
-  };
-  btnLtCopy.addEventListener("click", () => runLibraryTrimSave(false));
-  btnLtOverwrite.addEventListener("click", () => runLibraryTrimSave(true));
 
   // First-Run Onboarding bindings
   btnOpenOnboarding.addEventListener("click", openOnboardingModal);
@@ -5227,121 +4348,7 @@ async function init() {
   btnObStart.addEventListener("click", () => (obMissing.length > 0 ? installAndStart() : closeOnboarding(true)));
   btnObSkip.addEventListener("click", () => closeOnboarding(false));
 
-  const renderInlineMarkdown = (parent: HTMLElement, text: string) => {
-    // Safely render **bold** and `code` spans via textContent (zero innerHTML XSS)
-    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-    let last = 0;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(text)) !== null) {
-      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-      const tok = m[0];
-      if (tok.startsWith("**") && tok.endsWith("**")) {
-        const strong = document.createElement("strong");
-        strong.textContent = tok.slice(2, -2);
-        parent.appendChild(strong);
-      } else if (tok.startsWith("`") && tok.endsWith("`")) {
-        const code = document.createElement("code");
-        code.className = "update-cl-code";
-        code.textContent = tok.slice(1, -1);
-        parent.appendChild(code);
-      }
-      last = m.index + tok.length;
-    }
-    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
-  };
-
-  const openUpdateModal = (info: UpdateCheckResult) => {
-    updateModalTitle.textContent = `Phazmo v${info.latestVersion} Available`;
-    updateModalSub.textContent = `Current: v${info.currentVersion} → New: v${info.latestVersion}`;
-    updateChangelogBody.innerHTML = "";
-    const raw = (info.releaseNotes || "").trim();
-    if (!raw) {
-      const p = document.createElement("div");
-      p.textContent = "A new version of Phazmo is ready to download from GitHub Releases.";
-      updateChangelogBody.appendChild(p);
-    } else {
-      for (const rawLine of raw.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || line === "---") continue;
-        if (/^#{1,4}\s+/.test(line)) {
-          const h = document.createElement("div");
-          h.className = "update-cl-h";
-          h.textContent = line.replace(/^#{1,4}\s+/, "");
-          updateChangelogBody.appendChild(h);
-        } else if (/^[-*•]\s+/.test(line)) {
-          const li = document.createElement("div");
-          li.className = "update-cl-li";
-          renderInlineMarkdown(li, line.replace(/^[-*•]\s+/, ""));
-          updateChangelogBody.appendChild(li);
-        } else {
-          const p = document.createElement("div");
-          renderInlineMarkdown(p, line);
-          updateChangelogBody.appendChild(p);
-        }
-      }
-    }
-    updateModal.classList.remove("hidden");
-  };
-
-  btnUpdateClose.addEventListener("click", () => updateModal.classList.add("hidden"));
-  btnUpdateLater.addEventListener("click", () => updateModal.classList.add("hidden"));
-  updateModal.addEventListener("click", (e) => {
-    if (e.target === updateModal) updateModal.classList.add("hidden");
-  });
-  btnUpdateDownload.addEventListener("click", () => {
-    const url = latestUpdateInfo?.releaseUrl || latestUpdateUrl;
-    if (url) invoke("open_external_url", { url }).catch(() => {});
-    updateModal.classList.add("hidden");
-  });
-
-  // App Update Checker (GitHub Releases)
-  const runAppUpdateCheck = async (manual = false) => {
-    if (manual) {
-      btnCheckUpdate.disabled = true;
-      btnCheckUpdate.textContent = "Checking…";
-      depUpdateState.textContent = "";
-    }
-    try {
-      const res = await invoke<UpdateCheckResult>("check_app_update");
-      depAppVer.textContent = `v${res.currentVersion}`;
-      if (res.updateAvailable) {
-        latestUpdateUrl = res.releaseUrl;
-        latestUpdateInfo = res;
-        updatePillText.textContent = `Update v${res.latestVersion}`;
-        btnUpdatePill.classList.remove("hidden");
-        depUpdateState.textContent = `v${res.latestVersion} available`;
-        btnCheckUpdate.textContent = `What's New (v${res.latestVersion})`;
-        if (manual) openUpdateModal(res);
-      } else {
-        latestUpdateUrl = null;
-        latestUpdateInfo = null;
-        btnUpdatePill.classList.add("hidden");
-        depUpdateState.textContent = "Up to date";
-        btnCheckUpdate.textContent = "Check Updates";
-        if (manual) showToast(`Phazmo v${res.currentVersion} is up to date`);
-      }
-    } catch (err) {
-      if (manual) {
-        depUpdateState.textContent = "";
-        btnCheckUpdate.textContent = "Check Updates";
-        showToast(`Update check failed: ${err}`);
-      }
-    } finally {
-      btnCheckUpdate.disabled = false;
-    }
-  };
-  btnUpdatePill.addEventListener("click", () => {
-    if (latestUpdateInfo) openUpdateModal(latestUpdateInfo);
-    else if (latestUpdateUrl) invoke("open_external_url", { url: latestUpdateUrl }).catch(() => {});
-  });
-  btnCheckUpdate.addEventListener("click", () => {
-    if (latestUpdateInfo) {
-      openUpdateModal(latestUpdateInfo);
-    } else {
-      runAppUpdateCheck(true);
-    }
-  });
-  window.setTimeout(() => runAppUpdateCheck(false), 1800);
+  bindUpdateWindow(showToast);
 
   // Core Dependencies: Update yt-dlp button
   btnUpdateYtdlp.addEventListener("click", async () => {
@@ -5528,6 +4535,7 @@ function batchScopeLabel(count: number): string {
     const targets = Array.from(selectedLibPaths);
     if (targets.length === 0) return;
     selectedLibPaths.clear();
+    syncLibrarySelection();
     await loadLocalFilesToDeck(targets);
   });
   btnBulkNormalize.addEventListener("click", async () => {
@@ -5771,7 +4779,6 @@ function batchScopeLabel(count: number): string {
       selectFormat.value = btn.dataset.fmt || "m4a";
       selectQuality.value = btn.dataset.q || "best";
       syncFormatButtonsUI();
-  enhanceCustomSelects();
       await persistConfig();
     });
   });
@@ -5805,13 +4812,12 @@ function batchScopeLabel(count: number): string {
   // Ghost Sync (Watched Playlists)
   btnWatchPlaylist.addEventListener("click", async () => {
     if (!resolved || resolved.kind === "track" || !config) return;
-    const url = urlInput.value.trim() || resolved.permalinkUrl;
+    const url = watchUrlOf(resolved);
     if (!url) return;
     const list = config.watchedPlaylists || [];
     const idx = list.findIndex((w) => w.url === url);
     if (idx >= 0) {
       list.splice(idx, 1);
-      btnWatchPlaylist.textContent = "Watch";
       showToast(`Removed "${resolved.title}" from Ghost Sync`);
     } else {
       list.push({
@@ -5821,11 +4827,10 @@ function batchScopeLabel(count: number): string {
         quality: selectQuality.value as AudioQuality,
         lastSyncedMs: Date.now(),
       });
-      btnWatchPlaylist.textContent = "Watching ✓";
       showToast(`Watching "${resolved.title}"`, { type: "ok", actionLabel: "Sync Now", onAction: () => btnGhostSyncNow.click() });
     }
     config.watchedPlaylists = list;
-    syncGhostSyncLabel();
+    syncWatched();
     await persistConfig();
   });
 
@@ -5848,7 +4853,8 @@ function batchScopeLabel(count: number): string {
     let added = 0;
     let failed = 0;
     try {
-      for (const wp of list) {
+      // A copy: a playlist can be removed from the list meanwhile
+      for (const wp of [...list]) {
         let res: ResolveResult;
         try {
           res = await invoke<ResolveResult>("resolve_url", { url: wp.url });
@@ -5866,35 +4872,10 @@ function batchScopeLabel(count: number): string {
           if (order) await writePlaylistFile(folderInput.value, res.title, order);
         } else {
           const batch = createQueueBatch(res.title, folderInput.value, order);
-          fresh.forEach((tr) => {
-            queue.items.push({
-              id: `bg-${queue.seq++}`,
-              batchId: batch.id,
-              track: tr,
-              customFilename: applyFilenameTemplate(tr),
-              trimStartSec: null,
-              trimEndSec: null,
-              fadeInSec: null,
-              fadeOutSec: null,
-              playlistTitle: chkSubfolder.checked ? res.title : null,
-              outputDir: folderInput.value,
-              format: wp.format,
-              quality: wp.quality,
-              embedArtwork: chkArtwork.checked,
-              embedMetadata: chkMetadata.checked,
-              createPlaylistSubfolder: chkSubfolder.checked,
-              normalizeAudio: chkNormalize.checked,
-              flacCompression: Number(selectFlacLevel.value || 5),
-              downloadLyrics: chkDownloadLyrics.checked,
-              encodingSpeed: (selectEncodingSpeed.value as EncodingSpeed) || "balanced",
-              ytCookiesBrowser: selectYtCookies.value || "",
-              sponsorblockEnabled: chkSponsorblock.checked,
-              embedWavMarkers: chkWavMarkers.checked,
-              status: "queued",
-              progress: 0,
-              speedMbps: 0,
-            });
-          });
+          const playlistTitle = chkSubfolder.checked ? res.title : null;
+          queue.items.push(...fresh.map((tr) => ({
+            ...newQueueItem(tr, applyFilenameTemplate(tr), {}, playlistTitle), batchId: batch.id, format: wp.format, quality: wp.quality,
+          })));
           added += fresh.length;
         }
         wp.lastSyncedMs = Date.now();
@@ -5917,97 +4898,7 @@ function batchScopeLabel(count: number): string {
     }
   }
 
-  // Command Palette (Ctrl+K) with full Arrow/Enter navigation & contextual deck commands
-  let cmdActiveIdx = 0;
-  const btnCmdOpen = $<HTMLButtonElement>("btn-cmd-open");
-  const syncCmdActive = () => {
-    const items = Array.from(cmdList.querySelectorAll<HTMLButtonElement>(".cmd-item"));
-    if (items.length === 0) return;
-    cmdActiveIdx = ((cmdActiveIdx % items.length) + items.length) % items.length;
-    items.forEach((b, idx) => b.classList.toggle("active", idx === cmdActiveIdx));
-    items[cmdActiveIdx]?.scrollIntoView({ block: "nearest" });
-  };
-  const renderCmdPalette = () => {
-    const q = cmdInput.value.trim().toLowerCase();
-    cmdList.innerHTML = "";
-    cmdActiveIdx = 0;
-    const activeTrack = getActiveDeckTrack();
-    const actions: { label: string; sub: string; kbd?: string; run: () => void }[] = [];
-    if (activeTrack) {
-      actions.push(
-        { label: `Export "${activeTrack.title}"`, sub: "Deck", run: () => btnDownload.click() },
-        { label: "Toggle Loop Selection", sub: "Deck", kbd: "L", run: () => btnTrimLoop.click() },
-        { label: "Trim Silence", sub: "Deck", run: () => btnAutoTrim.click() },
-        { label: "Prepare Drag Slice (WAV)", sub: "Deck", run: prepareSlice },
-      );
-      if (canHaveChapters(activeTrack)) actions.push({ label: "Chapters & Split Set", sub: "Deck", run: openChapters });
-      if (!btnSwitchSource.classList.contains("hidden")) {
-        actions.push({ label: "Switch YouTube Audio Source", sub: "Deck", run: () => btnSwitchSource.click() });
-      }
-    }
-    actions.push(
-      { label: "Go to Downloader", sub: "Navigation", run: () => switchTab("home") },
-      { label: "Go to Library", sub: "Navigation", run: () => switchTab("library") },
-      { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
-      { label: "Keyboard Shortcuts", sub: "Help", run: openShortcuts },
-      { label: "Switch Format → M4A (Best)", sub: "Format", run: () => { selectFormat.value = "m4a"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → MP3 320k", sub: "Format", run: () => { selectFormat.value = "mp3"; selectQuality.value = "320"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => { selectFormat.value = "flac"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → OPUS Original", sub: "Format", run: () => { selectFormat.value = "opus"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Switch Format → WAV 24-bit (DAW)", sub: "Format", run: () => { selectFormat.value = "wav"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`, { key: "normalize" }); } },
-      { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
-      { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
-      { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
-      { label: "Open Batch Tag Tools", sub: "Library", run: () => { switchTab("library"); openBatchTags(); } },
-      { label: "Open Queue Drawer", sub: "Queue", run: () => openQueueDrawer() },
-    );
-    const matchingTracks = q
-      ? libraryTracks.filter((t) => `${t.title} — ${t.artist}`.toLowerCase().includes(q)).slice(0, 14)
-      : libraryTracks.slice(0, 14);
-    for (const tr of matchingTracks) {
-      actions.push({
-        label: `${tr.title} — ${tr.artist}`,
-        sub: `${tr.ext.toUpperCase()} · Play`,
-        run: () => { switchTab("library"); playLibraryTrack(tr); },
-      });
-    }
-    const filtered = actions.filter((a) => !q || a.label.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q));
-    filtered.forEach((item, i) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = `cmd-item${i === 0 ? " active" : ""}`;
-      const left = document.createElement("span");
-      left.textContent = item.label;
-      const right = document.createElement("span");
-      right.className = "cmd-item-sub";
-      if (item.kbd) {
-        right.innerHTML = `${item.sub} <kbd class="cmd-kbd">${item.kbd}</kbd>`;
-      } else {
-        right.textContent = item.sub;
-      }
-      b.append(left, right);
-      b.addEventListener("mouseenter", () => { cmdActiveIdx = i; syncCmdActive(); });
-      b.addEventListener("click", () => { cmdModal.classList.add("hidden"); item.run(); });
-      cmdList.appendChild(b);
-    });
-  };
-  btnCmdOpen.addEventListener("click", () => {
-    cmdInput.value = "";
-    renderCmdPalette();
-    cmdModal.classList.remove("hidden");
-    cmdInput.focus();
-  });
-  cmdInput.addEventListener("input", renderCmdPalette);
-  cmdInput.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") { e.preventDefault(); cmdActiveIdx++; syncCmdActive(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); cmdActiveIdx--; syncCmdActive(); }
-    else if (e.key === "Enter") {
-      const active = cmdList.querySelectorAll<HTMLButtonElement>(".cmd-item")[cmdActiveIdx];
-      if (active) { e.preventDefault(); active.click(); }
-    }
-  });
-  cmdModal.addEventListener("click", (e) => { if (e.target === cmdModal) cmdModal.classList.add("hidden"); });
+  bindCommandPalette(paletteCommands);
 
   btnSelectFolder.addEventListener("click", async () => {
     const dir = await open({ directory: true, defaultPath: folderInput.value });
@@ -6396,85 +5287,29 @@ function batchScopeLabel(count: number): string {
 
   // Global & Deck Keyboard Shortcuts (Escape, Space, I, O)
   window.addEventListener("keydown", async (e) => {
-    // 1. Escape closes any open modal or Queue Drawer first (even when typing inside a modal input)
+    // Escape closes the window on top, also while typing in it
     if (e.key === "Escape") {
-      if (!trimModal.classList.contains("hidden")) {
+      // A question on top of an editor handles its own Escape
+      const isAsking = !confirmModal.classList.contains("hidden");
+      const windows: [isOpen: boolean, close: () => void][] = [
+        [isTrimWindowOpen(), closeTrimWindow],
+        [isTagEditorOpen(), () => { if (!isAsking) requestCloseTagEditor(); }],
+        [isShown(spekModal), () => { spekCurrentPath = null; hide(spekModal); }],
+        [isBatchTagsOpen(), () => { if (!isAsking) closeBatchTags(); }],
+        [isUsbCopyOpen(), closeUsbCopy],
+        [isShortcutsOpen(), closeShortcuts],
+        [isShown(onboardingModal), () => closeOnboarding(false)],
+        [isUpdateWindowOpen(), closeUpdateWindow],
+        [isShown(sourceModal), () => hide(sourceModal)],
+        [isBeamOpen(), closeBeam],
+        [isCommandPaletteOpen(), closeCommandPalette],
+        ...[chaptersModal, $("report-modal"), $("ghost-sync-modal")].map((el): [boolean, () => void] => [isShown(el), () => hide(el)]),
+        [isShown(queueDrawer), closeQueueDrawer],
+      ];
+      const top = windows.find(([isOpen]) => isOpen);
+      if (top) {
         e.preventDefault();
-        closeLibraryTrimModal();
-        return;
-      }
-      if (isTagEditorOpen()) {
-        e.preventDefault();
-        // The question about unsaved changes handles its own Escape
-        if (confirmModal.classList.contains("hidden")) requestCloseTagEditor();
-        return;
-      }
-      if (!spekModal.classList.contains("hidden")) {
-        e.preventDefault();
-        spekCurrentPath = null;
-        spekModal.classList.add("hidden");
-        return;
-      }
-      if (isBatchTagsOpen()) {
-        e.preventDefault();
-        if (confirmModal.classList.contains("hidden")) closeBatchTags();
-        return;
-      }
-      if (isUsbCopyOpen()) {
-        e.preventDefault();
-        closeUsbCopy();
-        return;
-      }
-      if (isShortcutsOpen()) {
-        e.preventDefault();
-        closeShortcuts();
-        return;
-      }
-      if (!onboardingModal.classList.contains("hidden")) {
-        e.preventDefault();
-        closeOnboarding(false);
-        return;
-      }
-      if (!updateModal.classList.contains("hidden")) {
-        e.preventDefault();
-        updateModal.classList.add("hidden");
-        return;
-      }
-      if (!sourceModal.classList.contains("hidden")) {
-        e.preventDefault();
-        sourceModal.classList.add("hidden");
-        return;
-      }
-      if (isBeamOpen()) {
-        e.preventDefault();
-        closeBeam();
-        return;
-      }
-      if (!cmdModal.classList.contains("hidden")) {
-        e.preventDefault();
-        cmdModal.classList.add("hidden");
-        return;
-      }
-      if (!chaptersModal.classList.contains("hidden")) {
-        e.preventDefault();
-        chaptersModal.classList.add("hidden");
-        return;
-      }
-      const reportModal = $<HTMLDivElement>("report-modal");
-      if (!reportModal.classList.contains("hidden")) {
-        e.preventDefault();
-        reportModal.classList.add("hidden");
-        return;
-      }
-      const gsModal = document.getElementById("ghost-sync-modal");
-      if (gsModal && !gsModal.classList.contains("hidden")) {
-        e.preventDefault();
-        gsModal.classList.add("hidden");
-        return;
-      }
-      if (!queueDrawer.classList.contains("hidden")) {
-        e.preventDefault();
-        closeQueueDrawer();
+        top[1]();
         return;
       }
     }
@@ -6489,14 +5324,7 @@ function batchScopeLabel(count: number): string {
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      if (cmdModal.classList.contains("hidden")) {
-        cmdInput.value = "";
-        renderCmdPalette();
-        cmdModal.classList.remove("hidden");
-        cmdInput.focus();
-      } else {
-        cmdModal.classList.add("hidden");
-      }
+      toggleCommandPalette();
       return;
     }
 
@@ -6510,34 +5338,8 @@ function batchScopeLabel(count: number): string {
 
     if (typing) return;
 
-    // 2. When Standalone Trim Modal is open, Space / Arrows / I / O control ONLY the trim player!
-    if (!trimModal.classList.contains("hidden")) {
-      const nudge = nudgeSeconds(e);
-      if (e.code === "Space") {
-        e.preventDefault();
-        btnLtPlay.click();
-      } else if (nudge !== null) {
-        e.preventDefault();
-        moveLibraryTrimHandle(ltLastHandle, (ltLastHandle === "start" ? ltStart : ltEnd) + nudge);
-      } else if (e.key === "ArrowLeft" && ltAudio) {
-        e.preventDefault();
-        const step = e.shiftKey ? 10 : 2;
-        ltAudio.currentTime = Math.max(ltStart, ltAudio.currentTime - step);
-        drawLibraryTrimWave();
-      } else if (e.key === "ArrowRight" && ltAudio) {
-        e.preventDefault();
-        const step = e.shiftKey ? 10 : 2;
-        ltAudio.currentTime = Math.min(ltEnd, ltAudio.currentTime + step);
-        drawLibraryTrimWave();
-      } else if (e.key.toLowerCase() === "i" && ltAudio && ltDur > 0) {
-        e.preventDefault();
-        moveLibraryTrimHandle("start", ltAudio.currentTime);
-        showToast(`START set to ${formatMs(ltStart)}`);
-      } else if (e.key.toLowerCase() === "o" && ltAudio && ltDur > 0) {
-        e.preventDefault();
-        moveLibraryTrimHandle("end", ltAudio.currentTime);
-        showToast(`END set to ${formatMs(ltEnd)}`);
-      }
+    if (isTrimWindowOpen()) {
+      handleTrimWindowKey(e);
       return;
     }
     if (anyModalOpen) return;
@@ -6722,7 +5524,19 @@ function batchScopeLabel(count: number): string {
     }
   });
 
+  // Saving the settings and asking for the free space take a moment; a double click must not export twice
+  let isExportStarting = false;
   btnDownload.addEventListener("click", async () => {
+    if (isExportStarting) return;
+    isExportStarting = true;
+    try {
+      await exportDeck();
+    } finally {
+      isExportStarting = false;
+    }
+  });
+
+  async function exportDeck() {
     const list = resolved;
     const isSingle = list?.kind === "track";
     // The open track of a playlist is exported alone, whatever is selected in the list
@@ -6743,7 +5557,7 @@ function batchScopeLabel(count: number): string {
     if ((await queueExport(newItems, playlistTitle, order)) && editedTracks().every((idx) => indices.includes(idx))) {
       exportedEdits = playlistEditsState();
     }
-  });
+  }
 
   // --- v0.6.0 Wiring: Harmonic Filter, Bulk BPM, Export Playlist, Auto-ID, Docked Player, Ghost Sync Manager & Queue Persistence ---
   document.addEventListener("click", closeLibCtxMenu);
@@ -6837,7 +5651,7 @@ function batchScopeLabel(count: number): string {
   btnMiniTrim.addEventListener("click", () => {
     if (!playingLibPath) return;
     const tr = libraryTracks.find((x) => x.path === playingLibPath);
-    if (tr) openLibraryTrimModal(tr);
+    if (tr) openTrimWindow(tr);
   });
 
   // C4: Ghost Sync Manager Modal
@@ -6877,9 +5691,7 @@ function batchScopeLabel(count: number): string {
         config.watchedPlaylists?.splice(idx, 1);
         await persistConfig();
         renderGhostSyncManager();
-        const cnt = config.watchedPlaylists?.length || 0;
-        const gsCount = document.getElementById("ghost-sync-count");
-        if (gsCount) gsCount.textContent = `(${cnt} watched)`;
+        syncWatched();
         showToast(`Removed "${wp.title}" from Ghost Sync`);
       });
       acts.appendChild(btnDel);
@@ -6910,9 +5722,15 @@ function batchScopeLabel(count: number): string {
     showToast(notice, { type: "warn", durationMs: 30_000 });
   }
 
-  startSemi3dAsciiCd();
-  await refreshFfmpegStatus();
-  await refreshLibrary();
+  startAsciiArt({
+    isPlaying: isPlayerRunning,
+    isDownloading: () => isDownloading,
+    spectrum: () => {
+      if (vizDataArray) vizAnalyser?.getByteFrequencyData(vizDataArray);
+      return vizDataArray;
+    },
+  });
+  await Promise.all([refreshFfmpegStatus(), refreshLibrary()]); // the first one starts a program, the list must not wait for it
   if (!config.onboardingCompleted) {
     await openOnboardingModal();
   }

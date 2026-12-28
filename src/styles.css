@@ -61,7 +61,6 @@ body.keyboard-nav :is(.beam-btn, .settings-acc-head):focus-visible { outline-off
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: var(--bg);
-  backdrop-filter: blur(22px) saturate(140%);
 }
 
 /* Solid Darkmatter mode (automatic fallback on Windows 10 or when Glass is toggled off in Settings) */
@@ -71,7 +70,6 @@ body.solid-mode {
   --recessed: #0a0a0d;
 }
 body.solid-mode .app-shell {
-  backdrop-filter: none;
   background: #0c0c10;
   border-radius: 0;
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -742,7 +740,8 @@ body.win-maximized .app-shell {
     transparent 165deg
   );
   opacity: 0.42;
-  animation: beamSpin 14s linear infinite;
+  /* In steps, or the GPU would draw the whole window again for every frame of the screen */
+  animation: beamSpin 14s steps(280) infinite;
   transition: opacity 0.25s ease;
 }
 
@@ -766,13 +765,6 @@ body.win-maximized .app-shell {
 }
 
 @keyframes beamSpin { to { transform: rotate(360deg); } }
-
-@keyframes btnSuccessPop {
-  0%   { transform: scale(1); }
-  28%  { transform: scale(0.93); }
-  65%  { transform: scale(1.045); }
-  100% { transform: scale(1); }
-}
 
 .beam-btn {
   position: relative;
@@ -1003,7 +995,10 @@ body.win-maximized .app-shell {
 .view-header-actions { display: flex; gap: 8px; }
 .lib-search { width: 220px; }
 #lib-search { flex: 0 1 220px; min-width: 160px; }
-.lib-list-full { display: flex; flex-direction: column; gap: 6px; padding-bottom: 16px; }
+/* Not a flex column: there a change in one row lays out thousands of rows again */
+.lib-list-full { padding-bottom: 16px; }
+.lib-list-full > * + * { margin-top: 6px; }
+.lib-list-full > * + .lib-dup-group-head { margin-top: 10px; }
 .lib-empty { padding: 40px; text-align: center; color: var(--muted); }
 .lib-empty .btn-sec { display: block; margin: 10px auto 0; }
 .lib-item {
@@ -1781,9 +1776,10 @@ body.win-maximized .app-shell {
   gap: 2.5px; padding-bottom: 9px;
   background: rgba(10, 10, 14, 0.58); pointer-events: none;
 }
+/* 12 steps of 60 ms, and delays of whole steps: the bars redraw together 17 times a second, not on every frame */
 .lib-eq-overlay span {
   width: 3px; height: 14px; border-radius: 2px; background: var(--primary);
-  transform-origin: bottom; animation: eqBounce 0.75s ease-in-out infinite alternate;
+  transform-origin: bottom; animation: eqBounce 0.72s steps(12) infinite alternate;
 }
 .lib-eq-overlay span:nth-child(2) { animation-delay: 0.18s; height: 18px; }
 .lib-eq-overlay span:nth-child(3) { animation-delay: 0.36s; height: 12px; }
@@ -1902,14 +1898,6 @@ body:not(.solid-mode) .docked-player {
 .spinner-xs { width: 11px; height: 11px; border-width: 1.8px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.toast {
-  position: fixed; bottom: 48px; left: 50%; transform: translateX(-50%);
-  padding: 7px 14px; border-radius: 8px; background: #202024;
-  border: 1px solid var(--border-hi); color: var(--fg-bright);
-  font-family: var(--mono); font-size: 11.5px; z-index: 100;
-}
-body.has-docked-player .toast { bottom: 84px; }
-
 /* Header Right: Queue Drawer Toggle + Window Controls */
 .header-right { display: flex; align-items: center; gap: 10px; }
 .queue-toggle-btn {
@@ -2020,8 +2008,6 @@ body.has-lib-bulk .lib-list-full { padding-bottom: 72px; }
 .lib-bulk-actions > button { flex-shrink: 0; }
 @media (max-width: 1220px) { .bulk-long { display: none; } }
 #btn-bulk-delete { margin-left: 10px; color: var(--danger); }
-.btn-danger-line { border-color: rgba(248, 113, 113, 0.45); color: var(--danger); }
-.btn-danger-line:hover { border-color: var(--danger); color: var(--danger); background: rgba(248, 113, 113, 0.12); }
 .btn-xs { padding: 4px 9px; font-size: 11px; }
 .btn-sec.active { border-color: var(--primary); color: var(--primary); }
 .lib-dup-group-head {
