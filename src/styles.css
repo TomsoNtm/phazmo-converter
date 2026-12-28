@@ -962,7 +962,7 @@ body.win-maximized .app-shell {
 }
 .lib-item { position: relative; }
 /* BPM and Key keep their own columns at the right edge; the buttons appear to the left of them */
-.has-musical .lib-row-actions { right: 164px; }
+.has-musical .lib-row-actions { right: 176px; }
 .lib-item:hover .lib-row-actions,
 .lib-item:focus-within .lib-row-actions {
   opacity: 1;
@@ -1201,6 +1201,8 @@ body.win-maximized .app-shell {
   background: rgba(251, 191, 36, 0.14); color: #fbbf24; margin-left: 6px;
 }
 
+.lib-mix-note { color: var(--primary); }
+
 /* Lossless In-Place Tags Modal */
 .tags-card {
   width: 440px; max-width: 92vw; border-radius: 14px;
@@ -1212,6 +1214,10 @@ body.win-maximized .app-shell {
 .tags-cover-row { display: flex; align-items: center; gap: 12px; }
 .tags-cover-info { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .tags-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+
+.tags-counter { font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+.tags-bpm-row { display: flex; align-items: stretch; gap: 5px; }
+.tags-bpm-row .studio-in { flex: 1; min-width: 0; }
 
 /* Library clickable folder chip & Back navigation */
 .lib-path-bar {
@@ -1319,6 +1325,16 @@ body.win-maximized .app-shell {
   padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
   font-family: var(--mono); font-size: 11px;
 }
+.bt-plan-row {
+  display: grid; grid-template-columns: minmax(0, 45%) 10px minmax(0, 1fr); gap: 10px; flex-shrink: 0;
+}
+.bt-plan-row > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bt-plan-row > :nth-child(2) { color: var(--primary); }
+.bt-plan-row > :last-child { color: var(--fg-bright); }
+.bt-plan-row.is-same > span, .bt-plan-message { color: var(--muted); }
+.bt-plan-message.is-error { color: var(--danger); }
+.bt-undo-row { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 12px; color: var(--muted); }
+.bt-undo-row .mono-bright { font-weight: 600; }
 .bt-prev-row {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   color: var(--muted); white-space: nowrap; overflow: hidden;
@@ -1543,6 +1559,16 @@ body.win-maximized .app-shell {
   font-size: 11px;
   word-break: break-all;
 }
+/* Copy to USB and Keyboard Shortcuts */
+.usb-card { width: 460px; }
+.usb-form { display: flex; flex-direction: column; gap: 12px; }
+.usb-form .is-error { color: var(--danger); }
+.usb-progress { display: flex; flex-direction: column; gap: 8px; }
+.shortcuts-card { width: 420px; gap: 10px; }
+.shortcuts-list { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
+.shortcuts-list .mono-label:not(:first-child) { margin-top: 8px; }
+.shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.shortcut-keys { display: inline-flex; gap: 4px; }
 .cmd-card {
   width: 500px;
   max-width: 92vw;
@@ -1611,7 +1637,7 @@ body.win-maximized .app-shell {
 .lib-musical-tags { display: none; }
 .has-musical .lib-musical-tags {
   display: grid;
-  grid-template-columns: 62px 78px;
+  grid-template-columns: 74px 78px;
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
@@ -1964,7 +1990,11 @@ body.has-docked-player .toast { bottom: 84px; }
 .lib-bulk-bar:not(.is-floating) { position: sticky; top: -8px; z-index: 5; }
 #view-library { position: relative; }
 body.has-lib-bulk .lib-list-full { padding-bottom: 72px; }
-.lib-bulk-actions { display: flex; align-items: center; gap: 8px; }
+.lib-bulk-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lib-bulk-actions > * { white-space: nowrap; }
+#lib-bulk-count { overflow: hidden; text-overflow: ellipsis; }
+.lib-bulk-actions > button { flex-shrink: 0; }
+@media (max-width: 1220px) { .bulk-long { display: none; } }
 #btn-bulk-delete { margin-left: 10px; color: var(--danger); }
 .btn-danger-line { border-color: rgba(248, 113, 113, 0.45); color: var(--danger); }
 .btn-danger-line:hover { border-color: var(--danger); color: var(--danger); background: rgba(248, 113, 113, 0.12); }

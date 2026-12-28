@@ -132,39 +132,3 @@ const CLEAN_TITLE_RE = /\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audi
 export function cleanMusicTitleClient(raw: string): string {
   return raw.replace(CLEAN_TITLE_RE, "").replace(/\s{2,}/g, " ").trim().replace(/[-|·]+$/, "").trim();
 }
-
-export function parseFilenamePreviewClient(stem: string, tpl: string): Record<string, string> {
-  const norm = tpl
-    .replace(/%artist%/gi, "{artist}")
-    .replace(/%title%/gi, "{title}")
-    .replace(/%album%/gi, "{album}")
-    .replace(/%year%/gi, "{year}")
-    .replace(/%track%/gi, "{track}");
-  const tokenRe = /\{(artist|title|album|year|track)\}/gi;
-  const fields: string[] = [];
-  let pattern = "^";
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(norm)) !== null) {
-    pattern += norm.slice(last, m.index).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    fields.push(m[1].toLowerCase());
-    pattern += "(.+?)";
-    last = m.index + m[0].length;
-  }
-  if (fields.length === 0) return {};
-  pattern += norm.slice(last).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$";
-  const lastIdx = pattern.lastIndexOf("(.+?)");
-  if (lastIdx >= 0) pattern = pattern.slice(0, lastIdx) + "(.+)" + pattern.slice(lastIdx + 5);
-  try {
-    const match = new RegExp(pattern).exec(stem.trim());
-    if (!match) return {};
-    const out: Record<string, string> = {};
-    fields.forEach((f, i) => {
-      const val = (match[i + 1] || "").trim();
-      if (val) out[f] = val;
-    });
-    return out;
-  } catch {
-    return {};
-  }
-}

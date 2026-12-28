@@ -479,7 +479,7 @@
             </div>
             <div class="lib-sort-group">
               <button id="btn-lib-subfolders" type="button" class="lib-toggle" title="Show tracks from all subfolders in one list">Include subfolders</button>
-              <span class="mono-label">SORT</span>
+              <span id="lib-sort-label" class="mono-label">SORT</span>
               <select id="lib-sort" class="studio-select">
                 <option value="newest">Newest</option>
                 <option value="name">Name</option>
@@ -488,19 +488,24 @@
                 <option value="key">Key</option>
                 <option value="size">Size</option>
               </select>
+              <div id="lib-tempo-range" class="lib-filter-pills hidden" role="group" aria-label="Tempo range"></div>
             </div>
           </div>
 
           <!-- Bulk Selection & Duplicate Cleanup Bar -->
           <div id="lib-bulk-bar" class="lib-bulk-bar hidden">
-            <span id="lib-bulk-count" class="mono-dim">0 selected</span>
             <div class="lib-bulk-actions">
-              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best Quality</button>
-              <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze BPM/Key</button>
-              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
-              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize -14 LUFS</button>
+              <span id="lib-bulk-count" class="mono-dim">0 selected</span>
+              <button id="btn-bulk-all" type="button" class="text-btn hidden" title="Select every track of this list (Ctrl+A)">Select All</button>
               <button id="btn-bulk-clear" type="button" class="text-btn hidden">Clear Selection</button>
-              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete Selected</button>
+            </div>
+            <div class="lib-bulk-actions">
+              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best<span class="bulk-long"> Quality</span></button>
+              <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze<span class="bulk-long"> BPM/Key</span></button>
+              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
+              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize<span class="bulk-long"> -14 LUFS</span></button>
+              <button id="btn-bulk-usb" type="button" class="btn-sec btn-sm hidden" title="Copy the selected files with a playlist to a USB drive">Copy to USB…</button>
+              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete<span class="bulk-long"> Selected</span></button>
             </div>
           </div>
 
@@ -532,6 +537,24 @@
             </summary>
             <div class="settings-acc-body">
               <label class="check-row"><input id="chk-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto-detect BPM &amp; Camelot Key on preview (embeds TBPM / TKEY)</span></label>
+              <label class="check-row"><input id="chk-analyze-after" type="checkbox" /><span class="check-box"></span><span>Analyze BPM &amp; Key after download (when the queue is finished)</span></label>
+              <div class="inline-setting-row">
+                <span>BPM Range</span>
+                <select id="select-bpm-range" class="studio-select">
+                  <option value="60-120">60 to 120</option>
+                  <option value="70-140">70 to 140</option>
+                  <option value="80-160">80 to 160</option>
+                  <option value="88-176">88 to 176 (Default)</option>
+                  <option value="100-200">100 to 200</option>
+                </select>
+              </div>
+              <div class="inline-setting-row">
+                <span>Key Tag in Files</span>
+                <select id="select-key-tag" class="studio-select">
+                  <option value="Am">Am (Default)</option>
+                  <option value="8A">8A (Camelot)</option>
+                </select>
+              </div>
               <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
               <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
               <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
@@ -806,7 +829,10 @@
             <div class="spek-title">Edit Tags (Lossless)</div>
             <div id="tags-file-sub" class="spek-meta">In-place metadata update · zero re-encoding</div>
           </div>
-          <button id="btn-tags-close" type="button" class="win-btn" title="Close">×</button>
+          <div class="spek-head-right">
+            <span id="tags-counter" class="mono-dim tags-counter hidden"></span>
+            <button id="btn-tags-close" type="button" class="win-btn" title="Close">×</button>
+          </div>
         </div>
         <div class="tags-body">
           <div class="tags-cover-row">
@@ -846,9 +872,23 @@
               <label for="tags-year">YEAR</label>
               <input id="tags-year" class="studio-in" type="text" maxlength="4" inputmode="numeric" />
             </div>
+            <div class="meta-field">
+              <label for="tags-bpm">BPM</label>
+              <div class="tags-bpm-row">
+                <input id="tags-bpm" class="studio-in" type="text" maxlength="6" inputmode="decimal" autocomplete="off" />
+                <button id="btn-tags-bpm-half" type="button" class="lib-action-btn" title="Half tempo">÷2</button>
+                <button id="btn-tags-bpm-double" type="button" class="lib-action-btn" title="Double tempo">×2</button>
+                <button id="btn-tags-tap" type="button" class="lib-action-btn" title="Tap to the beat with the mouse or Space">Tap</button>
+              </div>
+            </div>
+            <div class="meta-field">
+              <label for="tags-key">KEY</label>
+              <input id="tags-key" class="studio-in" type="text" maxlength="12" placeholder="Am, F#m or 8A" spellcheck="false" autocomplete="off" />
+            </div>
           </div>
           <div class="tags-actions">
             <button id="btn-tags-cancel" type="button" class="btn-sec">Cancel</button>
+            <button id="btn-tags-next" type="button" class="btn-sec hidden" title="Save and open the next file (Ctrl+Enter)">Save &amp; Next</button>
             <button id="btn-tags-save" type="button" class="btn-analyze">SAVE TAGS</button>
           </div>
         </div>
@@ -908,7 +948,7 @@
 
         <div class="tags-actions">
           <button id="btn-lt-cancel" type="button" class="btn-sec">Cancel</button>
-          <button id="btn-lt-overwrite" type="button" class="btn-sec btn-danger-line">OVERWRITE FILE</button>
+          <button id="btn-lt-overwrite" type="button" class="btn-sec">OVERWRITE FILE</button>
           <button id="btn-lt-copy" type="button" class="btn-analyze">SAVE COPY</button>
         </div>
       </div>
@@ -1089,6 +1129,7 @@
           <button type="button" class="bt-tab" data-mode="tag2fn">Tags → Filename</button>
           <button type="button" class="bt-tab" data-mode="common">Set Common</button>
           <button type="button" class="bt-tab" data-mode="clean">Clean Titles</button>
+          <button type="button" class="bt-tab" data-mode="undo" title="Take back an earlier batch change">Undo</button>
         </div>
 
         <div id="bt-clean-section" class="field-block hidden">
@@ -1132,6 +1173,62 @@
       </div>
     </div>
 
+    <!-- Copy to USB Modal -->
+    <div id="usb-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card usb-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Copy to USB</div>
+            <div id="usb-sub" class="spek-meta"></div>
+          </div>
+          <button id="btn-usb-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="usb-form" class="usb-form">
+          <div class="field-block">
+            <label class="mono-label" for="usb-dest">DRIVE OR FOLDER</label>
+            <div class="folder-row">
+              <input id="usb-dest" class="studio-in" type="text" readonly placeholder="Choose a folder" />
+              <button id="btn-usb-browse" type="button" class="btn-sec">Browse…</button>
+            </div>
+          </div>
+          <div class="field-block">
+            <label class="mono-label" for="usb-name">NEW FOLDER &amp; PLAYLIST NAME</label>
+            <input id="usb-name" class="studio-in" type="text" maxlength="80" spellcheck="false" autocomplete="off" />
+          </div>
+          <div id="usb-opus-row" class="inline-setting-row" title="Most DJ players cannot read OPUS files">
+            <span id="usb-opus-label"></span>
+            <select id="usb-opus-to" class="studio-select">
+              <option value="mp3">To MP3 320k</option>
+              <option value="aiff">To AIFF</option>
+              <option value="wav">To WAV</option>
+              <option value="keep">Keep OPUS</option>
+            </select>
+          </div>
+          <div id="usb-space" class="spek-meta"></div>
+          <p class="setting-note">Files are numbered in playlist order and your originals stay as they are. This is a plain folder, not a drive prepared by Rekordbox: beat grids and cue points are not copied.</p>
+        </div>
+        <div id="usb-progress" class="usb-progress hidden" role="status">
+          <div id="usb-progress-text" class="queue-item-sub"></div>
+          <div class="queue-item-bar"><div id="usb-progress-fill" class="queue-item-fill"></div></div>
+        </div>
+        <div class="tags-actions">
+          <button id="btn-usb-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-usb-copy" type="button" class="btn-analyze">COPY</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Keyboard Shortcuts Modal -->
+    <div id="shortcuts-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card shortcuts-card">
+        <div class="spek-head">
+          <div class="spek-title">Keyboard Shortcuts</div>
+          <button id="btn-shortcuts-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="shortcuts-list" class="shortcuts-list"></div>
+      </div>
+    </div>
+
     <!-- Slide-Over Download Queue Drawer -->
     <div id="queue-backdrop" class="queue-backdrop hidden"></div>
     <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Download Queue">
@@ -1164,6 +1261,10 @@
           <button id="btn-queue-canceled-go" type="button" class="btn-accent btn-xs">Resume</button>
           <button id="btn-queue-canceled-dismiss" type="button" class="text-btn">Dismiss</button>
         </div>
+      </div>
+      <div id="queue-analyze" class="queue-resume-banner hidden">
+        <span id="queue-analyze-text" class="mono-dim"></span>
+        <button id="btn-queue-analyze-stop" type="button" class="text-btn" title="Stop measuring BPM &amp; Key">Stop</button>
       </div>
       <div id="queue-summaries" class="queue-summaries"></div>
       <div id="queue-list" class="queue-list"></div>
