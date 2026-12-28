@@ -151,6 +151,9 @@ pub struct TrackInfo {
     pub bpm: Option<u32>,
     #[serde(default)]
     pub initial_key: Option<String>,
+    /// Page the audio really came from, when it is not `permalink_url` (Spotify -> YouTube).
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +241,9 @@ pub struct AppConfig {
     /// Keep an .m3u8 in the source order inside each playlist folder.
     #[serde(default = "default_true")]
     pub playlist_file: bool,
+    /// Keep confident and manual song matches on disk.
+    #[serde(default = "default_true")]
+    pub remember_matches: bool,
 }
 
 impl Default for AppConfig {
@@ -274,6 +280,7 @@ impl Default for AppConfig {
             watched_playlists: Vec::new(),
             sync_on_start: false,
             playlist_file: true,
+            remember_matches: true,
         }
     }
 }
@@ -338,6 +345,9 @@ pub struct DownloadProgressEvent {
     pub speed_mbps: f32,
     pub output_path: Option<String>,
     pub error: Option<String>,
+    /// Which recording was used, for finished tracks that had to be matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::universal::matches::SourceMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

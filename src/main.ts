@@ -41,6 +41,29 @@ interface TrackInfo {
   suggestedFilename: string;
   bpm?: number;
   initialKey?: string;
+  /** `artist|||title|||seconds` the recording was matched for; kept after Switch Source. */
+  matchSpec?: string;
+}
+
+/** Recording used for a track that had to be matched, and what looks wrong about it. */
+interface SourceMatch {
+  url: string;
+  title: string;
+  channel: string;
+  durationSec?: number | null;
+  wantedSec?: number | null;
+  reasons: string[];
+  weak: boolean;
+  confirmed: boolean;
+}
+
+interface SourceCandidate {
+  id: string;
+  title: string;
+  channel: string;
+  durationSec: number;
+  thumbnail: string;
+  url: string;
 }
 
 interface ResolveResult {
@@ -90,6 +113,7 @@ interface AppConfig {
   watchedPlaylists?: WatchedPlaylist[];
   syncOnStart?: boolean;
   playlistFile?: boolean;
+  rememberMatches?: boolean;
 }
 
 interface FfmpegStatus {
@@ -114,6 +138,7 @@ interface DownloadProgressEvent {
   speedMbps: number;
   outputPath?: string;
   error?: string;
+  source?: SourceMatch;
 }
 
 interface LibraryTrack {
@@ -250,6 +275,7 @@ interface BgQueueItem {
   progress: number;
   speedMbps: number;
   outputPath?: string;
+  source?: SourceMatch;
   error?: string;
   /** A passing error: the engine tries this track again at the end of the batch. */
   willRetry?: boolean;
@@ -702,6 +728,7 @@ const chkSkipDups = $<HTMLInputElement>("chk-skip-dups");
 const chkSubfolder = $<HTMLInputElement>("chk-subfolder");
 const chkPlaylistFile = $<HTMLInputElement>("chk-playlist-file");
 const chkSyncOnStart = $<HTMLInputElement>("chk-sync-on-start");
+const chkRememberMatches = $<HTMLInputElement>("chk-remember-matches");
 const rangeConcurrency = $<HTMLInputElement>("range-concurrency");
 const concurrencyVal = $<HTMLSpanElement>("concurrency-val");
 const selectEncodingSpeed = $<HTMLSelectElement>("select-encoding-speed");
@@ -1986,6 +2013,7 @@ async function persistConfig() {
     watchedPlaylists: config.watchedPlaylists || [],
     syncOnStart: chkSyncOnStart.checked,
     playlistFile: chkPlaylistFile.checked,
+    rememberMatches: chkRememberMatches.checked,
   };
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
   showLibraryPath(config.outputDir);
@@ -2413,8 +2441,7 @@ function renderPreview() {
     if (streamUrl.startsWith("local::") && !t.bpm) {
       autoAnalyzeSingleTrackMusical(t, streamUrl.slice("local::".length));
     }
-    const canSwitchYt = streamUrl.startsWith("ytmatch::") || (streamUrl.startsWith("ytdlp::") && (streamUrl.includes("youtube.com") || streamUrl.includes("youtu.be")));
-    btnSwitchSource.classList.toggle("hidden", !canSwitchYt);
+    btnSwitchSource.classList.toggle("hidden", !canPickSource(t));
     btnChapters.classList.toggle("hidden", !(t.durationMs > 300_000 && streamUrl.startsWith("ytdlp::")));
     applyAdaptiveArtGlow(t.artworkUrlHiRes || t.artworkUrl || resolved.artworkUrl);
 
@@ -2587,6 +2614,108 @@ async function loadLocalFileToDeck(filePath: string) {
   } catch (err) {
     urlError.textContent = String(err);
     urlError.classList.remove("hidden");
+  }
+}
+
+const isYouTubeUrl = (url: string) => /^https?:\/\/([\w-]+\.)?(youtube\.com|youtu\.be)\//.test(url);
+
+/** Tracks whose recording comes from YouTube, so another one can be picked. */
+function canPickSource(t: TrackInfo): boolean {
+  const url = t.bestStream?.url || "";
+  return url.startsWith("ytmatch::") || (url.startsWith("ytdlp::") && isYouTubeUrl(url.slice("ytdlp::".length)));
+}
+
+function matchSpecOf(t: TrackInfo): string {
+  if (t.matchSpec) return t.matchSpec;
+  const url = t.bestStream?.url || "";
+  return url.startsWith("ytmatch::") ? url.slice("ytmatch::".length) : `${t.artist}|||${t.title}|||`;
+}
+
+const matchLengthOf = (t: TrackInfo): number | undefined => Number(matchSpecOf(t).split("|||")[2]) || undefined;
+
+function pickedMatch(cand: SourceCandidate, wantedSec?: number | null): SourceMatch {
+  return { url: cand.url, title: cand.title, channel: cand.channel, durationSec: cand.durationSec || null, wantedSec, reasons: [], weak: false, confirmed: true };
+}
+
+/** Use a hand-picked recording for this track, now and in later downloads. */
+async function useSourceForTrack(t: TrackInfo, cand: SourceCandidate) {
+  await invoke("discard_preview_cache", { trackId: t.id });
+  const spec = matchSpecOf(t);
+  await invoke("confirm_match", { spec, source: pickedMatch(cand, matchLengthOf(t)), replaced: null });
+  const stream: StreamCandidate = {
+    kind: "transcoding", protocol: "progressive", codec: "original", bitrateKbps: 160,
+    url: `ytdlp::${cand.url}`, badge: "YT Custom", isOriginalDownload: false,
+  };
+  t.matchSpec = spec;
+  t.bestStream = stream;
+  t.streams = [stream];
+  t.bpm = undefined;
+  t.initialKey = undefined;
+}
+
+/** Put another recording into a finished file. BPM and key are measured again. */
+async function replaceFileAudio(path: string, cand: SourceCandidate, spec: string, replaced: string | null, normalize: boolean) {
+  if (playingLibPath === path) stopLibraryAudio();
+  showToast("Replacing audio…");
+  await invoke("replace_library_audio", { path, url: cand.url, normalize });
+  await invoke("confirm_match", { spec, source: pickedMatch(cand), replaced });
+  bpmKeyCache.delete(path);
+  try {
+    await invoke("analyze_bpm_key", { path, trackId: null, writeTags: true });
+  } catch (err) {
+    showToast(`BPM & Key could not be measured: ${err}`, { type: "warn" });
+  }
+  showToast(`Audio replaced: ${cand.channel}`, { type: "ok" });
+  if (currentTab === "library") refreshLibrary();
+}
+
+let sourcePickerSeq = 0;
+async function openSourcePicker(opts: {
+  query: string;
+  wantedSec?: number | null;
+  currentUrl?: string | null;
+  onPick: (cand: SourceCandidate) => void;
+}) {
+  if (!opts.query) return;
+  const seq = ++sourcePickerSeq;
+  sourceModalSub.textContent = `Searching YouTube matches for "${opts.query}"…`;
+  sourceList.innerHTML = `<div class="bt-prev-row"><span>Loading candidates…</span></div>`;
+  sourceModal.classList.remove("hidden");
+  try {
+    const items = await invoke<SourceCandidate[]>("search_yt_sources", { query: opts.query });
+    if (seq !== sourcePickerSeq) return;
+    sourceList.innerHTML = "";
+    if (!items.length) {
+      sourceModalSub.textContent = "No YouTube matches found";
+      sourceList.innerHTML = `<div class="bt-prev-row"><span>No results returned.</span></div>`;
+      return;
+    }
+    sourceModalSub.textContent = opts.wantedSec
+      ? `Select a YouTube match · wanted length ${formatDuration(opts.wantedSec * 1000)}`
+      : `Select a YouTube match (${items.length} found)`;
+    for (const cand of items) {
+      const isCurrent = Boolean(opts.currentUrl) && opts.currentUrl!.includes(cand.id);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "source-item";
+      btn.innerHTML = `<img class="source-thumb" alt="" /><div class="source-meta"><span class="source-title"></span><span class="source-sub"></span></div>`;
+      (btn.querySelector(".source-thumb") as HTMLImageElement).src = cand.thumbnail;
+      (btn.querySelector(".source-title") as HTMLElement).textContent = cand.title;
+      const off = opts.wantedSec && cand.durationSec > 0 ? Math.round(cand.durationSec - opts.wantedSec) : 0;
+      (btn.querySelector(".source-sub") as HTMLElement).textContent =
+        `${isCurrent ? "Current · " : ""}${cand.channel} · ${formatDuration(cand.durationSec * 1000)}${off ? ` (${off > 0 ? "+" : "−"}${Math.abs(off)} s)` : ""}`;
+      btn.disabled = isCurrent;
+      btn.addEventListener("click", () => {
+        sourceModal.classList.add("hidden");
+        opts.onPick(cand);
+      });
+      sourceList.appendChild(btn);
+    }
+  } catch (err) {
+    if (seq !== sourcePickerSeq) return;
+    sourceModalSub.textContent = "Search failed";
+    sourceList.innerHTML = `<div class="bt-prev-row"><span></span></div>`;
+    (sourceList.querySelector("span") as HTMLElement).textContent = String(err);
   }
 }
 
@@ -3348,6 +3477,28 @@ function isKnownSourceLink(link: string): boolean {
   }
 }
 
+async function openReplaceAudio(item: LibraryTrack) {
+  const currentUrl = await invoke<string | null>("read_audio_source", { path: item.path }).catch(() => null);
+  openSourcePicker({
+    query: `${item.artist} ${item.title}`.trim(),
+    wantedSec: item.durationSec,
+    currentUrl,
+    onPick: async (cand) => {
+      const ok = await confirmDialog({
+        title: "Replace Audio?",
+        detail: `"${item.filename}" keeps its name, tags and cover. The old file goes to the Recycle Bin. Cue points and loops saved by DJ programs may not fit the new recording.`,
+        confirmLabel: "Replace Audio",
+      });
+      if (!ok) return;
+      try {
+        await replaceFileAudio(item.path, cand, `${item.artist}|||${item.title}|||`, currentUrl && isYouTubeUrl(currentUrl) ? currentUrl : null, false);
+      } catch (err) {
+        showToast(`Audio was not replaced: ${err}`, { type: "error" });
+      }
+    },
+  });
+}
+
 let libCtxSeq = 0;
 async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   e.preventDefault();
@@ -3389,6 +3540,9 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
             handleResolve();
           } },
         ]
+      : []),
+    ...(["mp3", "m4a", "flac", "opus", "ogg", "wav"].includes(item.ext)
+      ? [{ label: "Replace Audio…", run: () => openReplaceAudio(item) }]
       : []),
     { sep: true },
     { label: "Reveal in Explorer", run: () => { invoke("reveal_in_explorer", { path: item.path }).catch(() => {}); } },
@@ -4438,6 +4592,7 @@ async function init() {
   chkSubfolder.checked = config.createPlaylistSubfolder;
   chkPlaylistFile.checked = config.playlistFile !== false;
   chkSyncOnStart.checked = config.syncOnStart === true;
+  chkRememberMatches.checked = config.rememberMatches !== false;
   rangeConcurrency.value = String(config.concurrency);
   concurrencyVal.textContent = String(config.concurrency);
   selectEncodingSpeed.value = config.encodingSpeed || "balanced";
@@ -5498,6 +5653,7 @@ function formatElapsedShort(ms: number): string {
     subEl: HTMLDivElement;
     actsEl: HTMLDivElement;
     fillEl: HTMLDivElement;
+    checkEl?: HTMLDivElement;
     lastStatus: string;
     lastOutputPath?: string;
   };
@@ -5505,10 +5661,18 @@ function formatElapsedShort(ms: number): string {
   /** Items of the previous session that wait for Resume. */
   let unresumedItems: BgQueueItem[] = [];
   /** Shows only failed items; a reason and a batch narrow it further. */
-  let queueFilter: { batchId?: string; reason?: string } | null = null;
+  let queueFilter: { batchId?: string; reason?: string; check?: boolean } | null = null;
+
+  /** Saved, but the recording may be another version or another song. */
+  const needsCheck = (it: BgQueueItem) => it.status === "done" && Boolean(it.source?.reasons.length) && !it.source!.confirmed;
 
   const matchesQueueFilter = (it: BgQueueItem, f = queueFilter) =>
-    !f || (it.status === "error" && (!f.batchId || it.batchId === f.batchId) && (!f.reason || errorReason(it.error) === f.reason));
+    !f ||
+    ((!f.batchId || it.batchId === f.batchId) &&
+      (f.check ? needsCheck(it) : it.status === "error" && (!f.reason || errorReason(it.error) === f.reason)));
+
+  /** Failed items the buttons act on: those of the active filter. */
+  const failedItems = () => bgQueue.filter((it) => it.status === "error" && (queueFilter?.check || matchesQueueFilter(it)));
 
   function resumeQueue() {
     renderQueueDrawer();
@@ -5550,6 +5714,13 @@ function formatElapsedShort(ms: number): string {
         renderQueueDrawer();
         pumpBackgroundQueue();
       });
+      const canFind = item.status === "error" && canPickSource(item.track) && !["Network", "File problem"].includes(errorReason(item.error));
+      if (canFind) {
+        const bFind = document.createElement("button");
+        bFind.type = "button"; bFind.className = "lib-action-btn"; bFind.textContent = "Find Source";
+        bFind.addEventListener("click", () => findSourceForItem(item));
+        refs.actsEl.appendChild(bFind);
+      }
       refs.actsEl.appendChild(bRetry);
     } else if (item.status === "done" && item.outputPath) {
       const bOpen = document.createElement("button");
@@ -5559,8 +5730,92 @@ function formatElapsedShort(ms: number): string {
       });
       refs.actsEl.appendChild(bOpen);
     }
-    refs.lastStatus = item.status;
+    refs.checkEl?.remove();
+    refs.checkEl = needsCheck(item) ? createCheckRow(item) : undefined;
+    if (refs.checkEl) refs.card.insertBefore(refs.checkEl, refs.card.lastElementChild);
+    refs.lastStatus = cardState(item);
     refs.lastOutputPath = item.outputPath;
+  }
+
+  const cardState = (item: BgQueueItem) => `${item.status}${needsCheck(item) ? "?" : ""}`;
+
+  /** Failed track: pick a recording by hand, then download it with the same settings. */
+  function findSourceForItem(item: BgQueueItem) {
+    openSourcePicker({
+      query: `${item.track.artist} ${item.track.title}`.trim(),
+      wantedSec: matchLengthOf(item.track),
+      onPick: async (cand) => {
+        if (item.status !== "error") return;
+        try {
+          await useSourceForTrack(item.track, cand);
+        } catch (err) {
+          showToast(`Switch source failed: ${err}`, { type: "error" });
+          return;
+        }
+        requeueItem(item);
+        resumeQueue();
+      },
+    });
+  }
+
+  /** What was found instead of the wanted recording, with Play, Keep and Replace. */
+  function createCheckRow(item: BgQueueItem): HTMLDivElement {
+    const source = item.source!;
+    const row = document.createElement("div");
+    row.className = "queue-check";
+    const text = document.createElement("div");
+    text.className = "queue-item-sub";
+    const badge = document.createElement("span");
+    badge.className = `badge-dup${source.weak ? " is-weak" : ""}`;
+    badge.textContent = source.reasons.join(" · ");
+    const length = source.durationSec ? ` · ${formatDuration(source.durationSec * 1000)}` : "";
+    const wanted = source.wantedSec ? ` (wanted ${formatDuration(source.wantedSec * 1000)})` : "";
+    text.append(badge, ` ${source.title}`);
+    const where = document.createElement("div");
+    where.className = "queue-item-sub";
+    where.textContent = `${source.channel}${length}${wanted}`;
+    text.title = `${source.title}\n${where.textContent}`;
+    const acts = document.createElement("div");
+    acts.className = "queue-item-actions";
+    const add = (label: string, title: string, run: () => void) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "lib-action-btn"; b.textContent = label; b.title = title;
+      b.addEventListener("click", run);
+      acts.appendChild(b);
+    };
+    add("Play", "Play or pause the saved file", async () => {
+      try {
+        await playLibraryTrack(await invoke<LibraryTrack>("get_library_track", { path: item.outputPath }));
+      } catch (err) {
+        showToast(`Playback failed: ${err}`, { type: "error" });
+      }
+    });
+    add("Keep", "This is the right recording", async () => {
+      source.confirmed = true;
+      renderQueueDrawer();
+      await invoke("confirm_match", { spec: matchSpecOf(item.track), source, replaced: null }).catch(() => {});
+    });
+    const isEdited = item.trimStartSec !== null || item.trimEndSec !== null || item.fadeInSec !== null || item.fadeOutSec !== null;
+    if (!isEdited) {
+      add("Replace", "Put another recording into this file", () => {
+        openSourcePicker({
+          query: `${item.track.artist} ${item.track.title}`.trim(),
+          wantedSec: source.wantedSec,
+          currentUrl: source.url,
+          onPick: async (cand) => {
+            try {
+              await replaceFileAudio(item.outputPath!, cand, matchSpecOf(item.track), source.url, item.normalizeAudio);
+              item.source = pickedMatch(cand, source.wantedSec);
+            } catch (err) {
+              showToast(`Audio was not replaced: ${err}`, { type: "error" });
+            }
+            renderQueueDrawer();
+          },
+        });
+      });
+    }
+    row.append(text, where, acts);
+    return row;
   }
 
   function queueHoldText(hold: QueueHold): string {
@@ -5672,7 +5927,7 @@ function formatElapsedShort(ms: number): string {
         refs.subEl.title = item.error || "";
       }
 
-      if (refs.lastStatus !== item.status || refs.lastOutputPath !== item.outputPath) {
+      if (refs.lastStatus !== cardState(item) || refs.lastOutputPath !== item.outputPath) {
         renderQueueCardActions(refs, item);
       }
       refs.fillEl.style.width = `${item.status === "done" ? 100 : Math.max(0, Math.min(100, item.progress))}%`;
@@ -5687,11 +5942,14 @@ function formatElapsedShort(ms: number): string {
     }
   }
 
+  /** Worth keeping after a restart. */
+  const isUnsettled = (it: BgQueueItem) => it.status !== "done" || needsCheck(it);
+
   const batchItems = (batch: QueueBatch) => [...unresumedItems, ...bgQueue].filter((it) => it.batchId === batch.id);
 
   /** Forget batches whose result was closed and which have nothing left to finish. */
   function pruneBatches() {
-    queueBatches = queueBatches.filter((b) => (!b.closed && b.saved > 0) || batchItems(b).some((it) => it.status !== "done"));
+    queueBatches = queueBatches.filter((b) => (!b.closed && b.saved > 0) || batchItems(b).some(isUnsettled));
   }
 
   function renderBatchSummaries() {
@@ -5702,6 +5960,7 @@ function formatElapsedShort(ms: number): string {
     finished.reverse().forEach((batch) => {
       const items = batchItems(batch);
       const failed = items.filter((it) => it.status === "error");
+      const toCheck = items.filter(needsCheck).length;
       const canceled = items.filter((it) => it.status === "canceled").length;
       const row = document.createElement("div");
       row.className = "queue-summary";
@@ -5732,29 +5991,36 @@ function formatElapsedShort(ms: number): string {
       top.append(text, close);
       row.appendChild(top);
 
+      const chips = document.createElement("div");
+      chips.className = "queue-summary-reasons";
+      const addChip = (label: string, title: string, active: boolean, filter: NonNullable<typeof queueFilter>) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `btn-sec btn-xs${active ? " active" : ""}`;
+        chip.textContent = label;
+        chip.title = title;
+        chip.addEventListener("click", () => {
+          queueFilter = active ? null : filter;
+          renderQueueDrawer();
+        });
+        chips.appendChild(chip);
+      };
+      const isBatchFilter = queueFilter?.batchId === batch.id;
+      if (toCheck > 0) {
+        addChip(`Check matches ${toCheck}`, "Saved tracks that may be another version or another song", isBatchFilter && Boolean(queueFilter?.check), { batchId: batch.id, check: true });
+      }
       if (failed.length > 0) {
         const reasons = new Map<string, BgQueueItem[]>();
         failed.forEach((it) => {
           const reason = errorReason(it.error);
           reasons.set(reason, [...(reasons.get(reason) ?? []), it]);
         });
-        const chips = document.createElement("div");
-        chips.className = "queue-summary-reasons";
         reasons.forEach((list, reason) => {
-          const active = queueFilter?.batchId === batch.id && queueFilter.reason === reason;
-          const chip = document.createElement("button");
-          chip.type = "button";
-          chip.className = `btn-sec btn-xs${active ? " active" : ""}`;
-          chip.textContent = `${reason} ${list.length}`;
-          chip.title = reason === "Other" ? [...new Set(list.map((it) => it.error || "Download failed"))].slice(0, 8).join("\n") : `Show: ${reason}`;
-          chip.addEventListener("click", () => {
-            queueFilter = active ? null : { batchId: batch.id, reason };
-            renderQueueDrawer();
-          });
-          chips.appendChild(chip);
+          const title = reason === "Other" ? [...new Set(list.map((it) => it.error || "Download failed"))].slice(0, 8).join("\n") : `Show: ${reason}`;
+          addChip(`${reason} ${list.length}`, title, isBatchFilter && queueFilter?.reason === reason, { batchId: batch.id, reason });
         });
-        row.appendChild(chips);
       }
+      if (chips.childElementCount > 0) row.appendChild(chips);
       queueSummaries.appendChild(row);
     });
   }
@@ -5901,6 +6167,7 @@ function formatElapsedShort(ms: number): string {
           const batch = cur.status !== "done" ? queueBatches.find((b) => b.id === cur.batchId) : undefined;
           if (batch) batch.saved++;
           cur.status = "done";
+          cur.source = ev.payload.source;
           cur.progress = 100;
         } else if (ev.payload.stage === "queued" || ev.payload.stage === "retry") {
           // Put back by the engine: a lost connection, a full disk, or a second try later
@@ -6153,72 +6420,28 @@ function formatElapsedShort(ms: number): string {
   // Switch YouTube Audio Source modal (for Spotify / YT single tracks)
   btnSourceClose.addEventListener("click", () => sourceModal.classList.add("hidden"));
   sourceModal.addEventListener("click", (e) => { if (e.target === sourceModal) sourceModal.classList.add("hidden"); });
-  btnSwitchSource.addEventListener("click", async () => {
+  btnSwitchSource.addEventListener("click", () => {
     const t = getActiveDeckTrack();
     if (!t) return;
-    const query = `${t.artist || ""} ${t.title || ""}`.trim();
-    if (!query) return;
-    sourceModalSub.textContent = `Searching YouTube matches for "${query}"…`;
-    sourceList.innerHTML = `<div class="bt-prev-row"><span>Loading candidates…</span></div>`;
-    sourceModal.classList.remove("hidden");
-    try {
-      const items = await invoke<{ id: string; title: string; channel: string; durationSec: number; thumbnail: string; url: string }[]>(
-        "search_yt_sources",
-        { query }
-      );
-      sourceList.innerHTML = "";
-      if (!items.length) {
-        sourceModalSub.textContent = "No YouTube matches found";
-        sourceList.innerHTML = `<div class="bt-prev-row"><span>No results returned.</span></div>`;
-        return;
-      }
-      sourceModalSub.textContent = `Select a YouTube match (${items.length} found)`;
-      for (const cand of items) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "source-item";
-        btn.innerHTML = `<img class="source-thumb" alt="" /><div class="source-meta"><span class="source-title"></span><span class="source-sub"></span></div>`;
-        (btn.querySelector(".source-thumb") as HTMLImageElement).src = cand.thumbnail;
-        (btn.querySelector(".source-title") as HTMLElement).textContent = cand.title;
-        (btn.querySelector(".source-sub") as HTMLElement).textContent = `${cand.channel} · ${formatDuration(cand.durationSec * 1000)}`;
-        btn.addEventListener("click", async () => {
-          const active = getActiveDeckTrack();
-          sourceModal.classList.add("hidden");
-          if (active && active.id === t.id) {
-            stopAndResetPreviewAudio();
-            try {
-              await invoke("discard_preview_cache", { trackId: active.id });
-            } catch (err) {
-              showToast(`Switch source failed: ${err}`, { type: "error" });
-              return;
-            }
-            const newStream: StreamCandidate = {
-              kind: "transcoding",
-              protocol: "progressive",
-              codec: "original",
-              bitrateKbps: 160,
-              url: `ytdlp::${cand.url}`,
-              badge: "YT Custom",
-              isOriginalDownload: false,
-            };
-            active.bestStream = newStream;
-            active.streams = [newStream];
-            if (cand.durationSec > 0) {
-              active.durationMs = cand.durationSec * 1000;
-            }
-            active.bpm = undefined;
-            active.initialKey = undefined;
-            if (getActiveDeckTrack() === active) renderPreview();
-            showToast(`Source switched: ${cand.channel}`);
-          }
-        });
-        sourceList.appendChild(btn);
-      }
-    } catch (err) {
-      sourceModalSub.textContent = "Search failed";
-      sourceList.innerHTML = `<div class="bt-prev-row"><span></span></div>`;
-      (sourceList.querySelector("span") as HTMLElement).textContent = String(err);
-    }
+    openSourcePicker({
+      query: `${t.artist || ""} ${t.title || ""}`.trim(),
+      wantedSec: matchLengthOf(t),
+      currentUrl: t.bestStream?.url.startsWith("ytdlp::") ? t.bestStream.url.slice("ytdlp::".length) : undefined,
+      onPick: async (cand) => {
+        const active = getActiveDeckTrack();
+        if (!active || active.id !== t.id) return;
+        stopAndResetPreviewAudio();
+        try {
+          await useSourceForTrack(active, cand);
+        } catch (err) {
+          showToast(`Switch source failed: ${err}`, { type: "error" });
+          return;
+        }
+        if (cand.durationSec > 0) active.durationMs = cand.durationSec * 1000;
+        if (getActiveDeckTrack() === active) renderPreview();
+        showToast(`Source switched: ${cand.channel}`);
+      },
+    });
   });
 
   // Format 2x2 grid
@@ -6857,7 +7080,7 @@ function formatElapsedShort(ms: number): string {
   });
 
   // Settings & Playlist buttons
-  [chkArtwork, chkMetadata, chkSmartSplit, chkPreloadPreview, chkMinimizeTray, chkDownloadLyrics, chkAutoBpmKey, chkSponsorblock, chkSkipDups, chkSubfolder, chkPlaylistFile, chkSyncOnStart].forEach((el) => {
+  [chkArtwork, chkMetadata, chkSmartSplit, chkPreloadPreview, chkMinimizeTray, chkDownloadLyrics, chkAutoBpmKey, chkSponsorblock, chkSkipDups, chkSubfolder, chkPlaylistFile, chkSyncOnStart, chkRememberMatches].forEach((el) => {
     el.addEventListener("change", async () => {
       await persistConfig();
       if (el === chkSubfolder && resolved && resolved.kind !== "track") renderPreview();
@@ -7214,6 +7437,16 @@ function formatElapsedShort(ms: number): string {
     showToast("Duplicate history cleared");
   });
 
+  $<HTMLButtonElement>("btn-clear-matches").addEventListener("click", async () => {
+    if (!(await confirmDialog({ title: "Clear Remembered Matches?", detail: "Phazmo will search for every song again. Your own picks are removed too.", confirmLabel: "Clear Matches", danger: true }))) return;
+    try {
+      await invoke("clear_matches");
+      showToast("Remembered matches cleared");
+    } catch (err) {
+      showToast(`Could not clear matches: ${err}`, { type: "error" });
+    }
+  });
+
   btnSelectNew.addEventListener("click", () => {
     if (!resolved) return; selectedTrackIndices.clear();
     resolved.tracks.forEach((t, i) => { if (t.duplicateStatus === "none") selectedTrackIndices.add(i); });
@@ -7522,7 +7755,7 @@ function formatElapsedShort(ms: number): string {
     stamp: string;
     /** Tracks of the full list that are saved or removed. */
     gone: string[];
-    status: Record<string, { status: BgQueueItem["status"]; error?: string }>;
+    status: Record<string, Pick<BgQueueItem, "status" | "error" | "outputPath" | "source">>;
     batches: Omit<QueueBatch, "order">[];
   }
 
@@ -7533,7 +7766,7 @@ function formatElapsedShort(ms: number): string {
   function saveQueue() {
     if (queueSaveTimer !== null) { clearTimeout(queueSaveTimer); queueSaveTimer = null; }
     if (quitting || !queueLoaded) return; // already saved; quitting cancels the running tracks
-    const items = [...unresumedItems, ...bgQueue].filter((it) => it.status !== "done");
+    const items = [...unresumedItems, ...bgQueue].filter(isUnsettled);
     if (items.length === 0 && queueBatches.length === 0) {
       if (queueBase) queueSaveChain = queueSaveChain.then(() => invoke<void>("clear_saved_queue")).catch(() => {});
       queueBase = null;
@@ -7553,7 +7786,9 @@ function formatElapsedShort(ms: number): string {
       stamp: queueBase!.stamp,
       gone: [...queueBase!.ids].filter((id) => !alive.has(id)),
       status: Object.fromEntries(
-        items.filter((it) => it.status === "error" || it.status === "canceled").map((it) => [it.id, { status: it.status, error: it.error }])
+        items
+          .filter((it) => it.status !== "queued" && it.status !== "running")
+          .map(({ id, status, error, outputPath, source }) => [id, { status, error, outputPath, source }])
       ),
       batches: queueBatches.map(({ order, ...rest }) => rest),
     };
@@ -7603,9 +7838,7 @@ function formatElapsedShort(ms: number): string {
       it.track.artworkUrl = unpack(it.track.artworkUrl);
       it.track.artworkUrlHiRes = unpack(it.track.artworkUrlHiRes);
       if (state) {
-        const changed = state.status[it.id];
-        it.status = changed?.status ?? "queued";
-        it.error = changed?.error;
+        Object.assign(it, { status: "queued", error: undefined }, state.status[it.id]);
       }
     });
     const batches = base.batches
@@ -7621,7 +7854,8 @@ function formatElapsedShort(ms: number): string {
   });
 
   btnQueueClearFailed.addEventListener("click", () => {
-    bgQueue = bgQueue.filter((it) => it.status !== "error" || !matchesQueueFilter(it));
+    const cleared = new Set(failedItems());
+    bgQueue = bgQueue.filter((it) => !cleared.has(it));
     queueFilter = null;
     pruneBatches();
     renderQueueDrawer();
@@ -7631,7 +7865,7 @@ function formatElapsedShort(ms: number): string {
     renderQueueDrawer();
   });
   btnQueueRetryFailed.addEventListener("click", () => {
-    const failed = bgQueue.filter((it) => it.status === "error" && matchesQueueFilter(it));
+    const failed = failedItems();
     if (failed.length === 0) return;
     failed.forEach(requeueItem);
     resumeQueue();
@@ -7669,8 +7903,8 @@ function formatElapsedShort(ms: number): string {
       it.startedAtMs = undefined;
     });
     queueBatches = saved.batches;
-    // Failed and canceled tracks come back as they were; the rest waits for Resume
-    const finished = (it: BgQueueItem) => it.status === "error" || it.status === "canceled";
+    // Failed, canceled and unchecked tracks come back as they were; the rest waits for Resume
+    const finished = (it: BgQueueItem) => it.status !== "queued" && it.status !== "running";
     bgQueue.unshift(...items.filter(finished));
     unresumedItems = items.filter((it) => !finished(it));
     unresumedItems.forEach((it) => { it.status = "queued"; });

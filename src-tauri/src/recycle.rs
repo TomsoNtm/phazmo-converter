@@ -52,7 +52,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 
     // The shell does not accept the \\?\ prefix that canonicalize() adds
-    let raw = path.to_string_lossy();
+    let raw = path.to_string_lossy().replace('/', "\\"); // the shell API takes no forward slashes
     let plain = match raw.strip_prefix(r"\\?\UNC\") {
         Some(rest) => format!(r"\\{rest}"),
         None => raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string(),

@@ -12,6 +12,7 @@ use crate::storage::dedup::DuplicateArchive;
 use crate::trace;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::arch6::AGE_RESTRICTED;
+use crate::universal::matches::{self, SourceMatch};
 use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_url};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,7 @@ where
                 id: item.job_id.take().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 cancel: cancel_flags.get(idx).cloned().unwrap_or_default(),
                 item,
+                source: Default::default(),
             })
         })
         .collect();
@@ -216,6 +218,8 @@ struct Job {
     id: String,
     item: DownloadTrackRequest,
     cancel: Arc<AtomicBool>,
+    /// Recording chosen for a track that had to be matched.
+    source: std::sync::Mutex<Option<SourceMatch>>,
 }
 
 /// Everything the tracks of one batch share.
@@ -257,6 +261,7 @@ impl<F: Fn(DownloadProgressEvent)> Batch<F> {
             speed_mbps,
             output_path,
             error,
+            source: (stage == "done").then(|| job.source.lock().unwrap_or_else(|e| e.into_inner()).clone()).flatten(),
         });
     }
 
@@ -333,7 +338,7 @@ fn is_transient(err: &str) -> bool {
 /// Sniff the real container/codec from the first 12 bytes of a downloaded temp file so
 /// YouTube WebM/Opus (itag 251) -> OPUS and M4A/AAC (itag 140) -> M4A hit true 0.08s
 /// lossless `-c:a copy` Smart Remux instead of unnecessarily re-encoding with libopus/aac!
-fn detect_downloaded_codec(path: &Path, fallback: StreamCodec) -> StreamCodec {
+pub(crate) fn detect_downloaded_codec(path: &Path, fallback: StreamCodec) -> StreamCodec {
     use std::io::Read;
     let mut head = [0u8; 12];
     if let Ok(mut f) = std::fs::File::open(path) {
@@ -563,6 +568,9 @@ where
                 .unwrap_or(StreamCodec::Original);
             (Ok(()), local_art, codec)
         } else if using_cache {
+            if let Some(spec) = candidates.first().and_then(|c| c.url.strip_prefix("ytmatch::")) {
+                *job.source.lock().unwrap_or_else(|e| e.into_inner()) = matches::lookup(spec);
+            }
             let art = art_future.await;
             let fallback_codec = candidates
                 .first()
@@ -573,9 +581,12 @@ where
         } else if is_ytdlp {
             let page_url = if let Some(spec) = candidates[0].url.strip_prefix("ytmatch::") {
                 let t = Instant::now();
-                let found = resolve_ytmatch_url(&sc.http, spec, &[]).await;
-                trace::event("match", json!({ "ms": trace::ms(t), "url": found.as_ref().ok(), "error": found.as_ref().err() }));
-                found?
+                let found = resolve_ytmatch_url(&sc.http, Some(daemon), spec, &[]).await;
+                trace::event("match", json!({ "ms": trace::ms(t), "url": found.as_ref().ok().map(|m| &m.url), "error": found.as_ref().err() }));
+                let found = found?;
+                let url = found.url.clone();
+                *job.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                url
             } else {
                 candidates[0]
                     .url
@@ -614,12 +625,14 @@ where
                     if refused.len() >= 5 || !is_video_unavailable(&err) || cancel.load(Ordering::Relaxed) {
                         return Err(err);
                     }
+                    matches::forget(spec, &url);
                     refused.push(crate::universal::arch6::extract_youtube_video_id(&url).unwrap_or_else(|| url.clone()));
-                    let other = resolve_ytmatch_url(&sc.http, spec, &refused).await;
-                    trace::event("other_source", json!({ "url": other.as_ref().ok(), "error": other.as_ref().err() }));
+                    let other = resolve_ytmatch_url(&sc.http, Some(daemon), spec, &refused).await;
+                    trace::event("other_source", json!({ "url": other.as_ref().ok().map(|m| &m.url), "error": other.as_ref().err() }));
                     let Ok(other) = other else { return Err(err) };
                     switched_source.store(true, Ordering::Relaxed);
-                    url = other;
+                    url = other.url.clone();
+                    *job.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(other);
                 }
             };
             let sb_fut = async {
@@ -651,7 +664,7 @@ where
             // Resolve signed CDN media URL, falling back through ranked streams if one returns 404/403
             let mut resolved_stream: Option<(&crate::models::StreamCandidate, String)> = None;
             let mut last_resolve_err = String::from("No audio stream available");
-            for cand in candidates {
+            for cand in &candidates {
                 match sc.resolve_media_url(&cand.url).await {
                     Ok(url) => {
                         resolved_stream = Some((cand, url));
@@ -779,7 +792,14 @@ where
     let out_clone = work_file.clone();
     let fmt_clone = req.format.clone();
     let (embed_metadata, embed_artwork) = (req.embed_metadata, req.embed_artwork);
-    let track_clone = track.clone();
+    let mut track_clone = track.clone();
+    track_clone.source_url = job
+        .source
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.url.clone())
+        .or_else(|| candidates.first().and_then(|c| c.url.strip_prefix("ytdlp::")).map(str::to_string));
     let tag_res = tokio::task::spawn_blocking(move || {
         write_metadata(
             &out_clone,

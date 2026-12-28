@@ -220,6 +220,7 @@ mod tests {
             suggested_filename: format!("{} - {}", artist, title),
             bpm: None,
             initial_key: None,
+            source_url: None,
         }
     }
 

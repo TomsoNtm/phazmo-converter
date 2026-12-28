@@ -120,14 +120,22 @@ fn detect_mime_type(bytes: &[u8]) -> MimeType {
     }
 }
 
+/// Precedes the address of the recording that was used.
+const SOURCE_MARK: &str = "audio:";
+
 fn build_track_comment(track: &TrackInfo) -> Option<String> {
     let url = track.permalink_url.trim();
-    match (!url.is_empty(), track.id > 0) {
-        (true, true) => Some(format!("{} | sc_id:{}", url, track.id)),
-        (false, true) => Some(format!("sc_id:{}", track.id)),
-        (true, false) => Some(url.to_string()),
-        (false, false) => None,
+    let mut parts = Vec::new();
+    if !url.is_empty() {
+        parts.push(url.to_string());
     }
+    if track.id > 0 {
+        parts.push(format!("sc_id:{}", track.id));
+    }
+    if let Some(source) = track.source_url.as_deref().filter(|s| *s != url && !parts.is_empty()) {
+        parts.push(format!("{SOURCE_MARK}{source}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" | "))
 }
 
 /// Write Spotify-compatible metadata tags and embedded cover art to a freshly downloaded file.
@@ -221,6 +229,7 @@ pub fn read_existing_tags(path: &Path) -> ExistingTags {
             suggested_filename: stem,
             bpm: None,
             initial_key: None,
+            source_url: None,
         },
         artwork: None,
         duration_sec: 0.0,
@@ -263,6 +272,9 @@ pub fn read_source_link(path: &Path) -> Option<String> {
 #[derive(Debug, Default)]
 pub struct SourceInfo {
     pub link: Option<String>,
+    /// Address of the recording that was used, when it differs from `link`.
+    pub audio: Option<String>,
+    pub sc_id: Option<u64>,
     pub artist: String,
     pub title: String,
 }
@@ -282,7 +294,11 @@ pub fn read_source_info(path: &Path) -> SourceInfo {
         let is_link = link.starts_with("https://") || link.starts_with("http://");
         (is_link && !link.contains(char::is_whitespace)).then(|| link.to_string())
     });
+    let comment = tag.comment().unwrap_or_default().into_owned();
+    let part = |mark: &str| comment.split(" | ").skip(1).find_map(|p| p.trim().strip_prefix(mark)).map(str::to_string);
     SourceInfo {
+        audio: part(SOURCE_MARK).filter(|u| u.starts_with("https://")),
+        sc_id: part("sc_id:").and_then(|id| id.parse().ok()),
         link,
         artist: tag.artist().unwrap_or_default().into_owned(),
         title: tag.title().unwrap_or_default().into_owned(),
@@ -623,6 +639,7 @@ mod tests {
             suggested_filename: "CO! CO! CO!".into(),
             bpm: None,
             initial_key: None,
+            source_url: None,
         };
 
         write_metadata(
@@ -874,6 +891,7 @@ mod tests {
             suggested_filename: "Custom Cover Test".into(),
             bpm: None,
             initial_key: None,
+            source_url: None,
         };
 
         let http = Client::new();

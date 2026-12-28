@@ -234,6 +234,7 @@ async fn update_config(state: State<'_, AppState>, mut config: AppConfig) -> Res
         .await
         .map_err(|e| e.to_string())??;
     state.sc.set_oauth_token(config.oauth_token.clone()).await;
+    universal::matches::set_enabled(config.remember_matches);
     *guard = config.clone();
     Ok(config)
 }
@@ -690,7 +691,7 @@ async fn load_audio_preview(
                 };
                 let dl_res: Result<(), String> = async {
                     let page_url = if let Some(spec) = first.url.strip_prefix("ytmatch::") {
-                        resolve_ytmatch_url(&state.sc.http, spec, &[]).await?
+                        resolve_ytmatch_url(&state.sc.http, Some(&state.daemon), spec, &[]).await?.url
                     } else {
                         first.url.strip_prefix("ytdlp::").unwrap_or(&track.permalink_url).to_string()
                     };
@@ -1412,6 +1413,7 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         suggested_filename: sanitize_filename(&title),
         bpm: existing_bpm,
         initial_key: existing_key,
+        source_url: None,
     };
 
     Ok(ResolveResult {
@@ -2625,6 +2627,140 @@ async fn stage_dropped_local_file(request: tauri::ipc::Request<'_>) -> Result<St
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// The user picked or approved a recording for `spec` (`artist|||title|||seconds`).
+#[tauri::command]
+async fn confirm_match(spec: String, source: universal::matches::SourceMatch, replaced: Option<String>) {
+    universal::matches::confirm(&spec, &source, replaced.as_deref());
+}
+
+#[tauri::command]
+async fn clear_matches() -> Result<(), String> {
+    universal::matches::clear()
+}
+
+/// Address of the recording a downloaded file was made from.
+#[tauri::command]
+async fn read_audio_source(path: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let info = crate::downloader::metadata::read_source_info(std::path::Path::new(&path));
+        info.audio.or(info.link)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn get_library_track(path: String) -> Result<LibraryTrack, String> {
+    let p = PathBuf::from(path);
+    let meta = tokio::fs::metadata(&p).await.map_err(|_| "Audio file not found.".to_string())?;
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    tokio::task::spawn_blocking(move || read_library_track(&p, meta.len(), modified_ms))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Put another recording into an existing file. Name, tags and cover stay; the old file goes to
+/// the Recycle Bin only when the new one is complete.
+#[tauri::command]
+async fn replace_library_audio(state: State<'_, AppState>, path: String, url: String, normalize: bool) -> Result<(), String> {
+    let src = PathBuf::from(&path);
+    if !tokio::fs::metadata(&src).await.is_ok_and(|m| m.is_file()) {
+        return Err("Audio file not found.".into());
+    }
+    let ext = path_ext_lower(&src);
+    let Some(format) = format_for_ext(&ext) else {
+        return Err(format!("Replacing audio in .{} files is not supported.", ext));
+    };
+    let ff = detect_ffmpeg().await.path.ok_or_else(|| "FFmpeg is required to replace audio.".to_string())?;
+
+    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
+    tokio::fs::create_dir_all(&temp_dir).await.map_err(|e| e.to_string())?;
+    let raw = temp_dir.join(format!("{}.raw", uuid::Uuid::new_v4()));
+    let new_file = downloader::workfiles::work_path(src.parent().unwrap_or(std::path::Path::new(".")), &ext);
+    let (_raw_in_use, _new_in_use) = (InUse::new(&raw), InUse::new(&new_file));
+
+    let made = async {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if state.daemon.fast_download_audio(&state.sc.http, &url, &raw, cancel.clone(), |_, _| {}).await.is_err() {
+            let cookies = state.config.read().await.yt_cookies_browser.clone();
+            let cookies = Some(cookies.as_str()).filter(|c| !c.trim().is_empty());
+            download_with_ytdlp(&state.sc.http, &url, &raw, true, cookies, cancel, |_, _| {}).await?;
+        }
+
+        if ext == "wav" || ext == "ogg" {
+            let mut cmd = tokio::process::Command::new(&ff);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(0x08000000 | 0x00004000);
+            cmd.kill_on_drop(true);
+            cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
+                .arg(&raw)
+                .args(["-vn", "-sn", "-dn", "-map", "0:a:0"]);
+            if normalize {
+                cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000"]);
+            }
+            if ext == "wav" {
+                cmd.args(["-ar", "48000", "-c:a", wav_pcm_codec(&src)]);
+            } else {
+                cmd.args(["-c:a", "libopus", "-b:a", "192k"]);
+            }
+            let out = cmd.arg(&new_file).output().await.map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("FFmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+        } else {
+            let quality = if format == AudioFormat::Mp3 { AudioQuality::Kbps320 } else { AudioQuality::Best };
+            let codec = downloader::engine::detect_downloaded_codec(&raw, StreamCodec::Original);
+            let flac_level = state.config.read().await.flac_compression;
+            crate::downloader::ffmpeg::process_audio(
+                &ff, &raw, &new_file, &codec, &format, &quality, None, None, 0.0, None, None, normalize, flac_level, 2,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
+        let (old, new, url) = (src.clone(), new_file.clone(), url.clone());
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut existing = read_existing_tags(&old);
+            // BPM and key belong to the old recording
+            (existing.track.bpm, existing.track.initial_key) = (None, None);
+            let info = crate::downloader::metadata::read_source_info(&old);
+            if let Some(link) = info.link {
+                existing.track.permalink_url = link;
+                existing.track.id = info.sc_id.unwrap_or(0);
+                existing.track.source_url = Some(url);
+            }
+            if format == AudioFormat::Mp3 {
+                carry_over_id3v2(&old, &new).map_err(|e| e.to_string())?;
+            }
+            // WAV and OGG are tagged by their extension, like in the trim command
+            let tag_format = if ext == "wav" || ext == "ogg" { AudioFormat::M4a } else { format };
+            update_metadata(&new, &tag_format, &existing.track, existing.artwork.as_deref()).map_err(|e| e.to_string())?;
+
+            match recycle::move_to_recycle_bin(&old) {
+                Err(e) if e != recycle::NO_RECYCLE_BIN => Err(e),
+                _ => std::fs::rename(&new, &old).map_err(|e| format!("Could not save the finished file: {}", e)),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    .await;
+
+    let _ = tokio::fs::remove_file(&raw).await;
+    // If only the last step failed the old file is gone already, so the new one must stay
+    if made.is_err() && src.exists() {
+        let _ = tokio::fs::remove_file(&new_file).await;
+    }
+    state.library_cache.write().await.remove(&path);
+    made
+}
+
 #[tauri::command]
 async fn search_yt_sources(
     state: State<'_, AppState>,
@@ -3088,6 +3224,7 @@ async fn identify_audio_track(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cfg = load_config();
+    universal::matches::set_enabled(cfg.remember_matches);
     let sc = Arc::new(SoundCloudClient::new(
         cfg.cached_client_id.clone(),
         cfg.oauth_token.clone(),
@@ -3291,6 +3428,11 @@ pub fn run() {
             read_local_image_data_url,
             watch_library,
             read_source_link,
+            read_audio_source,
+            get_library_track,
+            replace_library_audio,
+            confirm_match,
+            clear_matches,
             get_core_dependencies,
             update_ytdlp_now,
             set_window_glass,

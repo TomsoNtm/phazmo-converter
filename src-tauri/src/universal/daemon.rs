@@ -145,6 +145,15 @@ def handle_request(req):
                 send({"id": rid, "ok": False, "error": "daemon download produced empty file"})
             return
 
+        if cmd == "search":
+            opts = {"quiet": True, "no_warnings": True, "logger": _NullLogger(), "extract_flat": True,
+                    "skip_download": True, "socket_timeout": 10, "source_address": "0.0.0.0"}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+            keep = ("id", "title", "uploader", "channel", "description", "duration", "view_count", "url", "webpage_url")
+            send({"id": rid, "ok": True, "entries": [{k: e.get(k) for k in keep} for e in info.get("entries") or [] if e]})
+            return
+
         # Two-stage extract: fast tuned profile first (skips tv_samsung + webpage), fallback to full profile
         info = None
         if fast and ("youtube.com" in url or "youtu.be" in url):
@@ -197,6 +206,9 @@ pub struct ExtractedStream {
     pub headers: HashMap<String, String>,
     pub filesize: u64,
     pub ext: String,
+    /// Results of a search request.
+    #[serde(default)]
+    pub entries: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +223,8 @@ struct WorkerResponse {
     filesize: u64,
     #[serde(default)]
     ext: String,
+    #[serde(default)]
+    entries: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     error: String,
 }
@@ -461,12 +475,13 @@ impl WarmYtDlpDaemon {
                     }
                     let tx_opt = pending_map.lock().await.remove(&resp.id);
                     if let Some(tx) = tx_opt {
-                        if resp.ok && !resp.url.is_empty() {
+                        if resp.ok && (!resp.url.is_empty() || resp.entries.is_some()) {
                             let _ = tx.send(Ok(ExtractedStream {
                                 url: resp.url,
                                 headers: resp.headers,
                                 filesize: resp.filesize,
                                 ext: resp.ext,
+                                entries: resp.entries,
                             }));
                         } else {
                             let _ = tx.send(Err(if resp.error.is_empty() {
@@ -557,6 +572,12 @@ impl WarmYtDlpDaemon {
             "qjs": js_runtime::installed().await.map(|p| p.to_string_lossy().to_string()),
         }), 45, cancel)
         .await
+    }
+
+    /// yt-dlp search such as `ytsearch8:query`, without starting a process for every track.
+    pub async fn search(&self, query: &str) -> Result<Vec<serde_json::Value>, String> {
+        let found = self.send_rpc(serde_json::json!({ "cmd": "search", "url": query }), 20, None).await?;
+        Ok(found.entries.unwrap_or_default())
     }
 
     /// Download directly inside the warm in-RAM `yt_dlp` daemon (~1.2s, 0 spawns, 0 %TEMP% unpack!).
@@ -781,12 +802,27 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn test_live_worker_search() {
+        let daemon = WarmYtDlpDaemon::new();
+        for (round, query) in ["ytsearch8:Radiohead Airbag", "ytsearch8:Radiohead Lucky", "scsearch8:Flume Never Be Like You"].iter().enumerate() {
+            let started = Instant::now();
+            let found = daemon.search(query).await.expect("the worker must answer");
+            println!("{} {}: {} results in {} ms", round, query, found.len(), started.elapsed().as_millis());
+            assert!(found.len() >= 3);
+            assert!(found.iter().all(|e| e["title"].is_string() && e["duration"].as_f64().is_some()), "{:?}", found[0]);
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn test_live_arch5_end_to_end() {
         let http = Client::new();
         let t_match = std::time::Instant::now();
-        let matched = crate::universal::ytdlp::resolve_ytmatch_url(&http, "spazma|||da da da(żyje dla rapu)|||98", &[])
+        let matched = crate::universal::ytdlp::resolve_ytmatch_url(&http, None, "spazma|||da da da(żyje dla rapu)|||98", &[])
             .await
-            .expect("ytmatch failed");
+            .expect("ytmatch failed")
+            .url;
         println!("YTMATCH OK in {:.2}s: {}", t_match.elapsed().as_secs_f32(), matched);
         let daemon = Arc::new(WarmYtDlpDaemon::new());
         let tmp = std::env::temp_dir().join("phazmo_live_arch5_test.raw");

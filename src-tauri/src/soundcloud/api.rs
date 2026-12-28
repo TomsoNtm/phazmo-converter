@@ -575,6 +575,7 @@ pub fn parse_track(
         suggested_filename,
         bpm: None,
         initial_key: None,
+        source_url: None,
     }
 }
 
