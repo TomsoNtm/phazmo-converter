@@ -38,8 +38,8 @@ export interface QueueHost {
   onStart(): void;
   onProgress(): void;
   onFailed(): void;
-  /** One engine batch ended; its files are on disk. */
-  onSaved(): void;
+  /** One engine batch ended; these files are on disk. */
+  onSaved(paths: string[]): void;
   onIdle(): void;
   onFinished(error: string | null, onlyCanceled: boolean): void;
   showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string }): void;
@@ -733,6 +733,7 @@ export async function listenToQueue() {
     let firstErr: string | null = ev.payload;
     let hadCancelled = false;
     let doneInBatch = 0;
+    const savedPaths: string[] = [];
     queue.jobs.forEach((j) => {
       if (j.stage === "error" && !firstErr) firstErr = j.error || "Track download failed";
       if (j.stage === "cancelled") hadCancelled = true;
@@ -753,7 +754,10 @@ export async function listenToQueue() {
       for (const cur of queue.items) {
         if (!batchIdSet.has(cur.id)) continue;
         if (cur.status !== "canceled") finishedCount++;
-        if (cur.status === "done") doneInBatch++;
+        if (cur.status === "done") {
+          doneInBatch++;
+          if (cur.outputPath) savedPaths.push(cur.outputPath);
+        }
         else if (cur.status === "error") errInBatch++;
       }
       const elapsedBatch = queue.batchStartMs ? performance.now() - queue.batchStartMs : 0;
@@ -779,7 +783,7 @@ export async function listenToQueue() {
       queue.batchStartMs = null;
       queue.jobs.clear();
       renderQueueDrawer();
-      host.onSaved();
+      host.onSaved(savedPaths);
 
       if (firstErr) host.onFailed();
       const hasMore = !queue.paused && queue.items.some((it) => it.status === "queued");

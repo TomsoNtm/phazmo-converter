@@ -419,14 +419,6 @@ fn apply_in(dir: &Path, paths: &[String], op: &BatchOp) -> Result<BatchReport, S
     Ok(report)
 }
 
-pub async fn apply(state: &AppState, paths: Vec<String>, op: BatchOp) -> Result<BatchReport, String> {
-    let report = tokio::task::spawn_blocking(move || apply_in(&tag_journal::app_dir(), &paths, &op))
-        .await
-        .map_err(|e| e.to_string())??;
-    forget(state, &report).await;
-    Ok(report)
-}
-
 async fn forget(state: &AppState, report: &BatchReport) {
     let paths: Vec<String> = report.files.iter().flat_map(|f| [f.path.clone(), f.new_path.clone()]).collect();
     state.forget_library_entries(&paths).await;
@@ -439,33 +431,11 @@ pub async fn preview_batch_tags(paths: Vec<String>, op: BatchOp) -> Result<Vec<P
 
 #[tauri::command]
 pub async fn apply_batch_tags(state: State<'_, AppState>, paths: Vec<String>, op: BatchOp) -> Result<BatchReport, String> {
-    apply(&state, paths, op).await
-}
-
-#[tauri::command]
-pub async fn batch_tags_from_filename(state: State<'_, AppState>, paths: Vec<String>, template: String) -> Result<BatchReport, String> {
-    apply(&state, paths, BatchOp::TagsFromFilename { template }).await
-}
-
-#[tauri::command]
-pub async fn batch_rename_from_tags(state: State<'_, AppState>, paths: Vec<String>, template: String) -> Result<usize, String> {
-    Ok(apply(&state, paths, BatchOp::RenameFromTags { template }).await?.updated)
-}
-
-#[tauri::command]
-pub async fn batch_set_common_tags(
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    artist: Option<String>,
-    album: Option<String>,
-    year: Option<u32>,
-) -> Result<BatchReport, String> {
-    apply(&state, paths, BatchOp::SetCommon { artist, album, year }).await
-}
-
-#[tauri::command]
-pub async fn batch_clean_titles(state: State<'_, AppState>, paths: Vec<String>, rename_files: bool) -> Result<BatchReport, String> {
-    apply(&state, paths, BatchOp::CleanTitles { rename_files }).await
+    let report = tokio::task::spawn_blocking(move || apply_in(&tag_journal::app_dir(), &paths, &op))
+        .await
+        .map_err(|e| e.to_string())??;
+    forget(&state, &report).await;
+    Ok(report)
 }
 
 #[tauri::command]

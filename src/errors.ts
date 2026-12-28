@@ -49,3 +49,18 @@ export function friendlyError(error: unknown, online = navigator.onLine !== fals
     .trim();
   return { text: stripped.length > 135 ? `${stripped.slice(0, 132)}…` : stripped || "Download error", isAgeGate: false };
 }
+
+export interface ResultCounts {
+  updated: number;
+  skipped?: number;
+  failed: number;
+  firstError?: string | null;
+}
+
+/** One sentence for a finished job on files: what was done, what was not, and the first reason. */
+export function resultText(verb: string, r: ResultCounts): string {
+  const parts = [`${verb} ${r.updated} ${r.updated === 1 ? "file" : "files"}`];
+  if (r.skipped) parts.push(`${r.skipped} skipped`);
+  if (r.failed) parts.push(`${r.failed} failed${r.firstError ? `: ${friendlyError(r.firstError).text}` : ""}`);
+  return parts.join(" · ");
+}

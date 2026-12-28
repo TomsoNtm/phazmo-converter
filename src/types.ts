@@ -107,6 +107,11 @@ export interface AppConfig {
   sponsorblockEnabled?: boolean;
   embedWavMarkers?: boolean;
   autoBpmKey?: boolean;
+  /** How the key is written to files. */
+  keyTag?: "Am" | "8A";
+  /** "min-max" */
+  bpmRange?: string;
+  analyzeAfterDownload?: boolean;
   watchedPlaylists?: WatchedPlaylist[];
   syncOnStart?: boolean;
   playlistFile?: boolean;
@@ -181,12 +186,6 @@ export interface AudioQualityReport {
   spectrogramDataUrl?: string;
 }
 
-export interface BatchTagsResult {
-  updated: number;
-  skipped: number;
-  failed: number;
-}
-
 export interface CoreDepsInfo {
   ffmpegVersion?: string;
   ytdlpVersion?: string;
@@ -206,6 +205,9 @@ export interface EditableFileTags {
   artist: string;
   album: string;
   year?: number;
+  bpm?: number;
+  /** Shown form, for example "8A (Am)" */
+  initialKey?: string;
   artworkDataUrl?: string;
 }
 

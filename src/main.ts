@@ -4,6 +4,8 @@ import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
 import { bindBeam, closeBeam, isBeamOpen } from "./beam";
+import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } from "./analyze";
+import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
 import { bindChapters, canHaveChapters, openChapters, pageUrlOf, type Chapter } from "./chapters";
 import { $ } from "./dom";
 import {
@@ -11,18 +13,22 @@ import {
   renderQueueDrawer, restoreQueue, writePlaylistFile,
   type QueueHost,
 } from "./queue";
-import { friendlyError, NOT_A_LINK } from "./errors";
+import { friendlyError, NOT_A_LINK, resultText } from "./errors";
 import { bindReport } from "./report";
+import { bindShortcuts, closeShortcuts, isShortcutsOpen, openShortcuts } from "./shortcuts";
+import { autoIdentify, bindTagEditor, closeTagEditor, isEditingTagsOf, isTagEditorOpen, openTagEditor, requestCloseTagEditor } from "./tagEditor";
+import { formatBpm, isInTempoRange, keyRelation, matchTempo, mixNote, TEMPO_RANGES } from "./tempo";
 import {
   cleanMusicTitleClient, dupLabel, foldText, formatBytes, formatDuration, formatMs, formatSec, isSupportedStreamingUrl,
-  linksInText, parseFilenamePreviewClient, sanitizeFilenameClient, toLink,
+  linksInText, sanitizeFilenameClient, toLink,
 } from "./text";
 import { resolveTracklist, songTextOf, takeTracklist } from "./tracklist";
 import { MIN_CLIP_SEC, bindTimeEdit, clampEnd, clampStart, isTrimmed, nudgeSeconds, trimPoints, type TrimEdits } from "./trim";
+import { bindUsbCopy, closeUsbCopy, isUsbCopyOpen } from "./usbCopy";
 import type {
   AudioFormat, AudioQuality, EncodingSpeed, StreamCandidate, TrackInfo, SourceMatch, SourceCandidate, ResolveResult,
   WatchedPlaylist, AppConfig, FfmpegStatus, FfmpegDownloadEvent, LibraryTrack, LibraryFolder, LibraryBrowseResult,
-  AudioQualityReport, BatchTagsResult, CoreDepsInfo, UpdateCheckResult, EditableFileTags, BgQueueItem, PlaylistEntry,
+  AudioQualityReport, CoreDepsInfo, UpdateCheckResult, BgQueueItem, PlaylistEntry,
 } from "./types";
 
 let config: AppConfig;
@@ -280,22 +286,6 @@ const btnMiniNext = $<HTMLButtonElement>("btn-mini-next");
 const btnMiniLoop = $<HTMLButtonElement>("btn-mini-loop");
 const miniLoopOne = $<HTMLSpanElement>("mini-loop-one");
 
-const btnBatchTags = $<HTMLButtonElement>("btn-batch-tags");
-const batchTagsModal = $<HTMLDivElement>("batch-tags-modal");
-const btSub = $<HTMLDivElement>("bt-sub");
-const btnBtClose = $<HTMLButtonElement>("btn-bt-close");
-const btnBtCancel = $<HTMLButtonElement>("btn-bt-cancel");
-const btnBtApply = $<HTMLButtonElement>("btn-bt-apply");
-const btTplSection = $<HTMLDivElement>("bt-tpl-section");
-const btCommonSection = $<HTMLDivElement>("bt-common-section");
-const btCleanSection = $<HTMLDivElement>("bt-clean-section");
-const chkBtCleanRename = $<HTMLInputElement>("chk-bt-clean-rename");
-const btTemplate = $<HTMLInputElement>("bt-template");
-const btCommonArtist = $<HTMLInputElement>("bt-common-artist");
-const btCommonAlbum = $<HTMLInputElement>("bt-common-album");
-const btCommonYear = $<HTMLInputElement>("bt-common-year");
-const btPreviewBox = $<HTMLDivElement>("bt-preview-box");
-let btMode: "fn2tag" | "tag2fn" | "common" | "clean" = "fn2tag";
 const urlBarEl = $<HTMLDivElement>("url-bar");
 const btnSwitchSource = $<HTMLButtonElement>("btn-switch-source");
 const sourceModal = $<HTMLDivElement>("source-modal");
@@ -318,7 +308,6 @@ const cmdInput = $<HTMLInputElement>("cmd-input");
 const cmdList = $<HTMLDivElement>("cmd-list");
 const chaptersModal = $<HTMLDivElement>("chapters-modal");
 let trimLoopEnabled = false;
-const bpmKeyCache = new Map<string, { bpm: number; key: string; camelot: string }>();
 /** By recording and chapter: another source or part of a set has its own BPM and key. */
 const deckMusicalCache = new Map<string, { bpm: number; key: string; camelot: string }>();
 const deckMusicalInFlight = new Set<string>();
@@ -343,15 +332,15 @@ function renderSingleTrackStats(t: TrackInfo) {
   }
 
   const cached = deckMusicalCache.get(musicalKeyOf(t));
-  const bpmVal = t.bpm ?? (cached ? Math.round(cached.bpm) : undefined);
+  const bpmVal = t.bpm ?? cached?.bpm;
   const keyRaw = t.initialKey ?? (cached ? `${cached.camelot} (${cached.key})` : undefined);
 
   if (config?.autoBpmKey !== false && bpmVal) {
     const bpmEl = document.createElement("span");
     bpmEl.className = "musical-pill";
     applyPillPalette(bpmEl, getBpmPalette(bpmVal));
-    bpmEl.textContent = `${bpmVal} BPM`;
-    bpmEl.title = `Detected Tempo: ${bpmVal} BPM (auto-embedded in TBPM tag)`;
+    bpmEl.textContent = `${formatBpm(bpmVal)} BPM`;
+    bpmEl.title = `Detected Tempo: ${formatBpm(bpmVal)} BPM (auto-embedded in TBPM tag)`;
     previewStats.appendChild(bpmEl);
   }
   if (config?.autoBpmKey !== false && keyRaw) {
@@ -373,7 +362,7 @@ function autoAnalyzeSingleTrackMusical(t: TrackInfo, localPath: string | null) {
     for (const tr of new Set([t, active])) {
       // The source or the chapter may have changed during the analysis
       if (!tr || musicalKeyOf(tr) !== key) continue;
-      tr.bpm = Math.round(res.bpm);
+      tr.bpm = res.bpm;
       tr.initialKey = `${res.camelot} (${res.key})`;
       if (tr === active) renderSingleTrackStats(tr);
     }
@@ -428,6 +417,9 @@ const chkMinimizeTray = $<HTMLInputElement>("chk-minimize-tray");
 const chkWindowGlass = $<HTMLInputElement>("chk-window-glass");
 const chkDownloadLyrics = $<HTMLInputElement>("chk-download-lyrics");
 const chkAutoBpmKey = $<HTMLInputElement>("chk-auto-bpm-key");
+const chkAnalyzeAfter = $<HTMLInputElement>("chk-analyze-after");
+const selectBpmRange = $<HTMLSelectElement>("select-bpm-range");
+const selectKeyTag = $<HTMLSelectElement>("select-key-tag");
 const chkSponsorblock = $<HTMLInputElement>("chk-sponsorblock");
 const chkSkipDups = $<HTMLInputElement>("chk-skip-dups");
 const chkSubfolder = $<HTMLInputElement>("chk-subfolder");
@@ -463,6 +455,8 @@ const btnKeepBest = $<HTMLButtonElement>("btn-keep-best");
 const btnBulkConvert = $<HTMLButtonElement>("btn-bulk-convert");
 const btnBulkNormalize = $<HTMLButtonElement>("btn-bulk-normalize");
 const btnBulkDelete = $<HTMLButtonElement>("btn-bulk-delete");
+const btnBulkUsb = $<HTMLButtonElement>("btn-bulk-usb");
+const btnBulkAll = $<HTMLButtonElement>("btn-bulk-all");
 const btnBulkClear = $<HTMLButtonElement>("btn-bulk-clear");
 const miniVolTip = $<HTMLSpanElement>("mini-vol-tip");
 const depYtdlpVer = $<HTMLSpanElement>("dep-ytdlp-ver");
@@ -484,22 +478,6 @@ const btnUpdateClose = $<HTMLButtonElement>("btn-update-close");
 const btnUpdateLater = $<HTMLButtonElement>("btn-update-later");
 const btnUpdateDownload = $<HTMLButtonElement>("btn-update-download");
 
-const tagsModal = $<HTMLDivElement>("tags-modal");
-const tagsFileSub = $<HTMLDivElement>("tags-file-sub");
-const tagsArtWrap = $<HTMLDivElement>("tags-art-wrap");
-const tagsArt = $<HTMLImageElement>("tags-art");
-const btnTagsCover = $<HTMLButtonElement>("btn-tags-cover");
-const tagsFilename = $<HTMLInputElement>("tags-filename");
-const tagsFilenameExt = $<HTMLSpanElement>("tags-filename-ext");
-const tagsTitle = $<HTMLInputElement>("tags-title");
-const tagsArtist = $<HTMLInputElement>("tags-artist");
-const tagsAlbum = $<HTMLInputElement>("tags-album");
-const tagsYear = $<HTMLInputElement>("tags-year");
-const btnTagsClose = $<HTMLButtonElement>("btn-tags-close");
-const btnTagsCancel = $<HTMLButtonElement>("btn-tags-cancel");
-const btnTagsSave = $<HTMLButtonElement>("btn-tags-save");
-let editingTagsPath: string | null = null;
-let editingTagsCustomCover: string | null = null;
 let volTipTimer: number | undefined;
 
 const btnLibBack = $<HTMLButtonElement>("btn-lib-back");
@@ -962,6 +940,9 @@ function updateUpscaleWarning() {
   }
 }
 
+/** The running Spek scan. It keeps its file open, also after the window is closed. */
+let spekScan: { path: string; done: Promise<unknown> } | null = null;
+
 async function openSpekModal(title: string, path: string) {
   spekCurrentPath = path;
   spekCurrentTitle = title;
@@ -977,10 +958,12 @@ async function openSpekModal(title: string, path: string) {
   spekModal.classList.remove("hidden");
 
   try {
-    const rep = await invoke<AudioQualityReport>("analyze_audio_quality", {
+    const scan = invoke<AudioQualityReport>("analyze_audio_quality", {
       path,
       includeSpectrogram: true,
     });
+    spekScan = { path, done: scan.catch(() => {}) };
+    const rep = await scan;
     if (spekCurrentPath !== path) return;
     spekDot.className = `spek-dot ${rep.tier}`;
     spekDot.dataset.tip = rep.badge;
@@ -1001,7 +984,7 @@ async function openSpekModal(title: string, path: string) {
     spekLoading.classList.add("hidden");
   } catch (err) {
     spekLoading.classList.add("hidden");
-    spekMeta.textContent = `Analysis failed: ${err}`;
+    spekMeta.textContent = `Analysis failed: ${friendlyError(err).text}`;
   }
 }
 
@@ -1977,6 +1960,9 @@ async function persistConfig() {
     sponsorblockEnabled: chkSponsorblock.checked,
     embedWavMarkers: chkWavMarkers.checked,
     autoBpmKey: chkAutoBpmKey.checked,
+    analyzeAfterDownload: chkAnalyzeAfter.checked,
+    bpmRange: selectBpmRange.value,
+    keyTag: selectKeyTag.value as "Am" | "8A",
     watchedPlaylists: config.watchedPlaylists || [],
     syncOnStart: chkSyncOnStart.checked,
     playlistFile: chkPlaylistFile.checked,
@@ -2659,14 +2645,42 @@ async function replaceFileAudio(path: string, cand: SourceCandidate, spec: strin
   showToast("Replacing audio…", { key: "replace-audio" });
   await invoke("replace_library_audio", { path, url: cand.url, normalize });
   await invoke("confirm_match", { spec, source: pickedMatch(cand), replaced });
-  bpmKeyCache.delete(path);
   try {
     await invoke("analyze_bpm_key", { path, trackId: null, writeTags: true });
   } catch (err) {
-    showToast(`BPM & Key could not be measured: ${err}`, { type: "warn" });
+    showToast(`BPM & Key could not be measured: ${friendlyError(err).text}`, { type: "warn" });
   }
-  showToast(`Audio replaced: ${cand.channel}`, { type: "ok", key: "replace-audio" });
+  showAudioUndoToast(`Audio replaced: ${cand.channel}`, [path], "replace-audio");
   if (currentTab === "library") refreshLibrary();
+}
+
+/** Success message for files whose original can be brought back. */
+function showAudioUndoToast(msg: string, paths: string[], key = "audio-edit", type: "ok" | "warn" = "ok") {
+  if (paths.length === 0) showToast(msg, { type, key });
+  else showToast(msg, { type, key, actionLabel: "Undo", onAction: () => undoAudioEdits(paths), durationMs: UNDO_TOAST_MS });
+}
+
+/** Bring back the audio from before Trim, Normalize or Replace Audio. */
+async function undoAudioEdits(paths: string[]) {
+  if (playingLibPath && paths.includes(playingLibPath)) stopLibraryAudio();
+  if (ltPath && paths.includes(ltPath)) closeLibraryTrimModal();
+  const editDone = beginLibFileEdit();
+  try {
+    if (spekScan && paths.includes(spekScan.path)) {
+      // Windows does not let the file be replaced while it is being read
+      showToast("Restoring…", { key: "audio-edit" });
+      await spekScan.done;
+    }
+    const report = await invoke<BatchReport>("undo_audio_edits", { paths });
+    showToast(resultText("Restored", report), { type: report.failed > 0 ? "warn" : "ok", key: "audio-edit" });
+  } catch (err) {
+    showToast(`Undo failed: ${friendlyError(err).text}`, { type: "error", key: "audio-edit" });
+  } finally {
+    editDone();
+  }
+  if (currentTab === "library") await refreshLibrary();
+  const spekPath = spekCurrentPath;
+  if (spekPath && paths.includes(spekPath)) openSpekModal(spekCurrentTitle, spekPath);
 }
 
 let sourcePickerSeq = 0;
@@ -3101,10 +3115,7 @@ function closeModalsForDeletedPath(path: string) {
   if (ltPath === path && !trimModal.classList.contains("hidden")) {
     closeLibraryTrimModal();
   }
-  if (editingTagsPath === path && !tagsModal.classList.contains("hidden")) {
-    editingTagsPath = null;
-    tagsModal.classList.add("hidden");
-  }
+  if (isEditingTagsOf(path)) closeTagEditor();
 }
 
 function stopLibraryAudio(keepVisible = false) {
@@ -3427,44 +3438,95 @@ async function deleteLibraryFiles(paths: string[]) {
     for (const p of noBin.splice(0)) await remove(p, true);
   }
   const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
-  if (failed.length > 0) showToast(`Deleted ${files(deleted)}, ${failed.length} failed: ${failed[0]}`, { type: "error" });
+  if (failed.length > 0) showToast(resultText("Deleted", { updated: deleted, failed: failed.length, firstError: failed[0] }), { type: "error" });
   else if (deleted > 0) showToast(deleted === recycled ? `Moved ${files(deleted)} to Recycle Bin` : `Deleted ${files(deleted)}`);
   await refreshLibrary();
 }
 
-async function openTagsModal(item: LibraryTrack) {
-  editingTagsPath = item.path;
-  editingTagsCustomCover = null;
-  const dotIdx = item.filename.lastIndexOf(".");
-  const stem = dotIdx > 0 ? item.filename.slice(0, dotIdx) : item.filename;
-  const extStr = dotIdx > 0 ? item.filename.slice(dotIdx) : (item.ext ? `.${item.ext}` : "");
-  tagsFilename.value = stem;
-  tagsFilenameExt.textContent = extStr;
-  tagsFileSub.textContent = `${item.filename} · lossless in-place update`;
-  tagsTitle.value = item.title;
-  tagsArtist.value = item.artist;
-  tagsAlbum.value = "";
-  tagsYear.value = "";
-  tagsArt.src = "";
-  tagsModal.classList.remove("hidden");
+/** Selected files stay selected under their new names. */
+function followRenamedFiles(files: { path: string; newPath: string }[]) {
+  const renamed = files.filter((f) => f.path !== f.newPath && selectedLibPaths.has(f.path));
+  renamed.forEach((f) => selectedLibPaths.delete(f.path));
+  renamed.forEach((f) => selectedLibPaths.add(f.newPath));
+}
+
+/** Tracks for tools and exports, in the order of the list on screen; selected ones hidden by a filter go last. */
+function tracksOnScreen(selectedOnly: boolean): LibraryTrack[] {
+  const byPath = new Map(libraryTracks.map((t) => [t.path, t]));
+  const paths = selectedOnly ? [...renderedLibPaths.filter((p) => selectedLibPaths.has(p)), ...selectedLibPaths] : renderedLibPaths;
+  return [...new Set(paths)].flatMap((p) => byPath.get(p) ?? []);
+}
+
+/** Selected files, or the visible ones when nothing is selected. */
+function getBatchTargetTracks(): LibraryTrack[] {
+  const selected = tracksOnScreen(true);
+  return selected.length > 0 ? selected : tracksOnScreen(false);
+}
+
+/** New BPM and key of a file that is already in the list. */
+function setTrackMusical(path: string, bpm?: number | null, key?: string | null) {
+  const track = libraryTracks.find((t) => t.path === path);
+  if (!track) return;
+  if (bpm) track.bpm = bpm;
+  if (key) track.initialKey = key;
+}
+
+async function analyzeTrack(item: LibraryTrack) {
   try {
-    const loaded = await invoke<EditableFileTags>("read_file_tags", { path: item.path });
-    if (editingTagsPath !== item.path) return;
-    tagsTitle.value = loaded.title;
-    tagsArtist.value = loaded.artist;
-    tagsAlbum.value = loaded.album;
-    tagsYear.value = loaded.year ? String(loaded.year) : "";
-    if (loaded.artworkDataUrl) tagsArt.src = loaded.artworkDataUrl;
+    const res = await invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", { path: item.path, trackId: null, writeTags: true });
+    setTrackMusical(item.path, res.bpm, `${res.camelot} (${res.key})`);
+    refreshLibRowMusical(item.path);
+    const tempo = res.bpm > 0 ? `${formatBpm(res.bpm)} BPM · ` : "";
+    showToast(`${item.title}: ${tempo}${res.camelot} (${res.key})`, { type: "ok" });
   } catch (err) {
-    showToast(`Read tags failed: ${err}`);
+    showToast(`BPM & Key: ${friendlyError(err).text}`, { type: "error" });
   }
 }
 
-let harmonicFilterKey: string | null = null;
+/** Correct a tempo that was measured at half or double speed. */
+async function scaleBpm(tracks: LibraryTrack[], factor: number) {
+  const paths = tracks.map((t) => t.path);
+  const editDone = beginLibFileEdit();
+  try {
+    const results = await invoke<{ path: string; status: "updated" | "skipped" | "failed"; reason: string | null; bpm: number | null }[]>("scale_bpm", { paths, factor });
+    const count = (status: string) => results.filter((r) => r.status === status).length;
+    results.forEach((r) => { if (r.status === "updated") setTrackMusical(r.path, r.bpm); });
+    renderLibraryList();
+    const failed = count("failed");
+    const reason = results.find((r) => r.status === (failed > 0 ? "failed" : "skipped"))?.reason;
+    const label = factor > 1 ? "BPM ×2:" : "BPM ÷2:";
+    const text = resultText(label, { updated: count("updated"), skipped: count("skipped"), failed, firstError: reason });
+    showToast(failed === 0 && count("updated") === 0 && reason ? `${label} ${reason}` : text, { type: failed > 0 || count("updated") === 0 ? "warn" : "ok" });
+  } catch (err) {
+    showToast(`BPM was not changed: ${friendlyError(err).text}`, { type: "error" });
+  } finally {
+    editDone();
+  }
+}
+
+/** Harmonic Mix: the track the others have to fit. */
+let harmonicFor: { path: string; key: string; bpm?: number } | null = null;
+const TEMPO_RANGE_KEY = "phazmo_mix_range";
+/** Shows only tracks within this many percent of the tempo; 0 shows all. */
+let harmonicRange = Number(localStorage.getItem(TEMPO_RANGE_KEY)) || 0;
+const libSortLabel = $<HTMLSpanElement>("lib-sort-label");
+const libTempoRange = $<HTMLDivElement>("lib-tempo-range");
 const pillHarmonic = $<HTMLButtonElement>("pill-harmonic");
 const btnBulkBpm = $<HTMLButtonElement>("btn-bulk-bpm");
 const btnExportPlaylist = $<HTMLButtonElement>("btn-export-playlist");
 const libCtxMenu = $<HTMLDivElement>("lib-ctx-menu");
+
+/** The sort menu has no meaning while the closest tempo is on top, so the tempo switch takes its place. */
+function syncTempoRange(byTempo: boolean) {
+  libSortLabel.textContent = byTempo ? "TEMPO" : "SORT";
+  libSortSelect.classList.toggle("hidden", byTempo);
+  libTempoRange.classList.toggle("hidden", !byTempo);
+  libTempoRange.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+    const active = Number(b.dataset.range) === harmonicRange;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+}
 
 function closeLibCtxMenu() {
   libCtxMenu.classList.add("hidden");
@@ -3501,7 +3563,7 @@ async function openReplaceAudio(item: LibraryTrack) {
       try {
         await replaceFileAudio(item.path, cand, `${item.artist}|||${item.title}|||`, currentUrl && isYouTubeUrl(currentUrl) ? currentUrl : null, false);
       } catch (err) {
-        showToast(`Audio was not replaced: ${err}`, { type: "error" });
+        showToast(`Audio was not replaced: ${friendlyError(err).text}`, { type: "error" });
       }
     },
   });
@@ -3514,29 +3576,31 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   closeLibCtxMenu();
   const seq = ++libCtxSeq;
   // Reading the tag takes a few ms; a slow drive must not hold the menu back
-  const link = await Promise.race([
-    invoke<string | null>("read_source_link", { path: item.path }).catch(() => null),
-    new Promise<null>((r) => window.setTimeout(() => r(null), 250)),
+  const inTime = <T,>(work: Promise<T>) => Promise.race([work.catch(() => null), new Promise<null>((r) => window.setTimeout(() => r(null), 250))]);
+  const [link, undoable] = await Promise.all([
+    inTime(invoke<string | null>("read_source_link", { path: item.path })),
+    inTime(invoke<{ path: string; action: string }[]>("list_audio_undo")),
   ]);
   if (seq !== libCtxSeq) return;
   const source = link && isKnownSourceLink(link) ? link : null;
   const isPlaying = playingLibPath === item.path && libAudio !== null && !libAudio.paused;
+  const lastEdit = undoable?.find((u) => u.path.toLowerCase() === item.path.toLowerCase())?.action;
+  // A click on a selected file corrects the whole selection
+  const scaled = selectedLibPaths.has(item.path) && selectedLibPaths.size > 1 ? tracksOnScreen(true) : [item];
+  const scaledLabel = scaled.length > 1 ? ` (${scaled.length} files)` : "";
   const entries: ({ sep: true } | { label: string; danger?: boolean; run: () => void })[] = [
     { label: isPlaying ? "Pause" : "Play", run: () => playLibraryTrack(item) },
-    { label: "Edit Tags (Lossless)", run: () => openTagsModal(item) },
-    { label: "Auto-ID Track (Fingerprint)", run: async () => { await openTagsModal(item); document.getElementById("btn-tags-autoid")?.click(); } },
+    { label: "Edit Tags (Lossless)", run: () => openTagEditor(item) },
+    { label: "Auto-ID Track (Fingerprint)", run: async () => { await openTagEditor(item); autoIdentify(); } },
     { label: "Quick Trim Audio", run: () => openLibraryTrimModal(item) },
     { label: "Mini-Spek & LUFS", run: () => openSpekModal(item.title, item.path) },
-    { label: "Analyze BPM & Key", run: async () => {
-      try {
-        const res = await invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", { path: item.path, trackId: null, writeTags: true });
-        bpmKeyCache.set(item.path, res);
-        item.bpm = Math.round(res.bpm);
-        item.initialKey = `${res.camelot} (${res.key})`;
-        refreshLibRowMusical(item.path);
-        showToast(`${item.title}: ${Math.round(res.bpm)} BPM · ${res.camelot} (${res.key})`, { type: "ok" });
-      } catch (err) { showToast(`BPM error: ${err}`, { type: "error" }); }
-    }},
+    { label: "Analyze BPM & Key", run: () => analyzeTrack(item) },
+    ...(scaled.some((t) => t.bpm)
+      ? [
+          { label: `BPM ×2${scaledLabel}`, run: () => scaleBpm(scaled, 2) },
+          { label: `BPM ÷2${scaledLabel}`, run: () => scaleBpm(scaled, 0.5) },
+        ]
+      : []),
     ...(source
       ? [
           { sep: true as const },
@@ -3551,6 +3615,9 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
       : []),
     ...(["mp3", "m4a", "flac", "opus", "ogg", "wav"].includes(item.ext)
       ? [{ label: "Replace Audio…", run: () => openReplaceAudio(item) }]
+      : []),
+    ...(lastEdit
+      ? [{ label: `Undo ${{ trim: "Trim", normalize: "Normalize" }[lastEdit] ?? "Replace Audio"}`, run: () => undoAudioEdits([item.path]) }]
       : []),
     { sep: true },
     { label: "Reveal in Explorer", run: () => { invoke("reveal_in_explorer", { path: item.path }).catch(() => {}); } },
@@ -3582,6 +3649,9 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   libCtxMenu.style.top = `${top}px`;
 }
 
+const bulkDeleteCount = document.createTextNode("");
+btnBulkDelete.append(bulkDeleteCount);
+
 /** Selected files that the current search or filter does not show. */
 function countHiddenSelected(): number {
   const visible = new Set(renderedLibPaths);
@@ -3591,16 +3661,22 @@ function countHiddenSelected(): number {
 }
 
 /** Bulk Normalize or BPM analysis in progress; `stop` ends it after the files already started. */
-let libBulkJob: { stop: boolean } | null = null;
+interface BulkJob { stop: boolean; onStop?: () => void }
+let libBulkJob: BulkJob | null = null;
 
-function setLibBulkJob(job: { stop: boolean } | null) {
+function setLibBulkJob(job: BulkJob | null) {
   libBulkJob = job;
-  [btnKeepBest, btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkDelete].forEach((b) => { b.disabled = job !== null; });
+  [btnKeepBest, btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkUsb, btnBulkDelete, btnBulkAll].forEach((b) => { b.disabled = job !== null; });
   btnBulkClear.disabled = false;
   btnBulkClear.textContent = job ? "Stop" : "Clear Selection";
 }
-function beginLibBulkJob(): { stop: boolean } {
-  const job = { stop: false };
+/** Show progress on a button of the bulk bar; the result puts its label back. */
+function borrowBulkLabel(btn: HTMLButtonElement): () => void {
+  const label = Array.from(btn.childNodes);
+  return () => btn.replaceChildren(...label);
+}
+function beginLibBulkJob(): BulkJob {
+  const job: BulkJob = { stop: false };
   setLibBulkJob(job);
   return job;
 }
@@ -3632,8 +3708,11 @@ function syncLibraryBulkBar(dupTrackCount: number) {
   btnBulkBpm.classList.toggle("hidden", selCount === 0);
   btnBulkConvert.classList.toggle("hidden", selCount === 0);
   btnBulkNormalize.classList.toggle("hidden", selCount === 0);
+  btnBulkUsb.classList.toggle("hidden", selCount === 0);
   btnBulkDelete.classList.toggle("hidden", selCount === 0);
-  btnBulkDelete.textContent = `Delete Selected (${selCount})`;
+  bulkDeleteCount.data = ` (${selCount})`;
+  btnBulkAll.textContent = `Select All (${renderedLibPaths.length})`;
+  btnBulkAll.classList.toggle("hidden", selCount === 0 || selCount - hiddenCount === renderedLibPaths.length);
   btnBulkClear.classList.toggle("hidden", selCount === 0 && libBulkJob === null);
 }
 
@@ -3706,7 +3785,7 @@ function refreshLibRow(path: string) {
 
 /** New BPM or key: sorting and filters may depend on it, otherwise one row is enough. */
 function refreshLibRowMusical(path: string) {
-  if (harmonicFilterKey || libSortBy === "bpm" || libSortBy === "key" || libSearchInput.value.trim() || !libListEl.classList.contains("has-musical")) {
+  if (harmonicFor || libSortBy === "bpm" || libSortBy === "key" || libSearchInput.value.trim() || !libListEl.classList.contains("has-musical")) {
     renderLibraryList();
   } else refreshLibRow(path);
 }
@@ -3741,7 +3820,7 @@ function locateLibraryRow(path: string): boolean {
 
 function clearLibraryFilters() {
   libSearchInput.value = "";
-  harmonicFilterKey = null;
+  harmonicFor = null;
   libFilterExt = "all";
   document.querySelectorAll<HTMLButtonElement>(".filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
 }
@@ -3797,17 +3876,26 @@ function renderLibraryList() {
     document.querySelectorAll<HTMLButtonElement>(".filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
   }
 
-  const compatibleKeys = harmonicFilterKey ? getHarmonicCompatibleKeys(harmonicFilterKey) : null;
-  if (harmonicFilterKey && compatibleKeys) {
-    pillHarmonic.textContent = `Harmonic ${harmonicFilterKey} (${Array.from(compatibleKeys).join("·")}) ×`;
+  if (harmonicFor) {
+    // Its BPM or key may have been corrected since the click
+    const now = libraryTracks.find((t) => t.path === harmonicFor?.path);
+    if (now) harmonicFor = { path: now.path, key: parseCamelotLabel(now.initialKey ?? "").camelot || harmonicFor.key, bpm: now.bpm };
+  }
+  const mix = harmonicFor;
+  const compatibleKeys = mix ? getHarmonicCompatibleKeys(mix.key) : null;
+  if (mix && compatibleKeys) {
+    pillHarmonic.textContent = `Harmonic ${mix.key} (${Array.from(compatibleKeys).join("·")}) ×`;
     pillHarmonic.classList.remove("hidden");
   } else {
     pillHarmonic.classList.add("hidden");
   }
+  const tempoFit = (t: LibraryTrack) => (mix?.bpm && t.bpm ? matchTempo(mix.bpm, t.bpm) : null);
+  const sortsByTempo = Boolean(mix?.bpm) && libFilterExt !== "dups";
+  syncTempoRange(sortsByTempo);
 
   const q = foldText(libSearchInput.value);
   const matchingFolders =
-    libFilterExt === "all" && !harmonicFilterKey
+    libFilterExt === "all" && !mix
       ? libraryFolders.filter((f) => !q || foldText(f.name).includes(q))
       : [];
   let filtered = libraryTracks.filter((it) => {
@@ -3817,15 +3905,15 @@ function renderLibraryList() {
       return false;
     }
     if (compatibleKeys) {
-      const cached = bpmKeyCache.get(it.path);
-      const rawKey = it.initialKey || (cached ? cached.camelot : "");
-      const cam = parseCamelotLabel(rawKey).camelot;
+      const cam = parseCamelotLabel(it.initialKey ?? "").camelot;
       if (!cam || !compatibleKeys.has(cam)) return false;
+      // Tracks without BPM stay in the list, at its end
+      const fit = tempoFit(it);
+      if (sortsByTempo && harmonicRange && fit && !isInTempoRange(fit, harmonicRange)) return false;
     }
     if (q) {
-      const cached = bpmKeyCache.get(it.path);
-      const keyStr = (it.initialKey || (cached ? `${cached.camelot} ${cached.key}` : "")).toLowerCase();
-      const bpmStr = String(it.bpm || (cached ? Math.round(cached.bpm) : ""));
+      const keyStr = (it.initialKey ?? "").toLowerCase();
+      const bpmStr = it.bpm ? formatBpm(it.bpm) : "";
       if (
         !foldText(it.title).includes(q) &&
         !foldText(it.artist).includes(q) &&
@@ -3848,17 +3936,21 @@ function renderLibraryList() {
       const qr = qualityRankForTrack(b) - qualityRankForTrack(a);
       return qr !== 0 ? qr : b.sizeBytes - a.sizeBytes;
     });
+  } else if (sortsByTempo) {
+    filtered = sortLibraryBy(filtered, (t) => {
+      const fit = tempoFit(t);
+      return t.path === mix?.path ? -1 : fit ? Math.abs(fit.percent) : Infinity;
+    });
   } else if (libSortBy === "name") {
     filtered = [...filtered].sort((a, b) => a.title.localeCompare(b.title));
   } else if (libSortBy === "artist") {
     filtered = [...filtered].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
   } else if (libSortBy === "bpm") {
-    const bpm = (t: LibraryTrack) => t.bpm || bpmKeyCache.get(t.path)?.bpm || Infinity;
-    filtered = sortLibraryBy(filtered, bpm);
+    filtered = sortLibraryBy(filtered, (t) => t.bpm || Infinity);
   } else if (libSortBy === "key") {
     // Camelot wheel order: 1A, 1B, 2A…
     filtered = sortLibraryBy(filtered, (t) => {
-      const cam = parseCamelotLabel(t.initialKey || bpmKeyCache.get(t.path)?.camelot || "").camelot;
+      const cam = parseCamelotLabel(t.initialKey ?? "").camelot;
       return cam ? parseInt(cam, 10) * 2 + (cam.endsWith("B") ? 1 : 0) : Infinity;
     });
   } else if (libSortBy === "size") {
@@ -3871,7 +3963,7 @@ function renderLibraryList() {
   // BPM and Key get their own columns as soon as one track of the list has them
   libListEl.classList.toggle(
     "has-musical",
-    config?.autoBpmKey !== false && filtered.some((t) => t.bpm || t.initialKey || bpmKeyCache.has(t.path))
+    config?.autoBpmKey !== false && filtered.some((t) => t.bpm || t.initialKey)
   );
   syncLibraryBulkBar(dupTrackCount);
 
@@ -3885,7 +3977,7 @@ function renderLibraryList() {
         libSearchInput.value = "";
         renderLibraryList();
       }));
-    } else if (libFilterExt !== "all" || harmonicFilterKey) {
+    } else if (libFilterExt !== "all" || mix) {
       libListEl.appendChild(createEmptyState("No matching tracks.", "Show All", () => {
         clearLibraryFilters();
         renderLibraryList();
@@ -3931,7 +4023,7 @@ function renderLibraryList() {
   });
 
   // Keep the scrolled depth when only row state changed; start over for a different view
-  const viewKey = [libCurrentDir, libSubfolders, libFilterExt, libSortBy, harmonicFilterKey, q].join("|");
+  const viewKey = [libCurrentDir, libSubfolders, libFilterExt, libSortBy, mix?.path, harmonicRange, q].join("|");
   if (viewKey !== libViewKey) {
     libViewKey = viewKey;
     libRowsShown = LIB_CHUNK;
@@ -4030,15 +4122,20 @@ function renderLibraryList() {
     const sizeMb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
     const sub = document.createElement("div"); sub.className = "lib-item-sub";
     sub.textContent = `${item.artist || item.ext.toUpperCase()}${item.durationSec > 0 ? ` · ${formatSec(item.durationSec)}` : ""} · ${item.ext.toUpperCase()} · ${sizeMb} MB${subfolderLabel(item)}`;
+    if (mix && item.path !== mix.path) {
+      const note = document.createElement("span");
+      note.className = "lib-mix-note";
+      note.textContent = mix.bpm ? mixNote(tempoFit(item), keyRelation(mix.key, parseCamelotLabel(item.initialKey ?? "").camelot)) : keyRelation(mix.key, parseCamelotLabel(item.initialKey ?? "").camelot);
+      sub.prepend(note, " · ");
+    }
     meta.append(t, sub);
 
     const actions = document.createElement("div");
     actions.className = "lib-row-actions";
 
-    const cachedBpm = bpmKeyCache.get(item.path);
     const showMusical = config?.autoBpmKey !== false;
-    const displayBpm = showMusical ? (item.bpm ?? (cachedBpm ? Math.round(cachedBpm.bpm) : undefined)) : undefined;
-    const displayKeyRaw = showMusical ? (item.initialKey ?? (cachedBpm ? `${cachedBpm.camelot} (${cachedBpm.key})` : undefined)) : undefined;
+    const displayBpm = showMusical ? item.bpm : undefined;
+    const displayKeyRaw = showMusical ? item.initialKey : undefined;
 
     const musicalTags = document.createElement("div");
     musicalTags.className = "lib-musical-tags";
@@ -4049,8 +4146,8 @@ function renderLibraryList() {
       const bpmPill = document.createElement("span");
       bpmPill.className = "musical-pill";
       applyPillPalette(bpmPill, getBpmPalette(displayBpm));
-      bpmPill.textContent = `${displayBpm} BPM`;
-      bpmPill.title = `Tempo: ${displayBpm} BPM`;
+      bpmPill.textContent = `${formatBpm(displayBpm)} BPM`;
+      bpmPill.title = `Tempo: ${formatBpm(displayBpm)} BPM`;
       bpmSlot.appendChild(bpmPill);
     }
     if (displayKeyRaw) {
@@ -4064,7 +4161,7 @@ function renderLibraryList() {
       keyPill.addEventListener("click", (e) => {
         e.stopPropagation();
         if (parsedKey.camelot) {
-          harmonicFilterKey = harmonicFilterKey === parsedKey.camelot ? null : parsedKey.camelot;
+          harmonicFor = harmonicFor?.path === item.path ? null : { path: item.path, key: parsedKey.camelot, bpm: item.bpm };
           renderLibraryList();
         } else {
           libSearchInput.value = displayKeyRaw;
@@ -4077,7 +4174,7 @@ function renderLibraryList() {
     const btnTags = document.createElement("button");
     btnTags.type = "button"; btnTags.className = "lib-action-btn"; btnTags.textContent = "Tags";
     btnTags.title = "Edit metadata & cover art (lossless)";
-    btnTags.addEventListener("click", (e) => { e.stopPropagation(); openTagsModal(item); });
+    btnTags.addEventListener("click", (e) => { e.stopPropagation(); openTagEditor(item); });
 
     const btnTrim = document.createElement("button");
     btnTrim.type = "button"; btnTrim.className = "lib-action-btn"; btnTrim.textContent = "Trim";
@@ -4094,23 +4191,9 @@ function renderLibraryList() {
       e.stopPropagation();
       btnBpm.disabled = true;
       btnBpm.textContent = "…";
-      try {
-        const res = await invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", {
-          path: item.path,
-          trackId: null,
-          writeTags: true,
-        });
-        bpmKeyCache.set(item.path, res);
-        item.bpm = Math.round(res.bpm);
-        item.initialKey = `${res.camelot} (${res.key})`;
-        refreshLibRowMusical(item.path);
-        showToast(`${item.title}: ${Math.round(res.bpm)} BPM · ${res.key} (${res.camelot})`);
-      } catch (err) {
-        btnBpm.textContent = "BPM";
-        showToast(`BPM error: ${err}`);
-      } finally {
-        btnBpm.disabled = false;
-      }
+      await analyzeTrack(item);
+      btnBpm.textContent = "BPM";
+      btnBpm.disabled = false;
     });
 
     const btnSpek = document.createElement("button");
@@ -4503,6 +4586,9 @@ function watchLibraryFolder() {
   invoke("watch_library", { dir: currentTab === "library" ? libCurrentDir : null, recursive: libSubfolders }).catch(() => {});
 }
 
+/** Name for a playlist made from the open folder. */
+const libFolderName = () => sanitizeFilenameClient(libCurrentDir.split(/[\\/]/).filter(Boolean).pop() ?? "") || "Phazmo";
+
 function showLibraryPath(path: string) {
   // The marks keep "\" in place while CSS cuts the start of a long path
   libFolderPath.textContent = `\u200E${path}\u200E`;
@@ -4668,16 +4754,24 @@ const queueHost: QueueHost = {
   concurrency: () => Number(rangeConcurrency.value || config?.concurrency || 4),
   writesPlaylistFile: () => chkPlaylistFile.checked,
   fileNameFor: applyFilenameTemplate,
-  onStart: () => setTaskbarProgress(ProgressBarStatus.Normal, 0),
+  onStart: () => {
+    setTaskbarProgress(ProgressBarStatus.Normal, 0);
+    syncAnalyzeWithQueue();
+  },
   onProgress: updateExportProgressFromQueue,
   onFailed: () => { taskbarFailed = true; },
-  onSaved: () => { if (currentTab === "library") refreshLibrary(); },
+  onSaved: (paths) => {
+    analyzeDownloaded(paths);
+    if (currentTab === "library") refreshLibrary();
+  },
   onIdle: () => {
+    syncAnalyzeWithQueue();
     isDownloading = false;
     updateDownloadButton();
     finishTaskbarProgress();
   },
   onFinished: (error, onlyCanceled) => {
+    syncAnalyzeWithQueue();
     // An open playlist track shows only its own result
     const isElsewhere = isPlaylistTrackOpen() && !isDownloading;
     isDownloading = false;
@@ -4731,6 +4825,11 @@ async function init() {
   chkWindowGlass.checked = config.windowGlass !== false;
   chkDownloadLyrics.checked = config.downloadLyrics === true;
   chkAutoBpmKey.checked = config.autoBpmKey !== false;
+  chkAnalyzeAfter.checked = config.analyzeAfterDownload === true;
+  const bpmRange = config.bpmRange || "88-176";
+  if (![...selectBpmRange.options].some((o) => o.value === bpmRange)) selectBpmRange.add(new Option(bpmRange.replace("-", " to "), bpmRange));
+  selectBpmRange.value = bpmRange;
+  selectKeyTag.value = config.keyTag || "Am";
   chkSponsorblock.checked = config.sponsorblockEnabled === true;
   chkWavMarkers.checked = config.embedWavMarkers === true;
   const syncGhostSyncLabel = () => {
@@ -4937,76 +5036,35 @@ async function init() {
     btnSpekNormalize.textContent = "Normalizing…";
     try {
       await invoke<string>("normalize_local_file", { path: targetPath, overwrite: true });
-      showToast("Normalized to -14 LUFS (tags preserved)");
+      showAudioUndoToast("Normalized to -14 LUFS (tags preserved)", [targetPath]);
       await refreshLibrary();
       if (spekCurrentPath === targetPath && !spekModal.classList.contains("hidden")) {
         await openSpekModal(spekCurrentTitle, targetPath);
       }
     } catch (err) {
-      showToast(`Normalize failed: ${err}`);
+      showToast(`Normalize failed: ${friendlyError(err).text}`, { type: "error" });
       btnSpekNormalize.disabled = false;
       btnSpekNormalize.textContent = "Normalize -14 LUFS";
     }
   });
 
-  // Lossless In-Place Tags Modal bindings
-  const closeTagsModal = () => {
-    tagsModal.classList.add("hidden");
-    editingTagsPath = null;
-    editingTagsCustomCover = null;
-  };
-  btnTagsClose.addEventListener("click", closeTagsModal);
-  btnTagsCancel.addEventListener("click", closeTagsModal);
-  tagsModal.addEventListener("click", (e) => { if (e.target === tagsModal) closeTagsModal(); });
-  const pickTagsModalCover = async () => {
-    try {
-      const picked = await open({
-        multiple: false,
-        filters: [{ name: "Cover Image", extensions: ["jpg", "jpeg", "png", "webp"] }],
-      });
-      if (typeof picked !== "string" || !picked) return;
-      const dataUrl = await invoke<string>("read_local_image_data_url", { path: picked });
-      editingTagsCustomCover = picked;
-      tagsArt.src = dataUrl;
-    } catch (err) {
-      showToast(`Cover error: ${err}`);
-    }
-  };
-  tagsArtWrap.addEventListener("click", pickTagsModalCover);
-  btnTagsCover.addEventListener("click", pickTagsModalCover);
-  btnTagsSave.addEventListener("click", async () => {
-    if (!editingTagsPath) return;
-    const prevPath = editingTagsPath;
-    btnTagsSave.disabled = true;
-    btnTagsSave.textContent = "SAVING…";
-    const editDone = beginLibFileEdit();
-    try {
-      const yStr = tagsYear.value.replace(/\D/g, "").slice(0, 4);
-      const newStem = tagsFilename.value.trim();
-      const updatedPath = await invoke<string>("save_file_tags", {
-        path: prevPath,
-        title: tagsTitle.value.trim(),
-        artist: tagsArtist.value.trim(),
-        album: tagsAlbum.value.trim() || null,
-        year: yStr.length === 4 ? Number(yStr) : null,
-        customCoverPath: editingTagsCustomCover,
-        newFilename: newStem || null,
-      });
-      if (playingLibPath === prevPath && updatedPath) {
-        playingLibPath = updatedPath;
-        miniTitleEl.textContent = tagsTitle.value.trim() || miniTitleEl.textContent;
-        miniArtistEl.textContent = tagsArtist.value.trim() || miniArtistEl.textContent;
+  bindTagEditor({
+    listFor: (item) => {
+      const list = selectedLibPaths.has(item.path) && selectedLibPaths.size > 1 ? tracksOnScreen(true) : tracksOnScreen(false);
+      return list.some((t) => t.path === item.path) ? list : [item];
+    },
+    confirmDialog,
+    showToast,
+    beginFileEdit: beginLibFileEdit,
+    onSaved: (oldPath, newPath, title, artist) => {
+      if (playingLibPath === oldPath) {
+        playingLibPath = newPath;
+        miniTitleEl.textContent = title || miniTitleEl.textContent;
+        miniArtistEl.textContent = artist || miniArtistEl.textContent;
       }
-      closeTagsModal();
-      showToast(updatedPath && updatedPath !== prevPath ? "Tags & filename saved (lossless)" : "Tags saved (lossless)");
-      await refreshLibrary();
-    } catch (err) {
-      showToast(`Save failed: ${err}`);
-    } finally {
-      editDone();
-      btnTagsSave.disabled = false;
-      btnTagsSave.textContent = "SAVE TAGS";
-    }
+      if (newPath !== oldPath) followRenamedFiles([{ path: oldPath, newPath }]);
+      refreshLibrary();
+    },
   });
 
   // Library Back & direct folder picker chip
@@ -5134,22 +5192,18 @@ async function init() {
         overwrite,
       });
       closeLibraryTrimModal();
-      showToast(overwrite ? "Trimmed & overwritten" : "Saved trimmed copy");
+      if (overwrite) showAudioUndoToast("Trimmed & overwritten", [targetPath]);
+      else showToast("Saved trimmed copy");
       await refreshLibrary();
     } catch (err) {
-      showToast(`Trim error: ${err}`);
+      showToast(`Trim failed: ${friendlyError(err).text}`, { type: "error" });
     } finally {
       btnLtCopy.disabled = false; btnLtOverwrite.disabled = false;
       btnLtOverwrite.textContent = "OVERWRITE FILE";
     }
   };
   btnLtCopy.addEventListener("click", () => runLibraryTrimSave(false));
-  btnLtOverwrite.addEventListener("click", async () => {
-    const target = ltPath;
-    if (!target) return;
-    if (!(await confirmDialog({ title: "Overwrite File?", detail: "The original file will be replaced with the trimmed version. This cannot be undone.", confirmLabel: "Overwrite", danger: true }))) return;
-    if (ltPath === target) runLibraryTrimSave(true);
-  });
+  btnLtOverwrite.addEventListener("click", () => runLibraryTrimSave(true));
 
   // First-Run Onboarding bindings
   btnOpenOnboarding.addEventListener("click", openOnboardingModal);
@@ -5336,16 +5390,6 @@ async function init() {
   });
   btnLibRefresh.addEventListener("click", refreshLibrary);
 
-/** Selected files, or the visible ones when nothing is selected. */
-function getBatchTargetTracks(): LibraryTrack[] {
-  if (selectedLibPaths.size > 0) {
-    const sel = libraryTracks.filter((t) => selectedLibPaths.has(t.path));
-    if (sel.length > 0) return sel;
-  }
-  const visible = new Set(renderedLibPaths);
-  return libraryTracks.filter((t) => visible.has(t.path));
-}
-
 /** What the library tools will touch, e.g. "5 visible files". */
 function batchScopeLabel(count: number): string {
   const files = count === 1 ? "file" : "files";
@@ -5356,179 +5400,50 @@ function batchScopeLabel(count: number): string {
   return count < libraryTracks.length ? `${count} visible ${files}` : `all ${count} ${files} in this folder`;
 }
 
-function filenameFromTagsClient(tpl: string, it: LibraryTrack, stem: string): string {
-  const track = it.trackNumber ? String(it.trackNumber).padStart(2, "0") : "";
-  // Replacer functions keep "$" in tags literal
-  return sanitizeFilenameClient(
-    tpl
-      .replace(/%artist%|\{artist\}/gi, () => it.artist || "")
-      .replace(/%title%|\{title\}/gi, () => it.title || stem)
-      .replace(/%album%|\{album\}/gi, () => it.album || "")
-      .replace(/%year%|\{year\}/gi, () => (it.year ? String(it.year) : ""))
-      .replace(/%track%|\{track\}/gi, () => track)
-      .replace(/^\s*-\s*|\s*-\s*$/g, "")
-  );
-}
-
-function renderBatchTagsPreview() {
-  btPreviewBox.innerHTML = "";
-  const tpl = btTemplate.value.trim() || "{artist} - {title}";
-  const hasCommonField =
-    btCommonArtist.value.trim().length > 0 ||
-    btCommonAlbum.value.trim().length > 0 ||
-    btCommonYear.value.trim().length === 4;
-
-  const targetTracks = getBatchTargetTracks();
-
-  // Count ONLY matching files across the active target set (selected or visible tracks)
-  let matchCount = 0;
-  for (const it of targetTracks) {
-    const stem = it.filename.replace(/\.[^.]+$/, "");
-    if (btMode === "fn2tag") {
-      if (Object.keys(parseFilenamePreviewClient(stem, tpl)).length > 0) matchCount++;
-    } else if (btMode === "tag2fn") {
-      const renamed = filenameFromTagsClient(tpl, it, stem);
-      if (renamed && `${renamed}.${it.ext}` !== it.filename) matchCount++;
-    } else if (btMode === "clean") {
-      const cTitle = cleanMusicTitleClient(it.title || stem);
-      const cStem = cleanMusicTitleClient(stem);
-      if ((cTitle && cTitle !== (it.title || stem)) || (chkBtCleanRename.checked && cStem && cStem !== stem)) {
-        matchCount++;
-      }
-    } else if (hasCommonField) {
-      matchCount++;
-    }
-  }
-
-  btSub.textContent = `${matchCount} matching of ${batchScopeLabel(targetTracks.length)} · lossless in-place`;
-  btnBtApply.textContent = `APPLY (${matchCount})`;
-  btnBtApply.disabled = matchCount === 0;
-
-  const sample = targetTracks.slice(0, 6);
-  if (sample.length === 0) {
-    btPreviewBox.innerHTML = `<div class="bt-prev-row"><span>No audio files to change.</span></div>`;
-    return;
-  }
-  sample.forEach((it) => {
-    const stem = it.filename.replace(/\.[^.]+$/, "");
-    const row = document.createElement("div");
-    row.className = "bt-prev-row";
-    let dst = "no match";
-    if (btMode === "fn2tag") {
-      const p = parseFilenamePreviewClient(stem, tpl);
-      const parts = Object.entries(p).map(([k, v]) => `${k}: ${v}`);
-      dst = parts.length > 0 ? parts.join(" · ") : "(skipped — doesn't match template)";
-    } else if (btMode === "tag2fn") {
-      const renamed = filenameFromTagsClient(tpl, it, stem);
-      dst = renamed && `${renamed}.${it.ext}` !== it.filename ? `${renamed}.${it.ext}` : "(unchanged)";
-    } else if (btMode === "clean") {
-      const cTitle = cleanMusicTitleClient(it.title || stem);
-      const cStem = cleanMusicTitleClient(stem);
-      dst = cTitle !== (it.title || stem) ? cTitle : chkBtCleanRename.checked && cStem !== stem ? `${cStem}.${it.ext}` : "(already clean)";
-    } else {
-      const updates: string[] = [];
-      if (btCommonArtist.value.trim()) updates.push(`artist: ${btCommonArtist.value.trim()}`);
-      if (btCommonAlbum.value.trim()) updates.push(`album: ${btCommonAlbum.value.trim()}`);
-      if (btCommonYear.value.trim().length === 4) updates.push(`year: ${btCommonYear.value.trim()}`);
-      dst = updates.length > 0 ? updates.join(" · ") : "(enter fields above)";
-    }
-    row.innerHTML = `<span class="bt-prev-src"></span><span class="bt-prev-arrow">→</span><span class="bt-prev-dst"></span>`;
-    (row.querySelector(".bt-prev-src") as HTMLElement).textContent = it.filename;
-    (row.querySelector(".bt-prev-dst") as HTMLElement).textContent = dst;
-    btPreviewBox.appendChild(row);
+  bindBatchTags({
+    targets: getBatchTargetTracks,
+    scopeLabel: batchScopeLabel,
+    defaultTemplate: () => (templateInput.value || config?.filenameTemplate || "").trim() || "{artist} - {title}",
+    confirmDialog,
+    showToast,
+    releaseFiles: (paths) => { if (playingLibPath && (!paths || paths.includes(playingLibPath))) stopLibraryAudio(); },
+    beginFileEdit: beginLibFileEdit,
+    onChanged: (report) => {
+      followRenamedFiles(report.files);
+      return refreshLibrary();
+    },
   });
-}
-
-function openBatchTagsModal() {
-  // 1.3 Auto-sync default template from Settings FILENAME TEMPLATE
-  const settingsTpl = (templateInput.value || config?.filenameTemplate || "{artist} - {title}").trim();
-  btTemplate.value = settingsTpl || "{artist} - {title}";
-  renderBatchTagsPreview();
-  batchTagsModal.classList.remove("hidden");
-}
-
-  // Batch Tags Modal bindings
-  btnBatchTags.addEventListener("click", openBatchTagsModal);
-  btnBtClose.addEventListener("click", () => batchTagsModal.classList.add("hidden"));
-  btnBtCancel.addEventListener("click", () => batchTagsModal.classList.add("hidden"));
-  batchTagsModal.addEventListener("click", (e) => { if (e.target === batchTagsModal) batchTagsModal.classList.add("hidden"); });
-  document.querySelectorAll<HTMLButtonElement>(".bt-tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      btMode = (tab.dataset.mode as "fn2tag" | "tag2fn" | "common" | "clean") || "fn2tag";
-      document.querySelectorAll<HTMLButtonElement>(".bt-tab").forEach((t) => t.classList.toggle("active", t === tab));
-      btTplSection.classList.toggle("hidden", btMode === "common" || btMode === "clean");
-      btCommonSection.classList.toggle("hidden", btMode !== "common");
-      btCleanSection.classList.toggle("hidden", btMode !== "clean");
-      renderBatchTagsPreview();
+  await bindUsbCopy({
+    targets: getBatchTargetTracks,
+    scopeLabel: batchScopeLabel,
+    folderName: libFolderName,
+    showToast,
+  });
+  await bindAnalyze({
+    isEnabled: () => chkAnalyzeAfter.checked,
+    isQueueBusy: () => queue.activeId !== null || queue.items.some((it) => it.status === "queued" || it.status === "running"),
+    onFile: (file) => {
+      setTrackMusical(file.path, file.bpm, file.camelot && file.key ? `${file.camelot} (${file.key})` : null);
+      // Sorting has to wait: rows must not jump while a long list is measured
+      refreshLibRow(file.path);
+    },
+    onListDone: () => { if (currentTab === "library") renderLibraryList(); },
+    showToast,
+  });
+  bindShortcuts();
+  TEMPO_RANGES.forEach((range) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "filter-pill";
+    b.dataset.range = String(range);
+    b.textContent = `±${range}%`;
+    b.title = `Show only tracks within ${range}% of the BPM, also at half and double tempo`;
+    b.addEventListener("click", () => {
+      harmonicRange = harmonicRange === range ? 0 : range;
+      localStorage.setItem(TEMPO_RANGE_KEY, String(harmonicRange));
+      renderLibraryList();
     });
-  });
-  chkBtCleanRename.addEventListener("change", renderBatchTagsPreview);
-  document.querySelectorAll<HTMLButtonElement>(".bt-preset").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      btTemplate.value = btn.dataset.tpl || "{artist} - {title}";
-      renderBatchTagsPreview();
-    });
-  });
-  [btTemplate, btCommonArtist, btCommonAlbum, btCommonYear].forEach((el) => {
-    el.addEventListener("input", renderBatchTagsPreview);
-  });
-  btnBtApply.addEventListener("click", async () => {
-    const targetTracks = getBatchTargetTracks();
-    const paths = targetTracks.map((t) => t.path);
-    if (paths.length === 0) return;
-    const scopeTxt = batchScopeLabel(paths.length);
-    const actionTxt =
-      btMode === "fn2tag"
-        ? "overwrite metadata tags from filenames"
-        : btMode === "tag2fn"
-          ? "rename files on disk from tags"
-          : btMode === "clean"
-            ? "clean junk suffixes from titles"
-            : "update common metadata tags";
-    if (!(await confirmDialog({ title: "Apply Batch Tag Tools?", detail: `Apply ${actionTxt} to ${scopeTxt}.`, confirmLabel: "Apply" }))) return;
-    if ((btMode === "tag2fn" || (btMode === "clean" && chkBtCleanRename.checked)) && playingLibPath && paths.includes(playingLibPath)) {
-      stopLibraryAudio();
-    }
-    btnBtApply.disabled = true;
-    btnBtApply.textContent = "APPLYING…";
-    const editDone = beginLibFileEdit();
-    try {
-      let msg = "";
-      const summary = (verb: string, r: BatchTagsResult, skipped = 0) => {
-        const notes = [skipped > 0 ? `${skipped} skipped` : "", r.failed > 0 ? `${r.failed} failed` : ""].filter(Boolean);
-        return `${verb} ${r.updated} ${r.updated === 1 ? "file" : "files"}${notes.length ? ` (${notes.join(", ")})` : ""}`;
-      };
-      if (btMode === "fn2tag") {
-        const res = await invoke<BatchTagsResult>("batch_tags_from_filename", {
-          paths,
-          template: btTemplate.value.trim(),
-        });
-        msg = summary("Updated", res, res.skipped);
-      } else if (btMode === "tag2fn") {
-        const count = await invoke<number>("batch_rename_from_tags", { paths, template: btTemplate.value.trim() });
-        msg = `Renamed ${count} ${count === 1 ? "file" : "files"}`;
-      } else if (btMode === "clean") {
-        msg = summary("Cleaned", await invoke<BatchTagsResult>("batch_clean_titles", { paths, renameFiles: chkBtCleanRename.checked }));
-      } else {
-        const yStr = btCommonYear.value.replace(/\D/g, "").slice(0, 4);
-        const res = await invoke<BatchTagsResult>("batch_set_common_tags", {
-          paths,
-          artist: btCommonArtist.value.trim() || null,
-          album: btCommonAlbum.value.trim() || null,
-          year: yStr.length === 4 ? Number(yStr) : null,
-        });
-        msg = summary("Updated", res);
-      }
-      batchTagsModal.classList.add("hidden");
-      showToast(msg);
-      await refreshLibrary();
-    } catch (err) {
-      showToast(`Batch error: ${err}`);
-    } finally {
-      editDone();
-      btnBtApply.disabled = false;
-      renderBatchTagsPreview();
-    }
+    libTempoRange.appendChild(b);
   });
 
   // Shuffle & Loop controls in Library Docked Player
@@ -5618,10 +5533,11 @@ function openBatchTagsModal() {
   btnBulkNormalize.addEventListener("click", async () => {
     const targets = Array.from(selectedLibPaths);
     if (targets.length === 0) return;
-    if (!(await confirmDialog({ title: "Normalize Selected Files?", detail: `Normalize ${targets.length} selected ${targets.length === 1 ? "file" : "files"} to -14 LUFS in-place. Tags & cover art are preserved.`, confirmLabel: "Normalize" }))) return;
+    if (!(await confirmDialog({ title: "Normalize Selected Files?", detail: `Normalize ${targets.length} selected ${targets.length === 1 ? "file" : "files"} to -14 LUFS in-place. Tags & cover art are preserved, and you can undo this later.`, confirmLabel: "Normalize" }))) return;
     const job = beginLibBulkJob();
-    let ok = 0;
-    let fail = 0;
+    const restoreLabel = borrowBulkLabel(btnBulkNormalize);
+    const done: string[] = [];
+    const errors: string[] = [];
     for (let i = 0; i < targets.length && !job.stop; i++) {
       const p = targets[i];
       btnBulkNormalize.textContent = `Normalizing ${i + 1}/${targets.length}…`;
@@ -5629,20 +5545,22 @@ function openBatchTagsModal() {
       try {
         await invoke<string>("normalize_local_file", { path: p, overwrite: true });
         selectedLibPaths.delete(p);
-        ok++;
-      } catch {
-        fail++;
+        done.push(p);
+      } catch (err) {
+        errors.push(String(err));
       }
     }
-    btnBulkNormalize.textContent = "Normalize -14 LUFS";
+    restoreLabel();
     endLibBulkJob();
-    if (job.stop) showToast(`Stopped · ${ok} done · ${targets.length - ok} left`);
-    else showToast(fail > 0 ? `Normalized ${ok} tracks (${fail} failed)` : `Normalized ${ok} ${ok === 1 ? "track" : "tracks"} to -14 LUFS`);
+    const result = resultText("Normalized", { updated: done.length, failed: errors.length, firstError: errors[0] });
+    const left = targets.length - done.length - errors.length;
+    showAudioUndoToast(job.stop && left > 0 ? `Stopped · ${result} · ${left} left` : result, done, "audio-edit", errors.length > 0 ? "warn" : "ok");
     await refreshLibrary();
   });
   btnBulkClear.addEventListener("click", () => {
     if (libBulkJob) {
       libBulkJob.stop = true;
+      libBulkJob.onStop?.();
       btnBulkClear.disabled = true;
       btnBulkClear.textContent = "Stopping…";
       return;
@@ -5650,12 +5568,16 @@ function openBatchTagsModal() {
     selectedLibPaths.clear();
     syncLibrarySelection();
   });
+  const selectAllTracks = () => {
+    renderedLibPaths.forEach((p) => selectedLibPaths.add(p));
+    syncLibrarySelection();
+  };
+  btnBulkAll.addEventListener("click", selectAllTracks);
   btnBulkDelete.addEventListener("click", async () => {
     const targets = Array.from(selectedLibPaths);
     if (targets.length === 0) return;
     if (!(await confirmDialog({ title: "Delete Selected Files?", detail: `Move ${batchScopeLabel(targets.length)} to the Recycle Bin?`, confirmLabel: "Move to Recycle Bin", danger: true }))) return;
     btnBulkDelete.disabled = true;
-    btnBulkDelete.textContent = "Deleting…";
     await deleteLibraryFiles(targets);
     btnBulkDelete.disabled = false;
   });
@@ -6024,6 +5946,10 @@ function openBatchTagsModal() {
       }
     }
     actions.push(
+      { label: "Go to Downloader", sub: "Navigation", run: () => switchTab("home") },
+      { label: "Go to Library", sub: "Navigation", run: () => switchTab("library") },
+      { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
+      { label: "Keyboard Shortcuts", sub: "Help", run: openShortcuts },
       { label: "Switch Format → M4A (Best)", sub: "Format", run: () => { selectFormat.value = "m4a"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
       { label: "Switch Format → MP3 320k", sub: "Format", run: () => { selectFormat.value = "mp3"; selectQuality.value = "320"; syncFormatButtonsUI(); persistConfig(); } },
       { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => { selectFormat.value = "flac"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
@@ -6033,9 +5959,8 @@ function openBatchTagsModal() {
       { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
       { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
       { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
-      { label: "Open Batch Tag Tools", sub: "Library", run: () => { switchTab("library"); openBatchTagsModal(); } },
+      { label: "Open Batch Tag Tools", sub: "Library", run: () => { switchTab("library"); openBatchTags(); } },
       { label: "Open Queue Drawer", sub: "Queue", run: () => openQueueDrawer() },
-      { label: "Go to Settings", sub: "Navigation", run: () => switchTab("settings") },
     );
     const matchingTracks = q
       ? libraryTracks.filter((t) => `${t.title} — ${t.artist}`.toLowerCase().includes(q)).slice(0, 14)
@@ -6047,7 +5972,7 @@ function openBatchTagsModal() {
         run: () => { switchTab("library"); playLibraryTrack(tr); },
       });
     }
-    const filtered = actions.filter((a) => !q || a.label.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q)).slice(0, 14);
+    const filtered = actions.filter((a) => !q || a.label.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q));
     filtered.forEach((item, i) => {
       const b = document.createElement("button");
       b.type = "button";
@@ -6441,6 +6366,12 @@ function openBatchTagsModal() {
   rangeConcurrency.addEventListener("input", () => { concurrencyVal.textContent = rangeConcurrency.value; });
   rangeConcurrency.addEventListener("change", persistConfig);
   selectEncodingSpeed.addEventListener("change", persistConfig);
+  selectBpmRange.addEventListener("change", persistConfig);
+  selectKeyTag.addEventListener("change", persistConfig);
+  chkAnalyzeAfter.addEventListener("change", () => {
+    persistConfig();
+    syncAnalyzeWithQueue();
+  });
   selectYtCookies.addEventListener("change", persistConfig);
   oauthInput.addEventListener("change", persistConfig);
   // Manual time editing on START / END labels
@@ -6472,11 +6403,10 @@ function openBatchTagsModal() {
         closeLibraryTrimModal();
         return;
       }
-      if (!tagsModal.classList.contains("hidden")) {
+      if (isTagEditorOpen()) {
         e.preventDefault();
-        editingTagsPath = null;
-        editingTagsCustomCover = null;
-        tagsModal.classList.add("hidden");
+        // The question about unsaved changes handles its own Escape
+        if (confirmModal.classList.contains("hidden")) requestCloseTagEditor();
         return;
       }
       if (!spekModal.classList.contains("hidden")) {
@@ -6485,9 +6415,19 @@ function openBatchTagsModal() {
         spekModal.classList.add("hidden");
         return;
       }
-      if (!batchTagsModal.classList.contains("hidden")) {
+      if (isBatchTagsOpen()) {
         e.preventDefault();
-        batchTagsModal.classList.add("hidden");
+        if (confirmModal.classList.contains("hidden")) closeBatchTags();
+        return;
+      }
+      if (isUsbCopyOpen()) {
+        e.preventDefault();
+        closeUsbCopy();
+        return;
+      }
+      if (isShortcutsOpen()) {
+        e.preventDefault();
+        closeShortcuts();
         return;
       }
       if (!onboardingModal.classList.contains("hidden")) {
@@ -6612,8 +6552,7 @@ function openBatchTagsModal() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
-        renderedLibPaths.forEach((p) => selectedLibPaths.add(p));
-        syncLibrarySelection();
+        selectAllTracks();
         return;
       }
       if (e.key === "Delete" && selectedLibPaths.size > 0) {
@@ -6809,7 +6748,7 @@ function openBatchTagsModal() {
   // --- v0.6.0 Wiring: Harmonic Filter, Bulk BPM, Export Playlist, Auto-ID, Docked Player, Ghost Sync Manager & Queue Persistence ---
   document.addEventListener("click", closeLibCtxMenu);
   pillHarmonic.addEventListener("click", () => {
-    harmonicFilterKey = null;
+    harmonicFor = null;
     renderLibraryList();
   });
 
@@ -6823,86 +6762,46 @@ function openBatchTagsModal() {
       return;
     }
     const job = beginLibBulkJob();
-    let done = 0;
-    let fail = 0;
-    const queueCopy = [...targets];
-    const worker = async () => {
-      while (queueCopy.length > 0 && !job.stop) {
-        const p = queueCopy.shift()!;
-        try {
-          const res = await invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", {
-            path: p,
-            trackId: null,
-            writeTags: true,
-          });
-          bpmKeyCache.set(p, res);
-          const tr = libraryTracks.find((x) => x.path === p);
-          if (tr) { tr.bpm = Math.round(res.bpm); tr.initialKey = `${res.camelot} (${res.key})`; }
-          selectedLibPaths.delete(p);
-          done++;
-        } catch {
-          fail++;
-        }
-        btnBulkBpm.textContent = `BPM ${done + fail}/${targets.length}…`;
-      }
-    };
-    await Promise.all([worker(), worker(), worker()]);
-    btnBulkBpm.textContent = "Analyze BPM/Key";
-    endLibBulkJob();
-    renderLibraryList();
-    if (job.stop) showToast(`Stopped · ${done} done · ${targets.length - done} left`);
-    else showToast(fail > 0 ? `Analyzed ${done} tracks (${fail} failed)` : `Analyzed BPM & Key for ${done} tracks`, { type: fail > 0 ? "warn" : "ok" });
+    const restoreLabel = borrowBulkLabel(btnBulkBpm);
+    const showProgress = (done: number, total: number) => { btnBulkBpm.textContent = `BPM ${done}/${total}…`; };
+    showProgress(0, targets.length);
+    try {
+      const report = await analyzeList(targets, job, (done, total, path, error) => {
+        if (!error) selectedLibPaths.delete(path);
+        showProgress(done, total);
+      });
+      const result = resultText("Analyzed", { updated: report.analyzed + report.skipped, failed: report.failed, firstError: report.firstError });
+      const left = targets.length - report.analyzed - report.skipped - report.failed;
+      showToast(report.cancelled ? `Stopped · ${result} · ${left} left` : result, { type: report.failed > 0 ? "warn" : "ok" });
+    } catch (err) {
+      showToast(`BPM & Key: ${friendlyError(err).text}`, { type: "error" });
+    } finally {
+      restoreLabel();
+      endLibBulkJob();
+      renderLibraryList();
+    }
   });
 
   btnExportPlaylist.addEventListener("click", async () => {
-    const rendered = new Set(renderedLibPaths);
-    const chosen = selectedLibPaths.size > 0
-      ? libraryTracks.filter((t) => selectedLibPaths.has(t.path))
-      : libraryTracks.filter((t) => rendered.has(t.path));
+    const chosen = getBatchTargetTracks();
     if (chosen.length === 0) {
       showToast("No tracks to export", { type: "warn" });
       return;
     }
     const dest = await save({
-      defaultPath: "Phazmo_Crate.m3u8",
+      defaultPath: `${libFolderName()}.m3u8`,
       filters: [
-        { name: "M3U8 Playlist", extensions: ["m3u8"] },
-        { name: "Rekordbox XML Crate", extensions: ["xml"] },
+        { name: "M3U8 Playlist (Serato, Traktor, Players)", extensions: ["m3u8"] },
+        { name: "Rekordbox XML", extensions: ["xml"] },
       ],
     });
     if (!dest) return;
     try {
       const fmt = dest.toLowerCase().endsWith(".xml") ? "rekordbox" : "m3u8";
       const n = await invoke<number>("export_library_playlist", { destPath: dest, format: fmt, tracks: chosen });
-      showToast(`Exported ${n} tracks (${fmt === "rekordbox" ? "Rekordbox XML" : "M3U8"})`, { type: "ok" });
+      showToast(`Exported ${n} ${n === 1 ? "track" : "tracks"} (${fmt === "rekordbox" ? "Rekordbox XML" : "M3U8"})`, { type: "ok" });
     } catch (err) {
-      showToast(`Export failed: ${err}`, { type: "error" });
-    }
-  });
-
-  // W2: Acoustic Fingerprint & Smart Catalog Auto-ID in Tag Editor
-  const btnTagsAutoId = $<HTMLButtonElement>("btn-tags-autoid");
-  btnTagsAutoId.addEventListener("click", async () => {
-    if (!editingTagsPath) return;
-    const targetPath = editingTagsPath;
-    btnTagsAutoId.disabled = true;
-    btnTagsAutoId.textContent = "Identifying…";
-    try {
-      const id = await invoke<{ title: string; artist: string; album?: string; year?: number; artworkUrl?: string; source: string }>(
-        "identify_audio_track",
-        { path: targetPath }
-      );
-      if (editingTagsPath !== targetPath) return;
-      tagsTitle.value = id.title;
-      tagsArtist.value = id.artist;
-      if (id.album) tagsAlbum.value = id.album;
-      if (id.year) tagsYear.value = String(id.year);
-      showToast(`Identified via ${id.source}: ${id.artist} — ${id.title}`, { type: "ok" });
-    } catch (err) {
-      showToast(`Auto-ID: ${err}`, { type: "error" });
-    } finally {
-      btnTagsAutoId.disabled = false;
-      btnTagsAutoId.textContent = "Auto-ID";
+      showToast(`Export failed: ${friendlyError(err).text}`, { type: "error" });
     }
   });
 

@@ -220,7 +220,7 @@ Wszystkie komendy eksponowane z `src-tauri/src/lib.rs` do frontendu:
 | **Analiza i pobieranie** | `resolve_url`, `resolve_local_file`, `start_download`, `cancel_downloads`, `clear_duplicate_archive` |
 | **Podgląd i Waveform** | `load_audio_preview`, `fetch_waveform`, `compute_waveform_peaks`, `analyze_audio_quality` |
 | **Biblioteka i pliki** | `list_library`, `read_local_audio`, `read_local_image_data_url`, `reveal_in_explorer`, `delete_library_file`, `start_file_drag`, `trim_local_file`, `normalize_local_file` |
-| **Tagi (pojedyncze i batch)** | `read_file_tags`, `save_file_tags`, `batch_tags_from_filename`, `batch_rename_from_tags`, `batch_set_common_tags` |
+| **Tagi (pojedyncze i batch)** | `read_file_tags`, `save_file_tags`, `preview_batch_tags`, `apply_batch_tags`, `list_batch_undo`, `undo_batch_tags` |
 
 **Zdarzenia (Events) emitowane z backendu:**
 - `download-progress` — postęp (0–100%), etap (`queued`, `downloading`, `converting`, `tagging`, `done`, `error`, `cancelled`), prędkość MB/s i ścieżka wyjściowa.
