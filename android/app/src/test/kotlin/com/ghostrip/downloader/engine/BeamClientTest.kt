@@ -136,6 +136,26 @@ class BeamClientTest {
     }
 
     @Test
+    fun neverMixesTwoVersionsOfAFileWithTheSameSize() {
+        val old = ByteArray(1_000) { 1 }
+        val new = ByteArray(1_000) { 2 }
+        var call = 0
+        // Like Beam on the PC: a part only when the tag still fits, else the whole new file
+        withServer({ head ->
+            when {
+                call++ == 0 -> Answer("HTTP/1.1 200 OK\r\nETag: \"old\"\r\nContent-Length: 1000", old.copyOf(400))
+                "Range: bytes=400-" in head && "If-Range: \"old\"" !in head ->
+                    Answer("HTTP/1.1 206 Partial Content\r\nETag: \"new\"\r\nContent-Range: bytes 400-999/1000", new.copyOfRange(400, 1000))
+                else -> Answer("HTTP/1.1 200 OK\r\nETag: \"new\"\r\nContent-Length: 1000", new)
+            }
+        }) { address, _ ->
+            val dest = File(temp.root, "e")
+            BeamClient.download(address, BeamFile("e.mp3", 1000, "/file/0"), dest, 1, { false }) {}
+            assertArrayEquals(new, dest.readBytes())
+        }
+    }
+
+    @Test
     fun reportsAWrongPinAndGivesUpOnADeadServer() {
         withServer({ Answer("HTTP/1.1 403 Forbidden\r\nContent-Length: 0", ByteArray(0)) }) { address, requests ->
             assertThrows(BeamPinException::class.java) { BeamClient.fetchManifest(address) }
