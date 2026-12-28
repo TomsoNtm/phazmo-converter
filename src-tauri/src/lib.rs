@@ -1,5 +1,6 @@
 pub mod beam;
 pub mod downloader;
+pub mod lan;
 pub mod local_media;
 pub mod models;
 pub mod recycle;
@@ -1268,6 +1269,12 @@ mod lib_tests {
 
         let stem = format_stem_from_tags("{artist} - {title}", "SIRI", "OKI", "ERA47", Some(2024), Some(3));
         assert_eq!(stem, "OKI - SIRI");
+
+        // Tags can hold anything, but the result must stay a plain file name
+        let stem = format_stem_from_tags("{artist} - {title}", "a/b\\..\\c: d?", "", "", None, None);
+        assert!(!stem.is_empty() && !stem.contains(['/', '\\', ':', '?']), "{stem}");
+        assert_eq!(format_stem_from_tags("{track} {title}", "Song", "", "", None, None), "Song");
+        assert!(parse_filename_by_template("no dash here", "{artist} - {title}").is_empty());
     }
 
     #[test]
@@ -2567,6 +2574,11 @@ async fn stop_beam_server(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_beam_status(state: State<'_, AppState>) -> Result<Option<beam::BeamStatus>, String> {
+    Ok(state.beam.status().await)
+}
+
+#[tauri::command]
 async fn find_local_file_in_library(
     state: State<'_, AppState>,
     filename: String,
@@ -3476,6 +3488,7 @@ pub fn run() {
             detect_track_chapters,
             start_beam_server,
             stop_beam_server,
+            get_beam_status,
             stage_dropped_local_file,
             find_local_file_in_library,
             check_app_update,

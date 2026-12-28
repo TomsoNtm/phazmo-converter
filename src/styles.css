@@ -1487,6 +1487,14 @@ body.win-maximized .app-shell {
   width: 390px;
   max-width: 92vw;
 }
+.beam-addresses {
+  display: flex;
+  gap: 8px;
+}
+.beam-addresses .fmt-btn {
+  flex: 1;
+  font-size: 11px;
+}
 .beam-qr-wrap {
   display: flex;
   align-items: center;
