@@ -4,6 +4,7 @@ pub mod lan;
 pub mod local_media;
 pub mod models;
 pub mod recycle;
+pub mod report;
 pub mod soundcloud;
 pub mod storage;
 pub mod trace;
@@ -256,6 +257,29 @@ async fn install_ffmpeg(app: AppHandle, state: State<'_, AppState>) -> Result<Ff
     Ok(detect_ffmpeg().await)
 }
 
+async fn resolve_link(state: &AppState, url: &str, split: bool) -> Result<ResolveResult, String> {
+    if is_soundcloud_url(url) {
+        let res = state
+            .sc
+            .resolve(url, split)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Persist freshly discovered client_id if changed
+        if let Ok(cid) = state.sc.get_client_id().await {
+            let mut cfg_w = state.config.write().await;
+            if cfg_w.cached_client_id.as_deref() != Some(&cid) {
+                cfg_w.cached_client_id = Some(cid);
+                let cfg_snap = cfg_w.clone();
+                let _ = tokio::task::spawn_blocking(move || save_config(&cfg_snap)).await;
+            }
+        }
+        Ok(res)
+    } else {
+        resolve_universal(&state.sc.http, url, split).await
+    }
+}
+
 #[tauri::command]
 async fn resolve_url(
     state: State<'_, AppState>,
@@ -269,26 +293,10 @@ async fn resolve_url(
     let out_dir = output_dir.unwrap_or(cfg.output_dir.clone());
     let use_sub = create_playlist_subfolder.unwrap_or(cfg.create_playlist_subfolder);
 
-    let mut result = if is_soundcloud_url(&url) {
-        let res = state
-            .sc
-            .resolve(&url, split)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Persist freshly discovered client_id if changed
-        if let Ok(cid) = state.sc.get_client_id().await {
-            let mut cfg_w = state.config.write().await;
-            if cfg_w.cached_client_id.as_deref() != Some(&cid) {
-                cfg_w.cached_client_id = Some(cid);
-                let cfg_snap = cfg_w.clone();
-                let _ = tokio::task::spawn_blocking(move || save_config(&cfg_snap)).await;
-            }
-        }
-        res
-    } else {
-        resolve_universal(&state.sc.http, &url, split).await?
-    };
+    let started = std::time::Instant::now();
+    let found = resolve_link(&state, &url, split).await;
+    trace::event("resolve", serde_json::json!({ "ms": trace::ms(started), "error": found.as_ref().err() }));
+    let mut result = found?;
 
     // Run 3-layer duplicate detection
     let pl_sub = if result.kind != "track" && use_sub {
@@ -840,24 +848,6 @@ async fn load_audio_preview(
     }
 
     Err("No stream available for preview".into())
-}
-
-#[tauri::command]
-async fn read_clipboard() -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let out = tokio::process::Command::new("powershell")
-            .creation_flags(0x08000000)
-            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(String::new())
-    }
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -1564,6 +1554,15 @@ async fn get_core_dependencies() -> CoreDepsInfo {
         ffmpeg_version: ff_ver,
         ytdlp_version: yt_ver,
     }
+}
+
+/// Text for a bug report without titles, links, addresses and the account name. The UI shows it before copying.
+#[tauri::command]
+async fn get_problem_report(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.config.read().await.clone();
+    let (deps, windows) = tokio::join!(get_core_dependencies(), report::windows_version());
+    let versions = report::Versions { windows, ffmpeg: deps.ffmpeg_version, ytdlp: deps.ytdlp_version };
+    tokio::task::spawn_blocking(move || report::collect(&cfg, &versions)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3283,16 +3282,15 @@ pub fn run() {
 
     // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
     std::panic::set_hook(Box::new(|info| {
-        if let Some(dir) = dirs::config_dir() {
-            let log_dir = dir.join("SoundDrop");
-            let _ = std::fs::create_dir_all(&log_dir);
-            let msg = format!("[Phazmo Panic] {}\n", info);
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_dir.join("crash.log"))
-                .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
-        }
+        let log_dir = storage::config::app_config_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let msg = format!("[Phazmo Panic] {} v{} {}\n", report::utc_stamp(now), env!("CARGO_PKG_VERSION"), info);
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("crash.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
     }));
 
     tauri::Builder::default()
@@ -3453,7 +3451,6 @@ pub fn run() {
             compute_waveform_peaks,
             load_audio_preview,
             discard_preview_cache,
-            read_clipboard,
             list_library,
             read_local_audio,
             reveal_in_explorer,
@@ -3469,6 +3466,7 @@ pub fn run() {
             confirm_match,
             clear_matches,
             get_core_dependencies,
+            get_problem_report,
             update_ytdlp_now,
             set_window_glass,
             read_file_tags,
