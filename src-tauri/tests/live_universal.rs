@@ -148,7 +148,7 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let matched_url = resolve_ytmatch_url(&http, spec)
+    let matched_url = resolve_ytmatch_url(&http, spec, &[])
         .await
         .expect("Expected strict YT match");
     println!("Lazy YT match resolved to: {}", matched_url);
@@ -169,7 +169,7 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let c_url = resolve_ytmatch_url(&http, c_spec)
+    let c_url = resolve_ytmatch_url(&http, c_spec, &[])
         .await
         .expect("3-artist collab must resolve via primary-artist / SoundCloud cascade");
     println!("3-artist collab resolved to: {}", c_url);
@@ -194,7 +194,7 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let jk_url = resolve_ytmatch_url(&http, jk_spec)
+    let jk_url = resolve_ytmatch_url(&http, jk_spec, &[])
         .await
         .expect("Jedna Karta must match YT");
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -221,7 +221,7 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let coco_url = resolve_ytmatch_url(&http, coco_spec)
+    let coco_url = resolve_ytmatch_url(&http, coco_spec, &[])
         .await
         .expect("CO! CO! CO! must match YT Music Song");
     println!("CO! CO! CO! matched YT Music Song: {}", coco_url);

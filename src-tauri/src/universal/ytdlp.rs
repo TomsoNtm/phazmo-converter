@@ -3,13 +3,15 @@ use crate::models::{
     TrackInfo,
 };
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
+use crate::trace;
 use crate::universal::js_runtime;
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -218,13 +220,68 @@ fn strip_diacritics_lower(s: &str) -> String {
             'ł' | 'Ł' => 'l',
             _ => ch,
         };
-        if c.is_ascii_alphanumeric() || c == ' ' {
-            out.push(c.to_ascii_lowercase());
+        if c.is_alphanumeric() || c == ' ' {
+            out.extend(c.to_lowercase());
         } else if !unicode_normalization::char::is_combining_mark(c) {
             out.push(' ');
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Artist names of "A, B & C x D" (split on `,`, `&`, `;`, or word-bounded ` x ` / ` × ` —
+/// NEVER on bare `'x'` which breaks "Max", "Alex G", "xxxtentacion"!)
+fn split_artists(artist: &str) -> Vec<String> {
+    static ARTIST_SPLIT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    ARTIST_SPLIT_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)\s*[,&;]\s*|\s+[x×]\s+").unwrap())
+        .split(artist)
+        .map(strip_diacritics_lower)
+        .filter(|s| s.len() >= 2)
+        .collect()
+}
+
+/// Spaces do not count: "U96" is "U 96".
+fn contains_name(haystack: &str, name: &str) -> bool {
+    haystack.contains(name) || (name.len() >= 3 && haystack.replace(' ', "").contains(&name.replace(' ', "")))
+}
+
+/// The upload is on the artist's own channel (or its auto-generated "- Topic" one).
+fn is_artist_channel(entry: &Value, artist: &str) -> bool {
+    let uploader = strip_diacritics_lower(entry["uploader"].as_str().unwrap_or(""));
+    split_artists(artist).iter().any(|a| contains_name(&uploader, a))
+}
+
+/// Recordings that share title, artist and often even length with the studio track but sound different.
+/// Returns which of them a title names, e.g. "Song (Live In Texas)" -> live.
+fn version_marks(title: &str) -> std::collections::HashSet<&'static str> {
+    static RES: std::sync::OnceLock<Vec<(&'static str, regex::Regex)>> = std::sync::OnceLock::new();
+    let res = RES.get_or_init(|| {
+        // "live" and "mix" are also ordinary title words, so they only count in brackets or after a dash
+        [
+            ("live", r"[(\[|][^)\]]*\blive\b|\s[-–|]\s+live\b|\blive (at|in|from|on|performance|sessions?)\b|\bdscvr\b"),
+            ("mix", r"([(\[]|\s[-–]\s)[^)\]]*\bmix\b"),
+            ("instrumental", r"\binstrumental\b"),
+            ("no drums", r"\bdrumless\b"),
+            ("bass boost", r"\bbass ?boost(ed)?\b"),
+            ("pitch", r"\b\d{3} ?hz\b"),
+            ("tempo", r"\buptempo\b"),
+            ("playthrough", r"\bplaythrough\b|\bsound ?check\b"),
+            ("practice", r"\bdance practice\b"),
+            ("chiptune", r"\bmario paint\b|\b8[- ]?bit\b"),
+            ("acoustic", r"\bacoustic\b"),
+            ("a cappella", r"\ba ?cappella\b"),
+            ("alternate", r"[(\[][^)\]]*\balternate\b"),
+        ]
+        .into_iter()
+        .map(|(name, re)| (name, regex::Regex::new(&format!("(?i){re}")).unwrap()))
+        .collect()
+    });
+    static PLAIN_MIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let title = PLAIN_MIX_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)\b(original|extended|album|single) mix\b").unwrap())
+        .replace_all(title, "");
+    res.iter().filter(|(_, re)| re.is_match(&title)).map(|(name, _)| *name).collect()
 }
 
 /// Score a YouTube search entry strictly against target artist, title, and optional Spotify duration.
@@ -261,39 +318,64 @@ pub fn score_yt_music_candidate(
             score += 80;
         } else if ratio >= 0.6 {
             score += 30;
+        } else if title.is_ascii() == tgt_title.is_ascii() {
+            score -= 400; // another song, even by the same artist and with the same length
         } else {
-            score -= 180;
+            score -= 100; // may be the same title written in another script
         }
     }
 
-    // 2. Artist / official channel match (split on `,`, `&`, `;`, or word-bounded ` x ` / ` × ` —
-    // NEVER on bare `'x'` which breaks "Max", "Alex G", "xxxtentacion"!)
-    static ARTIST_SPLIT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let split_re = ARTIST_SPLIT_RE
-        .get_or_init(|| regex::Regex::new(r"(?i)\s*[,&;]\s*|\s+[x×]\s+").unwrap());
-    let artist_parts: Vec<String> = split_re
-        .split(target_artist)
-        .map(strip_diacritics_lower)
-        .filter(|s| s.len() >= 2)
-        .collect();
+    // 2. Artist / official channel match
     let mut artist_matched = false;
-    for part in &artist_parts {
+    for part in &split_artists(target_artist) {
         if uploader == *part || uploader == format!("{} topic", part) {
             score += 150;
             artist_matched = true;
-        } else if uploader.contains(part) {
+        } else if contains_name(&uploader, part) {
             score += 90;
             artist_matched = true;
-        } else if title.contains(part) {
+        } else if contains_name(&title, part) {
             score += 45;
             artist_matched = true;
         }
     }
-    if !artist_matched && !tgt_artist_norm.is_empty() {
+    let off_sec = entry["duration"].as_f64().zip(expected_duration_sec).map(|(got, want)| (got - want).abs());
+    // YouTube's collective channel for tracks without a known artist says nothing either way
+    let no_artist_channel = uploader == "release topic";
+    if !artist_matched && !tgt_artist_norm.is_empty() && !no_artist_channel {
         score -= 90;
+        // Title and length alone are only enough when the length fits to the second
+        if off_sec.is_some_and(|off| off > 1.5) && uploader.is_ascii() == tgt_artist_norm.is_ascii() {
+            score -= 160;
+        }
     }
 
-    if uploader_raw.to_lowercase().ends_with(" - topic") {
+    // "Death" is also contained in "Death Wasn't Your Type": count words that neither the title, the artist
+    // nor the usual upload labels explain. Text in brackets (feat., prod., official video) does not count.
+    static BRACKETS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let brackets_re = BRACKETS_RE.get_or_init(|| regex::Regex::new(r"\([^)]*\)|\[[^\]]*\]").unwrap());
+    let labels = [
+        "official", "music", "video", "audio", "lyrics", "lyric", "visualizer", "feat", "ft", "prod", "hd", "hq", "4k", "x",
+    ];
+    let cand_artist = format!("{} {}", tgt_artist_norm, uploader);
+    let bare_title = strip_diacritics_lower(&brackets_re.replace_all(title_raw, " "));
+    let extra: Vec<&str> = bare_title
+        .split_whitespace()
+        .filter(|w| !labels.contains(w))
+        .filter(|w| !tgt_title.split_whitespace().chain(cand_artist.split_whitespace()).any(|k| k == *w))
+        .collect();
+    let extra_words = extra.len();
+    // "Song 2" is not "Song"
+    if extra.last().is_some_and(|w| ["2", "3", "4", "5", "ii", "iii", "iv"].contains(w)) {
+        score -= 400;
+    }
+    let same_script = title.is_ascii() == tgt_title.is_ascii();
+    let other_title = same_script && extra_words >= 2 && extra_words >= title_words.len();
+    if other_title {
+        score -= 60;
+    }
+
+    if !no_artist_channel && uploader_raw.to_lowercase().ends_with(" - topic") {
         score += 90;
     }
     if entry["is_ytm_song"].as_bool() == Some(true) {
@@ -316,6 +398,10 @@ pub fn score_yt_music_candidate(
                 score += 60;
             } else if diff > 20.0 {
                 score -= 140;
+            }
+            // The length is off and so is the artist or the title: a different song
+            if diff > 10.0 && (!artist_matched || other_title) {
+                score -= 200;
             }
         } else if (45.0..=720.0).contains(&cand_dur) {
             score += 20;
@@ -370,10 +456,14 @@ pub fn score_yt_music_candidate(
         }
     }
     if has_word(&title, "remix") && !has_word(&tgt_title, "remix") {
-        score -= 150;
+        score -= 300;
     }
     if has_word(&title, "cover") && !has_word(&tgt_title, "cover") {
         score -= 70;
+    }
+    // Low enough to search on, high enough to serve when no other recording exists
+    if version_marks(title_raw) != version_marks(target_title) {
+        score -= 300;
     }
     // Prefer clean YouTube Music Art Tracks (direct distributor master) over Music Videos
     // which often have video-editor audio compression, intros, or sound effects.
@@ -387,7 +477,7 @@ pub fn score_yt_music_candidate(
 
     if let Some(views) = entry["view_count"].as_u64() {
         if views > 0 {
-            score += ((views as f64).log10() * 8.0) as i32;
+            score += ((views as f64).log10() * 1.5) as i32; // only breaks ties
         }
     }
 
@@ -579,6 +669,69 @@ fn collect_yt_html_videos(val: &Value, out: &mut Vec<Value>) {
     }
 }
 
+/// YouTube's own search API (~0.4s), the one yt-dlp uses for `ytsearch`, without starting a process.
+/// `None` = refused or timed out, `Some(vec![])` = nothing found.
+async fn search_youtube_api(http: &Client, query: &str) -> Option<Vec<Value>> {
+    // Once refused, the next requests hang as well, so the results page takes over for a minute
+    static PAUSED_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if PAUSED_UNTIL.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+        return None;
+    }
+    let sent = Instant::now();
+    let body = serde_json::json!({
+        "context": { "client": { "clientName": "WEB", "clientVersion": "2.20260701.01.00", "hl": "en", "gl": "US" } },
+        "query": query,
+        "params": "EgIQAQ==" // videos only
+    });
+    let res = async {
+        http.post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .header("Origin", "https://www.youtube.com")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+            .timeout(std::time::Duration::from_secs(3)) // a refused request hangs ~6s before its 403
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    }
+    .await;
+    if res.is_err() {
+        *PAUSED_UNTIL.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(SEARCH_PAUSE_SECS));
+    }
+    let found = res.as_ref().ok().map(|json| {
+        let mut vids = Vec::new();
+        collect_yt_html_videos(json, &mut vids);
+        vids
+    });
+    trace::event("search_api", json!({
+        "ms": trace::ms(sent), "found": found.as_ref().map(Vec::len), "error": res.err().map(|e| e.to_string()),
+    }));
+    found
+}
+
+/// Search API first, the 4x heavier results page only when the API refuses.
+/// `None` = both refused, so asking again right away is pointless.
+async fn search_youtube(http: &Client, query: &str) -> Option<Vec<Value>> {
+    match search_youtube_api(http, query).await {
+        Some(found) => Some(found),
+        None => {
+            // The page is refused separately; then yt-dlp (~2s) is quicker than waiting ~3s for nothing
+            static PAUSED_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            if PAUSED_UNTIL.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+                return None;
+            }
+            let sent = Instant::now();
+            let found = search_youtube_html(http, query).await;
+            if found.is_empty() {
+                *PAUSED_UNTIL.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(SEARCH_PAUSE_SECS));
+            }
+            trace::event("search_page", json!({ "ms": trace::ms(sent), "found": found.len() }));
+            (!found.is_empty()).then_some(found)
+        }
+    }
+}
+
 /// Pure-Rust (~0.45s) YouTube HTML `/results?search_query=` scraper that parses `ytInitialData`
 /// directly — completely bypasses `POST /youtubei/v1/search` HTTP 403 tarpits AND avoids
 /// spawning `yt-dlp.exe`!
@@ -637,8 +790,9 @@ pub async fn search_ytmatch_candidates(http: &Client, query: &str) -> Vec<YtMatc
     if q.is_empty() {
         return vec![];
     }
-    search_youtube_html(http, q)
+    search_youtube(http, q)
         .await
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|v| {
             let id = v["id"].as_str()?.trim().to_string();
@@ -663,10 +817,14 @@ pub async fn search_ytmatch_candidates(http: &Client, query: &str) -> Vec<YtMatc
         .collect()
 }
 
+/// YouTube limits searches per IP: after a quick series the requests hang and end in 403, and about a minute
+/// later they work again (measured 2026-12-28).
+const SEARCH_PAUSE_SECS: u64 = 60;
+
 /// Fast (~0.35s) direct YouTube Music InnerTube official Songs search (no English auto-translation,
 /// no yt-dlp spawn overhead, hits official Art Tracks directly!).
-/// Includes an automatic 10-minute circuit breaker if YouTube returns HTTP 403/429 tarpit so
-/// bulk playlists NEVER stall 7.5s per track waiting on a rate-limited endpoint!
+/// A refusal (HTTP 403/429 or a request that hangs) pauses it for `SEARCH_PAUSE_SECS`, so bulk
+/// playlists never wait 7.5s per track on a rate-limited endpoint.
 async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static YTM_BLOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -691,6 +849,7 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
         "query": query,
         "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
     });
+    let sent = Instant::now();
     let resp = match http
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("Origin", "https://music.youtube.com")
@@ -701,15 +860,18 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
         .await
     {
         Ok(r) => r,
-        Err(_) => {
-            // Timeout (e.g. 7.5s Google tarpit) -> trip circuit breaker for 10 min
-            YTM_BLOCKED_UNTIL.store(now_secs + 600, Ordering::Relaxed);
+        Err(e) => {
+            trace::event("ytm_breaker", json!({ "ms": trace::ms(sent), "error": e.to_string() }));
+            YTM_BLOCKED_UNTIL.store(now_secs + SEARCH_PAUSE_SECS, Ordering::Relaxed);
             return vec![];
         }
     };
     let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        trace::event("ytm_http", json!({ "ms": trace::ms(sent), "http": code }));
+    }
     if code == 403 || code == 429 {
-        YTM_BLOCKED_UNTIL.store(now_secs + 600, Ordering::Relaxed);
+        YTM_BLOCKED_UNTIL.store(now_secs + SEARCH_PAUSE_SECS, Ordering::Relaxed);
         return vec![];
     }
     if !resp.status().is_success() {
@@ -724,9 +886,18 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
     songs
 }
 
+/// Same artist and title but clearly another length is usually another version (radio edit, live), so the
+/// search goes on before settling for it.
+fn is_right_length(entry: &Value, expected_dur_sec: Option<f64>) -> bool {
+    match (entry["duration"].as_f64(), expected_dur_sec) {
+        (Some(got), Some(expected)) => (got - expected).abs() <= 5.0,
+        _ => true,
+    }
+}
+
 /// Multi-source cascade fallback:
 /// 0. YouTube Music InnerTube Official Songs (~0.35s, auto-bypassed if 403/429 tarpitted!)
-/// 0.5 Pure-Rust YouTube HTML `/results` search (~0.45s, zero yt-dlp spawn, immune to InnerTube 403!)
+/// 0.5 YouTube search API, or its HTML results page when refused (~0.45s, zero yt-dlp spawn)
 /// 1-5. yt-dlp CLI fallback (YouTube / SoundCloud) only if pure-HTTP tiers fail to find a confident match
 async fn find_best_audio_source(
     http: &Client,
@@ -734,7 +905,11 @@ async fn find_best_audio_source(
     artist: &str,
     title: &str,
     expected_dur_sec: Option<f64>,
+    exclude: &[String],
 ) -> Result<(Value, i32, &'static str), String> {
+    let excluded = |e: &Value| {
+        ["id", "webpage_url", "url"].iter().filter_map(|k| e[*k].as_str()).any(|v| exclude.iter().any(|x| x == v))
+    };
     let primary = extract_primary_artist(artist);
     let clean_all = artist.replace(',', " ");
     let clean_all_norm = clean_all.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -747,7 +922,7 @@ async fn find_best_audio_source(
     } else {
         title.to_string()
     };
-    for entry in search_ytmusic_songs(http, &ytm_query).await {
+    for entry in search_ytmusic_songs(http, &ytm_query).await.into_iter().filter(|e| !excluded(e)) {
         let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
         let replace = match &best {
             None => true,
@@ -757,26 +932,41 @@ async fn find_best_audio_source(
             best = Some((entry, sc, "YouTube"));
         }
     }
-    if let Some((_, b_sc, _)) = &best {
-        if *b_sc >= 200 {
+    if let Some((b_entry, b_sc, _)) = &best {
+        if *b_sc >= 200 && is_right_length(b_entry, expected_dur_sec) {
             let (e, s, src) = best.unwrap();
             return Ok((e, s, src));
         }
     }
 
-    // Tier 0.5: Pure-Rust YouTube HTML `/results?search_query=` (~0.45s, immune to InnerTube 403 tarpit!)
-    for entry in search_youtube_html(http, &format!("{} topic", ytm_query)).await {
-        let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-        let replace = match &best {
-            None => true,
-            Some((_, b_sc, _)) => sc > *b_sc,
-        };
-        if replace {
-            best = Some((entry, sc, "YouTube"));
+    trace::event("search_html", json!({ "best_so_far": best.as_ref().map(|b| b.1) }));
+    // Tier 0.5: YouTube search without yt-dlp. "topic" favours the official art tracks but can hide small artists.
+    for query in [format!("{} topic", ytm_query), ytm_query.clone()] {
+        let found = search_youtube(http, &query).await;
+        let refused = found.is_none();
+        for entry in found.unwrap_or_default().into_iter().filter(|e| !excluded(e)) {
+            let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
+            let replace = match &best {
+                None => true,
+                Some((_, b_sc, _)) => sc > *b_sc,
+            };
+            if replace {
+                best = Some((entry, sc, "YouTube"));
+            }
+        }
+        if let Some((b_entry, b_sc, _)) = &best {
+            // A copy on a stranger's channel only wins when the second query finds no official upload
+            if *b_sc >= 160 && is_right_length(b_entry, expected_dur_sec) && is_artist_channel(b_entry, artist) {
+                let (e, s, src) = best.unwrap();
+                return Ok((e, s, src));
+            }
+        }
+        if refused {
+            break;
         }
     }
-    if let Some((_, b_sc, _)) = &best {
-        if *b_sc >= 160 {
+    if let Some((b_entry, b_sc, _)) = &best {
+        if *b_sc >= 160 && is_right_length(b_entry, expected_dur_sec) {
             let (e, s, src) = best.unwrap();
             return Ok((e, s, src));
         }
@@ -796,8 +986,10 @@ async fn find_best_audio_source(
     tiers.push((format!("scsearch8:{}", title), "SoundCloud"));
 
     for (query, source) in tiers {
+        let search_start = Instant::now();
         let entries = run_ytdlp_flat_search(ytdlp, &query).await;
-        for entry in entries {
+        trace::event("search_cli", json!({ "ms": trace::ms(search_start), "source": source, "found": entries.len() }));
+        for entry in entries.into_iter().filter(|e| !excluded(e)) {
             let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
             let replace = match &best {
                 None => true,
@@ -890,7 +1082,7 @@ async fn resolve_catalog_via_youtube(
     // 3. Multi-source cascade search (YT Music Songs -> YouTube -> SoundCloud backup)
     let ytdlp = ensure_ytdlp(http).await?;
     let (best_entry, _best_score, source_name) =
-        find_best_audio_source(http, &ytdlp, &artist, &og_title, expected_dur_sec).await?;
+        find_best_audio_source(http, &ytdlp, &artist, &og_title, expected_dur_sec, &[]).await?;
 
     let mut track = parse_ytdlp_track(
         &best_entry,
@@ -945,15 +1137,18 @@ async fn resolve_catalog_via_youtube(
 /// Resolve a lazy `ytmatch::<artist>|||<title>|||<duration_sec>` stream spec into a verified
 /// audio page URL using our 5-tier cascade (with in-RAM session cache so restarting a cancelled
 /// playlist resolves already-matched tracks in 0 ms without re-hitting YouTube Music search!).
-pub async fn resolve_ytmatch_url(http: &Client, spec: &str) -> Result<String, String> {
+/// `refused` holds the video ids or page URLs that turned out not to be downloadable, e.g. age-restricted ones.
+pub async fn resolve_ytmatch_url(http: &Client, spec: &str, refused: &[String]) -> Result<String, String> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     use tokio::sync::RwLock;
 
     static YTMATCH_SESSION_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     let cache = YTMATCH_SESSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(hit) = cache.read().await.get(spec).cloned() {
-        return Ok(hit);
+    if refused.is_empty() {
+        if let Some(hit) = cache.read().await.get(spec).cloned() {
+            return Ok(hit);
+        }
     }
 
     let parts: Vec<&str> = spec.split("|||").collect();
@@ -965,8 +1160,16 @@ pub async fn resolve_ytmatch_url(http: &Client, spec: &str) -> Result<String, St
         .filter(|d| *d > 5.0);
 
     let ytdlp = ensure_ytdlp(http).await?;
-    let (best_entry, _best_score, source_name) =
-        find_best_audio_source(http, &ytdlp, artist, title, expected_dur_sec).await?;
+    let (best_entry, best_score, source_name) =
+        find_best_audio_source(http, &ytdlp, artist, title, expected_dur_sec, refused).await?;
+    if !refused.is_empty() && (best_score < 190 || !is_right_length(&best_entry, expected_dur_sec)) {
+        return Err("No other upload of this track is a safe match.".into());
+    }
+
+    trace::event("chosen", json!({
+        "score": best_score, "title": best_entry["title"], "uploader": best_entry["uploader"],
+        "sec": best_entry["duration"], "want": format!("{} - {}", artist, title), "want_sec": expected_dur_sec,
+    }));
 
     let id = best_entry["id"].as_str().unwrap_or("");
     let url = best_entry["webpage_url"]
@@ -2030,6 +2233,7 @@ where
     let mut last_err = String::from("yt-dlp failed while downloading audio");
 
     for (attempt_idx, (fmt, use_fast_client)) in attempts.iter().enumerate() {
+        let attempt_start = Instant::now();
         if attempt_idx > 0 {
             let _ = tokio::fs::remove_file(dest_path).await;
         }
@@ -2117,6 +2321,9 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
+        trace::event("ytdlp_exe", json!({
+            "try": attempt_idx, "ms": trace::ms(attempt_start), "ok": status.success(), "error": stderr_msg,
+        }));
         if status.success() && dest_path.exists() {
             on_progress(100.0, 0.0);
             return Ok(());
@@ -2138,4 +2345,77 @@ where
     }
 
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_same_title_by_another_artist_is_not_a_match() {
+        let score = |title: &str, uploader: &str, sec: f64| {
+            let entry = json!({ "title": title, "uploader": uploader, "duration": sec });
+            score_yt_music_candidate(&entry, "Cheem", "Pivot", Some(172.0))
+        };
+        assert!(score("Pivot (feat. LiLokiFrmDa3)", "LilReeseEBK - Topic", 157.0) < 40);
+        assert!(score("Pivot", "CHEEM ", 173.0) >= 200);
+
+        let entry = json!({ "title": "Death Wasn’t Your Type", "uploader": "Lord Nano", "duration": 177.0 });
+        assert!(score_yt_music_candidate(&entry, "nano, Sipper, 4evr", "Death", Some(193.0)) < 40);
+    }
+
+    #[test]
+    fn test_another_song_by_the_same_artist_is_not_a_match() {
+        let score = |want: &str, title: &str| {
+            let entry = json!({ "title": title, "uploader": "Artist", "duration": 131.0, "is_ytm_song": true });
+            score_yt_music_candidate(&entry, "Artist", want, Some(131.0))
+        };
+        assert!(score("wyszedłbym z klubu", "VETURILO") < 40);
+        assert!(score("Группа крови", "Звезда по имени Солнце") < 40);
+        assert!(score("Группа крови", "Группа крови") >= 200);
+        assert!(score("Группа крови", "Gruppa krovi") >= 200);
+    }
+
+    #[test]
+    fn test_other_versions_are_not_a_match() {
+        // Real wrong choices from a 1153-track playlist (2026-12-28)
+        let score = |artist: &str, want: &str, want_sec: f64, title: &str, uploader: &str, sec: f64| {
+            let entry = json!({ "title": title, "uploader": uploader, "duration": sec, "is_ytm_song": true });
+            score_yt_music_candidate(&entry, artist, want, Some(want_sec))
+        };
+        for (artist, want, title, uploader, off) in [
+            ("Linkin Park", "Somewhere I Belong", "Linkin Park - Somewhere I Belong (Live In Texas)", "Linkin Park", 2.0),
+            ("The Beaches", "Blame Brett", "The Beaches - Blame Brett (Live Performance) | Vevo", "The Beaches", 1.0),
+            ("Daft Punk", "Give Life Back to Music", "Daft Punk - Give Life Back to Music (Drumless Edition) (Official Audio)", "Daft Punk", 1.0),
+            ("Yes", "Roundabout - 2024 Remaster", "Roundabout (Early Rough Mix) [2024 Remaster]", "yesofficial", 0.0),
+            ("Baha Men", "Who Let The Dogs Out", "Who Let The Dogs Out (Barking Mad Mix)", "Baha Men", 1.0),
+            ("czubibubi", "Anime Dziefczynka", "Anime Dziefczynka 2", "czubibubi - Topic", 1.0),
+            ("youth®", "MIDNIGHT", "PLAYAMANE x Nateki - MIDNIGHT", "PLAYAMANE", 4.0),
+            ("Achi", "glory", "Glory Boy prod. Mulatto Beats", "LUCKI", 3.0),
+        ] {
+            let got = score(artist, want, 200.0, title, uploader, 200.0 + off);
+            assert!(got < 160, "{title}: {got}");
+        }
+        for (artist, want, title, uploader) in [
+            ("Linkin Park", "Somewhere I Belong", "Somewhere I Belong", "Linkin Park"),
+            ("Oasis", "Live Forever - Remastered", "Live Forever (Remastered)", "Oasis - Topic"),
+            ("U96", "Das Boot", "U 96 - Das Boot (Official Video)", "Some Channel"),
+            ("Nirvana", "About A Girl - Live", "About A Girl (Live At MTV Unplugged)", "Nirvana"),
+            ("Fisher", "Losing It - Extended Mix", "Losing It (Extended Mix)", "FISHER"),
+            ("Mr. Oizo", "Flat Beat", "Flat Beat (Original Mix)", "Mr. Oizo"),
+            ("Tyson Yen", "A Soul Can't Be Cut - Platinum Mix", "A Soul Can't Be Cut (Platinum Mix)", "Tyson Yen"),
+        ] {
+            let got = score(artist, want, 200.0, title, uploader, 200.0);
+            assert!(got >= 160, "{title}: {got}");
+        }
+    }
+
+    #[test]
+    fn test_is_right_length() {
+        let entry = json!({ "duration": 247.0 });
+        assert!(!is_right_length(&entry, Some(286.0)));
+        assert!(is_right_length(&entry, Some(250.0)));
+        assert!(is_right_length(&entry, None));
+        assert!(is_right_length(&json!({}), Some(250.0)));
+    }
 }

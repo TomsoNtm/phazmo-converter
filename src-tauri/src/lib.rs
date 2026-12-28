@@ -4,6 +4,7 @@ pub mod local_media;
 pub mod models;
 pub mod soundcloud;
 pub mod storage;
+pub mod trace;
 pub mod universal;
 
 use crate::downloader::engine::run_download_batch;
@@ -599,7 +600,7 @@ async fn load_audio_preview(
                 };
                 let dl_res: Result<(), String> = async {
                     let page_url = if let Some(spec) = first.url.strip_prefix("ytmatch::") {
-                        resolve_ytmatch_url(&state.sc.http, spec).await?
+                        resolve_ytmatch_url(&state.sc.http, spec, &[]).await?
                     } else {
                         first.url.strip_prefix("ytdlp::").unwrap_or(&track.permalink_url).to_string()
                     };

@@ -7,11 +7,15 @@ use crate::models::{
 };
 use crate::soundcloud::api::{sanitize_filename, SoundCloudClient};
 use crate::storage::dedup::DuplicateArchive;
+use crate::trace;
 use crate::universal::daemon::WarmYtDlpDaemon;
+use crate::universal::arch6::AGE_RESTRICTED;
 use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_url};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
 
 pub async fn run_download_batch<F>(
@@ -121,7 +125,8 @@ where
                 return;
             }
 
-            let res = process_single_track(
+            let started = Instant::now();
+            let res = trace::JOB.scope(job_id.clone(), process_single_track(
                 &job_id,
                 &sc_c,
                 &daemon_c,
@@ -145,8 +150,12 @@ where
                 cpu_max,
                 cancel_c.clone(),
                 emit_c.clone(),
-            )
+            ))
             .await;
+            trace::event("track", json!({
+                "job": job_id, "n": idx, "artist": item.track.artist, "title": item.track.title,
+                "total_ms": trace::ms(started), "error": res.as_ref().err(),
+            }));
 
             match res {
                 Ok(out_path) => {
@@ -476,7 +485,10 @@ where
             (Ok(()), art, detected)
         } else if is_ytdlp {
             let page_url = if let Some(spec) = candidates[0].url.strip_prefix("ytmatch::") {
-                resolve_ytmatch_url(&sc.http, spec).await?
+                let t = Instant::now();
+                let found = resolve_ytmatch_url(&sc.http, spec, &[]).await;
+                trace::event("match", json!({ "ms": trace::ms(t), "url": found.as_ref().ok(), "error": found.as_ref().err() }));
+                found?
             } else {
                 candidates[0]
                     .url
@@ -484,67 +496,56 @@ where
                     .unwrap_or(&track.permalink_url)
                     .to_string()
             };
+            let dl_start = Instant::now();
+            let switched_source = AtomicBool::new(false);
+            let progress = || {
+                let (emit, job_id) = (emit_dl.clone(), job_id_owned.clone());
+                let (title, artist) = (title.clone(), artist.clone());
+                move |pct: f32, mbps: f32| {
+                    emit(DownloadProgressEvent {
+                        job_id: job_id.clone(),
+                        track_id,
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        stage: "downloading".into(),
+                        progress: pct * 0.8,
+                        speed_mbps: mbps,
+                        output_path: None,
+                        error: None,
+                    });
+                }
+            };
             let dl_fut = async {
-                // Arch 5 + Arch 4 Hyper-Engine (Warm in-RAM daemon + Rust Parallel Range / in-daemon fallback!)
-                let job_id_r = job_id_owned.clone();
-                let title_r = title.clone();
-                let artist_r = artist.clone();
-                let emit_r = emit_dl.clone();
-                if daemon
-                    .fast_download_audio(
-                        &sc.http,
-                        &page_url,
-                        &temp_input,
-                        cancel.clone(),
-                        move |pct, mbps| {
-                            emit_r(DownloadProgressEvent {
-                                job_id: job_id_r.clone(),
-                                track_id,
-                                title: title_r.clone(),
-                                artist: artist_r.clone(),
-                                stage: "downloading".into(),
-                                progress: pct * 0.8,
-                                speed_mbps: mbps,
-                                output_path: None,
-                                error: None,
-                            });
-                        },
-                    )
-                    .await
-                    .is_ok()
-                {
-                    Ok(())
-                } else if cancel.load(Ordering::Relaxed) {
-                    Err("Cancelled".into())
-                } else {
+                let mut url = page_url.clone();
+                let mut refused: Vec<String> = Vec::new();
+                loop {
+                    // Arch 6 / 5 / 4 Hyper-Engine (pure Rust, then the warm in-RAM daemon)
+                    let fast = daemon.fast_download_audio(&sc.http, &url, &temp_input, cancel.clone(), progress()).await;
+                    let Err(fast_err) = fast else { return Ok(()) };
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled".into());
+                    }
                     // Final safety-net fallback to yt-dlp.exe CLI
-                    let cookies_opt = if yt_cookies_browser.trim().is_empty() {
-                        None
+                    let cookies_opt = Some(yt_cookies_browser).filter(|c| !c.trim().is_empty());
+                    let res = if cookies_opt.is_none() && fast_err.contains(AGE_RESTRICTED) {
+                        Err("This video is age-restricted (Sign in to confirm your age).".to_string())
                     } else {
-                        Some(yt_cookies_browser)
+                        download_with_ytdlp(&sc.http, &url, &temp_input, true, cookies_opt, cancel.clone(), progress())
+                            .await
                     };
-                    download_with_ytdlp(
-                        &sc.http,
-                        &page_url,
-                        &temp_input,
-                        true,
-                        cookies_opt,
-                        cancel.clone(),
-                        move |pct, mbps| {
-                            emit_dl(DownloadProgressEvent {
-                                job_id: job_id_owned.clone(),
-                                track_id,
-                                title: title.clone(),
-                                artist: artist.clone(),
-                                stage: "downloading".into(),
-                                progress: pct * 0.8,
-                                speed_mbps: mbps,
-                                output_path: None,
-                                error: None,
-                            });
-                        },
-                    )
-                    .await
+                    let Err(err) = res else { return Ok(()) };
+
+                    // An age-restricted or removed video: the same song usually has another upload
+                    let Some(spec) = candidates[0].url.strip_prefix("ytmatch::") else { return Err(err) };
+                    if refused.len() >= 5 || !is_video_unavailable(&err) || cancel.load(Ordering::Relaxed) {
+                        return Err(err);
+                    }
+                    refused.push(crate::universal::arch6::extract_youtube_video_id(&url).unwrap_or_else(|| url.clone()));
+                    let other = resolve_ytmatch_url(&sc.http, spec, &refused).await;
+                    trace::event("other_source", json!({ "url": other.as_ref().ok(), "error": other.as_ref().err() }));
+                    let Ok(other) = other else { return Err(err) };
+                    switched_source.store(true, Ordering::Relaxed);
+                    url = other;
                 }
             };
             let sb_fut = async {
@@ -555,8 +556,17 @@ where
                 }
                 (None, None)
             };
+            let dl_fut = async {
+                let res: Result<(), String> = dl_fut.await;
+                trace::event("download", json!({ "ms": trace::ms(dl_start), "error": res.as_ref().err() }));
+                res
+            };
             let (dl, art, sb) = tokio::join!(dl_fut, art_future, sb_fut);
-            sb_trim = sb;
+            trace::event("slot", json!({ "ms": trace::ms(dl_start) })); // download + cover + SponsorBlock
+            // SponsorBlock times belong to the first video only
+            if !switched_source.load(Ordering::Relaxed) {
+                sb_trim = sb;
+            }
             let detected = if dl.is_ok() {
                 detect_downloaded_codec(&temp_input, StreamCodec::Original)
             } else {
@@ -664,6 +674,7 @@ where
         && crate::downloader::ffmpeg::can_lossless_remux(&source_codec, format, quality);
     let (weight, ff_threads) =
         compute_job_cpu_budget(encoding_speed, cpu_max_permits, is_remux, format, normalize_audio);
+    let cpu_wait = Instant::now();
     let _cpu_permit = cpu_sem
         .acquire_many(weight)
         .await
@@ -688,6 +699,8 @@ where
         error: None,
     });
 
+    let cpu_wait_ms = trace::ms(cpu_wait);
+    let encode_start = Instant::now();
     let ff_res = process_audio(
         ffmpeg_path,
         &temp_input,
@@ -717,6 +730,9 @@ where
         let _ = tokio::fs::remove_file(&output_path).await;
         return Err("Cancelled".into());
     }
+
+    let encode_ms = trace::ms(encode_start);
+    let tag_start = Instant::now();
 
     // Stage 3: Embed Spotify-compatible metadata + Hi-Res Cover Art
     emit(DownloadProgressEvent {
@@ -750,6 +766,11 @@ where
         let _ = tokio::fs::remove_file(&output_path).await;
         return Err(e.to_string());
     }
+
+    trace::event("convert", json!({
+        "cpu_wait_ms": cpu_wait_ms, "encode_ms": encode_ms, "tag_ms": trace::ms(tag_start),
+        "audio_ms": track.duration_ms, "remux": is_remux,
+    }));
 
     // Optional 3.4: Embed Premiere Pro / Audition RIFF cue beat markers into WAV 24-bit exports
     if *format == AudioFormat::Wav && embed_wav_markers {
@@ -835,9 +856,40 @@ fn unique_path(
     fallback
 }
 
+/// yt-dlp errors that no retry or other client can fix, because the video itself is not served to guests.
+fn is_video_unavailable(err: &str) -> bool {
+    let err = err.to_lowercase();
+    // Whole phrases: "503 Service Unavailable" or "Requested format is not available" must not count
+    [
+        AGE_RESTRICTED,
+        "video unavailable",
+        "video is unavailable",
+        "video is not available",
+        "video is no longer available",
+        "content isn't available",
+        "not made this video available",
+        "private video",
+        "video is private",
+        "has been removed",
+        "drm protected",
+    ]
+    .iter()
+    .any(|s| err.contains(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_a_missing_video_switches_the_source() {
+        assert!(is_video_unavailable("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate"));
+        assert!(is_video_unavailable("ERROR: [youtube] x: Video unavailable. This video is not available"));
+        assert!(is_video_unavailable("[soundcloud] 1: This video is DRM protected"));
+        assert!(!is_video_unavailable("HTTP Error 503: Service Unavailable"));
+        assert!(!is_video_unavailable("Requested format is not available"));
+        assert!(!is_video_unavailable("Sign in to confirm you're not a bot"));
+    }
 
     #[test]
     fn test_unique_path_case_insensitive_collision() {

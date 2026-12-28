@@ -2,7 +2,11 @@ use crate::models::AppConfig;
 use crate::storage::json_file;
 use std::path::PathBuf;
 
+/// `PHAZMO_DATA_DIR` keeps test runs away from the user's own config and archive.
 pub fn app_config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PHAZMO_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("SoundDrop")

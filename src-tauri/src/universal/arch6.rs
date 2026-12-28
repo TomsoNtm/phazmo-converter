@@ -1,14 +1,19 @@
+use crate::trace;
 use futures::StreamExt;
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 
 pub const UA_VISIONOS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+/// YouTube's wording for a video that guests cannot open; no client or new session changes that.
+pub const AGE_RESTRICTED: &str = "confirm your age";
 
 #[derive(Debug, Clone)]
 pub struct Arch6Stream {
@@ -16,6 +21,7 @@ pub struct Arch6Stream {
     pub content_length: u64,
     pub itag: u64,
     pub user_agent: String,
+    pub visitor: String,
 }
 
 /// Zero-Python YouTube InnerTube Fast Path (Arch 6) using the JSLESS `VISIONOS` client
@@ -51,6 +57,15 @@ impl Arch6Client {
         Some(vd)
     }
 
+    /// Drop a guest session that YouTube refuses. Only if it is still the current one, so parallel
+    /// tracks that failed together share one new session instead of asking for several.
+    pub async fn discard_visitor_data(&self, refused: &str) {
+        let mut current = self.visitor_data.write().await;
+        if current.as_deref() == Some(refused) {
+            *current = None;
+        }
+    }
+
     /// Pre-warm TLS/HTTP2 + `visitorData` silently on app startup (~115 ms).
     pub async fn prewarm(&self, http: &Client) {
         let _ = self.get_or_fetch_visitor_data(http).await;
@@ -66,8 +81,7 @@ impl Arch6Client {
         let mut last_err = String::new();
         for attempt in 0..3u8 {
             if attempt > 0 {
-                // Rotate visitorData & back off politely on HTTP 429 rate-limiting
-                *self.visitor_data.write().await = None;
+                // Back off politely on HTTP 429 rate-limiting; the refused visitorData is already gone
                 let delay_ms = if attempt == 1 { 2000 } else { 5000 };
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
@@ -95,6 +109,7 @@ impl Arch6Client {
                 "racyCheckOk": true,
             });
 
+            let sent = Instant::now();
             let resp = http
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("Content-Type", "application/json")
@@ -106,11 +121,19 @@ impl Arch6Client {
                 .timeout(std::time::Duration::from_secs(8))
                 .send()
                 .await
-                .map_err(|e| format!("Arch6 player POST failed: {}", e))?;
+                .map_err(|e| {
+                    trace::event("player", json!({ "ms": trace::ms(sent), "try": attempt, "error": e.to_string() }));
+                    format!("Arch6 player POST failed: {}", e)
+                })?;
 
             let code = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok());
+                trace::event("player", json!({ "ms": trace::ms(sent), "try": attempt, "http": code, "retry_after": retry_after }));
+            }
             if code == 429 {
                 last_err = "Arch6 HTTP 429 (rate limited)".into();
+                self.discard_visitor_data(&visitor).await;
                 continue;
             }
             if !resp.status().is_success() {
@@ -124,8 +147,16 @@ impl Arch6Client {
             let status = json["playabilityStatus"]["status"]
                 .as_str()
                 .unwrap_or("UNKNOWN");
+            let reason = json["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            trace::event("player", json!({
+                "ms": trace::ms(sent), "try": attempt, "http": code, "status": status, "reason": reason,
+            }));
+            if status == "LOGIN_REQUIRED" && !reason.contains(AGE_RESTRICTED) {
+                // "Sign in to confirm you're not a bot": the next track starts with a new guest session
+                self.discard_visitor_data(&visitor).await;
+            }
             if status != "OK" {
-                return Err(format!("Arch6 playability: {}", status));
+                return Err(format!("Arch6 playability: {} ({})", status, reason));
             }
 
             let formats = json["streamingData"]["adaptiveFormats"]
@@ -177,6 +208,7 @@ impl Arch6Client {
                 content_length,
                 itag,
                 user_agent: UA_VISIONOS.to_string(),
+                visitor,
             });
         }
         Err(if last_err.is_empty() {
@@ -540,6 +572,16 @@ mod tests {
         .expect("must not wait for the aborted task");
         assert_eq!(res, Err("HTTP 403".to_string()));
         assert!(abort.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_discard_visitor_data_keeps_a_newer_session() {
+        let client = Arch6Client::new();
+        *client.visitor_data.write().await = Some("new".into());
+        client.discard_visitor_data("old").await;
+        assert_eq!(client.visitor_data.read().await.as_deref(), Some("new"));
+        client.discard_visitor_data("new").await;
+        assert_eq!(*client.visitor_data.read().await, None);
     }
 
     #[test]
