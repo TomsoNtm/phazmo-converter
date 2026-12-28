@@ -23,12 +23,12 @@
 
 ## Download (Windows 10 / 11 & Android)
 
-Grab the latest **`v0.5.5`** builds from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**:
+Grab the latest **`v0.5.6`** builds from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**:
 
-- **Windows Installer (`Phazmo_0.5.5_x64-setup.exe`)** — Recommended (~3.8 MB). Creates a Start Menu shortcut and supports clean uninstall.
-- **Windows Portable (`Phazmo_0.5.5_x64-portable.exe`)** — Single standalone `.exe`, zero installation required.
+- **Windows Installer (`Phazmo_0.5.6_x64-setup.exe`)** — Recommended (~3.8 MB). Creates a Start Menu shortcut and supports clean uninstall.
+- **Windows Portable (`Phazmo_0.5.6_x64-portable.exe`)** — Single standalone `.exe`, zero installation required.
 - **Checksums (`SHA256SUMS.txt`)** — SHA-256 verification hashes for all release binaries.
-- **Android APK (`Phazmo_0.5.5_android-arm64.apk`)** — Native Kotlin + Jetpack Compose mobile app (`minSdk 24` / Android 7.0+, ARM64).
+- **Android APK (`Phazmo_0.5.6_android-arm64.apk`)** — Native Kotlin + Jetpack Compose mobile app (`minSdk 24` / Android 7.0+, ARM64).
 
 > On Windows first launch, Phazmo automatically checks and installs `FFmpeg` and `yt-dlp` into `%APPDATA%\SoundDrop\bin\` with one click.
 
