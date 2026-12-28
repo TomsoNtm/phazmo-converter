@@ -227,11 +227,16 @@ interface BgQueueItem {
   speedMbps: number;
   outputPath?: string;
   error?: string;
+  /** A passing error: the engine tries this track again at the end of the batch. */
+  willRetry?: boolean;
   startedAtMs?: number;
   elapsedMs?: number;
 }
 let bgQueue: BgQueueItem[] = [];
 let bgQueuePaused = false;
+/** Why the engine waits on its own; it goes on by itself when the reason is gone. */
+type QueueHold = { kind: "offline" } | { kind: "diskFull"; path: string; freeBytes: number; neededBytes: number };
+let queueHold: QueueHold | null = null;
 let activeBgItemId: string | null = null;
 let bgSeq = 1;
 let activeBatchStartMs: number | null = null;
@@ -1139,23 +1144,44 @@ function updateEstimatedFileSize() {
     estSizeEl.textContent = "";
     return;
   }
-  const fmt = selectFormat.value as AudioFormat;
-  const q = selectQuality.value;
-  let kbps = 192;
-  if (fmt === "wav") {
-    kbps = 2304; // 24-bit 48 kHz stereo uncompressed PCM
-  } else if (fmt === "flac") {
-    const lvl = Number(selectFlacLevel.value || 5);
-    kbps = 960 - lvl * 28; // ~960 down to ~736 kbps typical stereo 44.1kHz/16-bit
-  } else if (fmt === "mp3") {
-    kbps = q === "best" ? 320 : Number(q) || 320;
-  } else if (fmt === "m4a") {
-    kbps = q === "best" ? 160 : Number(q) || 256;
-  } else if (fmt === "opus") {
-    kbps = q === "best" ? 140 : Number(q) || 192;
-  }
-  const mb = (totalSec * kbps * 125) / (1024 * 1024);
-  estSizeEl.textContent = mb < 1 ? `~${Math.round(mb * 1024)} KB` : `~${mb.toFixed(1)} MB`;
+  const seq = ++estSizeSeq;
+  estimateDownloadSize(totalSec)
+    .then((est) => { if (seq === estSizeSeq) estSizeEl.textContent = `~${formatBytes(est.neededBytes)}`; })
+    .catch(() => {});
+}
+let estSizeSeq = 0;
+
+/** Expected size with the current export settings. The engine learns it from every file it saves. */
+function estimateDownloadSize(seconds: number) {
+  return invoke<{ neededBytes: number; freeBytes: number | null }>("estimate_download_size", {
+    seconds,
+    format: selectFormat.value,
+    quality: selectQuality.value,
+    normalize: chkNormalize.checked,
+    flacLevel: Number(selectFlacLevel.value || 5),
+    dir: folderInput.value,
+  });
+}
+
+function formatBytes(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1) return `${Math.round(mb * 1024)} KB`;
+  return mb < 1000 ? `${mb.toFixed(1)} MB` : `${(mb / 1024).toFixed(1)} GB`;
+}
+
+/** Asks before a download that probably does not fit on the drive, counting what is already queued. */
+async function confirmDiskSpace(items: BgQueueItem[]): Promise<boolean> {
+  const seconds = [...bgQueue.filter((it) => it.status === "queued" || it.status === "running"), ...items].reduce(
+    (sum, it) => sum + (it.trimEndSec ?? it.track.durationMs / 1000) - (it.trimStartSec ?? 0),
+    0
+  );
+  const est = await estimateDownloadSize(seconds).catch(() => null);
+  if (!est || est.freeBytes === null || est.neededBytes < est.freeBytes) return true;
+  return confirmDialog({
+    title: "Not Enough Disk Space?",
+    detail: `This download needs about ${formatBytes(est.neededBytes)}, the drive has ${formatBytes(est.freeBytes)} free. You can start anyway: the queue waits when the drive gets full.`,
+    confirmLabel: "Start Anyway",
+  });
 }
 
 // ============================================================
@@ -5359,6 +5385,7 @@ function openBatchTagsModal() {
   queueBackdrop.addEventListener("click", closeQueueDrawer);
   btnQueuePause.addEventListener("click", () => {
     bgQueuePaused = !bgQueuePaused;
+    invoke("set_queue_paused", { paused: bgQueuePaused }).catch(() => {});
     btnQueuePause.textContent = bgQueuePaused ? "Resume" : "Pause";
     renderQueueDrawer();
     if (!bgQueuePaused) pumpBackgroundQueue();
@@ -5395,6 +5422,7 @@ function formatElapsedShort(ms: number): string {
     item.progress = 0;
     item.speedMbps = 0;
     item.error = undefined;
+    item.willRetry = undefined;
     item.startedAtMs = undefined;
     item.elapsedMs = undefined;
   }
@@ -5432,6 +5460,12 @@ function formatElapsedShort(ms: number): string {
     refs.lastOutputPath = item.outputPath;
   }
 
+  function queueHoldText(hold: QueueHold): string {
+    if (hold.kind === "offline") return "Waiting for connection · continues on its own";
+    const drive = /^[a-z]:/i.exec(hold.path)?.[0].toUpperCase() ?? hold.path;
+    return `Disk full · ${formatBytes(hold.freeBytes)} free on ${drive}, needs ${formatBytes(hold.neededBytes)}`;
+  }
+
   function renderQueueDrawer() {
     const activeCount = bgQueue.filter((it) => it.status === "queued" || it.status === "running").length;
     queueBadge.textContent = String(activeCount);
@@ -5449,8 +5483,13 @@ function formatElapsedShort(ms: number): string {
       return;
     }
     const doneCount = bgQueue.filter((it) => it.status === "done").length;
+    const runningCount = bgQueue.filter((it) => it.status === "running").length;
     queueSub.textContent = bgQueuePaused
-      ? `Paused · ${activeCount} pending · ${doneCount} done`
+      ? runningCount > 0
+        ? `Pausing · finishing ${runningCount} started · ${activeCount - runningCount} waiting`
+        : `Paused · ${activeCount} pending · ${doneCount} done`
+      : queueHold && activeCount > 0
+        ? queueHoldText(queueHold)
       : activeCount > 0
         ? `${activeCount} active · ${doneCount} completed`
         : lastBatchElapsedSummary
@@ -5498,8 +5537,8 @@ function formatElapsedShort(ms: number): string {
         refs.subEl.textContent = `${item.format.toUpperCase()} · ${Math.round(item.progress)}%${spd}`;
         refs.subEl.title = "";
       } else if (item.status === "queued") {
-        refs.subEl.textContent = `${item.format.toUpperCase()} · Queued`;
-        refs.subEl.title = "";
+        refs.subEl.textContent = `${item.format.toUpperCase()} · ${item.willRetry ? "Will retry at the end" : "Queued"}`;
+        refs.subEl.title = item.error || "";
       } else if (item.status === "done") {
         const dt = item.elapsedMs ? ` · ${formatElapsedShort(item.elapsedMs)}` : "";
         refs.subEl.textContent = `${item.format.toUpperCase()} · Saved ✓${dt}`;
@@ -5639,6 +5678,14 @@ function formatElapsedShort(ms: number): string {
           if (cur.startedAtMs && !cur.elapsedMs) cur.elapsedMs = performance.now() - cur.startedAtMs;
           cur.status = "done";
           cur.progress = 100;
+        } else if (ev.payload.stage === "queued" || ev.payload.stage === "retry") {
+          // Put back by the engine: a lost connection, a full disk, or a second try later
+          cur.status = "queued";
+          cur.startedAtMs = undefined;
+          if (ev.payload.stage === "retry") {
+            cur.willRetry = true;
+            cur.error = ev.payload.error;
+          }
         } else if (ev.payload.stage === "cancelled") {
           cur.status = "canceled";
         } else if (ev.payload.stage === "error") {
@@ -5648,6 +5695,13 @@ function formatElapsedShort(ms: number): string {
         // Throttled via scheduleProgressUiRefresh() in updateExportProgressFromQueue()
       }
     }
+    updateExportProgressFromQueue();
+  });
+
+  await listen<QueueHold | null>("queue-hold", (ev) => {
+    queueHold = ev.payload;
+    if (queueHold) showToast(queueHoldText(queueHold), { type: "warn" });
+    renderQueueDrawer();
     updateExportProgressFromQueue();
   });
 
@@ -7002,6 +7056,7 @@ function formatElapsedShort(ms: number): string {
         };
       });
 
+    if (!(await confirmDiskSpace(newItems))) return;
     bgQueue.push(...newItems);
     exportErrorEl.classList.add("hidden");
     renderQueueDrawer();

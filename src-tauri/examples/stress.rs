@@ -78,6 +78,7 @@ async fn main() {
         sc,
         daemon,
         Arc::new(tokio::sync::RwLock::new(DuplicateArchive::default())),
+        Arc::new(sounddrop_lib::downloader::control::QueueControl::default()),
         cancel_flags,
         req,
         move |ev| {

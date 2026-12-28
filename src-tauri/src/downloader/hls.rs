@@ -77,7 +77,7 @@ pub async fn download_hls<F>(
     on_progress: F,
 ) -> Result<(), DownloadError>
 where
-    F: Fn(f32, f32) + Send + Sync + 'static,
+    F: Fn(f32, f32) + Send + Sync,
 {
     let playlist_text = http
         .get(m3u8_url)

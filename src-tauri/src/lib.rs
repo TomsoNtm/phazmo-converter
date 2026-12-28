@@ -8,6 +8,7 @@ pub mod storage;
 pub mod trace;
 pub mod universal;
 
+use crate::downloader::control::QueueControl;
 use crate::downloader::engine::run_download_batch;
 use crate::downloader::ffmpeg::{detect_ffmpeg, download_ffmpeg, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
@@ -16,6 +17,7 @@ use crate::downloader::metadata::{
 };
 use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
+use crate::downloader::workfiles::{is_in_use, InUse, WORK_PREFIX};
 use crate::models::{
     AppConfig, AudioFormat, AudioQuality, DownloadBatchRequest, FfmpegStatus, LibraryTrack,
     ResolveResult, StreamCodec, StreamProtocol, TrackInfo,
@@ -77,6 +79,7 @@ pub struct AppState {
     pub library_watch: std::sync::Mutex<Option<(String, bool)>>,
     pub beam: Arc<beam::BeamServerState>,
     pub in_flight_cache: InFlightMap,
+    pub queue: Arc<QueueControl>,
 }
 
 impl AppState {
@@ -181,6 +184,9 @@ pub fn prune_audio_cache_lru(temp_dir: &std::path::Path) {
             continue;
         }
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if is_in_use(&p) {
+            continue;
+        }
         if !name.starts_with("cache_v2_") {
             let max_age = if name.starts_with("drop_") { 24 * 3600 } else { 1800 };
             if mtime.elapsed().map(|age| age.as_secs() > max_age).unwrap_or(true) {
@@ -320,6 +326,7 @@ async fn start_download(
     let sc = state.sc.clone();
     let daemon = state.daemon.clone();
     let archive = state.archive.clone();
+    let queue = state.queue.clone();
     let app_clone = app.clone();
 
     tokio::spawn(async move {
@@ -328,7 +335,7 @@ async fn start_download(
         let last_emitted = Arc::new(std::sync::Mutex::new(
             HashMap::<String, (String, f32, std::time::Instant)>::new(),
         ));
-        let res = run_download_batch(sc, daemon, archive, cancel_flags, request, move |ev| {
+        let res = run_download_batch(sc, daemon, archive, queue, cancel_flags, request, move |ev| {
             let is_terminal = matches!(ev.stage.as_str(), "done" | "error" | "cancelled");
             let should_emit = {
                 let mut map = last_emitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,6 +377,42 @@ async fn start_download(
 async fn cancel_downloads(state: State<'_, AppState>) -> Result<(), String> {
     state.cancel_jobs(|_| true);
     Ok(())
+}
+
+/// Pause: tracks already started finish, the others wait.
+#[tauri::command]
+fn set_queue_paused(state: State<'_, AppState>, paused: bool) {
+    state.queue.set_paused(paused);
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceEstimate {
+    needed_bytes: u64,
+    /// Unknown on some network drives
+    free_bytes: Option<u64>,
+}
+
+/// Disk space a download will take, learned from the files saved so far, and what the drive has left.
+#[tauri::command]
+async fn estimate_download_size(
+    state: State<'_, AppState>,
+    seconds: f64,
+    format: AudioFormat,
+    quality: AudioQuality,
+    normalize: bool,
+    flac_level: u8,
+    dir: String,
+) -> Result<SpaceEstimate, String> {
+    let per_sec = {
+        let sizes = state.queue.sizes.lock().unwrap_or_else(|e| e.into_inner());
+        sizes.bytes_per_sec(&format, &quality, normalize, flac_level)
+    };
+    let free_bytes =
+        tokio::task::spawn_blocking(move || crate::downloader::sizes::free_space(std::path::Path::new(&dir)))
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(SpaceEstimate { needed_bytes: (seconds.max(0.0) * per_sec) as u64, free_bytes })
 }
 
 #[tauri::command]
@@ -913,7 +956,7 @@ async fn list_library(
 /// Audio files shown in the Library; Phazmo's own unfinished work files are left out.
 fn is_library_file(p: &std::path::Path) -> bool {
     matches!(path_ext_lower(p).as_str(), "m4a" | "mp3" | "flac" | "opus" | "wav" | "ogg")
-        && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".sounddrop_"))
+        && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORK_PREFIX))
 }
 
 const MAX_LIBRARY_DEPTH: u32 = 8;
@@ -1676,6 +1719,7 @@ async fn trim_local_file(
         format.extension()
     };
     let tmp_out = parent.join(format!(".sounddrop_trim_{}.{}", uuid::Uuid::new_v4(), out_ext));
+    let _in_use = InUse::new(&tmp_out);
 
     let flac_lvl = {
         let cfg = state.config.read().await;
@@ -1851,6 +1895,7 @@ async fn normalize_local_file(
     let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
     let out_ext = if ext == "wav" || ext == "ogg" { ext.as_str() } else { format.extension() };
     let tmp_out = parent.join(format!(".sounddrop_norm_{}.{}", uuid::Uuid::new_v4(), out_ext));
+    let _in_use = InUse::new(&tmp_out);
 
     if ext == "wav" {
         let wav_codec = wav_pcm_codec(&src);
@@ -3018,6 +3063,7 @@ pub fn run() {
         library_watch: std::sync::Mutex::new(None),
         beam: Arc::new(beam::BeamServerState::new()),
         in_flight_cache: InFlightMap::default(),
+        queue: Arc::new(QueueControl::default()),
     };
 
     // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
@@ -3098,6 +3144,16 @@ pub fn run() {
                 let _ = tray_builder.build(app)?;
             }
 
+            // Tell the UI why the queue waits (no internet, full disk) and when it goes on
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut hold = handle.state::<AppState>().queue.subscribe();
+                while hold.changed().await.is_ok() {
+                    let now = hold.borrow_and_update().clone();
+                    let _ = handle.emit("queue-hold", now);
+                }
+            });
+
             // Pre-warm Arch 5 yt_dlp daemon silently in background (auto-bootstraps embedded Python once if needed)
             tauri::async_runtime::spawn(async move {
                 daemon_prewarm.ensure_ready_background(http_prewarm).await;
@@ -3169,6 +3225,8 @@ pub fn run() {
             start_download,
             cancel_downloads,
             cancel_track,
+            set_queue_paused,
+            estimate_download_size,
             get_library_cover,
             clear_duplicate_archive,
             fetch_waveform,
