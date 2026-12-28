@@ -940,6 +940,9 @@ function updateUpscaleWarning() {
   }
 }
 
+/** The running Spek scan. It keeps its file open, also after the window is closed. */
+let spekScan: { path: string; done: Promise<unknown> } | null = null;
+
 async function openSpekModal(title: string, path: string) {
   spekCurrentPath = path;
   spekCurrentTitle = title;
@@ -955,10 +958,12 @@ async function openSpekModal(title: string, path: string) {
   spekModal.classList.remove("hidden");
 
   try {
-    const rep = await invoke<AudioQualityReport>("analyze_audio_quality", {
+    const scan = invoke<AudioQualityReport>("analyze_audio_quality", {
       path,
       includeSpectrogram: true,
     });
+    spekScan = { path, done: scan.catch(() => {}) };
+    const rep = await scan;
     if (spekCurrentPath !== path) return;
     spekDot.className = `spek-dot ${rep.tier}`;
     spekDot.dataset.tip = rep.badge;
@@ -979,7 +984,7 @@ async function openSpekModal(title: string, path: string) {
     spekLoading.classList.add("hidden");
   } catch (err) {
     spekLoading.classList.add("hidden");
-    spekMeta.textContent = `Analysis failed: ${err}`;
+    spekMeta.textContent = `Analysis failed: ${friendlyError(err).text}`;
   }
 }
 
@@ -2660,6 +2665,11 @@ async function undoAudioEdits(paths: string[]) {
   if (ltPath && paths.includes(ltPath)) closeLibraryTrimModal();
   const editDone = beginLibFileEdit();
   try {
+    if (spekScan && paths.includes(spekScan.path)) {
+      // Windows does not let the file be replaced while it is being read
+      showToast("Restoring…", { key: "audio-edit" });
+      await spekScan.done;
+    }
     const report = await invoke<BatchReport>("undo_audio_edits", { paths });
     showToast(resultText("Restored", report), { type: report.failed > 0 ? "warn" : "ok", key: "audio-edit" });
   } catch (err) {

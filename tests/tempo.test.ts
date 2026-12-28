@@ -37,6 +37,8 @@ test("the row says how the track fits", () => {
   assert.equal(mixNote(matchTempo(128, 127.5), keyRelation("8A", "8B")), "−0.5 BPM · relative key");
   assert.equal(mixNote(matchTempo(174, 87), keyRelation("12A", "1A")), "same tempo at ×2 · key +1");
   assert.equal(mixNote(null, keyRelation("1A", "12A")), "no BPM · key −1");
+  // Shown as 149 and 149.3
+  assert.equal(mixNote(matchTempo(148.95, 149.34), ""), "+0.3 BPM");
 });
 
 test("taps give a tempo and a pause starts over", () => {

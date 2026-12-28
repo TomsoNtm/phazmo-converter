@@ -956,7 +956,7 @@ body.win-maximized .app-shell {
 .lib-toggle.active { border-color: var(--primary); color: var(--primary); background: rgba(231,138,83,0.10); }
 .filter-pill:hover { color: var(--fg-bright); border-color: var(--border-hi); }
 .filter-pill.active { border-color: var(--primary); color: var(--primary); background: rgba(231,138,83,0.10); }
-.lib-sort-group { display: flex; align-items: center; gap: 8px; }
+.lib-sort-group { display: flex; align-items: center; gap: 8px; min-height: 30px; }
 .lib-row-actions {
   position: absolute;
   right: 8px;
@@ -1328,7 +1328,7 @@ body.win-maximized .app-shell {
   background: var(--recessed); border: 1px solid var(--border);
 }
 .bt-tab {
-  flex: 1; border: 0; border-radius: 6px; padding: 6px 8px;
+  flex: 1 1 auto; border: 0; border-radius: 6px; padding: 6px 8px; white-space: nowrap;
   background: transparent; color: var(--muted);
   font-family: var(--mono); font-size: 11px; font-weight: 600; cursor: pointer;
   transition: background 0.15s, color 0.15s;

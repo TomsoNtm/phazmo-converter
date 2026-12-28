@@ -117,6 +117,17 @@ function previewRow(file: PlannedFile): HTMLDivElement {
   return row;
 }
 
+function showRows(files: PlannedFile[], total: number) {
+  const rows = files.map(previewRow);
+  if (total > files.length) {
+    const row = document.createElement("div");
+    row.className = "bt-plan-message";
+    row.textContent = `+ ${total - files.length} more`;
+    rows.push(row);
+  }
+  previewBox.replaceChildren(...rows);
+}
+
 function showMessage(text: string, isError = false) {
   const row = document.createElement("div");
   row.className = `bt-plan-message${isError ? " is-error" : ""}`;
@@ -164,18 +175,13 @@ async function updatePreview() {
     // The shown rows come first: counting the changes in a big folder takes longer
     const shown = await plan(paths.slice(0, SAMPLES));
     if (isStale()) return;
-    const rows = shown.map(previewRow);
-    const more = paths.length - shown.length;
-    if (more > 0) {
-      const row = document.createElement("div");
-      row.className = "bt-plan-message";
-      row.textContent = `+ ${more} more`;
-      rows.push(row);
-    }
-    previewBox.replaceChildren(...rows);
-    const all = more > 0 ? await plan(paths) : shown;
+    showRows(shown, paths.length);
+    const all = paths.length > shown.length ? await plan(paths) : shown;
     if (isStale()) return;
-    setCount(all.filter((f) => f.status === "change").length, paths.length);
+    const changes = all.filter((f) => f.status === "change");
+    // Six rows without a change say nothing when the changes are further down
+    if (changes.length > 0 && !shown.some((f) => f.status === "change")) showRows(changes.slice(0, SAMPLES), paths.length);
+    setCount(changes.length, paths.length);
   } catch (err) {
     if (isStale()) return;
     setCount(0, paths.length);

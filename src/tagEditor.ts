@@ -158,12 +158,14 @@ async function saveFile(): Promise<boolean> {
   }
   const editDone = host.beginFileEdit();
   let path = oldPath;
+  let failure = "Tags were not saved";
   try {
     // First, because it can refuse a wrong value before anything is written
     if (bpmChanged || keyChanged) {
       await invoke("set_bpm_key", { path, bpm: bpmChanged ? newBpm : null, key: keyChanged ? key.value.trim() : null });
       saved.bpm = bpm.value.trim();
       saved.key = key.value.trim();
+      failure = "BPM and key were saved, the other tags were not";
     }
     if (isTextChanged()) {
       const years = year.value.replace(/\D/g, "").slice(0, 4);
@@ -178,7 +180,7 @@ async function saveFile(): Promise<boolean> {
       });
     }
   } catch (err) {
-    host.showToast(`Tags were not saved: ${friendlyError(err).text}`, { type: "error", key: "tags" });
+    host.showToast(`${failure}: ${friendlyError(err).text}`, { type: "error", key: "tags" });
     return false;
   } finally {
     editDone();

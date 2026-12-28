@@ -11,7 +11,7 @@ export const TEMPO_RANGES = [3, 6, 10] as const;
 export interface TempoMatch {
   /** 2 when the track fits at double tempo, 0.5 at half tempo */
   factor: 1 | 2 | 0.5;
-  /** Difference after the factor is applied */
+  /** Difference after the factor is applied, between the BPM values as they are shown */
   deltaBpm: number;
   percent: number;
 }
@@ -19,8 +19,8 @@ export interface TempoMatch {
 /** How far a track is from the wanted tempo. 87 fits 174, because every second beat is the same. */
 export function matchTempo(wanted: number, bpm: number): TempoMatch {
   const at = (factor: TempoMatch["factor"]): TempoMatch => {
-    const deltaBpm = bpm * factor - wanted;
-    return { factor, deltaBpm, percent: (deltaBpm / wanted) * 100 };
+    const deltaBpm = Number(formatBpm(bpm)) * factor - Number(formatBpm(wanted));
+    return { factor, deltaBpm, percent: ((bpm * factor - wanted) / wanted) * 100 };
   };
   return [at(2), at(0.5)].reduce((best, m) => (Math.abs(m.percent) < Math.abs(best.percent) ? m : best), at(1));
 }
