@@ -258,6 +258,9 @@ pub struct AppConfig {
     /// Keep confident and manual song matches on disk.
     #[serde(default = "default_true")]
     pub remember_matches: bool,
+    /// Turn a pasted list of songs into a playlist.
+    #[serde(default)]
+    pub paste_tracklist: bool,
     #[serde(default)]
     pub key_tag: KeyTag,
     /// Tempo range `min-max`; a beat found outside it is doubled or halved.
@@ -303,6 +306,7 @@ impl Default for AppConfig {
             sync_on_start: false,
             playlist_file: true,
             remember_matches: true,
+            paste_tracklist: false,
             key_tag: KeyTag::default(),
             bpm_range: default_bpm_range(),
             analyze_after_download: false,

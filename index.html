@@ -116,6 +116,10 @@
               <div class="panel-head">
                 <div class="panel-head-left">
                   <button id="btn-back-playlist" type="button" class="btn-back-pl hidden">← Playlist</button>
+                  <span id="pl-step" class="pl-step hidden">
+                    <button id="btn-prev-track" type="button" class="btn-back-pl" title="Previous track" aria-label="Previous track">‹</button>
+                    <button id="btn-next-track" type="button" class="btn-back-pl" title="Next track" aria-label="Next track">›</button>
+                  </span>
                   <span>SIGNAL &amp; TRIM DECK</span>
                 </div>
                 <span id="deck-range-readout" class="mono-dim">READY</span>
@@ -163,7 +167,6 @@
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
-                      <span id="trim-summary" class="trim-summary"></span>
                       <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
                         <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
                           <svg class="vol-icon-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -204,10 +207,10 @@
                         </select>
                       </label>
                       <button id="btn-trim-loop" type="button" class="text-btn trim-loop-btn" title="Loop Selection (Hotkey: L)">Loop</button>
-                      <button id="btn-drag-slice" type="button" class="text-btn" title="Export &amp; drag trimmed WAV slice straight into FL Studio / Premiere">Drag Slice</button>
-                      <button id="btn-chapters" type="button" class="text-btn hidden" title="Experimental: detect &amp; split YouTube/SoundCloud chapters">Chapters</button>
+                      <button id="btn-drag-slice" type="button" class="text-btn drag-slice-btn" title="Click to save the selection as WAV, then drag this button into your DAW or a folder">Drag Slice</button>
+                      <button id="btn-chapters" type="button" class="text-btn hidden" title="Trim to a chapter, or save a whole set as separate files">Chapters</button>
                       <button id="btn-auto-trim" type="button" class="text-btn">Trim Silence</button>
-                      <button id="btn-reset-trim" type="button" class="text-btn hidden">Reset</button>
+                      <button id="btn-reset-trim" type="button" class="text-btn is-off">Reset</button>
                     </div>
                   </div>
 
@@ -223,10 +226,10 @@
                     </div>
                     <span id="zoom-badge" class="zoom-badge hidden">4.5× ZOOM</span>
                     <span id="waveform-hud" class="waveform-hud hidden">0:00.00</span>
-                    <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I)">
+                    <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
                       <span class="trim-grip"></span>
                     </div>
-                    <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O)">
+                    <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
                       <span class="trim-grip"></span>
                     </div>
                     <div id="wave-zoom-track" class="wave-zoom-track hidden"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
@@ -235,7 +238,7 @@
                   <div class="trim-foot">
                     <span class="time-edit-wrap" title="Click to edit start time">START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
                     <span id="trim-clip-duration" class="trim-clip-pill" title="Selected clip duration">Clip: 0:00</span>
-                    <span class="trim-hint">Space: Play · I/O: In/Out · Scroll: Zoom</span>
+                    <span id="trim-hint" class="trim-hint">Space: Play · I/O: In/Out · Scroll: Zoom</span>
                     <span class="time-edit-wrap" title="Click to edit end time">END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
                   </div>
                 </div>
@@ -374,7 +377,10 @@
               <div class="field-block">
                 <div class="field-label-row">
                   <label class="mono-label" for="folder-input">SAVE DIRECTORY</label>
-                  <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
+                  <span class="folder-links">
+                    <button id="btn-open-slices" type="button" class="text-btn hidden" title="Open the folder with your Drag Slice files">Slices</button>
+                    <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
+                  </span>
                 </div>
                 <div class="folder-row">
                   <input id="folder-input" class="studio-in" type="text" readonly />
@@ -612,6 +618,7 @@
               </div>
               <label class="check-row"><input id="chk-sync-on-start" type="checkbox" /><span class="check-box"></span><span>Check Watched Playlists When Phazmo Starts</span></label>
               <label class="check-row"><input id="chk-remember-matches" type="checkbox" checked /><span class="check-box"></span><span>Remember Song Matches (Certain Ones &amp; Your Own Picks)</span></label>
+              <label class="check-row"><input id="chk-paste-tracklist" type="checkbox" /><span class="check-box"></span><span>Paste Tracklists as Text (Artist - Title, One per Line)</span></label>
               <div class="inline-setting-row">
                 <span>Remembered Matches</span>
                 <button id="btn-clear-matches" type="button" class="btn-sec">Clear Matches</button>
@@ -913,7 +920,6 @@
               <svg id="lt-icon-pause" class="hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
             </button>
             <span id="lt-playhead" class="trim-time">0:00</span>
-            <span id="lt-summary" class="trim-summary"></span>
           </div>
           <div class="trim-actions">
             <label class="fade-pill" title="Fade In duration">
@@ -942,7 +948,7 @@
         <div class="trim-foot">
           <span>START <strong id="lt-start-lbl">0:00.0</strong></span>
           <span id="lt-clip-duration" class="trim-clip-pill">Clip: 0:00</span>
-          <span class="trim-hint">Drag handles to trim · Drag waveform to scrub</span>
+          <span id="lt-hint" class="trim-hint">Space: Play · I/O: In/Out · Alt+←/→: 10 ms</span>
           <span>END <strong id="lt-end-lbl">0:00.0</strong></span>
         </div>
 
@@ -1072,12 +1078,24 @@
       <div class="onboard-card update-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Chapters (Experimental)</div>
-            <div id="chapters-sub" class="spek-meta">Click a chapter to jump trim points</div>
+            <div class="spek-title">Chapters</div>
+            <div id="chapters-sub" class="spek-meta">Trim to a chapter or save many</div>
           </div>
           <button id="btn-chapters-close" type="button" class="win-btn" title="Close">×</button>
         </div>
+        <div class="chapters-bar">
+          <span id="chapters-tools" class="chapters-tools">
+            <button id="btn-chapters-all" type="button" class="text-btn">Select All</button>
+            <button id="btn-chapters-none" type="button" class="text-btn">None</button>
+          </span>
+          <button id="btn-chapters-paste" type="button" class="text-btn">Paste Times…</button>
+        </div>
         <div id="chapters-list" class="source-list"></div>
+        <div id="chapters-paste" class="chapters-paste hidden">
+          <textarea id="chapters-text" class="studio-in" rows="9" placeholder="0:00 Artist - Title&#10;4:35 Artist - Title" spellcheck="false"></textarea>
+          <button id="btn-chapters-use" type="button" class="btn-sec">Use Times</button>
+        </div>
+        <button id="btn-chapters-export" type="button" class="btn-analyze">EXPORT ALL</button>
       </div>
     </div>
 

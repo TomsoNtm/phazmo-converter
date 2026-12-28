@@ -77,13 +77,15 @@ To remove Phazmo, right-click its tray icon and choose **Quit Phazmo**. Then uni
 - **Playlists in the background**: a queue with pause, retry and per-track progress that keeps working from the system tray.
 - **Ghost Sync**: press `Watch` on a playlist, and later `Sync Now` downloads only the new tracks.
 - **Export** to `M4A`, `MP3`, `FLAC`, `OPUS` or `WAV 24-bit`. When the source already has the chosen format, it is copied without re-encoding.
+- **Paste Tracklists** (turn it on in Settings): paste lines like `Artist - Title` and get a playlist.
 - **Switch Source**: if the YouTube match is not the one you want, pick another.
 
 ### Prepare for DJing
 
 - **BPM and Camelot key** (for example `128 BPM · 8A`), found on your PC and saved in the file tags.
 - **Waveform trimmer** with zoom, loop, fades, `Trim Silence` and optional `-14 LUFS` loudness.
-- **Drag Slice**: drag the trimmed part as a WAV straight into FL Studio, Ableton or Premiere Pro.
+- **Drag Slice**: click to save the trimmed part as a WAV, then drag the button into FL Studio, Ableton or Premiere Pro.
+- **Chapters**: trim to one chapter of a set, or save every chapter as its own file.
 - **Beat markers** in WAV files for Premiere Pro and Audition (optional).
 - **Spek**: a spectrogram that shows the real quality of a file.
 
@@ -103,6 +105,7 @@ To remove Phazmo, right-click its tray icon and choose **Quit Phazmo**. Then uni
 | `Space` | Play or pause |
 | `←` / `→` | Back or forward 2 s, with `Shift` 10 s |
 | `I` / `O` | Set the start or end of the trim |
+| `Alt+←` / `Alt+→` | Move the last used trim handle by 10 ms (with `Shift` by 100 ms) |
 | `L` | Loop the trimmed part |
 | `↑` / `↓`, `M` | Volume, mute |
 | `Ctrl+F`, `Ctrl+A` | Search, select all (Library) |

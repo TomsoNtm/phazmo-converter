@@ -1193,7 +1193,11 @@ pub async fn resolve_ytmatch_url(
         return Err("No other upload of this track is a safe match.".into());
     }
 
-    let (reasons, weak) = review_match(&best_entry, artist, title, expected_dur_sec, best_score);
+    let (mut reasons, weak) = review_match(&best_entry, artist, title, expected_dur_sec, best_score);
+    if expected_dur_sec.is_none() {
+        // The length is what tells a radio edit from the album version, so the user has to look
+        reasons.push("length not known".into());
+    }
     trace::event("chosen", json!({
         "score": best_score, "title": best_entry["title"], "uploader": best_entry["uploader"], "reasons": reasons,
         "sec": best_entry["duration"], "want": format!("{} - {}", artist, title), "want_sec": expected_dur_sec,
@@ -1944,7 +1948,7 @@ fn best_thumbnail(v: &Value) -> Option<String> {
     None
 }
 
-fn hash_str_to_u64(s: &str) -> u64 {
+pub(crate) fn hash_str_to_u64(s: &str) -> u64 {
     let mut h: u64 = 14695981039346656037;
     for b in s.as_bytes() {
         h ^= *b as u64;
