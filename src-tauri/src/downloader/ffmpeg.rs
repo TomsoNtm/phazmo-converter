@@ -1,6 +1,8 @@
 use crate::models::{AudioFormat, AudioQuality, FfmpegDownloadEvent, FfmpegStatus, StreamCodec};
+use crate::universal::checksum;
 use futures::StreamExt;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
@@ -19,6 +21,8 @@ pub enum FfmpegError {
     Io(#[from] std::io::Error),
     #[error("Could not unpack the FFmpeg archive: {0}")]
     Zip(#[from] zip::result::ZipError),
+    #[error("The FFmpeg download could not be verified: {0}")]
+    Checksum(String),
     #[error("FFmpeg failed: {0}")]
     ProcessFailed(String),
 }
@@ -109,27 +113,55 @@ async fn probe_version(path: &Path) -> Option<String> {
     Some(first_line)
 }
 
+/// Builds of FFmpeg and the SHA-256 lists their authors publish.
+const FFMPEG_SOURCES: [(&str, &str); 2] = [
+    (
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+    ),
+    (
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+    ),
+];
+
 /// Download a standalone Windows ffmpeg.exe into %APPDATA%/SoundDrop/bin/ffmpeg.exe
-pub async fn download_ffmpeg<F>(http: &Client, mut on_progress: F) -> Result<PathBuf, FfmpegError>
+pub async fn download_ffmpeg<F>(http: &Client, on_progress: F) -> Result<PathBuf, FfmpegError>
 where
     F: FnMut(FfmpegDownloadEvent),
 {
-    let bin_dir = app_bin_dir();
-    tokio::fs::create_dir_all(&bin_dir).await?;
-    let target_exe = local_ffmpeg_path();
+    install_ffmpeg_from(http, &FFMPEG_SOURCES, local_ffmpeg_path(), on_progress).await
+}
 
-    let urls = [
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    ];
+/// The old ffmpeg.exe is replaced only by a file from an archive that matches its checksum.
+async fn install_ffmpeg_from<F>(
+    http: &Client,
+    sources: &[(&str, &str)],
+    target_exe: PathBuf,
+    mut on_progress: F,
+) -> Result<PathBuf, FfmpegError>
+where
+    F: FnMut(FfmpegDownloadEvent),
+{
+    let bin_dir = target_exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    tokio::fs::create_dir_all(&bin_dir).await?;
 
     let mut last_err: Option<FfmpegError> = None;
-    for url in urls {
+    for &(url, sums_url) in sources {
         on_progress(FfmpegDownloadEvent {
             stage: "downloading".into(),
             progress: 0.0,
             message: "Downloading FFmpeg...".into(),
         });
+
+        let file_name = url.rsplit('/').next().unwrap_or_default();
+        let wanted_sum = match checksum::published_sum(http, sums_url, file_name).await {
+            Ok(sum) => sum,
+            Err(e) => {
+                last_err = Some(FfmpegError::Checksum(e));
+                continue;
+            }
+        };
 
         let resp = match http.get(url).send().await {
             Ok(r) if r.status().is_success() => r,
@@ -153,6 +185,7 @@ where
             }
         };
         let mut stream = resp.bytes_stream();
+        let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
         let mut stream_failed = false;
 
@@ -170,6 +203,7 @@ where
                 stream_failed = true;
                 break;
             }
+            hasher.update(&bytes);
             downloaded += bytes.len() as u64;
             if total > 0 {
                 let pct = (downloaded as f32 / total as f32) * 90.0;
@@ -193,6 +227,11 @@ where
         if let Err(e) = flush_res {
             let _ = tokio::fs::remove_file(&zip_path).await;
             last_err = Some(FfmpegError::Io(e));
+            continue;
+        }
+        if checksum::hex(&hasher.finalize()) != wanted_sum {
+            let _ = tokio::fs::remove_file(&zip_path).await;
+            last_err = Some(FfmpegError::Checksum("the file does not match its published checksum".into()));
             continue;
         }
 
@@ -460,6 +499,69 @@ pub async fn process_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zip_with(exe: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("ffmpeg-1/bin/ffmpeg.exe", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(exe).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn test_ffmpeg_with_wrong_checksum_keeps_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ffmpeg.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        let (good, bad) = (zip_with(b"new"), zip_with(b"tampered"));
+        let sum = checksum::sha256_hex(&good);
+        let base = checksum::serve_for_test(vec![
+            ("bad.zip", bad),
+            ("bad.sha256", sum.clone().into()),
+            ("good.zip", good),
+            ("list", format!("{sum}  good.zip\n").into()),
+        ])
+        .await;
+        let url = |name: &str| format!("{base}/{name}");
+        let (bad, bad_sum, good, list) = (url("bad.zip"), url("bad.sha256"), url("good.zip"), url("list"));
+        let http = Client::new();
+
+        for sources in [[(bad.as_str(), bad_sum.as_str())], [(good.as_str(), "http://127.0.0.1:1/none")]] {
+            let res = install_ffmpeg_from(&http, &sources, exe.clone(), |_| {}).await;
+            assert!(matches!(res, Err(FfmpegError::Checksum(_))));
+            assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the archive is removed");
+        }
+        // The second source is used when the first one is damaged
+        let sources = [(bad.as_str(), bad_sum.as_str()), (good.as_str(), list.as_str())];
+        install_ffmpeg_from(&http, &sources, exe.clone(), |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    }
+
+    /// Downloads both real builds (about 330 MB) into a temp folder and runs them.
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_ffmpeg_sources_match_published_sums() {
+        for source in FFMPEG_SOURCES {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = install_ffmpeg_from(&Client::new(), &[source], dir.path().join("ffmpeg.exe"), |_| {}).await.unwrap();
+            assert!(probe_version(&exe).await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_conversion_that_cannot_start_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output) = (dir.path().join("in.raw"), dir.path().join("out.mp3"));
+        std::fs::write(&input, b"not audio").unwrap();
+        let ffmpeg = dir.path().join("missing.exe");
+        let res = process_audio(
+            &ffmpeg.to_string_lossy(), &input, &output, &StreamCodec::Aac, &AudioFormat::Mp3, &AudioQuality::Best,
+            None, None, 10.0, None, None, false, 5, 1,
+        )
+        .await;
+        assert!(res.is_err() && !output.exists());
+    }
 
     #[test]
     fn test_remux_decision() {

@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
+import { bindBeam, closeBeam, isBeamOpen } from "./beam";
 import { bindChapters, canHaveChapters, openChapters, pageUrlOf, type Chapter } from "./chapters";
 import { $ } from "./dom";
 import {
@@ -310,12 +311,6 @@ const chkWavMarkers = $<HTMLInputElement>("chk-wav-markers");
 const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
 const ghostSyncCount = $<HTMLSpanElement>("ghost-sync-count");
 const btnGhostSyncNow = $<HTMLButtonElement>("btn-ghost-sync-now");
-const beamModal = $<HTMLDivElement>("beam-modal");
-const beamSub = $<HTMLDivElement>("beam-sub");
-const beamQrWrap = $<HTMLDivElement>("beam-qr-wrap");
-const beamUrl = $<HTMLSpanElement>("beam-url");
-const beamPin = $<HTMLSpanElement>("beam-pin");
-const btnBeamClose = $<HTMLButtonElement>("btn-beam-close");
 const cmdModal = $<HTMLDivElement>("cmd-modal");
 const cmdInput = $<HTMLInputElement>("cmd-input");
 const cmdList = $<HTMLDivElement>("cmd-list");
@@ -5777,32 +5772,7 @@ function openBatchTagsModal() {
 
   bindChapters({ deckTrack: getActiveDeckTrack, durationSec: () => trackDurationSec, pick: pickChapter, exportAll: exportChapters });
 
-  // Phazmo Beam (Wi-Fi LAN Transfer PC -> Phone)
-  const closeBeamModal = async () => {
-    beamModal.classList.add("hidden");
-    await invoke("stop_beam_server").catch(() => {});
-  };
-  btnBeamClose.addEventListener("click", closeBeamModal);
-  beamModal.addEventListener("click", (e) => { if (e.target === beamModal) closeBeamModal(); });
-  btnBeamLib.addEventListener("click", async () => {
-    const targets = getBatchTargetTracks();
-    if (!targets.length) {
-      showToast("No visible audio files to beam");
-      return;
-    }
-    try {
-      const info = await invoke<{ url: string; pin: string; trackCount: number; qrSvg: string }>("start_beam_server", {
-        paths: targets.map((t) => t.path),
-      });
-      beamSub.textContent = `Beaming ${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over local Wi-Fi (${batchScopeLabel(targets.length)}) — scan QR on Android or iPhone`;
-      beamQrWrap.innerHTML = info.qrSvg;
-      beamUrl.textContent = info.url.split("?")[0];
-      beamPin.textContent = `PIN: ${info.pin}`;
-      beamModal.classList.remove("hidden");
-    } catch (err) {
-      showToast(`Beam error: ${err}`);
-    }
-  });
+  bindBeam({ getTargets: getBatchTargetTracks, scopeLabel: batchScopeLabel, showToast });
 
   // Ghost Sync (Watched Playlists)
   btnWatchPlaylist.addEventListener("click", async () => {
@@ -6413,9 +6383,9 @@ function openBatchTagsModal() {
         sourceModal.classList.add("hidden");
         return;
       }
-      if (!beamModal.classList.contains("hidden")) {
+      if (isBeamOpen()) {
         e.preventDefault();
-        closeBeamModal();
+        closeBeam();
         return;
       }
       if (!cmdModal.classList.contains("hidden")) {
@@ -6453,7 +6423,7 @@ function openBatchTagsModal() {
       !onboardingModal.classList.contains("hidden") ||
       !updateModal.classList.contains("hidden") ||
       !sourceModal.classList.contains("hidden") ||
-      !beamModal.classList.contains("hidden") ||
+      isBeamOpen() ||
       !cmdModal.classList.contains("hidden") ||
       !chaptersModal.classList.contains("hidden") ||
       !confirmModal.classList.contains("hidden") ||
@@ -6635,8 +6605,12 @@ function openBatchTagsModal() {
 
   btnClearArchive.addEventListener("click", async () => {
     if (!(await confirmDialog({ title: "Clear Download History?", detail: "Clear the entire duplicate download history archive?", confirmLabel: "Clear History", danger: true }))) return;
-    await invoke("clear_duplicate_archive");
-    showToast("Duplicate history cleared");
+    try {
+      await invoke("clear_duplicate_archive");
+      showToast("Duplicate history cleared");
+    } catch (err) {
+      showToast(`Could not clear history: ${err}`, { type: "error" });
+    }
   });
 
   $<HTMLButtonElement>("btn-clear-matches").addEventListener("click", async () => {
@@ -6923,6 +6897,11 @@ function openBatchTagsModal() {
       const due = (config.watchedPlaylists || []).filter((w) => Date.now() - (w.lastSyncedMs || 0) > SYNC_MIN_AGE_MS);
       if (due.length > 0) syncWatchedPlaylists(due, true);
     }, SYNC_START_DELAY_MS);
+  }
+
+  // Damaged or locked settings and history: long enough to read, and nothing was overwritten
+  for (const notice of await invoke<string[]>("get_storage_notices").catch(() => [])) {
+    showToast(notice, { type: "warn", durationMs: 30_000 });
   }
 
   startSemi3dAsciiCd();

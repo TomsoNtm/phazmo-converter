@@ -1512,6 +1512,19 @@ body.win-maximized .app-shell {
   width: 390px;
   max-width: 92vw;
 }
+.beam-addresses {
+  display: flex;
+  gap: 8px;
+}
+.beam-addresses .fmt-btn {
+  flex: 1;
+}
+.beam-addresses .fmt-name {
+  font-size: 11px;
+}
+.beam-card .win-btn {
+  flex-shrink: 0;
+}
 .beam-qr-wrap {
   display: flex;
   align-items: center;
