@@ -482,7 +482,48 @@ pub async fn process_audio(
             stderr
         }));
     }
+    if *target_format == AudioFormat::Wav {
+        plain_wav_header(output_path)?;
+    }
     Ok(())
+}
+
+/// FFmpeg marks 24-bit WAV as WAVE_FORMAT_EXTENSIBLE, which some DJ players refuse. For mono and
+/// stereo the plain PCM mark means the same, so only those two header bytes change.
+pub fn plain_wav_header(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head)?;
+    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+        return Ok(false);
+    }
+    let mut pos = 12;
+    while pos + 8 <= len {
+        let mut chunk = [0u8; 8];
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        if &chunk[..4] == b"fmt " {
+            const PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+            let mut fmt = [0u8; 40];
+            if size < 40 || pos + 48 > len {
+                return Ok(false);
+            }
+            file.read_exact(&mut fmt)?;
+            let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            let same_depth = fmt[14..16] == fmt[18..20]; // container bits and used bits
+            if fmt[..2] != [0xFE, 0xFF] || !(1..=2).contains(&channels) || !same_depth || fmt[24..] != PCM {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(pos + 8))?;
+            file.write_all(&[1, 0])?;
+            return Ok(true);
+        }
+        pos += 8 + size + size % 2;
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -599,5 +640,33 @@ mod tests {
         let f_trim = build_audio_filters(Some(5.0), Some(35.0), 0.0, None, Some(2.0), false)
             .expect("Expected fade-out when trim_end_sec is known");
         assert!(f_trim.contains("afade=t=out:st=28.000:d=2.000"));
+    }
+
+    #[test]
+    fn test_24_bit_wav_gets_a_plain_header_and_keeps_its_audio() {
+        let ff = local_ffmpeg_path();
+        let ff = if ff.exists() { ff.into_os_string() } else { "ffmpeg".into() };
+        let dir = tempfile::tempdir().unwrap();
+        for (channels, patched) in [("1", true), ("2", true), ("6", false)] {
+            let wav = dir.path().join(format!("{channels}.wav"));
+            let made = std::process::Command::new(&ff)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-ac", channels])
+                .args(["-c:a", "pcm_s24le"])
+                .arg(&wav)
+                .status();
+            if !made.is_ok_and(|s| s.success()) {
+                return;
+            }
+            let before = std::fs::read(&wav).unwrap();
+            assert_eq!(before[20..22], [0xFE, 0xFF]);
+            assert_eq!(plain_wav_header(&wav).unwrap(), patched);
+            let after = std::fs::read(&wav).unwrap();
+            assert_eq!(after[20..22], if patched { [1, 0] } else { [0xFE, 0xFF] });
+            assert_eq!((&before[..20], &before[22..]), (&after[..20], &after[22..]));
+            assert!(!plain_wav_header(&wav).unwrap(), "a second run changes nothing");
+            let out = std::process::Command::new(&ff).args(["-v", "error", "-i"]).arg(&wav).args(["-f", "null", "-"]).output();
+            let out = out.unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }
