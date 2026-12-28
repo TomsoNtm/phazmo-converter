@@ -254,6 +254,21 @@ pub fn read_existing_tags(path: &Path) -> ExistingTags {
     out
 }
 
+/// Page link saved by `build_track_comment`. The comment may come from another program,
+/// so the caller decides whether the address is one it wants to open.
+pub fn read_source_link(path: &Path) -> Option<String> {
+    let file = Probe::open(path)
+        .ok()?
+        .options(ParseOptions::new().read_properties(false).read_cover_art(false))
+        .read()
+        .ok()?;
+    let tag = file.primary_tag().or_else(|| file.first_tag())?;
+    let comment = tag.comment()?;
+    let link = comment.split(" | ").next()?.trim();
+    let is_link = link.starts_with("https://") || link.starts_with("http://");
+    (is_link && !link.contains(char::is_whitespace)).then(|| link.to_string())
+}
+
 /// Small square-ish JPEG preview of a file's embedded cover.
 pub fn read_cover_thumbnail(path: &Path, max_side: u32) -> Option<Vec<u8>> {
     let file = Probe::open(path)

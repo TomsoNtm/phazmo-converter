@@ -239,7 +239,8 @@ let lastBatchElapsedSummary = "";
 
 // Library filter, sort & multi-select state
 let libFilterExt = "all";
-let libSortBy: "newest" | "name" | "size" = "newest";
+let libSortBy: "newest" | "name" | "artist" | "bpm" | "key" | "size" = "newest";
+let libSubfolders = localStorage.getItem("phazmo_lib_subfolders") === "1";
 let confirmingDeletePath: string | null = null;
 const selectedLibPaths = new Set<string>();
 let renderedLibPaths: string[] = [];
@@ -1917,7 +1918,7 @@ async function persistConfig() {
     watchedPlaylists: config.watchedPlaylists || [],
   };
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
-  libFolderPath.textContent = config.outputDir;
+  showLibraryPath(config.outputDir);
   await invoke("update_config", { config });
 }
 
@@ -2857,10 +2858,11 @@ function stopLibraryAudio(keepVisible = false) {
   libStreamUrl = null;
   if (!keepVisible) {
     releaseMediaSession("library");
+    const stoppedPath = playingLibPath;
     playingLibPath = null;
     miniPlayer.classList.add("hidden");
     document.body.classList.remove("has-docked-player");
-    renderLibraryList();
+    if (stoppedPath) refreshLibRow(stoppedPath);
   }
 }
 
@@ -3011,6 +3013,7 @@ async function playLibraryTrack(item: LibraryTrack, fromQueueNav = false) {
   pauseAllOtherPlayers("library");
   // Keep bottom player bar visible during track switch (prevents 0.5s disappear flicker)
   stopLibraryAudio(true);
+  const previousPath = playingLibPath;
   playingLibPath = item.path;
   getLibraryCover(item).then((cover) => {
     if (mySeq !== libPlaySeq) return;
@@ -3025,7 +3028,8 @@ async function playLibraryTrack(item: LibraryTrack, fromQueueNav = false) {
   miniProgressFill.style.width = "0%";
   miniPlayer.classList.remove("hidden");
   document.body.classList.add("has-docked-player");
-  renderLibraryList();
+  if (previousPath) refreshLibRow(previousPath);
+  refreshLibRow(item.path);
   await startLibraryAudio(item, mySeq, shouldStream(item));
 }
 
@@ -3233,10 +3237,33 @@ function closeLibCtxMenu() {
   libCtxMenu.innerHTML = "";
 }
 
-function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
+const SOURCE_SITES = [
+  "soundcloud.com", "snd.sc", "spotify.com", "youtube.com", "youtu.be", "bandcamp.com", "apple.com",
+  "tidal.com", "deezer.com", "mixcloud.com", "tiktok.com", "vimeo.com", "twitch.tv",
+];
+/** The comment tag may come from any program, so only pages of known music services are opened. */
+function isKnownSourceLink(link: string): boolean {
+  try {
+    const url = new URL(link);
+    return /^https?:$/.test(url.protocol) && SOURCE_SITES.some((d) => url.hostname === d || url.hostname.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
+let libCtxSeq = 0;
+async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   e.preventDefault();
   e.stopPropagation();
   closeLibCtxMenu();
+  const seq = ++libCtxSeq;
+  // Reading the tag takes a few ms; a slow drive must not hold the menu back
+  const link = await Promise.race([
+    invoke<string | null>("read_source_link", { path: item.path }).catch(() => null),
+    new Promise<null>((r) => window.setTimeout(() => r(null), 250)),
+  ]);
+  if (seq !== libCtxSeq) return;
+  const source = link && isKnownSourceLink(link) ? link : null;
   const isPlaying = playingLibPath === item.path && libAudio !== null && !libAudio.paused;
   const entries: ({ sep: true } | { label: string; danger?: boolean; run: () => void })[] = [
     { label: isPlaying ? "Pause" : "Play", run: () => playLibraryTrack(item) },
@@ -3250,10 +3277,22 @@ function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
         bpmKeyCache.set(item.path, res);
         item.bpm = Math.round(res.bpm);
         item.initialKey = `${res.camelot} (${res.key})`;
-        renderLibraryList();
+        refreshLibRowMusical(item.path);
         showToast(`${item.title}: ${Math.round(res.bpm)} BPM · ${res.camelot} (${res.key})`, { type: "ok" });
       } catch (err) { showToast(`BPM error: ${err}`, { type: "error" }); }
     }},
+    ...(source
+      ? [
+          { sep: true as const },
+          { label: "Open Original", run: () => { invoke("open_external_url", { url: source }).catch((err) => showToast(String(err), { type: "error" })); } },
+          { label: "Get Again…", run: () => {
+            switchTab("home");
+            urlInput.value = source;
+            btnUrlClear.classList.remove("hidden");
+            handleResolve();
+          } },
+        ]
+      : []),
     { sep: true },
     { label: "Reveal in Explorer", run: () => { invoke("reveal_in_explorer", { path: item.path }).catch(() => {}); } },
     { label: "Delete File", danger: true, run: async () => {
@@ -3292,6 +3331,25 @@ function countHiddenSelected(): number {
   return n;
 }
 
+/** Bulk Normalize or BPM analysis in progress; `stop` ends it after the files already started. */
+let libBulkJob: { stop: boolean } | null = null;
+
+function setLibBulkJob(job: { stop: boolean } | null) {
+  libBulkJob = job;
+  [btnKeepBest, btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkDelete].forEach((b) => { b.disabled = job !== null; });
+  btnBulkClear.disabled = false;
+  btnBulkClear.textContent = job ? "Stop" : "Clear Selection";
+}
+function beginLibBulkJob(): { stop: boolean } {
+  const job = { stop: false };
+  setLibBulkJob(job);
+  return job;
+}
+const endLibBulkJob = () => {
+  setLibBulkJob(null);
+  syncLibrarySelection();
+};
+
 function syncLibraryBulkBar(dupTrackCount: number) {
   // Prune any paths no longer in current folder
   const existing = new Set(libraryTracks.map((t) => t.path));
@@ -3300,8 +3358,12 @@ function syncLibraryBulkBar(dupTrackCount: number) {
   }
   const selCount = selectedLibPaths.size;
   const showKeepBest = dupTrackCount > 0 && (libFilterExt === "dups" || selCount > 0);
-  const showBar = selCount > 0 || (libFilterExt === "dups" && dupTrackCount > 0);
+  const inDups = libFilterExt === "dups" && dupTrackCount > 0;
+  const showBar = selCount > 0 || inDups || libBulkJob !== null;
   libBulkBar.classList.toggle("hidden", !showBar);
+  // Floats over the list so rows never move under the cursor; in DUPS it is always there, on top
+  libBulkBar.classList.toggle("is-floating", !inDups);
+  document.body.classList.toggle("has-lib-bulk", showBar && !inDups && currentTab === "library");
   const hiddenCount = countHiddenSelected();
   libBulkCount.textContent =
     selCount > 0
@@ -3313,7 +3375,7 @@ function syncLibraryBulkBar(dupTrackCount: number) {
   btnBulkNormalize.classList.toggle("hidden", selCount === 0);
   btnBulkDelete.classList.toggle("hidden", selCount === 0);
   btnBulkDelete.textContent = `Delete Selected (${selCount})`;
-  btnBulkClear.classList.toggle("hidden", selCount === 0);
+  btnBulkClear.classList.toggle("hidden", selCount === 0 && libBulkJob === null);
 }
 
 function qualityRankForTrack(it: LibraryTrack): number {
@@ -3352,11 +3414,10 @@ function selectLowerQualityDuplicates() {
       marked++;
     }
   });
-  renderLibraryList();
+  syncLibrarySelection();
   showToast(marked > 0 ? `Selected ${marked} lower-quality duplicate${marked === 1 ? "" : "s"}` : "No duplicates found");
 }
 
-let libraryDirty = false;
 let cachedLibDupGroups: Map<string, string> | null = null;
 
 function getLibraryDuplicatesCached(): { dupGroups: Map<string, string>; dupTrackCount: number } {
@@ -3369,6 +3430,62 @@ const LIB_CHUNK = 120;
 let libRowsShown = LIB_CHUNK;
 let libViewKey = "";
 let appendLibRows: (() => void) | null = null;
+let hasMoreLibRows = false;
+let buildLibRow: ((item: LibraryTrack, rowIdx: number) => HTMLElement) | null = null;
+const libRowEls = new Map<string, { row: HTMLElement; item: LibraryTrack; rowIdx: number }>();
+
+/** Rebuild one visible row after its state changed; the rest of the list stays as it is. */
+function refreshLibRow(path: string) {
+  const old = libRowEls.get(path);
+  if (!old || !buildLibRow) return;
+  const wasLast = old.row === libListEl.lastElementChild;
+  libRowObserver.unobserve(old.row);
+  const row = buildLibRow(old.item, old.rowIdx);
+  old.row.replaceWith(row);
+  if (wasLast && hasMoreLibRows) libRowObserver.observe(row);
+}
+
+/** New BPM or key: sorting and filters may depend on it, otherwise one row is enough. */
+function refreshLibRowMusical(path: string) {
+  if (harmonicFilterKey || libSortBy === "bpm" || libSortBy === "key" || libSearchInput.value.trim() || !libListEl.classList.contains("has-musical")) {
+    renderLibraryList();
+  } else refreshLibRow(path);
+}
+
+/** Show the current selection on the rows and in the bulk bar. */
+function syncLibrarySelection() {
+  libRowEls.forEach(({ row }, path) => {
+    const selected = selectedLibPaths.has(path);
+    if (row.classList.contains("is-selected") === selected) return;
+    row.classList.toggle("is-selected", selected);
+    const cb = row.querySelector<HTMLInputElement>(".lib-select-cb input");
+    if (cb) cb.checked = selected;
+  });
+  syncLibraryBulkBar(getLibraryDuplicatesCached().dupTrackCount);
+}
+
+/** Scroll to a track of the current list and flash it. False when the list does not show it. */
+function locateLibraryRow(path: string): boolean {
+  const idx = renderedLibPaths.indexOf(path);
+  if (idx < 0) return false;
+  if (!libRowEls.has(path)) {
+    libRowsShown = idx + LIB_CHUNK;
+    renderLibraryList();
+  }
+  const el = libRowEls.get(path)?.row;
+  if (!el) return false;
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.add("setting-row-flash");
+  window.setTimeout(() => el.classList.remove("setting-row-flash"), 900);
+  return true;
+}
+
+function clearLibraryFilters() {
+  libSearchInput.value = "";
+  harmonicFilterKey = null;
+  libFilterExt = "all";
+  document.querySelectorAll<HTMLButtonElement>(".filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
+}
 const libCoverTargets = new WeakMap<Element, LibraryTrack>();
 const libRowObserver = new IntersectionObserver(
   (entries) => {
@@ -3390,10 +3507,27 @@ const libRowObserver = new IntersectionObserver(
   { root: viewLibrary.querySelector(".tab-scroll"), rootMargin: "600px 0px" }
 );
 
+/** " · Folder" for tracks from a subfolder of the open one. */
+function subfolderLabel(item: LibraryTrack): string {
+  if (!libSubfolders) return "";
+  const dir = item.path.slice(0, -item.filename.length - 1);
+  return dir.length > libCurrentDir.length + 1 ? ` · ${dir.slice(dir.lastIndexOf("\\") + 1)}` : "";
+}
+
+/** Ascending by a number; tracks without a value (Infinity) go last. */
+function sortLibraryBy(tracks: LibraryTrack[], value: (t: LibraryTrack) => number): LibraryTrack[] {
+  return tracks
+    .map((t) => ({ t, v: value(t) }))
+    .sort((a, b) => (a.v === b.v ? a.t.title.localeCompare(b.t.title) : a.v - b.v))
+    .map(({ t }) => t);
+}
+
 function renderLibraryList() {
   libCountEl.textContent = String(libraryTracks.length);
   libRowObserver.disconnect();
   libListEl.innerHTML = "";
+  libRowEls.clear();
+  hasMoreLibRows = false;
   const { dupGroups, dupTrackCount } = getLibraryDuplicatesCached();
   libDupCount.textContent = String(dupTrackCount);
   pillDups.classList.toggle("hidden", dupTrackCount === 0);
@@ -3410,10 +3544,10 @@ function renderLibraryList() {
     pillHarmonic.classList.add("hidden");
   }
 
-  const q = libSearchInput.value.trim().toLowerCase();
+  const q = foldText(libSearchInput.value);
   const matchingFolders =
     libFilterExt === "all" && !harmonicFilterKey
-      ? libraryFolders.filter((f) => !q || f.name.toLowerCase().includes(q))
+      ? libraryFolders.filter((f) => !q || foldText(f.name).includes(q))
       : [];
   let filtered = libraryTracks.filter((it) => {
     if (libFilterExt === "dups") {
@@ -3432,8 +3566,9 @@ function renderLibraryList() {
       const keyStr = (it.initialKey || (cached ? `${cached.camelot} ${cached.key}` : "")).toLowerCase();
       const bpmStr = String(it.bpm || (cached ? Math.round(cached.bpm) : ""));
       if (
-        !it.title.toLowerCase().includes(q) &&
-        !it.artist.toLowerCase().includes(q) &&
+        !foldText(it.title).includes(q) &&
+        !foldText(it.artist).includes(q) &&
+        !foldText(it.album ?? "").includes(q) &&
         !keyStr.includes(q) &&
         !(bpmStr && bpmStr.includes(q))
       ) {
@@ -3454,6 +3589,17 @@ function renderLibraryList() {
     });
   } else if (libSortBy === "name") {
     filtered = [...filtered].sort((a, b) => a.title.localeCompare(b.title));
+  } else if (libSortBy === "artist") {
+    filtered = [...filtered].sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
+  } else if (libSortBy === "bpm") {
+    const bpm = (t: LibraryTrack) => t.bpm || bpmKeyCache.get(t.path)?.bpm || Infinity;
+    filtered = sortLibraryBy(filtered, bpm);
+  } else if (libSortBy === "key") {
+    // Camelot wheel order: 1A, 1B, 2A…
+    filtered = sortLibraryBy(filtered, (t) => {
+      const cam = parseCamelotLabel(t.initialKey || bpmKeyCache.get(t.path)?.camelot || "").camelot;
+      return cam ? parseInt(cam, 10) * 2 + (cam.endsWith("B") ? 1 : 0) : Infinity;
+    });
   } else if (libSortBy === "size") {
     filtered = [...filtered].sort((a, b) => b.sizeBytes - a.sizeBytes);
   } else {
@@ -3461,6 +3607,11 @@ function renderLibraryList() {
   }
 
   renderedLibPaths = filtered.map((t) => t.path);
+  // BPM and Key get their own columns as soon as one track of the list has them
+  libListEl.classList.toggle(
+    "has-musical",
+    config?.autoBpmKey !== false && filtered.some((t) => t.bpm || t.initialKey || bpmKeyCache.has(t.path))
+  );
   syncLibraryBulkBar(dupTrackCount);
 
   if (filtered.length === 0 && matchingFolders.length === 0) {
@@ -3508,7 +3659,7 @@ function renderLibraryList() {
   });
 
   // Keep the scrolled depth when only row state changed; start over for a different view
-  const viewKey = [libCurrentDir, libFilterExt, libSortBy, harmonicFilterKey, q].join("|");
+  const viewKey = [libCurrentDir, libSubfolders, libFilterExt, libSortBy, harmonicFilterKey, q].join("|");
   if (viewKey !== libViewKey) {
     libViewKey = viewKey;
     libRowsShown = LIB_CHUNK;
@@ -3525,7 +3676,11 @@ function renderLibraryList() {
       (groupHead.firstElementChild as HTMLElement).textContent = `${item.title}${item.artist ? ` — ${item.artist}` : ""}`;
       libListEl.appendChild(groupHead);
     }
+    libListEl.appendChild(buildRow(item, rowIdx));
+  };
 
+  const buildRow = (item: LibraryTrack, rowIdx: number): HTMLElement => {
+    const dupKey = dupGroups.get(item.path);
     const isSelected = selectedLibPaths.has(item.path);
     const row = document.createElement("div");
     row.className = `lib-item${playingLibPath === item.path ? " playing" : ""}${isSelected ? " is-selected" : ""}`;
@@ -3568,7 +3723,7 @@ function renderLibraryList() {
         else selectedLibPaths.delete(item.path);
       }
       lastClickedLibIdx = rowIdx;
-      renderLibraryList();
+      syncLibrarySelection();
     });
     cbWrap.append(cb, cbBox);
     row.appendChild(cbWrap);
@@ -3604,7 +3759,7 @@ function renderLibraryList() {
     }
     const sizeMb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
     const sub = document.createElement("div"); sub.className = "lib-item-sub";
-    sub.textContent = `${item.artist || item.ext.toUpperCase()}${item.durationSec > 0 ? ` · ${formatSec(item.durationSec)}` : ""} · ${item.ext.toUpperCase()} · ${sizeMb} MB`;
+    sub.textContent = `${item.artist || item.ext.toUpperCase()}${item.durationSec > 0 ? ` · ${formatSec(item.durationSec)}` : ""} · ${item.ext.toUpperCase()} · ${sizeMb} MB${subfolderLabel(item)}`;
     meta.append(t, sub);
 
     const actions = document.createElement("div");
@@ -3617,13 +3772,16 @@ function renderLibraryList() {
 
     const musicalTags = document.createElement("div");
     musicalTags.className = "lib-musical-tags";
+    const bpmSlot = document.createElement("span");
+    const keySlot = document.createElement("span");
+    musicalTags.append(bpmSlot, keySlot);
     if (displayBpm) {
       const bpmPill = document.createElement("span");
       bpmPill.className = "musical-pill";
       applyPillPalette(bpmPill, getBpmPalette(displayBpm));
       bpmPill.textContent = `${displayBpm} BPM`;
       bpmPill.title = `Tempo: ${displayBpm} BPM`;
-      musicalTags.appendChild(bpmPill);
+      bpmSlot.appendChild(bpmPill);
     }
     if (displayKeyRaw) {
       const parsedKey = parseCamelotLabel(displayKeyRaw);
@@ -3643,7 +3801,7 @@ function renderLibraryList() {
           renderLibraryList();
         }
       });
-      musicalTags.appendChild(keyPill);
+      keySlot.appendChild(keyPill);
     }
 
     const btnTags = document.createElement("button");
@@ -3675,7 +3833,7 @@ function renderLibraryList() {
         bpmKeyCache.set(item.path, res);
         item.bpm = Math.round(res.bpm);
         item.initialKey = `${res.camelot} (${res.key})`;
-        renderLibraryList();
+        refreshLibRowMusical(item.path);
         showToast(`${item.title}: ${Math.round(res.bpm)} BPM · ${res.key} (${res.camelot})`);
       } catch (err) {
         btnBpm.textContent = "BPM";
@@ -3704,8 +3862,10 @@ function renderLibraryList() {
     btnDel.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (confirmingDeletePath !== item.path) {
+        const previous = confirmingDeletePath;
         confirmingDeletePath = item.path;
-        renderLibraryList();
+        if (previous) refreshLibRow(previous);
+        refreshLibRow(item.path);
         return;
       }
       confirmingDeletePath = null;
@@ -3713,20 +3873,19 @@ function renderLibraryList() {
     });
 
     actions.append(btnBpm, btnTags, btnTrim, btnSpek, btnRev, btnDel);
-    if (musicalTags.childElementCount > 0) {
-      row.append(meta, musicalTags, actions);
-    } else {
-      row.append(meta, actions);
-    }
-    libListEl.appendChild(row);
+    row.append(meta, musicalTags, actions);
+    libRowEls.set(item.path, { row, item, rowIdx });
+    return row;
   };
+  buildLibRow = buildRow;
 
   let shown = 0;
   const appendUpTo = (count: number) => {
     const end = Math.min(count, filtered.length);
     for (; shown < end; shown++) appendRow(filtered[shown], shown);
     const last = libListEl.lastElementChild;
-    if (shown < filtered.length && last) libRowObserver.observe(last);
+    hasMoreLibRows = shown < filtered.length;
+    if (hasMoreLibRows && last) libRowObserver.observe(last);
   };
   appendLibRows = () => {
     libRowsShown = shown + LIB_CHUNK;
@@ -3974,18 +4133,18 @@ let libRefreshSeq = 0;
 let libLoadError = "";
 
 async function refreshLibrary() {
-  libraryDirty = false;
   const targetDir = libCurrentDir || folderInput.value;
   const seq = ++libRefreshSeq;
   try {
-    const res = await invoke<LibraryBrowseResult>("list_library", { dir: targetDir });
+    const recursive = libSubfolders;
+    const res = await invoke<LibraryBrowseResult>("list_library", { dir: targetDir, recursive });
     if (seq !== libRefreshSeq) return; // a newer refresh, maybe of another folder, is on its way
     libLoadError = "";
     libCurrentDir = res.currentDir;
     libParentDir = res.parentDir ?? null;
     libraryFolders = res.folders;
     libraryTracks = res.tracks;
-    libFolderPath.textContent = res.currentDir;
+    showLibraryPath(res.currentDir);
     btnLibBack.classList.toggle("hidden", !libParentDir);
     syncPlayingLibraryTrack();
   } catch (err) {
@@ -3995,7 +4154,22 @@ async function refreshLibrary() {
     libraryTracks = [];
   }
   cachedLibDupGroups = null;
+  lastLibRefreshMs = performance.now();
+  watchLibraryFolder();
   renderLibraryList();
+}
+
+let lastLibRefreshMs = -Infinity;
+
+/** Windows reports changes only for the folder that is on screen. */
+function watchLibraryFolder() {
+  invoke("watch_library", { dir: currentTab === "library" ? libCurrentDir : null, recursive: libSubfolders }).catch(() => {});
+}
+
+function showLibraryPath(path: string) {
+  // The marks keep "\" in place while CSS cuts the start of a long path
+  libFolderPath.textContent = `\u200E${path}\u200E`;
+  btnLibFolder.title = `${path}\nClick to change default Library folder`;
 }
 
 async function refreshCoreDeps() {
@@ -4007,7 +4181,7 @@ async function refreshCoreDeps() {
   } catch {}
 }
 
-function switchTab(tab: "home" | "library" | "settings") {
+async function switchTab(tab: "home" | "library" | "settings") {
   currentTab = tab;
   viewHome.classList.toggle("hidden", tab !== "home");
   viewLibrary.classList.toggle("hidden", tab !== "library");
@@ -4015,7 +4189,11 @@ function switchTab(tab: "home" | "library" | "settings") {
   navHome.classList.toggle("active", tab === "home");
   navLibrary.classList.toggle("active", tab === "library");
   navSettings.classList.toggle("active", tab === "settings");
-  if (tab === "library" && (libraryDirty || libraryTracks.length === 0)) refreshLibrary();
+  if (tab === "library") await refreshLibrary();
+  else {
+    watchLibraryFolder();
+    document.body.classList.remove("has-lib-bulk");
+  }
   if (tab === "settings") refreshCoreDeps();
 }
 
@@ -4136,7 +4314,7 @@ function enhanceCustomSelects() {
 async function init() {
   config = await invoke<AppConfig>("get_config");
   folderInput.value = config.outputDir;
-  libFolderPath.textContent = config.outputDir;
+  showLibraryPath(config.outputDir);
   selectFormat.value = config.format;
   selectQuality.value = config.quality;
   selectFlacLevel.value = String(config.flacCompression ?? 5);
@@ -4279,8 +4457,16 @@ async function init() {
       renderLibraryList();
     });
   });
+  const btnLibSubfolders = $<HTMLButtonElement>("btn-lib-subfolders");
+  btnLibSubfolders.classList.toggle("active", libSubfolders);
+  btnLibSubfolders.addEventListener("click", () => {
+    libSubfolders = !libSubfolders;
+    localStorage.setItem("phazmo_lib_subfolders", libSubfolders ? "1" : "0");
+    btnLibSubfolders.classList.toggle("active", libSubfolders);
+    refreshLibrary();
+  });
   libSortSelect.addEventListener("change", () => {
-    libSortBy = libSortSelect.value as "newest" | "name" | "size";
+    libSortBy = libSortSelect.value as typeof libSortBy;
     renderLibraryList();
   });
 
@@ -4328,13 +4514,10 @@ async function init() {
     const saved = lastSavedOutputPath;
     const lastSep = Math.max(saved.lastIndexOf("\\"), saved.lastIndexOf("/"));
     const dir = lastSep > 0 ? saved.slice(0, lastSep) : "";
-    const fname = lastSep >= 0 ? saved.slice(lastSep + 1) : saved;
-    const stem = fname.replace(/\.[^.]+$/, "");
     if (dir) libCurrentDir = dir;
-    const isPlaylistResult = !!(resolved && resolved.kind !== "track");
-    libSearchInput.value = isPlaylistResult ? "" : stem;
-    switchTab("library");
-    await refreshLibrary();
+    clearLibraryFilters();
+    await switchTab("library");
+    locateLibraryRow(saved);
   });
   btnSpekClose.addEventListener("click", () => { spekModal.classList.add("hidden"); spekCurrentPath = null; });
   spekModal.addEventListener("click", (e) => { if (e.target === spekModal) { spekModal.classList.add("hidden"); spekCurrentPath = null; } });
@@ -4430,7 +4613,7 @@ async function init() {
     if (typeof dir === "string" && dir.length > 0) {
       folderInput.value = dir;
       libCurrentDir = dir;
-      libFolderPath.textContent = dir;
+      showLibraryPath(dir);
       await persistConfig();
       await refreshLibrary();
       showToast(`Library folder: ${dir}`);
@@ -4609,7 +4792,7 @@ async function init() {
   });
   btnObStart.addEventListener("click", async () => {
     folderInput.value = obFolder.value;
-    libFolderPath.textContent = obFolder.value;
+    showLibraryPath(obFolder.value);
     selectFormat.value = obSelectedFmt;
     selectQuality.value = obSelectedQ;
     selectEncodingSpeed.value = obSelectedSpeed;
@@ -4761,18 +4944,21 @@ async function init() {
   });
 
   // Auto-refresh Library when files change in Windows Explorer (lazy when not on Library tab)
+  const LIB_BUSY_REFRESH_MS = 4000;
   let libChangedTimer: number | null = null;
   await listen("library-changed", () => {
-    if (currentTab !== "library") {
-      libraryDirty = true;
-      return;
+    if (currentTab !== "library") return;
+    // During downloads and bulk jobs files change all the time: refresh every few seconds at most
+    const busy = isDownloading || activeBgItemId !== null || libBulkJob !== null;
+    if (libChangedTimer !== null) {
+      if (busy) return;
+      clearTimeout(libChangedTimer);
     }
-    if (libChangedTimer !== null) clearTimeout(libChangedTimer);
+    const wait = busy ? Math.max(350, lastLibRefreshMs + LIB_BUSY_REFRESH_MS - performance.now()) : 350;
     libChangedTimer = window.setTimeout(() => {
       libChangedTimer = null;
       if (currentTab === "library") refreshLibrary();
-      else libraryDirty = true;
-    }, 350);
+    }, wait);
   });
 
   navHome.addEventListener("click", () => switchTab("home"));
@@ -5109,29 +5295,36 @@ function openBatchTagsModal() {
     const targets = Array.from(selectedLibPaths);
     if (targets.length === 0) return;
     if (!(await confirmDialog({ title: "Normalize Selected Files?", detail: `Normalize ${targets.length} selected ${targets.length === 1 ? "file" : "files"} to -14 LUFS in-place. Tags & cover art are preserved.`, confirmLabel: "Normalize" }))) return;
-    btnBulkNormalize.disabled = true;
+    const job = beginLibBulkJob();
     let ok = 0;
     let fail = 0;
-    for (let i = 0; i < targets.length; i++) {
+    for (let i = 0; i < targets.length && !job.stop; i++) {
       const p = targets[i];
       btnBulkNormalize.textContent = `Normalizing ${i + 1}/${targets.length}…`;
       if (playingLibPath === p) stopLibraryAudio(false);
       try {
         await invoke<string>("normalize_local_file", { path: p, overwrite: true });
+        selectedLibPaths.delete(p);
         ok++;
       } catch {
         fail++;
       }
     }
-    btnBulkNormalize.disabled = false;
     btnBulkNormalize.textContent = "Normalize -14 LUFS";
-    selectedLibPaths.clear();
-    showToast(fail > 0 ? `Normalized ${ok} tracks (${fail} failed)` : `Normalized ${ok} ${ok === 1 ? "track" : "tracks"} to -14 LUFS`);
+    endLibBulkJob();
+    if (job.stop) showToast(`Stopped · ${ok} done · ${targets.length - ok} left`);
+    else showToast(fail > 0 ? `Normalized ${ok} tracks (${fail} failed)` : `Normalized ${ok} ${ok === 1 ? "track" : "tracks"} to -14 LUFS`);
     await refreshLibrary();
   });
   btnBulkClear.addEventListener("click", () => {
+    if (libBulkJob) {
+      libBulkJob.stop = true;
+      btnBulkClear.disabled = true;
+      btnBulkClear.textContent = "Stopping…";
+      return;
+    }
     selectedLibPaths.clear();
-    renderLibraryList();
+    syncLibrarySelection();
   });
   btnBulkDelete.addEventListener("click", async () => {
     const targets = Array.from(selectedLibPaths);
@@ -5503,7 +5696,6 @@ function formatElapsedShort(ms: number): string {
       queueJobs.clear();
       renderQueueDrawer();
       if (currentTab === "library") refreshLibrary();
-      else libraryDirty = true;
 
       if (firstErr) taskbarFailed = true;
       const hasMore = !bgQueuePaused && bgQueue.some((it) => it.status === "queued");
@@ -6626,7 +6818,7 @@ function formatElapsedShort(ms: number): string {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
         renderedLibPaths.forEach((p) => selectedLibPaths.add(p));
-        renderLibraryList();
+        syncLibrarySelection();
         return;
       }
       if (e.key === "Delete" && selectedLibPaths.size > 0) {
@@ -6846,12 +7038,12 @@ function formatElapsedShort(ms: number): string {
       showToast("All selected tracks already have BPM & Key tags", { type: "ok" });
       return;
     }
-    btnBulkBpm.disabled = true;
+    const job = beginLibBulkJob();
     let done = 0;
     let fail = 0;
     const queueCopy = [...targets];
     const worker = async () => {
-      while (queueCopy.length > 0) {
+      while (queueCopy.length > 0 && !job.stop) {
         const p = queueCopy.shift()!;
         try {
           const res = await invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", {
@@ -6862,6 +7054,7 @@ function formatElapsedShort(ms: number): string {
           bpmKeyCache.set(p, res);
           const tr = libraryTracks.find((x) => x.path === p);
           if (tr) { tr.bpm = Math.round(res.bpm); tr.initialKey = `${res.camelot} (${res.key})`; }
+          selectedLibPaths.delete(p);
           done++;
         } catch {
           fail++;
@@ -6870,10 +7063,11 @@ function formatElapsedShort(ms: number): string {
       }
     };
     await Promise.all([worker(), worker(), worker()]);
-    btnBulkBpm.disabled = false;
     btnBulkBpm.textContent = "Analyze BPM/Key";
+    endLibBulkJob();
     renderLibraryList();
-    showToast(fail > 0 ? `Analyzed ${done} tracks (${fail} failed)` : `Analyzed BPM & Key for ${done} tracks`, { type: fail > 0 ? "warn" : "ok" });
+    if (job.stop) showToast(`Stopped · ${done} done · ${targets.length - done} left`);
+    else showToast(fail > 0 ? `Analyzed ${done} tracks (${fail} failed)` : `Analyzed BPM & Key for ${done} tracks`, { type: fail > 0 ? "warn" : "ok" });
   });
 
   btnExportPlaylist.addEventListener("click", async () => {
@@ -6934,22 +7128,10 @@ function formatElapsedShort(ms: number): string {
   const miniSeekTip = $<HTMLSpanElement>("mini-seek-tip");
   const btnMiniSpek = $<HTMLButtonElement>("btn-mini-spek");
   const btnMiniTrim = $<HTMLButtonElement>("btn-mini-trim");
-  dockLeftLocate.addEventListener("click", () => {
+  dockLeftLocate.addEventListener("click", async () => {
     if (!playingLibPath) return;
-    switchTab("library");
-    requestAnimationFrame(() => {
-      const idx = playingLibPath ? renderedLibPaths.indexOf(playingLibPath) : -1;
-      if (idx >= libRowsShown) {
-        libRowsShown = idx + LIB_CHUNK;
-        renderLibraryList();
-      }
-      const el = libListEl.querySelector<HTMLElement>(".lib-item.playing");
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-        el.classList.add("setting-row-flash");
-        window.setTimeout(() => el.classList.remove("setting-row-flash"), 900);
-      }
-    });
+    if (currentTab !== "library") await switchTab("library");
+    if (playingLibPath) locateLibraryRow(playingLibPath);
   });
   miniSeekTrack.addEventListener("pointermove", (e) => {
     if (!libAudio || !Number.isFinite(libAudio.duration) || libAudio.duration <= 0) return;

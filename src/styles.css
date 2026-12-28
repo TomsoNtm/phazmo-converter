@@ -919,6 +919,14 @@ body.win-maximized .app-shell {
   font-family: var(--mono); font-size: 10.5px; font-weight: 600; cursor: pointer;
   transition: border-color 0.14s, color 0.14s, background 0.14s;
 }
+.lib-toggle {
+  padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--recessed); color: var(--muted);
+  font-family: var(--mono); font-size: 10.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.lib-toggle:hover { color: var(--fg-bright); border-color: var(--border-hi); }
+.lib-toggle.active { border-color: var(--primary); color: var(--primary); background: rgba(231,138,83,0.10); }
 .filter-pill:hover { color: var(--fg-bright); border-color: var(--border-hi); }
 .filter-pill.active { border-color: var(--primary); color: var(--primary); background: rgba(231,138,83,0.10); }
 .lib-sort-group { display: flex; align-items: center; gap: 8px; }
@@ -939,6 +947,8 @@ body.win-maximized .app-shell {
   z-index: 3;
 }
 .lib-item { position: relative; }
+/* BPM and Key keep their own columns at the right edge; the buttons appear to the left of them */
+.has-musical .lib-row-actions { right: 164px; }
 .lib-item:hover .lib-row-actions,
 .lib-item:focus-within .lib-row-actions {
   opacity: 1;
@@ -956,10 +966,15 @@ body.win-maximized .app-shell {
 }
 .template-presets { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; }
 .view-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+#view-library .view-header { flex-wrap: nowrap; }
+#view-library .view-header > div:first-child { flex: 1 1 0; min-width: 0; }
+#view-library .view-header-actions { min-width: 0; }
+#view-library .view-header-actions .btn-sec { flex-shrink: 0; white-space: nowrap; }
 .view-title { font-size: 17px; font-weight: 700; color: var(--fg-bright); }
 .view-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .view-header-actions { display: flex; gap: 8px; }
 .lib-search { width: 220px; }
+#lib-search { flex: 0 1 220px; min-width: 160px; }
 .lib-list-full { display: flex; flex-direction: column; gap: 6px; padding-bottom: 16px; }
 .lib-empty { padding: 40px; text-align: center; color: var(--muted); }
 .lib-item {
@@ -1185,7 +1200,7 @@ body.win-maximized .app-shell {
 
 /* Library clickable folder chip & Back navigation */
 .lib-path-bar {
-  margin-top: 4px; display: flex; align-items: center; gap: 6px;
+  margin-top: 4px; display: flex; align-items: center; gap: 6px; min-width: 0;
 }
 .lib-back-btn {
   padding: 3px 9px; border-radius: 6px;
@@ -1199,9 +1214,11 @@ body.win-maximized .app-shell {
   background: var(--recessed); border: 1px solid var(--border);
   color: var(--muted); font-family: var(--mono); font-size: 11px;
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
-  max-width: 360px; transition: border-color 0.15s, color 0.15s;
+  max-width: 360px; min-width: 0; transition: border-color 0.15s, color 0.15s;
 }
-.lib-folder-chip span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-folder-chip svg { flex-shrink: 0; }
+/* rtl cuts the start of a long path, so the open folder's name always stays visible */
+#lib-folder-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
 .lib-folder-chip .lib-folder-change { color: var(--primary); font-weight: 600; flex-shrink: 0; }
 .lib-folder-chip:hover { border-color: var(--primary); color: var(--fg-bright); }
 
@@ -1553,12 +1570,13 @@ body.win-maximized .app-shell {
   filter: brightness(1.18);
   transform: translateY(-0.5px);
 }
-.lib-musical-tags {
-  display: inline-flex;
+.lib-musical-tags { display: none; }
+.has-musical .lib-musical-tags {
+  display: grid;
+  grid-template-columns: 62px 78px;
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
-  margin-right: 4px;
 }
 
 /* Collapsible Settings Categories */
@@ -1732,6 +1750,8 @@ body.win-maximized .app-shell {
   z-index: 250; pointer-events: none;
 }
 body.has-docked-player .toast-stack { bottom: 78px; }
+body.has-lib-bulk .toast-stack { bottom: 76px; }
+body.has-lib-bulk.has-docked-player .toast-stack { bottom: 142px; }
 .toast-item {
   pointer-events: auto;
   display: inline-flex; align-items: center; gap: 10px;
@@ -1891,6 +1911,14 @@ body.has-docked-player .toast { bottom: 84px; }
   background: rgba(231, 138, 83, 0.08); border: 1px solid rgba(231, 138, 83, 0.28);
   font-family: var(--mono); font-size: 11px;
 }
+.lib-bulk-bar { background: #1c1613; }
+.lib-bulk-bar.is-floating {
+  position: absolute; left: 24px; right: 24px; bottom: 12px; z-index: 15;
+  max-width: 1412px; margin: 0 auto; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.lib-bulk-bar:not(.is-floating) { position: sticky; top: -8px; z-index: 5; }
+#view-library { position: relative; }
+body.has-lib-bulk .lib-list-full { padding-bottom: 72px; }
 .lib-bulk-actions { display: flex; align-items: center; gap: 8px; }
 #btn-bulk-delete { margin-left: 10px; color: var(--danger); }
 .btn-danger-line { border-color: rgba(248, 113, 113, 0.45); color: var(--danger); }

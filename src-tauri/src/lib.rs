@@ -73,6 +73,8 @@ pub struct AppState {
     active_batches: Arc<std::sync::Mutex<Vec<BatchCancelTokens>>>,
     pub tray_notified: Arc<AtomicBool>,
     pub library_cache: Arc<RwLock<HashMap<String, (u64, u64, Arc<LibraryTrack>)>>>,
+    /// Folder shown in the Library tab (path, with subfolders); None while the tab is not visible.
+    pub library_watch: std::sync::Mutex<Option<(String, bool)>>,
     pub beam: Arc<beam::BeamServerState>,
     pub in_flight_cache: InFlightMap,
 }
@@ -782,14 +784,20 @@ struct LibraryBrowseResult {
 }
 
 #[tauri::command]
-async fn list_library(state: State<'_, AppState>, dir: String) -> Result<LibraryBrowseResult, String> {
+async fn list_library(
+    state: State<'_, AppState>,
+    dir: String,
+    recursive: Option<bool>,
+) -> Result<LibraryBrowseResult, String> {
+    let recursive = recursive.unwrap_or(false);
     let root = PathBuf::from(&dir);
     let parent_dir = root
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .filter(|s| !s.is_empty());
 
-    if tokio::fs::metadata(&root).await.is_err() {
+    // The default folder does not exist before the first download
+    if dir == state.config.read().await.output_dir && tokio::fs::metadata(&root).await.is_err() {
         return Ok(LibraryBrowseResult {
             current_dir: dir,
             parent_dir,
@@ -801,17 +809,17 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
     // Snapshot lightweight Arc<LibraryTrack> cache references
     let prev_cache = state.library_cache.read().await.clone();
     let (folders, items, new_entries) = tokio::task::spawn_blocking(move || {
-        let exts = ["m4a", "mp3", "flac", "opus", "wav", "ogg"];
         let mut files = Vec::new();
         let mut folders = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            return (vec![], vec![], HashMap::new());
-        };
-        for entry in rd.flatten() {
+        let rd = std::fs::read_dir(&root).map_err(|e| e.to_string())?;
+        if recursive {
+            collect_audio_files(&root, MAX_LIBRARY_DEPTH, &mut files);
+        }
+        for entry in rd.flatten().take_while(|_| !recursive) {
             let p = entry.path();
             let Some(meta) = entry_file_meta(&entry) else { continue };
             if meta.is_file() {
-                if exts.contains(&path_ext_lower(&p).as_str()) {
+                if is_library_file(&p) {
                     files.push((p, meta));
                 }
             } else if meta.is_dir() {
@@ -822,7 +830,7 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
                 let mut track_count = 0usize;
                 if let Ok(sub) = std::fs::read_dir(&p) {
                     for se in sub.flatten() {
-                        if exts.contains(&path_ext_lower(&se.path()).as_str())
+                        if is_library_file(&se.path())
                             && se.file_type().is_ok_and(|t| !t.is_dir())
                         {
                             track_count += 1;
@@ -872,22 +880,23 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
             .collect();
         items.extend(fresh);
         items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-        (folders, items, new_entries)
+        Ok::<_, String>((folders, items, new_entries))
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())??;
 
     if !new_entries.is_empty() {
         let mut cache = state.library_cache.write().await;
         cache.extend(new_entries);
         // Enforce LRU cap so library_cache never grows unbounded across large collections
-        if cache.len() > MAX_LIBRARY_CACHE_ENTRIES {
+        let max_entries = MAX_LIBRARY_CACHE_ENTRIES.max(items.len() + 1000);
+        if cache.len() > max_entries {
             let mut by_age: Vec<(String, u64)> = cache
                 .iter()
                 .map(|(k, (mtime, _, _))| (k.clone(), *mtime))
                 .collect();
             by_age.sort_by_key(|(_, m)| *m);
-            let to_remove = cache.len().saturating_sub(MAX_LIBRARY_CACHE_ENTRIES - 100);
+            let to_remove = cache.len().saturating_sub(max_entries - 100);
             for (k, _) in by_age.into_iter().take(to_remove) {
                 cache.remove(&k);
             }
@@ -899,6 +908,77 @@ async fn list_library(state: State<'_, AppState>, dir: String) -> Result<Library
         folders,
         tracks: items,
     })
+}
+
+/// Audio files shown in the Library; Phazmo's own unfinished work files are left out.
+fn is_library_file(p: &std::path::Path) -> bool {
+    matches!(path_ext_lower(p).as_str(), "m4a" | "mp3" | "flac" | "opus" | "wav" | "ogg")
+        && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".sounddrop_"))
+}
+
+const MAX_LIBRARY_DEPTH: u32 = 8;
+
+/// All library files below `dir`. Links to other folders are not followed, so there are no loops.
+fn collect_audio_files(dir: &std::path::Path, depth: u32, out: &mut Vec<(PathBuf, std::fs::Metadata)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth > 0 && !entry.file_name().to_string_lossy().starts_with('.') {
+                collect_audio_files(&p, depth - 1, out);
+            }
+        } else if is_library_file(&p) {
+            if let Some(meta) = entry_file_meta(&entry).filter(|m| m.is_file()) {
+                out.push((p, meta));
+            }
+        }
+    }
+}
+
+/// Cheap fingerprint of a library folder: names, sizes and times of its files and subfolders.
+fn library_folder_signature(dir: &std::path::Path, recursive: bool) -> Vec<(String, u64, u64)> {
+    let entry_sig = |name: String, meta: &std::fs::Metadata| {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (name, if meta.is_dir() { 0 } else { meta.len() }, mtime)
+    };
+    let mut sig = Vec::new();
+    if recursive {
+        let mut files = Vec::new();
+        collect_audio_files(dir, MAX_LIBRARY_DEPTH, &mut files);
+        sig.extend(files.iter().map(|(p, m)| entry_sig(p.to_string_lossy().to_string(), m)));
+    } else if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() || is_library_file(&entry.path()) {
+                sig.push(entry_sig(entry.file_name().to_string_lossy().to_string(), &meta));
+            }
+        }
+    }
+    sig.sort();
+    sig
+}
+
+/// The Library tab tells the watcher which folder is on screen (None: nothing to watch).
+#[tauri::command]
+fn watch_library(state: State<'_, AppState>, dir: Option<String>, recursive: bool) {
+    if let Ok(mut watch) = state.library_watch.lock() {
+        *watch = dir.map(|d| (d, recursive));
+    }
+}
+
+/// Link to the page a downloaded file came from, as saved in its comment tag.
+#[tauri::command]
+async fn read_source_link(path: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::downloader::metadata::read_source_link(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 fn read_library_track(p: &std::path::Path, size_bytes: u64, modified_ms: u64) -> LibraryTrack {
@@ -1038,6 +1118,25 @@ mod lib_tests {
         let released = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await;
         assert!(released.expect("waiter must not hang").unwrap());
         assert!(InFlightGuard::claim_or_wait(&map, 1).await.is_some(), "slot is free again");
+    }
+
+    #[test]
+    fn test_library_subfolders_and_work_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Playlist");
+        std::fs::create_dir_all(sub.join(".hidden")).unwrap();
+        for p in ["a.mp3", ".sounddrop_work.mp3", "note.txt", "Playlist/b.flac", "Playlist/.hidden/c.mp3"] {
+            std::fs::write(dir.path().join(p), b"x").unwrap();
+        }
+        let mut files = Vec::new();
+        collect_audio_files(dir.path(), MAX_LIBRARY_DEPTH, &mut files);
+        let mut names: Vec<_> = files.iter().map(|(p, _)| p.file_name().unwrap().to_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a.mp3", "b.flac"]);
+
+        let before = library_folder_signature(dir.path(), true);
+        std::fs::write(sub.join("d.mp3"), b"xy").unwrap();
+        assert_ne!(before, library_folder_signature(dir.path(), true));
     }
 
     #[test]
@@ -2916,6 +3015,7 @@ pub fn run() {
         active_batches: Arc::new(std::sync::Mutex::new(Vec::new())),
         tray_notified: Arc::new(AtomicBool::new(false)),
         library_cache: Arc::new(RwLock::new(HashMap::new())),
+        library_watch: std::sync::Mutex::new(None),
         beam: Arc::new(beam::BeamServerState::new()),
         in_flight_cache: InFlightMap::default(),
     };
@@ -3007,56 +3107,33 @@ pub fn run() {
             // and pauses completely while the window is hidden in System Tray (0% CPU/I/O).
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_sig: Vec<(String, u64, u64)> = Vec::new();
-                let mut first = true;
+                let mut last: Option<((String, bool), Vec<(String, u64, u64)>)> = None;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     let is_visible = handle
                         .get_webview_window("main")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
+                        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
                     if !is_visible {
                         continue;
                     }
-                    let dir = {
-                        let st = handle.state::<AppState>();
-                        let guard = st.config.read().await;
-                        guard.output_dir.clone()
-                    };
-                    let sig = tokio::task::spawn_blocking(move || {
-                        let mut sig = Vec::new();
-                        if let Ok(entries) = std::fs::read_dir(&dir) {
-                            for entry in entries.flatten() {
-                                let p = entry.path();
-                                let ext = path_ext_lower(&p);
-                                if !matches!(ext.as_str(), "m4a" | "mp3" | "flac" | "opus" | "wav" | "ogg") {
-                                    continue;
-                                }
-                                if let Ok(meta) = entry.metadata() {
-                                    let mtime = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs())
-                                        .unwrap_or(0);
-                                    sig.push((
-                                        entry.file_name().to_string_lossy().to_string(),
-                                        meta.len(),
-                                        mtime,
-                                    ));
-                                }
-                            }
-                        }
-                        sig.sort();
-                        sig
-                    })
-                    .await
-                    .unwrap_or_default();
-                    if !first && sig != last_sig {
+                    let watched = handle
+                        .state::<AppState>()
+                        .library_watch
+                        .lock()
+                        .ok()
+                        .and_then(|w| w.clone());
+                    let Some(watched) = watched else { continue };
+                    let (dir, recursive) = (PathBuf::from(&watched.0), watched.1);
+                    let started = std::time::Instant::now();
+                    let sig = tokio::task::spawn_blocking(move || library_folder_signature(&dir, recursive))
+                        .await
+                        .unwrap_or_default();
+                    if last.as_ref().is_some_and(|(w, s)| *w == watched && *s != sig) {
                         let _ = handle.emit("library-changed", ());
                     }
-                    last_sig = sig;
-                    first = false;
+                    last = Some((watched, sig));
+                    // Slow or huge folders are checked less often
+                    tokio::time::sleep(started.elapsed() * 10).await;
                 }
             });
             Ok(())
@@ -3106,6 +3183,8 @@ pub fn run() {
             delete_library_file,
             analyze_audio_quality,
             read_local_image_data_url,
+            watch_library,
+            read_source_link,
             get_core_dependencies,
             update_ytdlp_now,
             set_window_glass,
