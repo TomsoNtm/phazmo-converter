@@ -3,6 +3,7 @@ use crate::models::{
     TrackInfo,
 };
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
+use crate::universal::js_runtime;
 use reqwest::Client;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ pub fn local_ytdlp_path() -> PathBuf {
 
 static YTDLP_DL_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-fn is_ytdlp_fresh(local: &Path) -> bool {
+pub(crate) fn is_ytdlp_fresh(local: &Path) -> bool {
     if !local.exists() {
         return false;
     }
@@ -1998,7 +1999,7 @@ fn apply_cookies_arg(cmd: &mut Command, cookies_browser: Option<&str>) {
 
 /// Download best audio for any yt-dlp URL to `dest_path` with live progress callbacks.
 /// When `fast_mode` is enabled, tries `android_vr` first (skipping slow Node.js JS challenge
-/// and remote component checks) and automatically falls back to standard `node + ejs:github`.
+/// and remote component checks) and automatically falls back to `node / quickjs + ejs:github`.
 pub async fn download_with_ytdlp<F>(
     http: &Client,
     page_url: &str,
@@ -2038,12 +2039,8 @@ where
         cmd.kill_on_drop(true);
 
         if !*use_fast_client {
-            cmd.args([
-                "--js-runtimes",
-                "node",
-                "--remote-components",
-                "ejs:github",
-            ]);
+            let qjs = js_runtime::for_full_profile(http, page_url).await;
+            cmd.args(js_runtime::ytdlp_args(qjs.as_deref()));
         }
 
         apply_cookies_arg(&mut cmd, cookies_browser);

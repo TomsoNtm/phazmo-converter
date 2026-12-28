@@ -1,4 +1,6 @@
 use crate::universal::arch6::{download_query_range_streaming, Arch6Client, UA_VISIONOS};
+use crate::universal::js_runtime;
+use crate::universal::ytdlp::is_ytdlp_fresh;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -47,8 +49,17 @@ def idle_watchdog():
 
 threading.Thread(target=idle_watchdog, daemon=True).start()
 
-def get_ydl(profile):
-    inst = getattr(_tls, profile, None)
+# yt-dlp prefers Node.js and uses QuickJS when Node is missing or too old.
+# ejs:github is only fetched when this Python has no yt_dlp_ejs package.
+def js_opts(qjs):
+    runtimes = {"node": {}}
+    if qjs:
+        runtimes["quickjs"] = {"path": qjs}
+    return {"js_runtimes": runtimes, "remote_components": ["ejs:github"]}
+
+def get_ydl(profile, qjs=None):
+    key = f"{profile}|{qjs or ''}"
+    inst = getattr(_tls, key, None)
     if inst is not None:
         return inst
     base = {
@@ -72,9 +83,9 @@ def get_ydl(profile):
             }
         }
     elif profile == "yt_full":
-        base["js_runtimes"] = {"node": {}}
+        base.update(js_opts(qjs))
     inst = yt_dlp.YoutubeDL(base)
-    setattr(_tls, profile, inst)
+    setattr(_tls, key, inst)
     return inst
 
 def handle_request(req):
@@ -83,6 +94,7 @@ def handle_request(req):
     url = req.get("url", "")
     fast = bool(req.get("fast", True))
     dest = req.get("dest", "")
+    qjs = req.get("qjs")
     try:
         if cmd == "gc":
             gc.collect()
@@ -105,7 +117,7 @@ def handle_request(req):
             if fast:
                 opts["extractor_args"] = {"youtube": {"player_client": ["default", "-tv_samsung"]}}
             else:
-                opts["js_runtimes"] = {"node": {}}
+                opts.update(js_opts(qjs))
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
             if os.path.exists(dest) and os.path.getsize(dest) > 1000:
@@ -122,7 +134,7 @@ def handle_request(req):
             except Exception:
                 info = None
         if info is None:
-            info = get_ydl("yt_full").extract_info(url, download=False)
+            info = get_ydl("yt_full", qjs).extract_info(url, download=False)
 
         direct_url = info.get("url") or ""
         proto = (info.get("protocol") or "").lower()
@@ -264,11 +276,47 @@ impl WarmYtDlpDaemon {
         None
     }
 
+    async fn download_ytdlp_zipapp(http: &Client) -> Result<Vec<u8>, String> {
+        http.get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
+            .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Keep the embedded yt-dlp as fresh as yt-dlp.exe: an old one cannot solve current YouTube challenges.
+    /// Best effort: the old copy stays when offline or in use, and the next launch tries again.
+    async fn refresh_embedded_ytdlp(http: &Client) {
+        let zip = Self::daemon_dir().join("yt_dlp.zip");
+        if !zip.exists() || is_ytdlp_fresh(&zip) {
+            return;
+        }
+        let Ok(bytes) = Self::download_ytdlp_zipapp(http).await else { return };
+        if bytes.len() < 1_000_000 {
+            return;
+        }
+        let tmp = zip.with_file_name(format!("yt_dlp.{}.tmp", uuid::Uuid::new_v4()));
+        if tokio::fs::write(&tmp, &bytes).await.is_err() || tokio::fs::rename(&tmp, &zip).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+
     /// One-time background bootstrap of official Windows Embedded Python (~10.5 MB) + yt-dlp wheel (~3.5 MB)
     /// into `%APPDATA%\SoundDrop\bin\py_daemon\`. Never blocks downloads (yt-dlp.exe handles traffic until ready).
     pub async fn ensure_ready_background(self: Arc<Self>, http: Client) {
+        // One-time QuickJS install, independent of whether Python is already present
+        tokio::spawn(js_runtime::ensure(http.clone()));
+
         // Pre-warm Arch 6 Zero-Python visitorData immediately (~115 ms)!
         self.arch6.prewarm(&http).await;
+
+        Self::refresh_embedded_ytdlp(&http).await;
 
         // If Python + yt_dlp are already on disk, keep RAM at 0 MB until an Arch 5 fallback actually needs it.
         if self.detect_python_with_ytdlp().await.is_some() {
@@ -284,7 +332,6 @@ impl WarmYtDlpDaemon {
         let res: Result<(), String> = async {
             // Download Python 3.12.8 embeddable zip (~10.5 MB) and yt-dlp zipapp (~3.5 MB) in parallel!
             let py_zip_url = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip";
-            let ytdlp_zip_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
             let py_fut = async {
                 http.get(py_zip_url)
                     .send()
@@ -296,19 +343,7 @@ impl WarmYtDlpDaemon {
                     .await
                     .map_err(|e| e.to_string())
             };
-            let yt_fut = async {
-                http.get(ytdlp_zip_url)
-                    .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION")))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())
-            };
-            let (py_res, yt_res) = tokio::join!(py_fut, yt_fut);
+            let (py_res, yt_res) = tokio::join!(py_fut, Self::download_ytdlp_zipapp(&http));
             let py_bytes = py_res?;
             let ytdlp_bytes = yt_res?;
 
@@ -484,11 +519,13 @@ impl WarmYtDlpDaemon {
         fast: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<ExtractedStream, String> {
+        // Fast and full profile share this RPC, so it must fit a cold QuickJS solve (~20s)
         self.send_rpc(serde_json::json!({
             "cmd": "extract",
             "url": page_url,
             "fast": fast,
-        }), 20, cancel)
+            "qjs": js_runtime::installed().await.map(|p| p.to_string_lossy().to_string()),
+        }), 45, cancel)
         .await
     }
 
@@ -498,6 +535,7 @@ impl WarmYtDlpDaemon {
         page_url: &str,
         dest_path: &Path,
         fast: bool,
+        qjs: Option<&Path>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), String> {
         let _ = self
@@ -507,8 +545,10 @@ impl WarmYtDlpDaemon {
                     "url": page_url,
                     "dest": dest_path.to_string_lossy().to_string(),
                     "fast": fast,
+                    "qjs": qjs.map(|p| p.to_string_lossy()),
                 }),
-                45,
+                // The full profile may spend ~20s on a cold QuickJS solve before downloading
+                if fast { 45 } else { 70 },
                 cancel,
             )
             .await?;
@@ -654,7 +694,7 @@ impl WarmYtDlpDaemon {
         }
 
         // Tier 3: Instant Arch 4 fallback inside the SAME warm daemon (~1.2s, 0 spawns!)
-        if self.download_in_daemon(page_url, dest_path, true, Some(&cancel)).await.is_ok() {
+        if self.download_in_daemon(page_url, dest_path, true, None, Some(&cancel)).await.is_ok() {
             on_prog(100.0, 0.0);
             return Ok(());
         }
@@ -662,7 +702,8 @@ impl WarmYtDlpDaemon {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        if self.download_in_daemon(page_url, dest_path, false, Some(&cancel)).await.is_ok() {
+        let qjs = js_runtime::for_full_profile(http, page_url).await;
+        if self.download_in_daemon(page_url, dest_path, false, qjs.as_deref(), Some(&cancel)).await.is_ok() {
             on_prog(100.0, 0.0);
             return Ok(());
         }
