@@ -79,4 +79,16 @@ mod tests {
         remove_leftovers(dir.path());
         assert!(!active.exists() && song.exists());
     }
+
+    #[tokio::test]
+    async fn interrupted_conversion_leaves_the_old_song_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (work, song) = (work_path(dir.path(), "mp3"), dir.path().join("a.mp3"));
+        std::fs::write(&song, b"old").unwrap();
+        assert!(publish(&work, &song).await.is_err(), "the work file was never finished");
+        assert_eq!(std::fs::read(&song).unwrap(), b"old");
+        std::fs::write(&work, b"new").unwrap();
+        publish(&work, &song).await.unwrap();
+        assert_eq!(std::fs::read(&song).unwrap(), b"new");
+    }
 }
