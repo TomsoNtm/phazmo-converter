@@ -1817,6 +1817,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
           updateEstimatedFileSize();
         }
       }
+      if (!allowPlaylistInline && trimStartSec > 0) audio.currentTime = trimStartSec;
       adopt(opened);
 
       // Fast Rust waveform peak extraction (~60-120ms via 8kHz mono pipe, zero WebView2 AudioContext stall!)

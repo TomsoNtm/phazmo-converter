@@ -632,11 +632,20 @@ async fn discard_preview_cache(state: State<'_, AppState>, track_id: u64) -> Res
             break guard;
         }
     };
-    match tokio::fs::remove_file(&cached_raw).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
+    // FFmpeg may still read it for the waveform or BPM; a long recording takes some seconds
+    const WAIT_MS: u64 = 200;
+    for _ in 0..(15_000 / WAIT_MS) {
+        match tokio::fs::remove_file(&cached_raw).await {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                tokio::time::sleep(std::time::Duration::from_millis(WAIT_MS)).await;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => return Ok(()),
+        }
     }
+    Err("The old audio is still being analyzed. Try again in a moment.".into())
 }
+const ERROR_SHARING_VIOLATION: i32 = 32;
 
 /// Downloaded audio of a track, shared by the preview, slices and exports for two hours.
 pub(crate) fn preview_cache_path(track_id: u64) -> PathBuf {
