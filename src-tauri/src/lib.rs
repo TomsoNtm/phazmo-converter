@@ -2845,7 +2845,7 @@ pub fn run() {
         tray_notified: Arc::new(AtomicBool::new(false)),
         library_cache: Arc::new(RwLock::new(HashMap::new())),
         library_watch: std::sync::Mutex::new(None),
-        beam: Arc::new(beam::BeamServerState::new()),
+        beam: Arc::new(beam::BeamServerState::default()),
         in_flight_cache: InFlightMap::default(),
         queue: Arc::new(QueueControl::default()),
         deck_audio: std::sync::Mutex::new(None),

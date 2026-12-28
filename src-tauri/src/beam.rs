@@ -1,16 +1,19 @@
 use crate::lan;
+use crate::local_media::{parse_range, ByteRange};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use unicode_normalization::UnicodeNormalization;
 
 /// Guessing a 6-digit PIN needs far more tries than anyone mistypes.
 const MAX_WRONG_PINS: u32 = 20;
 const MAX_REQUEST_HEAD: u64 = 16 * 1024;
+/// A phone opens a few at once; anybody in the network can open thousands.
+const MAX_CONNECTIONS: usize = 64;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +48,16 @@ struct BeamFile {
     filename: String,
     path: PathBuf,
     size_bytes: u64,
+}
+
+impl BeamFile {
+    /// `None` when there is no such file.
+    fn new(path: String) -> Option<Self> {
+        let path = PathBuf::from(path);
+        let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("track.mp3").to_string();
+        Some(Self { filename, path, size_bytes: meta.len() })
+    }
 }
 
 struct Session {
@@ -112,21 +125,14 @@ impl Session {
     }
 }
 
+#[derive(Default)]
 pub struct BeamServerState {
     session: Mutex<Option<Arc<Session>>>,
 }
 
 impl BeamServerState {
-    pub fn new() -> Self {
-        Self {
-            session: Mutex::new(None),
-        }
-    }
-
     pub async fn stop(&self) {
-        if let Some(session) = self.session.lock().await.take() {
-            let _ = session.shutdown.send(true);
-        }
+        self.replace(None).await;
     }
 
     /// None when Beam is not running.
@@ -137,24 +143,9 @@ impl BeamServerState {
     pub async fn start(&self, paths: Vec<String>) -> Result<BeamSessionInfo, String> {
         self.stop().await;
 
-        let mut files = Vec::new();
-        for raw in paths {
-            let p = PathBuf::from(&raw);
-            if let Ok(meta) = std::fs::metadata(&p) {
-                if meta.is_file() {
-                    let fname = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("track.mp3")
-                        .to_string();
-                    files.push(BeamFile {
-                        filename: fname,
-                        path: p,
-                        size_bytes: meta.len(),
-                    });
-                }
-            }
-        }
+        let files: Vec<BeamFile> = tokio::task::spawn_blocking(|| paths.into_iter().filter_map(BeamFile::new).collect())
+            .await
+            .map_err(|e| e.to_string())?;
         if files.is_empty() {
             return Err("No valid audio files to beam.".into());
         }
@@ -180,8 +171,15 @@ impl BeamServerState {
             pin: session.pin.clone(),
             track_count: session.files.len(),
         };
-        *self.session.lock().await = Some(session);
+        self.replace(Some(session)).await;
         Ok(info)
+    }
+
+    /// Only one session may run: the one before is closed.
+    async fn replace(&self, session: Option<Arc<Session>>) {
+        if let Some(old) = std::mem::replace(&mut *self.session.lock().await, session) {
+            let _ = old.shutdown.send(true);
+        }
     }
 }
 
@@ -214,6 +212,7 @@ async fn serve(files: Vec<BeamFile>) -> Result<(u16, Arc<Session>), String> {
     });
 
     let session_task = session.clone();
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -223,9 +222,15 @@ async fn serve(files: Vec<BeamFile>) -> Result<(u16, Arc<Session>), String> {
                     }
                 }
                 accept_res = listener.accept() => {
-                    let Ok((stream, _)) = accept_res else { continue };
+                    let Ok((stream, _)) = accept_res else {
+                        // Out of sockets, for example: do not ask again at full speed
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                     let session = session_task.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
                         let _ = handle_beam_conn(stream, session).await;
                     });
                 }
@@ -263,38 +268,6 @@ fn content_disposition(name: &str) -> String {
         })
         .collect();
     format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
-}
-
-#[derive(Debug, PartialEq)]
-enum ByteRange {
-    Whole,
-    /// First byte and the one after the last.
-    Part(u64, u64),
-    OutOfFile,
-}
-
-/// Only single ranges; anything unusual gets the whole file, as the standard allows.
-fn parse_range(header: Option<&str>, size: u64) -> ByteRange {
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u64>().ok()).flatten();
-    let Some((first, last)) = header
-        .and_then(|h| h.trim().split_once('='))
-        .filter(|(unit, _)| unit.trim().eq_ignore_ascii_case("bytes"))
-        .and_then(|(_, spec)| spec.trim().split_once('-'))
-    else {
-        return ByteRange::Whole;
-    };
-    let (first, last) = (first.trim(), last.trim());
-    let (start, end) = match (digits(first), digits(last)) {
-        (Some(start), None) if last.is_empty() => (start, size),
-        (Some(start), Some(last)) if start <= last => (start, last.saturating_add(1).min(size)),
-        (None, Some(count)) if first.is_empty() => (if count == 0 { size } else { size.saturating_sub(count) }, size),
-        _ => return ByteRange::Whole,
-    };
-    if start >= size {
-        ByteRange::OutOfFile
-    } else {
-        ByteRange::Part(start, end)
-    }
 }
 
 struct Request {
@@ -428,10 +401,10 @@ async fn send_file(
     let range = parse_range(request.range.as_deref().filter(|_| same_file), size);
     let (status, start, end, content_range) = match range {
         ByteRange::Whole => ("200 OK", 0, size, String::new()),
-        ByteRange::Part(start, end) => {
-            ("206 Partial Content", start, end, format!("Content-Range: bytes {}-{}/{}\r\n", start, end - 1, size))
+        ByteRange::Part(first, last) => {
+            ("206 Partial Content", first, last + 1, format!("Content-Range: bytes {first}-{last}/{size}\r\n"))
         }
-        ByteRange::OutOfFile => {
+        ByteRange::Unsatisfiable => {
             let header = format!("Accept-Ranges: bytes\r\nContent-Range: bytes */{}\r\n", size);
             return respond(stream, request, "416 Range Not Satisfiable", TEXT, &header, "").await;
         }
@@ -549,32 +522,6 @@ mod tests {
     }
 
     #[test]
-    fn range_header_is_checked_against_the_file() {
-        use ByteRange::*;
-        for (range, wanted) in [
-            ("bytes=0-", Part(0, 100)),
-            ("bytes=40-", Part(40, 100)),
-            ("bytes=40-49", Part(40, 50)),
-            ("bytes=40-9999", Part(40, 100)),
-            ("bytes=-10", Part(90, 100)),
-            ("bytes=-500", Part(0, 100)),
-            ("bytes=99-", Part(99, 100)),
-            ("bytes=100-", OutOfFile),
-            ("bytes=-0", OutOfFile),
-            ("bytes=50-40", Whole),
-            ("bytes=0-1,5-6", Whole),
-            ("bytes=99999999999999999999999-", Whole),
-            ("bytes=+5-", Whole),
-            ("bytes=-", Whole),
-            ("items=5-", Whole),
-        ] {
-            assert_eq!(parse_range(Some(range), 100), wanted, "{range}");
-        }
-        assert_eq!(parse_range(None, 100), Whole);
-        assert_eq!(parse_range(Some("bytes=0-"), 0), OutOfFile);
-    }
-
-    #[test]
     fn file_names_are_safe_in_the_header() {
         let value = content_disposition("Żółć\r\nX: 1\" ąę.mp3");
         assert!(value.is_ascii() && !value.contains('\r') && !value.contains('\n'));
@@ -645,6 +592,33 @@ mod tests {
         assert_eq!((manifest["count"].as_u64(), manifest["files"][0]["filename"].as_str()), (Some(2), Some(NAME)));
         assert_eq!(manifest["files"][0]["downloadPath"].as_str(), Some(beam.file(0).as_str()));
         assert_eq!(beam.get(&format!("/file/9?token={}", beam.session.pin), &[]).await.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_closes_the_old_one() {
+        let (first, second) = (Beam::new().await, Beam::new().await);
+        let state = BeamServerState::default();
+        // Two starts at the same time: both sessions exist before the first one is stored
+        state.replace(Some(first.session.clone())).await;
+        state.replace(Some(second.session.clone())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(Client::new().get(&first.base).send().await.is_err(), "nobody could close it any more");
+        assert_eq!(second.get("/", &[]).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_limited() {
+        let beam = Beam::new().await;
+        let address = beam.base.trim_start_matches("http://").to_string();
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            idle.push(TcpStream::connect(&address).await.unwrap());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(Client::new().get(&beam.base).send().await.is_err());
+        drop(idle);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(beam.get("/", &[]).await.status(), 200);
     }
 
     #[tokio::test]

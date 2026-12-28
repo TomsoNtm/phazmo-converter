@@ -70,21 +70,22 @@ fn mime_for_ext(ext: &str) -> &'static str {
 }
 
 #[derive(Debug, PartialEq)]
-enum ByteRange {
+pub enum ByteRange {
     /// No usable single range: the header must be ignored (RFC 9110)
     Whole,
     Unsatisfiable,
-    /// Inclusive bounds, not capped yet
+    /// First and last byte
     Part(u64, u64),
 }
 
-fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
+pub fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
     let Some((unit, spec)) = value.and_then(|v| v.split_once('=')) else {
         return ByteRange::Whole;
     };
     let Some((start, end)) = spec.trim().split_once('-') else {
         return ByteRange::Whole;
     };
+    let (start, end) = (start.trim(), end.trim());
     let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     if !unit.trim().eq_ignore_ascii_case("bytes") || !is_number(start) || !is_number(end) {
         return ByteRange::Whole;
