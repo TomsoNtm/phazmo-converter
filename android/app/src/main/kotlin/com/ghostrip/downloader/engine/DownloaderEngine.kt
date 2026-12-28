@@ -13,6 +13,7 @@ import com.ghostrip.downloader.data.AppPrefs
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -63,7 +64,11 @@ class DownloaderEngine(private val appContext: Context) {
         onStage: (String) -> Unit,
         onProgress: (Float) -> Unit,
         onTitle: (String) -> Unit,
+        isCancelled: () -> Boolean,
     ): DownloadOutcome = withContext(Dispatchers.IO) {
+        fun stopIfCancelled() {
+            if (isCancelled()) throw CancellationException("Cancelled")
+        }
         ensureInitialized()
 
         val cleanUrl = UrlResolver.extractUrl(rawUrl)
@@ -71,13 +76,17 @@ class DownloaderEngine(private val appContext: Context) {
 
         val target = if (UrlResolver.isDrmCatalogUrl(cleanUrl)) {
             onStage(appContext.getString(R.string.stage_matching))
-            val resolved = UrlResolver.resolveCatalogTrack(cleanUrl)
-                ?: throw IOException("Could not read metadata from this link")
+            val resolved = try {
+                UrlResolver.resolveCatalogTrack(cleanUrl)
+            } catch (_: CollectionLinkException) {
+                throw IOException(appContext.getString(R.string.error_collection_link))
+            } ?: throw IOException("Could not read metadata from this link")
             onTitle(resolved.displayTitle)
             resolved.targetUrlOrQuery
         } else {
             cleanUrl
         }
+        stopIfCancelled()
 
         val stagingDir = File(appContext.cacheDir, "phazmo_$processId").apply {
             if (exists()) deleteRecursively()
@@ -97,7 +106,8 @@ class DownloaderEngine(private val appContext: Context) {
                 addOption("--embed-thumbnail")
                 addOption("--convert-thumbnails", "jpg")
                 addOption("--no-mtime")
-                addOption("--restrict-filenames")
+                addOption("--windows-filenames")
+                addOption("--no-playlist")
                 addOption("--ignore-errors")
             }
 
@@ -111,6 +121,7 @@ class DownloaderEngine(private val appContext: Context) {
                 UrlResolver.parseTitleFromYtDlpLine(line)?.let(onTitle)
             }
 
+            stopIfCancelled()
             val produced = stagingDir.listFiles()
                 ?.filter { it.isFile && it.extension.equals(format.extension, ignoreCase = true) }
                 ?.ifEmpty {
@@ -126,6 +137,7 @@ class DownloaderEngine(private val appContext: Context) {
 
             onStage(appContext.getString(R.string.stage_saving))
             val savedTracks = produced.map { file ->
+                stopIfCancelled()
                 saveAudioFile(file, format)
             }
             DownloadOutcome(savedTracks = savedTracks)

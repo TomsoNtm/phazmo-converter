@@ -86,6 +86,7 @@
     <string name="stage_done">Gotowe</string>
     <string name="stage_cancelled">Anulowano</string>
     <string name="stage_error">Błąd</string>
+    <string name="error_collection_link">Linki do playlist i albumów nie są jeszcze obsługiwane na Androidzie. Udostępnij pojedynczy utwór.</string>
     <string name="saved_single">Zapisano: %1$s</string>
     <string name="saved_multiple">Zapisano %1$d plików</string>
     <string name="ytdlp_updated">yt-dlp zaktualizowany</string>

@@ -59,13 +59,39 @@ class UrlResolverTest {
     }
 
     @Test
+    fun tellsCollectionsFromSingleSongs() {
+        for (url in listOf(
+            "https://open.spotify.com/intl-pl/playlist/abc?si=1",
+            "https://open.spotify.com/album/abc",
+            "https://music.apple.com/pl/album/xyz/123",
+            "https://tidal.com/browse/playlist/1",
+            "https://www.deezer.com/en/album/1",
+        )) assertTrue(url, UrlResolver.isCatalogCollectionUrl(url))
+        for (url in listOf(
+            "https://open.spotify.com/intl-pl/track/abc?si=1",
+            "https://music.apple.com/pl/album/xyz/123?i=456",
+            "https://music.apple.com/pl/song/xyz/456",
+            "https://tidal.com/browse/album/1/track/2",
+        )) assertFalse(url, UrlResolver.isCatalogCollectionUrl(url))
+    }
+
+    @Test
+    fun keepsAppleSongIdWhenStrippingTracking() {
+        assertEquals(
+            "https://music.apple.com/pl/album/xyz/123?i=456",
+            UrlResolver.stripTracking("https://music.apple.com/pl/album/xyz/123?i=456&uo=4"),
+        )
+        assertEquals("https://open.spotify.com/track/a", UrlResolver.stripTracking("https://open.spotify.com/track/a?si=x"))
+    }
+
+    @Test
     fun buildsYtDlpFilenameTemplate() {
         assertEquals(
-            "%(artist,uploader,channel)s - %(title)s.%(ext)s",
+            "%(artist,uploader,channel).60B - %(title).140B.%(ext)s",
             AppPrefs.buildYtDlpOutputTemplate("{artist} - {title}"),
         )
         assertEquals(
-            "%(title)s.%(ext)s",
+            "%(title).140B.%(ext)s",
             AppPrefs.buildYtDlpOutputTemplate("{title}"),
         )
     }

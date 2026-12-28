@@ -128,7 +128,7 @@ class DownloadService : Service() {
                     continue
                 }
 
-                DownloadCoordinator.updateJob(req.jobId) {
+                DownloadCoordinator.updateActiveJob(req.jobId) {
                     it.copy(status = JobStatus.RUNNING, stage = getString(R.string.stage_downloading))
                 }
 
@@ -155,17 +155,18 @@ class DownloadService : Service() {
                         format = req.format,
                         onStage = { stage ->
                             currentStage = stage
-                            DownloadCoordinator.updateJob(req.jobId) { it.copy(stage = stage) }
+                            DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(stage = stage) }
                             pushProgress(-1, force = true)
                         },
                         onProgress = { frac ->
-                            DownloadCoordinator.updateJob(req.jobId) { it.copy(progress = frac) }
+                            DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(progress = frac) }
                             pushProgress((frac * 100).toInt())
                         },
                         onTitle = { title ->
                             currentTitle = title
-                            DownloadCoordinator.updateJob(req.jobId) { it.copy(title = title) }
+                            DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(title = title) }
                         },
+                        isCancelled = { DownloadCoordinator.isCancelled(req.jobId) },
                     )
 
                     val first = outcome.savedTracks.firstOrNull()
@@ -174,7 +175,7 @@ class DownloadService : Service() {
                     } else {
                         getString(R.string.saved_multiple, outcome.savedTracks.size)
                     }
-                    DownloadCoordinator.updateJob(req.jobId) {
+                    DownloadCoordinator.updateActiveJob(req.jobId) {
                         it.copy(
                             stage = getString(R.string.stage_done),
                             progress = 1f,
@@ -200,7 +201,7 @@ class DownloadService : Service() {
                     }
                 } catch (e: Throwable) {
                     if (!DownloadCoordinator.isCancelled(req.jobId)) {
-                        DownloadCoordinator.updateJob(req.jobId) {
+                        DownloadCoordinator.updateActiveJob(req.jobId) {
                             it.copy(
                                 stage = getString(R.string.stage_error),
                                 status = JobStatus.ERROR,
@@ -272,7 +273,8 @@ class DownloadService : Service() {
             getString(R.string.notif_done_batch_text, snapshot.completedFiles, folderName)
         }
 
-        val tapIntent = if (isSingleTrack && snapshot.singleUri != null) {
+        // Before Android 10 the saved file has a file:// URI, which must not leave the app
+        val tapIntent = if (isSingleTrack && snapshot.singleUri?.scheme == "content") {
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(snapshot.singleUri, snapshot.singleMime ?: "audio/*")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -177,9 +177,10 @@ class AppPrefs(context: Context) {
                 .replace('/', '_')
                 .replace('\\', '_')
             val mapped = sanitized
-                .replace("{artist}", "%(artist,uploader,channel)s", ignoreCase = true)
-                .replace("{title}", "%(title)s", ignoreCase = true)
-                .replace("{album}", "%(album)s", ignoreCase = true)
+                .replace("{artist}", "%(artist,uploader,channel).60B", ignoreCase = true)
+                .replace("{title}", "%(title).140B", ignoreCase = true)
+                .replace("{album}", "%(album).40B", ignoreCase = true)
+            // Byte limits keep names under the 255-byte file system limit in any script
             return "$mapped.%(ext)s"
         }
     }

@@ -86,6 +86,7 @@
     <string name="stage_done">Done</string>
     <string name="stage_cancelled">Cancelled</string>
     <string name="stage_error">Error</string>
+    <string name="error_collection_link">Playlist and album links are not supported on Android yet. Share a single track.</string>
     <string name="saved_single">Saved: %1$s</string>
     <string name="saved_multiple">Saved %1$d files</string>
     <string name="ytdlp_updated">yt-dlp updated</string>

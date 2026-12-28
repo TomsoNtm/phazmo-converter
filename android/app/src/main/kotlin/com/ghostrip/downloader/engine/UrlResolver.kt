@@ -10,6 +10,9 @@ data class ResolvedCatalogTrack(
     val targetUrlOrQuery: String,
 )
 
+/** Playlist, album or artist link from a DRM catalog: it has no single matching song. */
+class CollectionLinkException : Exception("Playlist and album links are not supported")
+
 object UrlResolver {
     private val urlRegex = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
     private val videoIdRegex = Regex(""""videoId"\s*:\s*"([A-Za-z0-9_-]{11})"""")
@@ -26,6 +29,26 @@ object UrlResolver {
             lower.contains("music.apple.com/") ||
             lower.contains("tidal.com/") ||
             lower.contains("deezer.com/")
+    }
+
+    private val collectionSegments = setOf("playlist", "album", "artist", "show", "mix", "station", "prerelease")
+
+    internal fun isCatalogCollectionUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        // Apple Music links a single song as /album/<name>/<id>?i=<song id>
+        if (lower.contains("music.apple.com/") && appleSongId(url) != null) return false
+        val segments = lower.substringAfter("://").substringBefore('?').substringBefore('#').split('/').drop(1)
+        return "track" !in segments && "song" !in segments && segments.any { it in collectionSegments }
+    }
+
+    private fun appleSongId(url: String): String? =
+        Regex("""[?&]i=(\d+)""").find(url)?.groupValues?.get(1)
+
+    /** Drop tracking params but keep the song id Apple Music stores in the query. */
+    internal fun stripTracking(url: String): String {
+        val base = url.substringBefore('?').trim()
+        val songId = if (url.lowercase().contains("music.apple.com/")) appleSongId(url) else null
+        return if (songId != null) "$base?i=$songId" else base
     }
 
     fun detectSupportedSourceKey(raw: String): String? {
@@ -53,7 +76,8 @@ object UrlResolver {
         } else {
             rawUrl.trim()
         }
-        val cleanUrl = expandedUrl.substringBefore('?').trim()
+        if (isCatalogCollectionUrl(expandedUrl)) throw CollectionLinkException()
+        val cleanUrl = stripTracking(expandedUrl)
 
         var oembedTitle: String? = null
         if (cleanUrl.lowercase().contains("open.spotify.com/")) {

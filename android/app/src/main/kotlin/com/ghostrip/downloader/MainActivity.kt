@@ -32,6 +32,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val viewModel: MainScreenViewModel by viewModels()
 
+    private var lastClipTimestamp = -1L
+
     @Volatile
     private var headerLogoBounds: Rect? = null
 
@@ -82,8 +84,15 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             val cm = getSystemService(ClipboardManager::class.java)
+            // The description is free to check; read the content once per newly copied text only
+            val desc = cm?.primaryClipDescription ?: return
+            if (!desc.hasMimeType("text/*")) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (desc.timestamp == lastClipTimestamp) return
+                lastClipTimestamp = desc.timestamp
+            }
             val clipText = runCatching {
-                cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
             }.getOrNull()
             viewModel.checkClipboardText(clipText)
         }

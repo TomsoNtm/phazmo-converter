@@ -112,6 +112,11 @@ object DownloadCoordinator {
         _jobs.update { list -> list.map { if (it.id == jobId) transform(it) else it } }
     }
 
+    /** Progress updates from the worker; a job the user cancelled stays cancelled. */
+    fun updateActiveJob(jobId: String, transform: (DownloadJobUi) -> DownloadJobUi) {
+        updateJob(jobId) { if (it.status == JobStatus.CANCELLED) it else transform(it) }
+    }
+
     fun clearFinishedJobs() {
         _jobs.update { list -> list.filter { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED } }
     }
