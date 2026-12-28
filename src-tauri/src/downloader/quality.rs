@@ -1,10 +1,7 @@
+use crate::downloader::ffmpeg::{background_ffmpeg, decode_mono};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::path::Path;
-use tokio::process::Command;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW_LOW_PRIO: u32 = 0x08000000 | 0x00004000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,26 +58,8 @@ pub fn parse_ebur128_summary(stderr: &str) -> (Option<f32>, Option<f32>) {
 
 /// Measure EBU R128 integrated loudness (LUFS) & true peak (dBTP) via fast FFmpeg `ebur128=peak=true`.
 async fn measure_loudness_lufs(ffmpeg_path: &str, path: &Path) -> (Option<f32>, Option<f32>) {
-    let mut cmd = Command::new(ffmpeg_path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
-    cmd.kill_on_drop(true);
-    cmd.args([
-        "-nostdin",
-        "-hide_banner",
-        "-threads",
-        "2",
-        "-i",
-    ])
-    .arg(path)
-    .args([
-        "-vn",
-        "-af",
-        "ebur128=peak=true",
-        "-f",
-        "null",
-        "-",
-    ]);
+    let mut cmd = background_ffmpeg(ffmpeg_path);
+    cmd.args(["-threads", "2", "-i"]).arg(path).args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
     match cmd.output().await {
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -239,6 +218,84 @@ fn parse_ffmpeg_probe_stderr(stderr: &str) -> (Option<f64>, Option<u32>, Option<
     (dur_sec, stream_br.or(overall_br), sample_rate)
 }
 
+#[derive(Default)]
+struct AudioProperties {
+    duration_sec: f64,
+    bitrate_kbps: u32,
+    sample_rate_hz: u32,
+}
+
+/// Quick look at the file header; FFmpeg is asked only for what lofty cannot tell.
+async fn read_properties(ffmpeg_path: &str, path: &Path) -> AudioProperties {
+    let file = path.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || {
+        use lofty::prelude::*;
+        let tagged = lofty::probe::Probe::open(&file).ok()?.read().ok()?;
+        let props = tagged.properties();
+        let bitrate = props.audio_bitrate().filter(|b| *b > 0).or_else(|| props.overall_bitrate());
+        Some(AudioProperties {
+            duration_sec: props.duration().as_secs_f64(),
+            bitrate_kbps: bitrate.unwrap_or(0),
+            sample_rate_hz: props.sample_rate().unwrap_or(0),
+        })
+    });
+    let mut props = read.await.ok().flatten().unwrap_or_default();
+
+    if props.bitrate_kbps == 0 || props.sample_rate_hz == 0 || props.duration_sec <= 0.0 {
+        if let Ok(out) = background_ffmpeg(ffmpeg_path).arg("-i").arg(path).output().await {
+            let (duration, bitrate, rate) = parse_ffmpeg_probe_stderr(&String::from_utf8_lossy(&out.stderr));
+            if props.duration_sec <= 0.0 {
+                props.duration_sec = duration.unwrap_or(0.0);
+            }
+            if props.bitrate_kbps == 0 {
+                props.bitrate_kbps = bitrate.unwrap_or(0);
+            }
+            if props.sample_rate_hz == 0 {
+                props.sample_rate_hz = rate.unwrap_or(0);
+            }
+        }
+    }
+    if props.duration_sec <= 0.0 {
+        props.duration_sec = 60.0;
+    }
+    if props.sample_rate_hz == 0 {
+        props.sample_rate_hz = 44100;
+    }
+    props
+}
+
+/// The frequency limit, measured on six seconds from the first half of the track.
+async fn measure_cutoff(ffmpeg_path: &str, path: &Path, duration_sec: f64) -> Result<(f32, &'static str, &'static str), String> {
+    let start = if duration_sec > 24.0 { (duration_sec * 0.35).min(45.0) } else { 0.0 };
+    let samples = decode_mono(ffmpeg_path, path, Some(start), 6, 44100)
+        .await
+        .map_err(|e| format!("Failed to run FFmpeg analyzer: {}", e))?;
+    if samples.len() < 1024 {
+        return Err("Could not decode audio stream for spectrum analysis.".to_string());
+    }
+    tokio::task::spawn_blocking(move || classify_pcm_cutoff(&samples, 44100.0)).await.map_err(|e| e.to_string())
+}
+
+/// Spectrogram of the whole file as a PNG data URL.
+async fn draw_spectrogram(ffmpeg_path: &str, path: &Path) -> Option<String> {
+    let mut cmd = background_ffmpeg(ffmpeg_path);
+    cmd.args(["-loglevel", "error", "-threads", "2", "-i"]).arg(path).args([
+        "-vn",
+        "-ac",
+        "1",
+        "-lavfi",
+        "showspectrumpic=s=640x240:mode=combined:color=magma:legend=0:scale=log:stop=22000",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "pipe:1",
+    ]);
+    let out = cmd.output().await.ok()?;
+    let is_drawn = out.status.success() && !out.stdout.is_empty();
+    is_drawn.then(|| format!("data:image/png;base64,{}", encode_base64_png(&out.stdout)))
+}
+
 /// Analyze real acoustic frequency cutoff (and optionally render an in-app Mini-Spek spectrogram PNG).
 pub async fn analyze_audio_file(
     ffmpeg_path: &str,
@@ -248,156 +305,23 @@ pub async fn analyze_audio_file(
     if !path.exists() {
         return Err("Audio file not found.".into());
     }
-
-    // Quick header probe via lofty for duration, bitrate, sample rate
-    let p_probe = path.to_path_buf();
-    let (mut dur_sec, mut bitrate_kbps, mut sample_rate_hz) = tokio::task::spawn_blocking(move || {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        if let Ok(tagged) = Probe::open(&p_probe).and_then(|pr| pr.read()) {
-            let props = tagged.properties();
-            let br = props
-                .audio_bitrate()
-                .filter(|&b| b > 0)
-                .or_else(|| props.overall_bitrate().filter(|&b| b > 0))
-                .unwrap_or(0);
-            (
-                props.duration().as_secs_f64(),
-                br,
-                props.sample_rate().unwrap_or(0),
-            )
-        } else {
-            (0.0, 0, 0)
-        }
-    })
-    .await
-    .unwrap_or((0.0, 0, 0));
-
-    // Fallback to FFmpeg header probe if Lofty failed or missed bitrate/sample rate
-    if bitrate_kbps == 0 || sample_rate_hz == 0 || dur_sec <= 0.0 {
-        let mut pcmd = Command::new(ffmpeg_path);
-        #[cfg(target_os = "windows")]
-        pcmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
-        pcmd.kill_on_drop(true);
-        pcmd.args(["-nostdin", "-hide_banner", "-i"]).arg(path);
-        if let Ok(pout) = pcmd.output().await {
-            let stderr = String::from_utf8_lossy(&pout.stderr);
-            let (fdur, fbr, fsr) = parse_ffmpeg_probe_stderr(&stderr);
-            if dur_sec <= 0.0 {
-                dur_sec = fdur.unwrap_or(60.0);
-            }
-            if bitrate_kbps == 0 {
-                bitrate_kbps = fbr.unwrap_or(0);
-            }
-            if sample_rate_hz == 0 {
-                sample_rate_hz = fsr.unwrap_or(44100);
-            }
-        }
-    }
-    if dur_sec <= 0.0 {
-        dur_sec = 60.0;
-    }
-    if sample_rate_hz == 0 {
-        sample_rate_hz = 44100;
-    }
-
-    let seek_sec = if dur_sec > 24.0 { (dur_sec * 0.35).min(45.0) } else { 0.0 };
-
-    // Run ALL 3 lightweight analyses in parallel (6s PCM cutoff + fast ebur128 LUFS + mono showspectrumpic)
-    // so Spek finishes in ~0.35–0.6s instead of ~3.5s!
-    let pcm_fut = async {
-        let mut cmd = Command::new(ffmpeg_path);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
-        cmd.kill_on_drop(true);
-        cmd.args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-            "-ss",
-            &format!("{:.1}", seek_sec),
-            "-t",
-            "6",
-            "-i",
-        ])
-        .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", "44100", "-f", "f32le", "pipe:1"]);
-
-        let out = cmd
-            .output()
-            .await
-            .map_err(|e| format!("Failed to run FFmpeg analyzer: {}", e))?;
-        if !out.status.success() || out.stdout.len() < 4096 {
-            return Err("Could not decode audio stream for spectrum analysis.".to_string());
-        }
-        let raw = out.stdout;
-        tokio::task::spawn_blocking(move || {
-            let mut samples = Vec::with_capacity(raw.len() / 4);
-            for chunk in raw.chunks_exact(4) {
-                samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-            classify_pcm_cutoff(&samples, 44100.0)
-        })
-        .await
-        .map_err(|e| e.to_string())
-    };
-
-    let lufs_fut = measure_loudness_lufs(ffmpeg_path, path);
-    let spek_fut = async {
-        if !include_spectrogram {
-            return None;
-        }
-        let mut scmd = Command::new(ffmpeg_path);
-        #[cfg(target_os = "windows")]
-        scmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
-        scmd.kill_on_drop(true);
-        scmd.args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-vn",
-            "-ac",
-            "1",
-            "-lavfi",
-            "showspectrumpic=s=640x240:mode=combined:color=magma:legend=0:scale=log:stop=22000",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "pipe:1",
-        ]);
-        if let Ok(sout) = scmd.output().await {
-            if sout.status.success() && !sout.stdout.is_empty() {
-                return Some(format!(
-                    "data:image/png;base64,{}",
-                    encode_base64_png(&sout.stdout)
-                ));
-            }
-        }
-        None
-    };
-
-    let (pcm_res, (integrated_lufs, true_peak_db), spectrogram_data_url) =
-        tokio::join!(pcm_fut, lufs_fut, spek_fut);
-    let (cutoff_khz, tier, badge) = pcm_res?;
+    let props = read_properties(ffmpeg_path, path).await;
+    let spectrogram = async { if include_spectrogram { draw_spectrogram(ffmpeg_path, path).await } else { None } };
+    // Side by side, so the window waits only for the slowest of the three
+    let (cutoff, (integrated_lufs, true_peak_db), spectrogram_data_url) = tokio::join!(
+        measure_cutoff(ffmpeg_path, path, props.duration_sec),
+        measure_loudness_lufs(ffmpeg_path, path),
+        spectrogram
+    );
+    let (cutoff_khz, tier, badge) = cutoff?;
 
     Ok(AudioQualityReport {
         cutoff_khz,
         tier: tier.to_string(),
         badge: badge.to_string(),
-        bitrate_kbps,
-        sample_rate_hz,
-        duration_sec: dur_sec,
+        bitrate_kbps: props.bitrate_kbps,
+        sample_rate_hz: props.sample_rate_hz,
+        duration_sec: props.duration_sec,
         integrated_lufs,
         true_peak_db,
         spectrogram_data_url,

@@ -1,11 +1,9 @@
+use crate::downloader::ffmpeg::decode_mono;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::process::Command;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW_LOW_PRIO: u32 = 0x08000000 | 0x00004000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,7 +88,7 @@ fn onset_bands(pcm: &[f32], sr: f32) -> [(Vec<f32>, Vec<f32>); 3] {
     let (low_k, mid_k) = (coef(150.0), coef(1500.0));
     let (mut l1, mut l2, mut m1, mut m2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut levels: [Vec<f32>; 3] = Default::default();
-    for frame in pcm.chunks_exact(HOP) {
+    for frame in pcm.as_chunks::<HOP>().0 {
         let mut sums = [0.0f32; 3];
         for &s in frame {
             l1 += low_k * (s - l1);
@@ -262,7 +260,7 @@ fn analyze_pcm_in_range(pcm: &[f32], sr: f32, range: (f64, f64)) -> TrackMusical
         let mut slices = 0usize;
         while p + slice_len <= pcm.len() && slices < 28 {
             let sl = &pcm[p..p + slice_len];
-            for pc in 0..12 {
+            for (pc, total) in chroma.iter_mut().enumerate() {
                 let mut e = 0.0f32;
                 for oct in [0, 1, 2] {
                     // MIDI 48 = C3 (130.81 Hz)
@@ -270,7 +268,7 @@ fn analyze_pcm_in_range(pcm: &[f32], sr: f32, range: (f64, f64)) -> TrackMusical
                     let freq = 440.0 * 2.0f32.powf((midi as f32 - 69.0) / 12.0);
                     e += goertzel_energy(sl, sr, freq);
                 }
-                chroma[pc] += e.sqrt();
+                *total += e.sqrt();
             }
             p += step;
             slices += 1;
@@ -328,45 +326,17 @@ pub async fn analyze_track_musical(
     if !path.exists() {
         return Err("Audio file not found.".into());
     }
-    let mut cmd = Command::new(ffmpeg_path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
-    cmd.kill_on_drop(true);
-    // Analyze up to first 90s (plenty for rock-solid BPM + Key, keeps decode <120ms even for 1-hr sets)
-    cmd.args([
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-threads",
-        "2",
-        "-t",
-        "90",
-        "-i",
-    ])
-    .arg(path)
-    .args(["-vn", "-ac", "1", "-ar", "11025", "-f", "f32le", "pipe:1"]);
-
-    let out = cmd
-        .output()
+    // Up to the first 90 s: plenty for BPM and key, and quick even for a set of an hour
+    let samples = decode_mono(ffmpeg_path, path, None, 90, 11025)
         .await
         .map_err(|e| format!("Musical analysis FFmpeg failed: {}", e))?;
-    if !out.status.success() || out.stdout.is_empty() {
+    if samples.is_empty() {
         return Err("Could not decode audio for BPM/Key analysis.".into());
     }
-    if out.stdout.len() < 3 * 11025 * 4 {
+    if samples.len() < 3 * 11025 {
         return Err("The file is too short to measure BPM and key.".into());
     }
-    let raw = out.stdout;
-    tokio::task::spawn_blocking(move || {
-        let mut samples = Vec::with_capacity(raw.len() / 4);
-        for chunk in raw.chunks_exact(4) {
-            samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        analyze_pcm_musical(&samples, 11025.0)
-    })
-    .await
-    .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || analyze_pcm_musical(&samples, 11025.0)).await.map_err(|e| e.to_string())
 }
 
 /// Continue the constant-tempo beat grid past the analyzed 90 s up to the end of the track.
@@ -396,13 +366,11 @@ pub fn append_wav_beat_markers(
     if beat_times_sec.is_empty() {
         return Ok(());
     }
-    let mut data = std::fs::read(wav_path).map_err(|e| e.to_string())?;
-    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(wav_path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0u8; 12];
+    if len < 44 || file.read_exact(&mut head).is_err() || &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
         return Err("Not a valid RIFF WAVE file".into());
-    }
-    // Ensure even byte alignment before appending RIFF chunks
-    if data.len() % 2 == 1 {
-        data.push(0);
     }
 
     let count = beat_times_sec.len().min(MAX_WAV_MARKERS) as u32;
@@ -445,14 +413,15 @@ pub fn append_wav_beat_markers(
     list_chunk.extend_from_slice(&(adtl_body.len() as u32).to_le_bytes());
     list_chunk.extend_from_slice(&adtl_body);
 
-    data.extend_from_slice(&cue_chunk);
-    data.extend_from_slice(&list_chunk);
-
-    // Update top-level RIFF size (total_len - 8)
-    let riff_size = (data.len() - 8) as u32;
-    data[4..8].copy_from_slice(&riff_size.to_le_bytes());
-    std::fs::write(wav_path, &data).map_err(|e| e.to_string())?;
-    Ok(())
+    // Only the end and the size field are written: a long WAV may be larger than the memory
+    let padding = (len % 2) as usize; // chunks start at even positions
+    let added = [&[0u8][..padding], &cue_chunk, &list_chunk].concat();
+    let riff_size = u32::try_from(len + added.len() as u64 - 8).map_err(|_| "The WAV file is too long for markers.")?;
+    file.seek(SeekFrom::End(0))
+        .and_then(|_| file.write_all(&added))
+        .and_then(|_| file.seek(SeekFrom::Start(4)))
+        .and_then(|_| file.write_all(&riff_size.to_le_bytes()))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
