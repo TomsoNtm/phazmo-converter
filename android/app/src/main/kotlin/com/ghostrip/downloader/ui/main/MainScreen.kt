@@ -7,7 +7,6 @@ import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
-import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -55,11 +54,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.LibraryMusic
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -116,6 +110,12 @@ import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.JobStatus
+import com.ghostrip.downloader.ui.ContentPaste
+import com.ghostrip.downloader.ui.Download
+import com.ghostrip.downloader.ui.FolderOpen
+import com.ghostrip.downloader.ui.LibraryMusic
+import com.ghostrip.downloader.ui.MusicNote
+import com.ghostrip.downloader.ui.Pause
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.AccentOrangeSoft

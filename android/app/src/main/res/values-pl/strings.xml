@@ -3,10 +3,6 @@
     <string name="brand_upper">PHAZMO</string>
 
     <!-- Status & Top Bar -->
-    <string name="status_ready">GOTOWY</string>
-    <string name="status_init">ŁADOWANIE</string>
-    <string name="status_updating">AKTUALIZACJA</string>
-    <string name="status_error">BŁĄD</string>
     <string name="engine_dialog_title">Silnik pobierania</string>
     <string name="engine_dialog_ready">yt-dlp i FFmpeg są gotowe do pracy.</string>
     <string name="engine_dialog_loading">Inicjalizacja wbudowanego yt-dlp i FFmpeg…</string>
@@ -75,14 +71,12 @@
     <string name="notif_done_single_title">Pobrano utwór</string>
     <string name="notif_done_batch_title">Zakończono kolejkę</string>
     <string name="notif_done_batch_text">Zapisano %1$d utworów w %2$s</string>
-    <string name="notif_error_title">Błąd pobierania</string>
 
     <!-- Stages -->
     <string name="stage_queued">W kolejce…</string>
     <string name="stage_matching">Dopasowywanie utworu…</string>
     <string name="stage_downloading">Pobieranie strumienia…</string>
     <string name="stage_converting">Konwersja i tagowanie…</string>
-    <string name="stage_saving">Zapisywanie pliku…</string>
     <string name="stage_done">Gotowe</string>
     <string name="stage_cancelled">Anulowano</string>
     <string name="stage_error">Błąd</string>
