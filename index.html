@@ -300,25 +300,25 @@
 
               <!-- 2x2 Tactile Format Selector -->
               <div class="fmt-grid">
-                <button type="button" class="fmt-btn active" data-fmt="m4a" data-q="best">
+                <button type="button" class="fmt-btn active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
                   <span class="fmt-name">M4A · Best</span>
-                  <span class="fmt-desc">AAC 1:1 Remux</span>
+                  <span class="fmt-desc">Original quality · Recommended</span>
                 </button>
-                <button type="button" class="fmt-btn" data-fmt="mp3" data-q="320">
+                <button type="button" class="fmt-btn" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
                   <span class="fmt-name">MP3 · 320k</span>
-                  <span class="fmt-desc">ID3v2.3 Universal</span>
+                  <span class="fmt-desc">Plays everywhere</span>
                 </button>
-                <button type="button" class="fmt-btn" data-fmt="flac" data-q="best">
+                <button type="button" class="fmt-btn" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best">
                   <span class="fmt-name">FLAC</span>
-                  <span class="fmt-desc">Lossless Archive</span>
+                  <span class="fmt-desc">Large · no gain from streams</span>
                 </button>
-                <button type="button" class="fmt-btn" data-fmt="opus" data-q="best">
+                <button type="button" class="fmt-btn" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best">
                   <span class="fmt-name">OPUS</span>
-                  <span class="fmt-desc">Original Stream</span>
+                  <span class="fmt-desc">Original · smallest files</span>
                 </button>
-                <button type="button" class="fmt-btn fmt-btn-wide" data-fmt="wav" data-q="best">
+                <button type="button" class="fmt-btn fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM" data-fmt="wav" data-q="best">
                   <span class="fmt-name">WAV · 24-bit</span>
-                  <span class="fmt-desc">48 kHz Uncompressed PCM · DAW Ready</span>
+                  <span class="fmt-desc">For DAWs · largest files</span>
                 </button>
               </div>
 
@@ -520,7 +520,7 @@
               <input id="settings-search" class="studio-in lib-search" type="search" placeholder="Search settings…" spellcheck="false" autocomplete="off" />
             </div>
           </div>
-          <div id="settings-empty" class="lib-empty hidden">No matching settings.</div>
+          <div id="settings-empty" class="lib-empty hidden"><span>No matching settings.</span><button id="btn-settings-clear" type="button" class="btn-sec btn-xs">Clear Search</button></div>
 
           <details class="studio-panel settings-acc" open>
             <summary class="settings-acc-head">
@@ -569,13 +569,14 @@
                 <span>YouTube Cookies (18+ Tracks)</span>
                 <select id="select-yt-cookies" class="studio-select">
                   <option value="">Off (Default)</option>
-                  <option value="firefox">Firefox</option>
-                  <option value="chrome">Chrome</option>
-                  <option value="edge">Edge</option>
-                  <option value="brave">Brave</option>
+                  <option value="firefox">Firefox · Recommended</option>
+                  <option value="chrome">Chrome · May not work</option>
+                  <option value="edge">Edge · May not work</option>
+                  <option value="brave">Brave · May not work</option>
                   <option value="opera">Opera</option>
                 </select>
               </div>
+              <p class="setting-note">Log in to YouTube in that browser first. Your cookies stay on this computer.</p>
               <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
               <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
               <label class="check-row"><input id="chk-playlist-file" type="checkbox" checked /><span class="check-box"></span><span>Save Playlist Order in Its Subfolder (.m3u8)</span></label>
@@ -656,6 +657,10 @@
               <div class="inline-setting-row">
                 <span>FFmpeg Engine <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
                 <span id="dep-ffmpeg-state" class="mono-teal">Ready</span>
+              </div>
+              <div class="inline-setting-row">
+                <span>Report a Problem</span>
+                <button id="btn-copy-report" type="button" class="btn-sec">Copy Report</button>
               </div>
               <div class="inline-setting-row">
                 <span>Initial Setup Screen</span>
@@ -933,21 +938,25 @@
         <div class="field-block">
           <span class="mono-label">DEFAULT EXPORT FORMAT</span>
           <div class="fmt-grid">
-            <button type="button" class="fmt-btn ob-fmt active" data-fmt="m4a" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
               <span class="fmt-name">M4A · Best</span>
-              <span class="fmt-desc">AAC 1:1 Remux</span>
+              <span class="fmt-desc">Original quality · Recommended</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" data-fmt="mp3" data-q="320">
+            <button type="button" class="fmt-btn ob-fmt" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
               <span class="fmt-name">MP3 · 320k</span>
-              <span class="fmt-desc">ID3v2.3 Universal</span>
+              <span class="fmt-desc">Plays everywhere</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" data-fmt="flac" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best">
               <span class="fmt-name">FLAC</span>
-              <span class="fmt-desc">Lossless Archive</span>
+              <span class="fmt-desc">Large · no gain from streams</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" data-fmt="opus" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best">
               <span class="fmt-name">OPUS</span>
-              <span class="fmt-desc">Original Stream</span>
+              <span class="fmt-desc">Original · smallest files</span>
+            </button>
+            <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM" data-fmt="wav" data-q="best">
+              <span class="fmt-name">WAV · 24-bit</span>
+              <span class="fmt-desc">For DAWs · largest files</span>
             </button>
           </div>
         </div>
@@ -975,16 +984,15 @@
           <div class="ob-toggles">
             <label class="check-row"><input id="ob-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto BPM &amp; Camelot Key <span class="mono-dim">(embeds TBPM / TKEY)</span></span></label>
             <label class="check-row"><input id="ob-normalize" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness <span class="mono-dim">(-14 LUFS)</span></span></label>
-            <label id="ob-cookies-row" class="check-row hidden"><input id="ob-yt-cookies" type="checkbox" /><span class="check-box"></span><span id="ob-yt-cookies-label">Use browser cookies for YouTube 18+ tracks</span></label>
           </div>
         </div>
 
         <div class="onboard-deps">
           <span class="mono-dim">Audio Engine: <strong id="ob-ff-status" class="mono-teal">Checking…</strong></span>
-          <button id="btn-ob-install-ff" type="button" class="btn-sec btn-sm hidden">Install FFmpeg</button>
         </div>
 
         <div class="tags-actions">
+          <button id="btn-ob-skip" type="button" class="text-btn hidden">Skip for now</button>
           <button id="btn-ob-start" type="button" class="btn-analyze">GET STARTED →</button>
         </div>
       </div>
@@ -1125,20 +1133,20 @@
     <div id="queue-backdrop" class="queue-backdrop hidden"></div>
     <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Download Queue">
       <div class="queue-head">
-        <div>
-          <div class="spek-title">Download Queue</div>
-          <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
-        </div>
-        <div class="queue-head-actions">
-          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
-          <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
+        <div class="queue-item-top">
+          <div class="queue-item-meta">
+            <div class="spek-title">Download Queue</div>
+            <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
+          </div>
           <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
         </div>
-      </div>
-      <div id="queue-failed-bar" class="queue-failed-bar hidden">
-        <button id="btn-queue-filter-failed" type="button" class="btn-sec btn-xs" title="Show failed items only">Failed</button>
-        <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs" title="Retry all failed downloads">Retry Failed</button>
-        <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs hidden" title="Remove failed items from the list">Clear Failed</button>
+        <div id="queue-head-actions" class="queue-head-actions">
+          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
+          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs" title="Retry all failed downloads">Retry Failed</button>
+          <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
+          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs" title="Remove failed items from the list">Clear Failed</button>
+          <button id="btn-queue-filter-failed" type="button" class="filter-pill" title="Show failed items only">Failed</button>
+        </div>
       </div>
       <div id="queue-resume-banner" class="queue-resume-banner hidden">
         <span id="queue-resume-text" class="mono-dim">Interrupted queue saved</span>
@@ -1171,6 +1179,24 @@
         <div class="tags-actions">
           <button id="btn-confirm-cancel" type="button" class="btn-sec">Cancel</button>
           <button id="btn-confirm-ok" type="button" class="btn-analyze">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Problem report: shown first, then copied -->
+    <div id="report-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Copy Report</div>
+            <div class="spek-meta">Titles, artists, links and your name are left out. Nothing is sent.</div>
+          </div>
+          <button id="btn-report-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <pre id="report-text" class="report-text" tabindex="0"></pre>
+        <div class="tags-actions">
+          <button id="btn-report-cancel" type="button" class="btn-sec">Close</button>
+          <button id="btn-report-copy" type="button" class="btn-analyze">COPY</button>
         </div>
       </div>
     </div>

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { $ } from "./dom";
+import { friendlyError } from "./errors";
 import { errorReason, foldText, formatBytes, formatDuration, formatElapsedShort } from "./text";
 import type {
   BgQueueItem, DownloadProgressEvent, LibraryTrack, PlaylistEntry, QueueBatch, QueueHold, SourceCandidate, SourceMatch, TrackInfo,
@@ -41,7 +42,7 @@ export interface QueueHost {
   onSaved(): void;
   onIdle(): void;
   onFinished(error: string | null, onlyCanceled: boolean): void;
-  showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error" }): void;
+  showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string }): void;
   playLibraryTrack(item: LibraryTrack): Promise<void>;
   canPickSource(track: TrackInfo): boolean;
   matchSpecOf(track: TrackInfo): string;
@@ -78,7 +79,7 @@ const queueResumeBanner = $<HTMLDivElement>("queue-resume-banner");
 const queueResumeText = $<HTMLSpanElement>("queue-resume-text");
 const queueCanceledBanner = $<HTMLDivElement>("queue-canceled-banner");
 const queueCanceledText = $<HTMLSpanElement>("queue-canceled-text");
-const queueFailedBar = $<HTMLDivElement>("queue-failed-bar");
+const queueHeadActions = $<HTMLDivElement>("queue-head-actions");
 const queueSummaries = $<HTMLDivElement>("queue-summaries");
 export const openQueueDrawer = () => {
   queueBackdrop.classList.remove("hidden");
@@ -99,6 +100,8 @@ type QueueCardRefs = {
   checkEl?: HTMLDivElement;
   lastStatus: string;
   lastOutputPath?: string;
+  /** Everything the card shows; an equal value needs no DOM work. */
+  sig: string;
 };
 const queueCardMap = new Map<string, QueueCardRefs>();
 
@@ -263,6 +266,18 @@ function queueHoldText(hold: QueueHold): string {
   return `Disk full · ${formatBytes(hold.freeBytes)} free on ${drive}, needs ${formatBytes(hold.neededBytes)}`;
 }
 
+/** "3 saved · 1 failed · 4.1s", with the failed count in red. */
+function setCounts(el: HTMLElement, parts: string[], failed: number, time = "") {
+  el.textContent = parts.join(" · ");
+  if (failed > 0) {
+    const count = document.createElement("span");
+    count.className = "is-failed-count";
+    count.textContent = `${failed} failed`;
+    el.append(parts.length > 0 ? " · " : "", count);
+  }
+  if (time) el.append(`${el.childNodes.length > 0 ? " · " : ""}${time}`);
+}
+
 export function renderQueueDrawer() {
   const activeCount = queue.items.filter((it) => it.status === "queued" || it.status === "running").length;
   const pendingCount = activeCount + queue.unresumed.length;
@@ -285,29 +300,38 @@ export function renderQueueDrawer() {
   queueResumeText.textContent = `${queue.unresumed.length} interrupted ${queue.unresumed.length === 1 ? "download" : "downloads"} saved`;
   renderBatchSummaries();
   if (queue.filter && !queue.items.some((it) => matchesQueueFilter(it))) queue.filter = null;
-  queueFailedBar.classList.toggle("hidden", failedCount === 0);
-  btnQueueFilterFailed.classList.toggle("active", queue.filter !== null);
-  btnQueueClearFailed.classList.toggle("hidden", queue.filter === null);
+  const doneCount = queue.items.filter((it) => it.status === "done").length;
+  const onlyFailed = queue.filter !== null && !queue.filter.check;
+  const showPause = activeCount > 0 || queue.paused;
+  btnQueuePause.classList.toggle("hidden", !showPause);
+  btnQueueRetryFailed.classList.toggle("hidden", failedCount === 0);
+  btnQueueClear.classList.toggle("hidden", doneCount === 0 || onlyFailed);
+  btnQueueClearFailed.classList.toggle("hidden", !onlyFailed);
+  btnQueueFilterFailed.classList.toggle("hidden", failedCount === 0);
+  btnQueueFilterFailed.classList.toggle("active", onlyFailed);
+  btnQueueFilterFailed.textContent = `Failed ${failedCount}`;
+  queueHeadActions.classList.toggle("hidden", !showPause && failedCount === 0 && doneCount === 0);
 
   if (queue.items.length === 0) {
     queueCardMap.clear();
-    queueSub.textContent = "Idle · drop links anytime";
+    queueSub.textContent = queueSub.title = queue.paused ? "Paused" : "Idle · drop links anytime";
     queueList.innerHTML = `<div class="queue-empty">Queue is empty.<br/>Export tracks to run downloads in the background.</div>`;
     return;
   }
-  const doneCount = queue.items.filter((it) => it.status === "done").length;
   const runningCount = queue.items.filter((it) => it.status === "running").length;
-  queueSub.textContent = queue.paused
-    ? runningCount > 0
-      ? `Pausing · finishing ${runningCount} started · ${activeCount - runningCount} waiting`
-      : `Paused · ${activeCount} pending · ${doneCount} done`
-    : queue.hold && activeCount > 0
-      ? queueHoldText(queue.hold)
-    : activeCount > 0
-      ? `${activeCount} active · ${doneCount} completed`
-      : queue.lastElapsed
-        ? `All done · ${doneCount} completed (${queue.lastElapsed})`
-        : `All done · ${doneCount} completed`;
+  const saved = doneCount > 0 ? [`${doneCount} saved`] : [];
+  if (queue.paused && runningCount > 0) {
+    setCounts(queueSub, [`Pausing · finishing ${runningCount} started`, `${activeCount - runningCount} waiting`], 0);
+  } else if (queue.paused) {
+    setCounts(queueSub, ["Paused", `${activeCount} waiting`, ...saved], failedCount);
+  } else if (queue.hold && activeCount > 0) {
+    setCounts(queueSub, [queueHoldText(queue.hold)], 0);
+  } else if (activeCount > 0) {
+    setCounts(queueSub, [`${activeCount} active`, ...saved], failedCount);
+  } else {
+    setCounts(queueSub, canceledCount > 0 ? [...saved, `${canceledCount} canceled`] : saved, failedCount, doneCount > 0 ? queue.lastElapsed : "");
+  }
+  queueSub.title = queueSub.textContent ?? "";
 
   // Clear empty-state placeholder if transitioning from empty -> non-empty
   const emptyEl = queueList.querySelector(".queue-empty");
@@ -338,11 +362,19 @@ export function renderQueueDrawer() {
       bar.appendChild(fillEl);
       card.append(top, bar);
       queueList.appendChild(card);
-      refs = { card, titleEl, subEl, actsEl, fillEl, lastStatus: "", lastOutputPath: undefined };
+      refs = { card, titleEl, subEl, actsEl, fillEl, lastStatus: "", lastOutputPath: undefined, sig: "" };
       queueCardMap.set(item.id, refs);
     }
 
-    refs.card.className = `queue-item${item.status === "done" ? " is-done" : ""}${item.status === "error" ? " is-error" : ""}${matchesQueueFilter(item) ? "" : " hidden"}`;
+    const visible = matchesQueueFilter(item);
+    const sig = [
+      cardState(item), visible, item.progress, item.speedMbps, item.error, item.willRetry, item.elapsedMs, item.outputPath,
+      item.customFilename || item.track.title, item.track.artist, item.source?.url,
+    ].join("|");
+    if (refs.sig === sig) return;
+    refs.sig = sig;
+
+    refs.card.className = `queue-item${item.status === "done" ? " is-done" : ""}${item.status === "error" ? " is-error" : ""}${visible ? "" : " hidden"}`;
     const title = item.customFilename || item.track.title;
     refs.titleEl.textContent = title;
     const artist = item.track.artist && !foldText(title).includes(foldText(item.track.artist)) ? `${item.track.artist} · ` : "";
@@ -362,7 +394,7 @@ export function renderQueueDrawer() {
       refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · Canceled`;
       refs.subEl.title = "";
     } else {
-      refs.subEl.textContent = `${artist}${item.error || "Download failed"}`;
+      refs.subEl.textContent = `${artist}${friendlyError(item.error || "Download failed").text}`;
       refs.subEl.title = item.error || "";
     }
 
@@ -391,16 +423,26 @@ function pruneBatches() {
   queue.batches = queue.batches.filter((b) => (!b.closed && b.saved > 0) || batchItems(b).some(isUnsettled));
 }
 
+let summariesSig = "";
 function renderBatchSummaries() {
-  queueSummaries.innerHTML = "";
   const finished = queue.batches.filter(
     (b) => !b.closed && !batchItems(b).some((it) => it.status === "queued" || it.status === "running")
   );
-  finished.reverse().forEach((batch) => {
+  const reports = finished.reverse().map((batch) => {
     const items = batchItems(batch);
-    const failed = items.filter((it) => it.status === "error");
-    const toCheck = items.filter(needsCheck).length;
-    const canceled = items.filter((it) => it.status === "canceled").length;
+    return {
+      batch,
+      failed: items.filter((it) => it.status === "error"),
+      toCheck: items.filter(needsCheck).length,
+      canceled: items.filter((it) => it.status === "canceled").length,
+    };
+  });
+  // Rebuilt only after a change, so a click or the keyboard focus on a chip is not lost
+  const sig = JSON.stringify([queue.filter, reports.map((r) => [r.batch.id, r.batch.saved, r.batch.elapsedMs, r.toCheck, r.canceled, r.failed.map((it) => it.error)])]);
+  if (sig === summariesSig) return;
+  summariesSig = sig;
+  queueSummaries.innerHTML = "";
+  reports.forEach(({ batch, failed, toCheck, canceled }) => {
     const row = document.createElement("div");
     row.className = "queue-summary";
     const top = document.createElement("div");
@@ -412,12 +454,12 @@ function renderBatchSummaries() {
     title.textContent = title.title = batch.title;
     const sub = document.createElement("div");
     sub.className = "queue-item-sub";
-    sub.textContent = [
-      `${batch.saved} saved`,
-      failed.length > 0 ? `${failed.length} failed` : "",
-      canceled > 0 ? `${canceled} canceled` : "",
-      batch.elapsedMs > 0 ? formatElapsedShort(batch.elapsedMs) : "",
-    ].filter(Boolean).join(" · ");
+    setCounts(
+      sub,
+      canceled > 0 ? [`${batch.saved} saved`, `${canceled} canceled`] : [`${batch.saved} saved`],
+      failed.length,
+      batch.elapsedMs > 0 ? formatElapsedShort(batch.elapsedMs) : ""
+    );
     text.append(title, sub);
     const close = document.createElement("button");
     close.type = "button"; close.className = "win-btn"; close.title = "Close"; close.textContent = "×";
@@ -589,7 +631,6 @@ export function bindQueue(queueHost: QueueHost) {
   btnQueuePause.addEventListener("click", () => {
     queue.paused = !queue.paused;
     invoke("set_queue_paused", { paused: queue.paused }).catch(() => {});
-    btnQueuePause.textContent = queue.paused ? "Resume" : "Pause";
     renderQueueDrawer();
     if (!queue.paused) pumpBackgroundQueue();
   });
@@ -606,7 +647,7 @@ export function bindQueue(queueHost: QueueHost) {
     renderQueueDrawer();
   });
   btnQueueFilterFailed.addEventListener("click", () => {
-    queue.filter = queue.filter ? null : {};
+    queue.filter = queue.filter && !queue.filter.check ? null : {};
     renderQueueDrawer();
   });
   btnQueueRetryFailed.addEventListener("click", () => {
@@ -683,7 +724,7 @@ export async function listenToQueue() {
 
   await listen<QueueHold | null>("queue-hold", (ev) => {
     queue.hold = ev.payload;
-    if (queue.hold) host.showToast(queueHoldText(queue.hold), { type: "warn" });
+    if (queue.hold) host.showToast(queueHoldText(queue.hold), { type: "warn", key: "queue-hold" });
     renderQueueDrawer();
     host.onProgress();
   });
@@ -724,7 +765,7 @@ export async function listenToQueue() {
             : finishedCount > 1
               ? `Downloaded ${finishedCount} tracks in ${queue.lastElapsed}`
               : `Saved track in ${queue.lastElapsed}`;
-        host.showToast(msg);
+        host.showToast(msg, { type: errInBatch > 0 ? "warn" : "ok" });
       }
       queue.batches
         .filter((b) => queue.items.some((it) => it.batchId === b.id && batchIdSet.has(it.id)))
