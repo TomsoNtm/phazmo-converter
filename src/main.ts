@@ -1038,7 +1038,7 @@ function errorReason(error = ""): string {
   const e = error.toLowerCase();
   if (/no match for|safe match/.test(e)) return "No match";
   if (/age-restricted|confirm your age/.test(e)) return "Age-restricted";
-  if (/drm-protected|video unavailable|private video|not available|no audio stream/.test(e)) return "Unavailable";
+  if (/drm[- ]protected|video unavailable|private video|not available|no audio stream/.test(e)) return "Unavailable";
   if (/output folder|finished file|ffmpeg|os error|disk|access is denied|not found on disk|audio file not found/.test(e)) return "File problem";
   if (/network|timed out|timeout|connection|sending request|error decoding|not a bot|did not answer|stalled|incomplete|too many requests|forbidden|http(?: error)? (?:403|429|5\d\d)/.test(e)) return "Network";
   return "Other";
