@@ -9,7 +9,7 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 
 /**
  * The few Material icons that are not in material-icons-core. The library with all of them
- * (material-icons-extended) would add 8 MB to the APK.
+ * (material-icons-extended) would add 4 MB to the APK and 22 MB of code.
  */
 private fun roundedIcon(pathData: String): Lazy<ImageVector> = lazy(LazyThreadSafetyMode.NONE) {
     materialIcon(name = "Rounded") {
