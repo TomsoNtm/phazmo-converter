@@ -1776,9 +1776,10 @@ body.win-maximized .app-shell {
   gap: 2.5px; padding-bottom: 9px;
   background: rgba(10, 10, 14, 0.58); pointer-events: none;
 }
+/* 12 steps of 60 ms, and delays of whole steps: the bars redraw together 17 times a second, not on every frame */
 .lib-eq-overlay span {
   width: 3px; height: 14px; border-radius: 2px; background: var(--primary);
-  transform-origin: bottom; animation: eqBounce 0.75s ease-in-out infinite alternate;
+  transform-origin: bottom; animation: eqBounce 0.72s steps(12) infinite alternate;
 }
 .lib-eq-overlay span:nth-child(2) { animation-delay: 0.18s; height: 18px; }
 .lib-eq-overlay span:nth-child(3) { animation-delay: 0.36s; height: 12px; }
