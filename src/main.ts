@@ -4535,6 +4535,7 @@ function batchScopeLabel(count: number): string {
     const targets = Array.from(selectedLibPaths);
     if (targets.length === 0) return;
     selectedLibPaths.clear();
+    syncLibrarySelection();
     await loadLocalFilesToDeck(targets);
   });
   btnBulkNormalize.addEventListener("click", async () => {
@@ -4871,35 +4872,10 @@ function batchScopeLabel(count: number): string {
           if (order) await writePlaylistFile(folderInput.value, res.title, order);
         } else {
           const batch = createQueueBatch(res.title, folderInput.value, order);
-          fresh.forEach((tr) => {
-            queue.items.push({
-              id: `bg-${queue.seq++}`,
-              batchId: batch.id,
-              track: tr,
-              customFilename: applyFilenameTemplate(tr),
-              trimStartSec: null,
-              trimEndSec: null,
-              fadeInSec: null,
-              fadeOutSec: null,
-              playlistTitle: chkSubfolder.checked ? res.title : null,
-              outputDir: folderInput.value,
-              format: wp.format,
-              quality: wp.quality,
-              embedArtwork: chkArtwork.checked,
-              embedMetadata: chkMetadata.checked,
-              createPlaylistSubfolder: chkSubfolder.checked,
-              normalizeAudio: chkNormalize.checked,
-              flacCompression: Number(selectFlacLevel.value || 5),
-              downloadLyrics: chkDownloadLyrics.checked,
-              encodingSpeed: (selectEncodingSpeed.value as EncodingSpeed) || "balanced",
-              ytCookiesBrowser: selectYtCookies.value || "",
-              sponsorblockEnabled: chkSponsorblock.checked,
-              embedWavMarkers: chkWavMarkers.checked,
-              status: "queued",
-              progress: 0,
-              speedMbps: 0,
-            });
-          });
+          const playlistTitle = chkSubfolder.checked ? res.title : null;
+          queue.items.push(...fresh.map((tr) => ({
+            ...newQueueItem(tr, applyFilenameTemplate(tr), {}, playlistTitle), batchId: batch.id, format: wp.format, quality: wp.quality,
+          })));
           added += fresh.length;
         }
         wp.lastSyncedMs = Date.now();
