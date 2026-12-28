@@ -1228,7 +1228,7 @@ fn extract_spotify_track_id(uri_or_url: &str) -> Option<String> {
 }
 
 fn upgrade_spotify_cover_hd(url: &str) -> String {
-    // Spotify oEmbed returns 300x300 (ab67616d00001e02); swap prefix to 640x640 HD (ab67616d0000b273).
+    // Spotify gives 300x300 (ab67616d00001e02); swap prefix to 640x640 HD (ab67616d0000b273).
     url.replace("ab67616d00001e02", "ab67616d0000b273")
 }
 
@@ -1515,6 +1515,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
     }
 
     let cover = extract_embed_cover(ent);
+    let cover_hd = cover.as_deref().map(upgrade_spotify_cover_hd);
     let year = ent["releaseDate"]["isoString"]
         .as_str()
         .and_then(|s| s.get(0..4))
@@ -1534,7 +1535,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             year,
             permalink_url: permalink_url.clone(),
             artwork_url: cover.clone(),
-            artwork_url_hi_res: cover.clone(),
+            artwork_url_hi_res: cover_hd,
             ..spotify_track(&format!("spotify:track:{}", id), title, &artist, ent["duration"].as_u64().unwrap_or(0))
         };
         return Ok(ResolveResult {
@@ -1612,8 +1613,8 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
                 album: Some(if is_playlist { title } else { &coll_title }.to_string()),
                 year,
                 permalink_url: spotify_track_page(&uri).unwrap_or_else(|| format!("https://open.spotify.com/{}/{}", kind, id)),
-                artwork_url: cover.clone(),
-                artwork_url_hi_res: cover,
+                artwork_url_hi_res: cover.as_deref().map(upgrade_spotify_cover_hd),
+                artwork_url: cover,
                 track_number: (!is_playlist).then_some((idx + 1) as u32),
                 track_total: (!is_playlist).then_some(items.len() as u32),
                 ..spotify_track(
