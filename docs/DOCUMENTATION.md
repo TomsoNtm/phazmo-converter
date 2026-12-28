@@ -1,13 +1,13 @@
-# Phazmo — Pełna Dokumentacja Projektu (`v0.5.5`)
+# Phazmo — Pełna Dokumentacja Projektu (`v0.6.5`)
 
 **Phazmo** to szybki, darmowy i otwartoźródłowy konwerter audio, edytor fal dźwiękowych (trimmer), bezstratny edytor tagów oraz menedżer lokalnej biblioteki muzycznej dla **Windows (Rust + Tauri v2)** z towarzyszącą aplikacją na **Androida (Kotlin + Jetpack Compose)**.
 
 - **Repozytorium:** `https://github.com/TomsoNtm/phazmo-converter`
 - **Autor:** `TomsoNtm`
 - **Licencja:**
-  - **Windows Desktop i kod źródłowy:** MIT (zero bundlowanych binariów; `FFmpeg` i `yt-dlp` są pobierane osobno i uruchamiane jako niezależne procesy CLI w ramach swoich licencji).
+  - **Windows Desktop i kod źródłowy:** GPLv3 (zero bundlowanych binariów; `FFmpeg` i `yt-dlp` są pobierane osobno i uruchamiane jako niezależne procesy CLI w ramach swoich licencji).
   - **Dystrybucja Android APK (`/android`):** zawiera spakowane biblioteki runtime [`youtubedl-android`](https://github.com/JunkFood02/youtubedl-android) (**GPLv3**) oraz [`FFmpeg`](https://ffmpeg.org/) (**LGPL / GPL**), dlatego skompilowany APK podlega warunkom GPLv3/LGPL.
-- **Aktualna wersja:** `1.2.0`
+- **Aktualna wersja:** `0.6.5`
 
 ---
 
@@ -60,7 +60,7 @@
 ### Ustawienia i system (`Settings`)
 - Szablony nazw plików (`{title}`, `{artist} - {title}`, `{year} - {artist} - {title}`) z klikalnymi presetami.
 - Kontrola przezroczystości okna (**Window Glass / Mica** na Windows 11 z automatycznym przełączeniem na ostry **Solid Darkmatter** na Windows 10).
-- Pełna zmiana rozmiaru okna (`min 900×620`) oraz tryb zmaksymalizowany / pełny ekran (przycisk `□` lub dwuklik w pasek tytułowy).
+- Pełna zmiana rozmiaru okna (`min 960×650`) oraz tryb zmaksymalizowany / pełny ekran (przycisk `□` lub dwuklik w pasek tytułowy).
 - Wbudowany **Update Checker** sprawdzający nowe wydania na GitHub Releases oraz narzędzia do aktualizacji `yt-dlp` i instalacji `FFmpeg`.
 
 ---
@@ -92,7 +92,7 @@ flowchart TB
         PLAYER["Global Docked Player + Trim Deck Canvas"]
     end
 
-    subgraph IPC["Tauri v2 IPC Bridge (32 komendy + eventy)"]
+    subgraph IPC["Tauri v2 IPC Bridge (77 komend + eventy)"]
         CMD["src-tauri/src/lib.rs"]
     end
 
@@ -114,7 +114,7 @@ flowchart TB
 ### Kluczowe decyzje architektoniczne
 - **Rozdzielone pule zasobów (Decoupled Producer-Consumer):**
   - `dl_sem` (pula sieciowa, domyślnie `concurrency` 1–6) zwalnia slot **natychmiast** po pobraniu pliku z sieci, zanim jeszcze zacznie się konwersja FFmpeg.
-  - `cpu_sem` (ważona pula CPU = `clamp(cores / 2, 1, 4)`): lekki bezstratny remux (`-c:a copy`) pobiera **1 permit**, a ciężki transkod (`MP3 320k`, `M4A AAC`, `FLAC`, `-14 LUFS`, `trim/fade`) pobiera **2 permity**. Wszystkie procesy FFmpeg startują z priorytetem `BELOW_NORMAL_PRIORITY_CLASS` i `-threads 2`, żeby Windows i UI działały płynnie przy 60 FPS.
+  - `cpu_sem` (ważona pula CPU, 2–8 permitów zależnie od `Encoding speed` i liczby rdzeni): lekki bezstratny remux (`-c:a copy`) pobiera **1 permit**, a ciężki transkod (`MP3 320k`, `M4A AAC`, `FLAC`, `-14 LUFS`, `trim/fade`) pobiera **2 permity**. Wszystkie procesy FFmpeg startują z priorytetem `BELOW_NORMAL_PRIORITY_CLASS` i `-threads 2`, żeby Windows i UI działały płynnie przy 60 FPS.
 - **Izolowane tokeny anulowania per batch:** każde wywołanie `start_download` dostaje własny `Arc<AtomicBool>`, więc anulowanie jednej paczki i natychmiastowy restart kolejnej nigdy nie powodują wyścigu ani zatrucia nowego batcha.
 - **0% zużycia zasobów w zasobniku:** pętla 60 FPS animacji ASCII/EQ automatycznie zatrzymuje się przy `document.hidden`, a opcjonalny demon Python sam usypia się po 5 minutach bezczynności (`0 MB` RAM).
 
@@ -128,7 +128,7 @@ flowchart TB
    - Ponieważ embed Spotify ucina playlisty do 100 utworów, dla playlist wykorzystuje anonimowy `accessToken` z sesji embeda i stronicuje **wszystkie utwory** równolegle po 100 przez **Spotify Pathfinder GraphQL (`fetchPlaylistContents`)** — od razu z prawdziwymi nazwami albumów i okładkami `640×640`.
 2. **Dopasowywanie audio dla Spotify (`resolve_ytmatch_url`):**
    - **Sesyjny cache w RAM (`YTMATCH_SESSION_CACHE`):** powtórzone lub zrestartowane utwory rozwiązują się w **0 ms**.
-   - **Tier 0 — YouTube Music InnerTube (`WEB_REMIX`):** bezpośredni POST po oficjalne *Art Tracks* (~0.35 s) z **10-minutowym bezpiecznikiem (circuit breaker)** na `HTTP 403/429` lub 4 s timeout (tarpit Google).
+   - **Tier 0 — YouTube Music InnerTube (`WEB_REMIX`):** bezpośredni POST po oficjalne *Art Tracks* (~0.35 s) z **60-sekundowym bezpiecznikiem (circuit breaker)** na `HTTP 403/429` lub 4 s timeout (tarpit Google).
    - **Tier 0.5 — Czysto Rustowy YouTube HTML Search (`GET youtube.com/results`):** parsuje `ytInitialData` w ~0.45 s — całkowicie odporny na 403 tarpit InnerTube i nie wymaga uruchamiania `yt-dlp.exe`.
    - **Tier 1–5 — Fallback `yt-dlp` CLI:** używany wyłącznie wtedy, gdy szybkie warstwy HTTP nie osiągną progu pewności punktacji.
    - **Scorer (`score_yt_music_candidate`):** weryfikuje czas trwania względem Spotify (odrzuca 30-sekundowe preview), premiuje kanały `- Topic` i *Art Tracks*, a odrzuca remixy, mashupy, slowed/reverb, nightcore i teledyski (dopasowanie całych słów, bez fałszywych kar dla słów jak `Discover` czy `Smash`).
@@ -170,11 +170,11 @@ phazmo-converter/
 │   └── styles.css                      # Design system Darkmatter Studio + tryb Solid Darkmatter (Win10) + Maximized
 ├── src-tauri/
 │   ├── Cargo.toml                      # Zależności Rust (tauri v2, tokio, reqwest, lofty, regex, window-vibrancy, drag...)
-│   ├── tauri.conf.json                 # Konfiguracja okna (960×680, min 900×620, resizable, maximizable, NSIS bundle)
+│   ├── tauri.conf.json                 # Konfiguracja okna (1000×700, min 960×650, resizable, maximizable, NSIS bundle)
 │   ├── capabilities/default.json       # Uprawnienia Tauri v2 (window minimize/maximize/close/drag, dialog, opener)
 │   └── src/
 │       ├── main.rs                     # Punkt wejścia desktop
-│       ├── lib.rs                      # Rejestracja 32 komend Tauri IPC, System Tray, Mica/Glass, Update Checker, Watcher
+│       ├── lib.rs                      # Rejestracja 77 komend Tauri IPC, System Tray, Mica/Glass, Update Checker, Watcher
 │       ├── models.rs                   # Struktury danych IPC (AppConfig, TrackInfo, DownloadBatchRequest, LibraryTrack...)
 │       ├── downloader/
 │       │   ├── engine.rs               # Orkiestracja batcha, pule dl_sem/cpu_sem, detekcja kodeka, unique_path
@@ -197,10 +197,10 @@ phazmo-converter/
 │   └── app/src/main/kotlin/com/ghostrip/downloader/
 │       ├── MainActivity.kt             # Główne Activity + Splash + obsługa schowka
 │       ├── ShareSheetActivity.kt       # Szybkie pobieranie z menu „Udostępnij” na Androidzie
-│       ├── data/AppPrefs.kt            # Preferencje DataStore + skaner MediaStore/SAF
-│       ├── engine/                     # AudioFormat.kt, DownloaderEngine.kt (youtubedl-android), UrlResolver.kt
-│       ├── service/                    # DownloadService.kt (Foreground Service), DownloadCoordinator.kt
-│       └── ui/                         # MainScreen.kt, MainScreenViewModel.kt, theme/
+│       ├── data/AppPrefs.kt            # Preferencje (SharedPreferences) + skaner MediaStore/SAF
+│       ├── engine/                     # DownloaderEngine.kt (youtubedl-android), UrlResolver.kt, TrackMatcher.kt, BeamClient.kt (odbiór z PC)...
+│       ├── service/                    # DownloadService.kt (Foreground Service), DownloadCoordinator.kt, UnfinishedJobs.kt
+│       └── ui/                         # MainScreen.kt, MainScreenViewModel.kt, InAppPlayer.kt, AsciiArt.kt, theme/
 └── docs/
     ├── DOCUMENTATION.md                # Ten dokument
     ├── hero-banner.png                 # Grafika główna repozytorium
@@ -211,16 +211,16 @@ phazmo-converter/
 
 ## 7. Referencja komend Tauri IPC
 
-Wszystkie komendy eksponowane z `src-tauri/src/lib.rs` do frontendu:
+Najważniejsze komendy eksponowane do frontendu (pełna lista: `generate_handler!` w `src-tauri/src/lib.rs`):
 
 | Kategoria | Komendy IPC |
 | :--- | :--- |
-| **Konfiguracja i okno** | `get_config`, `update_config`, `set_window_glass`, `open_folder`, `open_external_url`, `read_clipboard` |
+| **Konfiguracja i okno** | `get_config`, `update_config`, `set_window_glass`, `open_folder`, `open_external_url`, `get_problem_report` |
 | **Zależności i aktualizacje** | `check_ffmpeg`, `install_ffmpeg`, `get_core_dependencies`, `update_ytdlp_now`, `check_app_update` |
 | **Analiza i pobieranie** | `resolve_url`, `resolve_local_file`, `start_download`, `cancel_downloads`, `clear_duplicate_archive` |
 | **Podgląd i Waveform** | `load_audio_preview`, `fetch_waveform`, `compute_waveform_peaks`, `analyze_audio_quality` |
 | **Biblioteka i pliki** | `list_library`, `read_local_audio`, `read_local_image_data_url`, `reveal_in_explorer`, `delete_library_file`, `start_file_drag`, `trim_local_file`, `normalize_local_file` |
-| **Tagi (pojedyncze i batch)** | `read_file_tags`, `save_file_tags`, `batch_tags_from_filename`, `batch_rename_from_tags`, `batch_set_common_tags` |
+| **Tagi (pojedyncze i batch)** | `read_file_tags`, `save_file_tags`, `preview_batch_tags`, `apply_batch_tags`, `list_batch_undo`, `undo_batch_tags` |
 
 **Zdarzenia (Events) emitowane z backendu:**
 - `download-progress` — postęp (0–100%), etap (`queued`, `downloading`, `converting`, `tagging`, `done`, `error`, `cancelled`), prędkość MB/s i ścieżka wyjściowa.
@@ -243,7 +243,7 @@ Wszystkie komendy eksponowane z `src-tauri/src/lib.rs` do frontendu:
 
 ## 9. Aplikacja mobilna Android (Kotlin + Jetpack Compose)
 
-Kod źródłowy w `android/` dostarcza pełnoprawną aplikację na Androida (`minSdk = 24`, `targetSdk = 35`, architektura `arm64-v8a`):
+Kod źródłowy w `android/` dostarcza pełnoprawną aplikację na Androida (`minSdk = 24`, `targetSdk = 35`, osobne APK dla `arm64-v8a` i `armeabi-v7a` oraz uniwersalny):
 - **Silnik i licencja APK:** [`youtubedl-android`](https://github.com/JunkFood02/youtubedl-android) (**GPLv3**, wbudowany Python + `yt-dlp` + [`FFmpeg`](https://ffmpeg.org/) na **LGPL / GPL**) działający w `DownloadService` (Foreground Service z powiadomieniem o postępie). W przeciwieństwie do wersji Windows Desktop, skompilowany plik APK zawiera te binaria i podlega warunkom licencji GPLv3/LGPL.
 - **Share Sheet:** udostępnienie linku ze Spotify / YouTube / SoundCloud otwiera lekkie okno `ShareSheetActivity` pozwalające pobrać utwór jednym tapnięciem bez otwierania głównej apki.
 - **Biblioteka i SAF:** zapis do `Music/Phazmo` przez MediaStore lub do dowolnego folderu wybranego przez Storage Access Framework (SAF).
@@ -276,8 +276,8 @@ npm run tauri build
 ```
 
 **Artefakty buildu produkcyjnego:**
-- Wersja portable: `src-tauri\target\release\sounddrop.exe` (publikowana w GitHub Releases jako `Phazmo_1.2.0_x64-portable.exe`)
-- Instalator Windows (NSIS): `src-tauri\target\release\bundle\nsis\Phazmo_1.2.0_x64-setup.exe`
+- Wersja portable: `src-tauri\target\release\sounddrop.exe` (publikowana w GitHub Releases jako `Phazmo_0.6.5_x64-portable.exe`)
+- Instalator Windows (NSIS): `src-tauri\target\release\bundle\nsis\Phazmo_0.6.5_x64-setup.exe`
 
 ---
 

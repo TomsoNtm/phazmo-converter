@@ -1,25 +1,59 @@
 use crate::models::{AudioFormat, AudioQuality, FfmpegDownloadEvent, FfmpegStatus, StreamCodec};
+use crate::temp_files::TempFile;
+use crate::universal::checksum;
 use futures::StreamExt;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
+
+/// FFmpeg without a window, behind the programs the user works with, stopped when it is dropped.
+pub fn background_ffmpeg(ffmpeg_path: &str) -> Command {
+    let mut cmd = Command::new(ffmpeg_path);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    cmd.kill_on_drop(true);
+    cmd.args(["-nostdin", "-hide_banner"]);
+    cmd
+}
+
+/// Up to `seconds` of a file as mono samples. Empty when FFmpeg cannot read the file.
+pub async fn decode_mono(ffmpeg_path: &str, path: &Path, start: Option<f64>, seconds: u32, rate: u32) -> std::io::Result<Vec<f32>> {
+    let mut cmd = background_ffmpeg(ffmpeg_path);
+    cmd.args(["-loglevel", "error", "-threads", "2"]);
+    if let Some(start) = start {
+        cmd.args(["-ss", &format!("{:.1}", start)]);
+    }
+    cmd.args(["-t", &seconds.to_string(), "-i"]).arg(path);
+    cmd.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"]);
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(out.stdout.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
 
 #[derive(Debug, Error)]
 pub enum FfmpegError {
-    #[error("FFmpeg nie został znaleziony. Kliknij 'Pobierz FFmpeg', aby zainstalować go automatycznie.")]
+    #[error("FFmpeg was not found. Install it from the bar at the top.")]
     NotFound,
-    #[error("Błąd sieciowy podczas pobierania FFmpeg: {0}")]
+    #[error("Network error while downloading FFmpeg: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Błąd operacji na plikach: {0}")]
+    #[error("File error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Błąd rozpakowywania archiwum FFmpeg: {0}")]
+    #[error("Could not unpack the FFmpeg archive: {0}")]
     Zip(#[from] zip::result::ZipError),
-    #[error("FFmpeg zakończył się błędem: {0}")]
+    #[error("The FFmpeg download could not be verified: {0}")]
+    Checksum(String),
+    #[error("FFmpeg failed: {0}")]
     ProcessFailed(String),
 }
 
@@ -109,158 +143,121 @@ async fn probe_version(path: &Path) -> Option<String> {
     Some(first_line)
 }
 
+/// Builds of FFmpeg and the SHA-256 lists their authors publish. GitHub goes first: its archive is larger, but
+/// the other server sent 0.14 MB/s where GitHub sent 100 (2026-12-28).
+const FFMPEG_SOURCES: [(&str, &str); 2] = [
+    (
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+    ),
+    (
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+    ),
+];
+
 /// Download a standalone Windows ffmpeg.exe into %APPDATA%/SoundDrop/bin/ffmpeg.exe
-pub async fn download_ffmpeg<F>(http: &Client, mut on_progress: F) -> Result<PathBuf, FfmpegError>
+pub async fn download_ffmpeg<F>(http: &Client, on_progress: F) -> Result<PathBuf, FfmpegError>
 where
     F: FnMut(FfmpegDownloadEvent),
 {
-    let bin_dir = app_bin_dir();
+    install_ffmpeg_from(http, &FFMPEG_SOURCES, local_ffmpeg_path(), on_progress).await
+}
+
+/// The old ffmpeg.exe is replaced only by a file from an archive that matches its checksum.
+async fn install_ffmpeg_from<F>(
+    http: &Client,
+    sources: &[(&str, &str)],
+    target_exe: PathBuf,
+    mut on_progress: F,
+) -> Result<PathBuf, FfmpegError>
+where
+    F: FnMut(FfmpegDownloadEvent),
+{
+    let bin_dir = target_exe.parent().map(Path::to_path_buf).unwrap_or_default();
     tokio::fs::create_dir_all(&bin_dir).await?;
-    let target_exe = local_ffmpeg_path();
 
-    let urls = [
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    ];
-
-    let mut last_err: Option<FfmpegError> = None;
-    for url in urls {
-        on_progress(FfmpegDownloadEvent {
-            stage: "downloading".into(),
-            progress: 0.0,
-            message: "Pobieranie FFmpeg...".into(),
-        });
-
-        let resp = match http.get(url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                last_err = Some(FfmpegError::ProcessFailed(format!("HTTP {}", r.status())));
-                continue;
-            }
-            Err(e) => {
-                last_err = Some(FfmpegError::Http(e));
-                continue;
-            }
-        };
-
-        let total = resp.content_length().unwrap_or(0);
-        let zip_path = bin_dir.join(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4()));
-        let mut file = match tokio::fs::File::create(&zip_path).await {
-            Ok(f) => f,
-            Err(e) => {
-                last_err = Some(FfmpegError::Io(e));
-                continue;
-            }
-        };
-        let mut stream = resp.bytes_stream();
-        let mut downloaded: u64 = 0;
-        let mut stream_failed = false;
-
-        while let Some(chunk) = stream.next().await {
-            let bytes = match chunk {
-                Ok(b) => b,
-                Err(e) => {
-                    last_err = Some(FfmpegError::Http(e));
-                    stream_failed = true;
-                    break;
-                }
-            };
-            if let Err(e) = file.write_all(&bytes).await {
-                last_err = Some(FfmpegError::Io(e));
-                stream_failed = true;
-                break;
-            }
-            downloaded += bytes.len() as u64;
-            if total > 0 {
-                let pct = (downloaded as f32 / total as f32) * 90.0;
-                on_progress(FfmpegDownloadEvent {
-                    stage: "downloading".into(),
-                    progress: pct,
-                    message: format!(
-                        "Pobieranie FFmpeg... {:.1} / {:.1} MB",
-                        downloaded as f64 / 1_048_576.0,
-                        total as f64 / 1_048_576.0
-                    ),
-                });
-            }
-        }
-        let flush_res = file.flush().await;
-        drop(file);
-        if stream_failed {
-            let _ = tokio::fs::remove_file(&zip_path).await;
-            continue;
-        }
-        if let Err(e) = flush_res {
-            let _ = tokio::fs::remove_file(&zip_path).await;
-            last_err = Some(FfmpegError::Io(e));
-            continue;
-        }
-
-        on_progress(FfmpegDownloadEvent {
-            stage: "extracting".into(),
-            progress: 92.0,
-            message: "Wypakowywanie ffmpeg.exe...".into(),
-        });
-
-        let zip_path_clone = zip_path.clone();
-        let target_clone = target_exe.clone();
-        let extract_res = tokio::task::spawn_blocking(move || -> Result<(), FfmpegError> {
-            let f = std::fs::File::open(&zip_path_clone)?;
-            let mut archive = zip::ZipArchive::new(f)?;
-            for i in 0..archive.len() {
-                let mut entry = archive.by_index(i)?;
-                let name = entry.name().replace('\\', "/");
-                if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
-                    let tmp_exe = target_clone.with_file_name(format!(
-                        "ffmpeg.{}.tmp",
-                        uuid::Uuid::new_v4()
-                    ));
-                    let copy_res = (|| -> Result<(), std::io::Error> {
-                        let mut out = std::fs::File::create(&tmp_exe)?;
-                        std::io::copy(&mut entry, &mut out)?;
-                        out.sync_all()?;
-                        Ok(())
-                    })();
-                    if let Err(e) = copy_res {
-                        let _ = std::fs::remove_file(&tmp_exe);
-                        return Err(FfmpegError::Io(e));
-                    }
-                    if let Err(e) = std::fs::rename(&tmp_exe, &target_clone) {
-                        let _ = std::fs::remove_file(&tmp_exe);
-                        return Err(FfmpegError::Io(e));
-                    }
-                    return Ok(());
-                }
-            }
-            Err(FfmpegError::ProcessFailed(
-                "Nie znaleziono ffmpeg.exe w archiwum".into(),
-            ))
-        })
-        .await
-        .map_err(|e| FfmpegError::ProcessFailed(e.to_string()));
-
-        let _ = tokio::fs::remove_file(&zip_path).await;
-
-        match extract_res {
-            Ok(Ok(())) => {
-                invalidate_ffmpeg_cache().await;
-                on_progress(FfmpegDownloadEvent {
-                    stage: "ready".into(),
-                    progress: 100.0,
-                    message: "FFmpeg gotowy!".into(),
-                });
-                return Ok(target_exe);
-            }
-            Ok(Err(e)) => {
-                last_err = Some(e);
-            }
-            Err(e) => {
-                last_err = Some(e);
-            }
+    let mut last_err = FfmpegError::NotFound;
+    for &(url, sums_url) in sources {
+        match install_from_archive(http, url, sums_url, &target_exe, &mut on_progress).await {
+            Ok(()) => return Ok(target_exe),
+            Err(e) => last_err = e,
         }
     }
+    Err(last_err)
+}
 
-    Err(last_err.unwrap_or(FfmpegError::NotFound))
+async fn install_from_archive(
+    http: &Client,
+    url: &str,
+    sums_url: &str,
+    target_exe: &Path,
+    on_progress: &mut impl FnMut(FfmpegDownloadEvent),
+) -> Result<(), FfmpegError> {
+    let mut report = |stage: &str, progress: f32, message: String| {
+        on_progress(FfmpegDownloadEvent { stage: stage.into(), progress, message });
+    };
+    report("downloading", 0.0, "Downloading FFmpeg...".into());
+    let file_name = url.rsplit('/').next().unwrap_or_default();
+    let wanted_sum = checksum::published_sum(http, sums_url, file_name).await.map_err(FfmpegError::Checksum)?;
+    let resp = http.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(FfmpegError::ProcessFailed(format!("HTTP {}", resp.status())));
+    }
+
+    let zip = TempFile::new(target_exe.with_file_name(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4())));
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(zip.path()).await?;
+    let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+    while let Some(bytes) = stream.next().await {
+        let bytes = bytes?;
+        file.write_all(&bytes).await?;
+        hasher.update(&bytes);
+        downloaded += bytes.len() as u64;
+        // The archive comes in thousands of small parts
+        if total > 0 && (last_report.elapsed().as_millis() >= 100 || downloaded == total) {
+            last_report = Instant::now();
+            let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+            let message = format!("Downloading FFmpeg... {:.1} / {:.1} MB", mb(downloaded), mb(total));
+            report("downloading", downloaded as f32 / total as f32 * 90.0, message);
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    if checksum::hex(&hasher.finalize()) != wanted_sum {
+        return Err(FfmpegError::Checksum("the file does not match its published checksum".into()));
+    }
+
+    report("extracting", 92.0, "Unpacking ffmpeg.exe...".into());
+    let target = target_exe.to_path_buf();
+    tokio::task::spawn_blocking(move || unpack_ffmpeg(zip.path(), &target))
+        .await
+        .map_err(|e| FfmpegError::ProcessFailed(e.to_string()))??;
+    invalidate_ffmpeg_cache().await;
+    report("ready", 100.0, "FFmpeg is ready!".into());
+    Ok(())
+}
+
+/// The old ffmpeg.exe stays until the new one is completely on the disk.
+fn unpack_ffmpeg(zip: &Path, target_exe: &Path) -> Result<(), FfmpegError> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(zip)?)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().replace('\\', "/");
+        if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
+            let unpacked = TempFile::new(target_exe.with_file_name(format!("ffmpeg.{}.tmp", uuid::Uuid::new_v4())));
+            let mut out = std::fs::File::create(unpacked.path())?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(unpacked.path(), target_exe)?;
+            return Ok(());
+        }
+    }
+    Err(FfmpegError::ProcessFailed("ffmpeg.exe was not found in the archive".into()))
 }
 
 /// Decide whether we can losslessly remux (-c:a copy) or need to transcode.
@@ -280,6 +277,18 @@ pub fn can_lossless_remux(
     )
 }
 
+/// Shorter cuts are not made; the editor stops at the same length.
+pub const MIN_CLIP_SEC: f64 = 0.1;
+/// Times are passed to FFmpeg in milliseconds, so anything below one is no change at all.
+const TRIM_EPS_SEC: f64 = 0.0005;
+
+/// The start and end that really cut something off.
+pub fn effective_trim(start: Option<f64>, end: Option<f64>) -> (Option<f64>, Option<f64>) {
+    let start = start.filter(|s| *s > TRIM_EPS_SEC);
+    let end = end.filter(|e| *e - start.unwrap_or(0.0) > MIN_CLIP_SEC - TRIM_EPS_SEC);
+    (start, end)
+}
+
 /// Build the FFmpeg `-af` filter string for optional Fade In, Fade Out, and -14 LUFS Loudnorm.
 pub fn build_audio_filters(
     trim_start_sec: Option<f64>,
@@ -290,11 +299,11 @@ pub fn build_audio_filters(
     normalize_audio: bool,
 ) -> Option<String> {
     let mut filters: Vec<String> = Vec::new();
-    let start = trim_start_sec.unwrap_or(0.0).max(0.0);
-    let explicit_end = trim_end_sec.filter(|e| *e > start + 0.1);
+    let (start, explicit_end) = effective_trim(trim_start_sec, trim_end_sec);
+    let start = start.unwrap_or(0.0);
     let has_known_end = explicit_end.is_some() || total_duration_sec > 0.1;
     let end = explicit_end.unwrap_or_else(|| total_duration_sec.max(start + 1.0));
-    let clip_len = (end - start).max(0.5);
+    let clip_len = (end - start).max(MIN_CLIP_SEC);
 
     if let Some(fi) = fade_in_sec {
         if fi > 0.05 {
@@ -343,21 +352,10 @@ pub async fn process_audio(
     flac_compression: u8,
     ff_threads: u8,
 ) -> Result<(), FfmpegError> {
-    let mut cmd = Command::new(ffmpeg_path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW | 0x00004000); // BELOW_NORMAL_PRIORITY_CLASS
-    cmd.kill_on_drop(true);
+    let mut cmd = background_ffmpeg(ffmpeg_path);
+    cmd.args(["-y", "-loglevel", "error", "-threads", &ff_threads.clamp(1, 4).to_string()]);
 
-    cmd.arg("-y")
-        .arg("-nostdin")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-threads")
-        .arg(ff_threads.clamp(1, 4).to_string());
-
-    let start_val = trim_start_sec.filter(|s| *s > 0.05);
-    let end_val = trim_end_sec.filter(|e| *e > start_val.unwrap_or(0.0) + 0.1);
+    let (start_val, end_val) = effective_trim(trim_start_sec, trim_end_sec);
     let is_trimmed = start_val.is_some() || end_val.is_some();
 
     // Input-side seek before -i ensures timestamps start at 0 for accurate afade=t=in/out
@@ -438,17 +436,130 @@ pub async fn process_audio(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(FfmpegError::ProcessFailed(if stderr.is_empty() {
-            format!("Kod wyjścia: {:?}", out.status.code())
+            format!("Exit code: {:?}", out.status.code())
         } else {
             stderr
         }));
     }
+    if *target_format == AudioFormat::Wav {
+        plain_wav_header(output_path)?;
+    }
     Ok(())
+}
+
+/// FFmpeg marks 24-bit WAV as WAVE_FORMAT_EXTENSIBLE, which some DJ players refuse. For mono and
+/// stereo the plain PCM mark means the same, so only those two header bytes change.
+pub fn plain_wav_header(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head)?;
+    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+        return Ok(false);
+    }
+    let mut pos = 12;
+    while pos + 8 <= len {
+        let mut chunk = [0u8; 8];
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        if &chunk[..4] == b"fmt " {
+            const PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+            let mut fmt = [0u8; 40];
+            if size < 40 || pos + 48 > len {
+                return Ok(false);
+            }
+            file.read_exact(&mut fmt)?;
+            let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            let same_depth = fmt[14..16] == fmt[18..20]; // container bits and used bits
+            if fmt[..2] != [0xFE, 0xFF] || !(1..=2).contains(&channels) || !same_depth || fmt[24..] != PCM {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(pos + 8))?;
+            file.write_all(&[1, 0])?;
+            return Ok(true);
+        }
+        pos += 8 + size + size % 2;
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zip_with(exe: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("ffmpeg-1/bin/ffmpeg.exe", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(exe).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn test_ffmpeg_with_wrong_checksum_keeps_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ffmpeg.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        let (good, bad) = (zip_with(b"new"), zip_with(b"tampered"));
+        let sum = checksum::sha256_hex(&good);
+        let base = checksum::serve_for_test(vec![
+            ("bad.zip", bad),
+            ("bad.sha256", sum.clone().into()),
+            ("good.zip", good),
+            ("list", format!("{sum}  good.zip\n").into()),
+        ])
+        .await;
+        let url = |name: &str| format!("{base}/{name}");
+        let (bad, bad_sum, good, list) = (url("bad.zip"), url("bad.sha256"), url("good.zip"), url("list"));
+        let http = Client::new();
+
+        for sources in [[(bad.as_str(), bad_sum.as_str())], [(good.as_str(), "http://127.0.0.1:1/none")]] {
+            let res = install_ffmpeg_from(&http, &sources, exe.clone(), |_| {}).await;
+            assert!(matches!(res, Err(FfmpegError::Checksum(_))));
+            assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the archive is removed");
+        }
+        // The second source is used when the first one is damaged
+        let sources = [(bad.as_str(), bad_sum.as_str()), (good.as_str(), list.as_str())];
+        install_ffmpeg_from(&http, &sources, exe.clone(), |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+    }
+
+    async fn check_live_source(source: (&str, &str)) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = install_ffmpeg_from(&Client::new(), &[source], dir.path().join("ffmpeg.exe"), |_| {}).await.unwrap();
+        assert!(probe_version(&exe).await.is_some());
+    }
+
+    /// Downloads the real build (208 MB) into a temp folder and runs it.
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_first_ffmpeg_source() {
+        check_live_source(FFMPEG_SOURCES[0]).await;
+    }
+
+    /// 119 MB, but the server can need a quarter of an hour.
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_second_ffmpeg_source() {
+        check_live_source(FFMPEG_SOURCES[1]).await;
+    }
+
+    #[tokio::test]
+    async fn test_conversion_that_cannot_start_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output) = (dir.path().join("in.raw"), dir.path().join("out.mp3"));
+        std::fs::write(&input, b"not audio").unwrap();
+        let ffmpeg = dir.path().join("missing.exe");
+        let res = process_audio(
+            &ffmpeg.to_string_lossy(), &input, &output, &StreamCodec::Aac, &AudioFormat::Mp3, &AudioQuality::Best,
+            None, None, 10.0, None, None, false, 5, 1,
+        )
+        .await;
+        assert!(res.is_err() && !output.exists());
+    }
 
     #[test]
     fn test_remux_decision() {
@@ -485,6 +596,16 @@ mod tests {
     }
 
     #[test]
+    fn test_short_and_exact_cuts_are_kept() {
+        // A tenth of a second, as floating point numbers really arrive
+        assert_eq!(effective_trim(Some(1.1), Some(1.2)), (Some(1.1), Some(1.2)));
+        assert_eq!(effective_trim(Some(0.01), None), (Some(0.01), None), "one 10 ms nudge counts");
+        assert_eq!(effective_trim(Some(0.0), Some(0.0)), (None, None));
+        let f = build_audio_filters(Some(1.0), Some(1.2), 60.0, None, Some(1.0), false).unwrap();
+        assert_eq!(f, "afade=t=out:st=0.100:d=0.100", "the fade stays inside a short clip");
+    }
+
+    #[test]
     fn test_audio_filter_skips_fade_out_when_duration_unknown() {
         // duration=0 and no trim_end_sec must NOT emit afade=t=out (prevents muting after 1s)
         assert_eq!(build_audio_filters(None, None, 0.0, None, Some(3.0), false), None);
@@ -497,5 +618,33 @@ mod tests {
         let f_trim = build_audio_filters(Some(5.0), Some(35.0), 0.0, None, Some(2.0), false)
             .expect("Expected fade-out when trim_end_sec is known");
         assert!(f_trim.contains("afade=t=out:st=28.000:d=2.000"));
+    }
+
+    #[test]
+    fn test_24_bit_wav_gets_a_plain_header_and_keeps_its_audio() {
+        let ff = local_ffmpeg_path();
+        let ff = if ff.exists() { ff.into_os_string() } else { "ffmpeg".into() };
+        let dir = tempfile::tempdir().unwrap();
+        for (channels, patched) in [("1", true), ("2", true), ("6", false)] {
+            let wav = dir.path().join(format!("{channels}.wav"));
+            let made = std::process::Command::new(&ff)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-ac", channels])
+                .args(["-c:a", "pcm_s24le"])
+                .arg(&wav)
+                .status();
+            if !made.is_ok_and(|s| s.success()) {
+                return;
+            }
+            let before = std::fs::read(&wav).unwrap();
+            assert_eq!(before[20..22], [0xFE, 0xFF]);
+            assert_eq!(plain_wav_header(&wav).unwrap(), patched);
+            let after = std::fs::read(&wav).unwrap();
+            assert_eq!(after[20..22], if patched { [1, 0] } else { [0xFE, 0xFF] });
+            assert_eq!((&before[..20], &before[22..]), (&after[..20], &after[22..]));
+            assert!(!plain_wav_header(&wav).unwrap(), "a second run changes nothing");
+            let out = std::process::Command::new(&ff).args(["-v", "error", "-i"]).arg(&wav).args(["-f", "null", "-"]).output();
+            let out = out.unwrap();
+            assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }

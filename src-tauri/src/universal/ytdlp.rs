@@ -3,14 +3,23 @@ use crate::models::{
     TrackInfo,
 };
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
+use crate::trace;
+use crate::universal::cancelled;
+use crate::universal::catalog;
+use crate::universal::checksum;
+use crate::universal::daemon::WarmYtDlpDaemon;
+use crate::universal::js_runtime;
+use crate::universal::matches::{self, SourceMatch};
+use futures::stream::{self, StreamExt};
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -27,9 +36,20 @@ pub fn local_ytdlp_path() -> PathBuf {
         })
 }
 
-static YTDLP_DL_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+/// Serializes yt-dlp downloads and remembers when the last one failed.
+static YTDLP_DL_LOCK: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+const UPDATE_COOLDOWN: Duration = Duration::from_secs(600);
 
-fn is_ytdlp_fresh(local: &Path) -> bool {
+/// Download yt-dlp and replace `local` only if the file matches the checksum its authors published.
+async fn install_ytdlp(http: &Client, release: &str, local: &Path) -> Result<(), String> {
+    let file = if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" };
+    let bytes = checksum::download_ytdlp(http, release, file).await?;
+    checksum::replace_file(local, &bytes)
+        .await
+        .map_err(|e| format!("Failed replacing yt-dlp (close active downloads first): {}", e))
+}
+
+pub(crate) fn is_ytdlp_fresh(local: &Path) -> bool {
     if !local.exists() {
         return false;
     }
@@ -50,39 +70,18 @@ pub async fn ensure_ytdlp(http: &Client) -> Result<String, String> {
         return Ok(local.to_string_lossy().to_string());
     }
 
-    let lock = YTDLP_DL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
+    let mut last_failure = YTDLP_DL_LOCK.lock().await;
 
     // Re-check after acquiring lock in case another task just downloaded it
     if is_ytdlp_fresh(&local) {
         return Ok(local.to_string_lossy().to_string());
     }
 
-    // Download/refresh latest official standalone yt-dlp into %APPDATA%/SoundDrop/bin/yt-dlp.exe
-    if let Some(parent) = local.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let dl_url = if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    };
-    if let Ok(resp) = http.get(dl_url).send().await {
-        if let Ok(ok_resp) = resp.error_for_status() {
-            if let Ok(bytes) = ok_resp.bytes().await {
-                if bytes.len() > 1_000_000 {
-                    let tmp = local.with_file_name(format!("yt-dlp.{}.tmp", uuid::Uuid::new_v4()));
-                    if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                        if tokio::fs::rename(&tmp, &local).await.is_ok() {
-                            return Ok(local.to_string_lossy().to_string());
-                        }
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                    } else {
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                    }
-                }
-            }
-        }
+    // An old copy still works, so a failed update is not repeated for every queued track
+    let recently_failed = last_failure.is_some_and(|t| t.elapsed() < UPDATE_COOLDOWN);
+    if !(local.exists() && recently_failed) {
+        let res = install_ytdlp(http, checksum::YTDLP_RELEASE, &local).await;
+        *last_failure = res.is_err().then(Instant::now);
     }
 
     if local.exists() {
@@ -101,7 +100,7 @@ pub async fn ensure_ytdlp(http: &Client) -> Result<String, String> {
         }
     }
 
-    Err("Nie udało się pobrać ani znaleźć yt-dlp.".into())
+    Err("Could not find or download yt-dlp.".into())
 }
 
 pub async fn get_ytdlp_version() -> Option<String> {
@@ -125,54 +124,15 @@ pub async fn get_ytdlp_version() -> Option<String> {
 }
 
 pub async fn force_update_ytdlp(http: &Client) -> Result<String, String> {
-    let local = local_ytdlp_path();
-    if let Some(parent) = local.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let dl_url = if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    };
-    let resp = http
-        .get(dl_url)
-        .send()
-        .await
-        .map_err(|e| format!("Network error downloading yt-dlp: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub download failed: {}", e))?;
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading yt-dlp binary: {}", e))?;
-    if bytes.len() < 1_000_000 {
-        return Err("Downloaded yt-dlp binary looks incomplete.".into());
-    }
-    let lock = YTDLP_DL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
-    let tmp = local.with_file_name(format!("yt-dlp.{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("Failed writing yt-dlp: {}", e));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, &local).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("Failed replacing yt-dlp.exe (close active downloads first): {}", e));
-    }
+    let mut last_failure = YTDLP_DL_LOCK.lock().await;
+    install_ytdlp(http, checksum::YTDLP_RELEASE, &local_ytdlp_path()).await?;
+    *last_failure = None;
     Ok(get_ytdlp_version().await.unwrap_or_else(|| "latest".into()))
 }
 
 pub fn is_soundcloud_url(raw: &str) -> bool {
     let lower = raw.trim().to_lowercase();
     lower.contains("soundcloud.com/") || lower.contains("on.soundcloud.com/") || lower.contains("snd.sc/")
-}
-
-fn is_drm_catalog_url(raw: &str) -> bool {
-    let lower = raw.trim().to_lowercase();
-    lower.contains("open.spotify.com/")
-        || lower.contains("music.apple.com/")
-        || lower.contains("tidal.com/")
-        || lower.contains("deezer.com/")
 }
 
 fn unescape_html(s: &str) -> String {
@@ -184,28 +144,17 @@ fn unescape_html(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
-fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
-    let esc = regex::escape(name);
-    // Match both attribute orders: property="..." content="..." AND content="..." property="..."
-    let pat1 = format!(r#"<meta[^>]+(?:property|name)="{}"[^>]+content="([^"]+)""#, esc);
-    if let Ok(re) = regex::Regex::new(&pat1) {
-        if let Some(m) = re.captures(html).and_then(|c| c.get(1)) {
-            let v = unescape_html(m.as_str()).trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    let pat2 = format!(r#"<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{}""#, esc);
-    if let Ok(re) = regex::Regex::new(&pat2) {
-        if let Some(m) = re.captures(html).and_then(|c| c.get(1)) {
-            let v = unescape_html(m.as_str()).trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+pub(super) fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
+    let name = regex::escape(name);
+    // Attributes come in both orders: property="..." content="..." AND content="..." property="..."
+    [
+        format!(r#"<meta[^>]+(?:property|name)="{}"[^>]+content="([^"]+)""#, name),
+        format!(r#"<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{}""#, name),
+    ]
+    .iter()
+    .filter_map(|pattern| regex::Regex::new(pattern).ok()?.captures(html)?.get(1))
+    .map(|m| unescape_html(m.as_str()).trim().to_string())
+    .find(|v| !v.is_empty())
 }
 
 use unicode_normalization::UnicodeNormalization;
@@ -217,13 +166,68 @@ fn strip_diacritics_lower(s: &str) -> String {
             'ł' | 'Ł' => 'l',
             _ => ch,
         };
-        if c.is_ascii_alphanumeric() || c == ' ' {
-            out.push(c.to_ascii_lowercase());
+        if c.is_alphanumeric() || c == ' ' {
+            out.extend(c.to_lowercase());
         } else if !unicode_normalization::char::is_combining_mark(c) {
             out.push(' ');
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Artist names of "A, B & C x D" (split on `,`, `&`, `;`, or word-bounded ` x ` / ` × ` —
+/// NEVER on bare `'x'` which breaks "Max", "Alex G", "xxxtentacion"!)
+fn split_artists(artist: &str) -> Vec<String> {
+    static ARTIST_SPLIT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    ARTIST_SPLIT_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)\s*[,&;]\s*|\s+[x×]\s+").unwrap())
+        .split(artist)
+        .map(strip_diacritics_lower)
+        .filter(|s| s.len() >= 2)
+        .collect()
+}
+
+/// Spaces do not count: "U96" is "U 96".
+fn contains_name(haystack: &str, name: &str) -> bool {
+    haystack.contains(name) || (name.len() >= 3 && haystack.replace(' ', "").contains(&name.replace(' ', "")))
+}
+
+/// The upload is on the artist's own channel (or its auto-generated "- Topic" one).
+fn is_artist_channel(entry: &Value, artist: &str) -> bool {
+    let uploader = strip_diacritics_lower(entry["uploader"].as_str().unwrap_or(""));
+    split_artists(artist).iter().any(|a| contains_name(&uploader, a))
+}
+
+/// Recordings that share title, artist and often even length with the studio track but sound different.
+/// Returns which of them a title names, e.g. "Song (Live In Texas)" -> live.
+fn version_marks(title: &str) -> std::collections::HashSet<&'static str> {
+    static RES: std::sync::OnceLock<Vec<(&'static str, regex::Regex)>> = std::sync::OnceLock::new();
+    let res = RES.get_or_init(|| {
+        // "live" and "mix" are also ordinary title words, so they only count in brackets or after a dash
+        [
+            ("live", r"[(\[|][^)\]]*\blive\b|\s[-–|]\s+live\b|\blive (at|in|from|on|performance|sessions?)\b|\bdscvr\b"),
+            ("mix", r"([(\[]|\s[-–]\s)[^)\]]*\bmix\b"),
+            ("instrumental", r"\binstrumental\b"),
+            ("no drums", r"\bdrumless\b"),
+            ("bass boost", r"\bbass ?boost(ed)?\b"),
+            ("pitch", r"\b\d{3} ?hz\b"),
+            ("tempo", r"\buptempo\b"),
+            ("playthrough", r"\bplaythrough\b|\bsound ?check\b"),
+            ("practice", r"\bdance practice\b"),
+            ("chiptune", r"\bmario paint\b|\b8[- ]?bit\b"),
+            ("acoustic", r"\bacoustic\b"),
+            ("a cappella", r"\ba ?cappella\b"),
+            ("alternate", r"[(\[][^)\]]*\balternate\b"),
+        ]
+        .into_iter()
+        .map(|(name, re)| (name, regex::Regex::new(&format!("(?i){re}")).unwrap()))
+        .collect()
+    });
+    static PLAIN_MIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let title = PLAIN_MIX_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)\b(original|extended|album|single) mix\b").unwrap())
+        .replace_all(title, "");
+    res.iter().filter(|(_, re)| re.is_match(&title)).map(|(name, _)| *name).collect()
 }
 
 /// Score a YouTube search entry strictly against target artist, title, and optional Spotify duration.
@@ -260,39 +264,64 @@ pub fn score_yt_music_candidate(
             score += 80;
         } else if ratio >= 0.6 {
             score += 30;
+        } else if title.is_ascii() == tgt_title.is_ascii() {
+            score -= 400; // another song, even by the same artist and with the same length
         } else {
-            score -= 180;
+            score -= 100; // may be the same title written in another script
         }
     }
 
-    // 2. Artist / official channel match (split on `,`, `&`, `;`, or word-bounded ` x ` / ` × ` —
-    // NEVER on bare `'x'` which breaks "Max", "Alex G", "xxxtentacion"!)
-    static ARTIST_SPLIT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let split_re = ARTIST_SPLIT_RE
-        .get_or_init(|| regex::Regex::new(r"(?i)\s*[,&;]\s*|\s+[x×]\s+").unwrap());
-    let artist_parts: Vec<String> = split_re
-        .split(target_artist)
-        .map(strip_diacritics_lower)
-        .filter(|s| s.len() >= 2)
-        .collect();
+    // 2. Artist / official channel match
     let mut artist_matched = false;
-    for part in &artist_parts {
+    for part in &split_artists(target_artist) {
         if uploader == *part || uploader == format!("{} topic", part) {
             score += 150;
             artist_matched = true;
-        } else if uploader.contains(part) {
+        } else if contains_name(&uploader, part) {
             score += 90;
             artist_matched = true;
-        } else if title.contains(part) {
+        } else if contains_name(&title, part) {
             score += 45;
             artist_matched = true;
         }
     }
-    if !artist_matched && !tgt_artist_norm.is_empty() {
+    let off_sec = entry["duration"].as_f64().zip(expected_duration_sec).map(|(got, want)| (got - want).abs());
+    // YouTube's collective channel for tracks without a known artist says nothing either way
+    let no_artist_channel = uploader == "release topic";
+    if !artist_matched && !tgt_artist_norm.is_empty() && !no_artist_channel {
         score -= 90;
+        // Title and length alone are only enough when the length fits to the second
+        if off_sec.is_some_and(|off| off > 1.5) && uploader.is_ascii() == tgt_artist_norm.is_ascii() {
+            score -= 160;
+        }
     }
 
-    if uploader_raw.to_lowercase().ends_with(" - topic") {
+    // "Death" is also contained in "Death Wasn't Your Type": count words that neither the title, the artist
+    // nor the usual upload labels explain. Text in brackets (feat., prod., official video) does not count.
+    static BRACKETS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let brackets_re = BRACKETS_RE.get_or_init(|| regex::Regex::new(r"\([^)]*\)|\[[^\]]*\]").unwrap());
+    let labels = [
+        "official", "music", "video", "audio", "lyrics", "lyric", "visualizer", "feat", "ft", "prod", "hd", "hq", "4k", "x",
+    ];
+    let cand_artist = format!("{} {}", tgt_artist_norm, uploader);
+    let bare_title = strip_diacritics_lower(&brackets_re.replace_all(title_raw, " "));
+    let extra: Vec<&str> = bare_title
+        .split_whitespace()
+        .filter(|w| !labels.contains(w))
+        .filter(|w| !tgt_title.split_whitespace().chain(cand_artist.split_whitespace()).any(|k| k == *w))
+        .collect();
+    let extra_words = extra.len();
+    // "Song 2" is not "Song"
+    if extra.last().is_some_and(|w| ["2", "3", "4", "5", "ii", "iii", "iv"].contains(w)) {
+        score -= 400;
+    }
+    let same_script = title.is_ascii() == tgt_title.is_ascii();
+    let other_title = same_script && extra_words >= 2 && extra_words >= title_words.len();
+    if other_title {
+        score -= 60;
+    }
+
+    if !no_artist_channel && uploader_raw.to_lowercase().ends_with(" - topic") {
         score += 90;
     }
     if entry["is_ytm_song"].as_bool() == Some(true) {
@@ -315,6 +344,10 @@ pub fn score_yt_music_candidate(
                 score += 60;
             } else if diff > 20.0 {
                 score -= 140;
+            }
+            // The length is off and so is the artist or the title: a different song
+            if diff > 10.0 && (!artist_matched || other_title) {
+                score -= 200;
             }
         } else if (45.0..=720.0).contains(&cand_dur) {
             score += 20;
@@ -369,10 +402,14 @@ pub fn score_yt_music_candidate(
         }
     }
     if has_word(&title, "remix") && !has_word(&tgt_title, "remix") {
-        score -= 150;
+        score -= 300;
     }
     if has_word(&title, "cover") && !has_word(&tgt_title, "cover") {
         score -= 70;
+    }
+    // Low enough to search on, high enough to serve when no other recording exists
+    if version_marks(title_raw) != version_marks(target_title) {
+        score -= 300;
     }
     // Prefer clean YouTube Music Art Tracks (direct distributor master) over Music Videos
     // which often have video-editor audio compression, intros, or sound effects.
@@ -386,7 +423,7 @@ pub fn score_yt_music_candidate(
 
     if let Some(views) = entry["view_count"].as_u64() {
         if views > 0 {
-            score += ((views as f64).log10() * 8.0) as i32;
+            score += ((views as f64).log10() * 1.5) as i32; // only breaks ties
         }
     }
 
@@ -409,7 +446,27 @@ pub fn extract_primary_artist(artist: &str) -> String {
         .to_string()
 }
 
-async fn run_ytdlp_flat_search(ytdlp: &str, query: &str) -> Vec<Value> {
+/// Search through the running Python worker, or through yt-dlp.exe while the worker is not available.
+/// `None` = the service did not answer, `Some(vec![])` = nothing found.
+async fn search_with_ytdlp(http: &Client, daemon: Option<&WarmYtDlpDaemon>, query: &str) -> Option<Vec<Value>> {
+    let started = Instant::now();
+    if let Some(daemon) = daemon {
+        let res = daemon.search(query).await;
+        trace::event("search_worker", json!({
+            "ms": trace::ms(started), "found": res.as_ref().ok().map(Vec::len), "error": res.as_ref().err(),
+        }));
+        if let Ok(found) = res {
+            return Some(found);
+        }
+    }
+    let started = Instant::now();
+    let ytdlp = ensure_ytdlp(http).await.ok()?;
+    let found = run_ytdlp_flat_search(&ytdlp, query).await;
+    trace::event("search_cli", json!({ "ms": trace::ms(started), "found": found.as_ref().map(Vec::len) }));
+    found
+}
+
+async fn run_ytdlp_flat_search(ytdlp: &str, query: &str) -> Option<Vec<Value>> {
     let mut cmd = Command::new(ytdlp);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -420,22 +477,12 @@ async fn run_ytdlp_flat_search(ytdlp: &str, query: &str) -> Vec<Value> {
         "--no-warnings",
         query,
     ]);
-    let Ok(out) = cmd.output().await else {
-        return vec![];
-    };
+    let out = cmd.output().await.ok()?;
     if !out.status.success() {
-        return vec![];
+        return None;
     }
-    let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return vec![];
-    };
-    json["entries"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| !e.is_null())
-        .collect()
+    let json = serde_json::from_slice::<Value>(&out.stdout).ok()?;
+    Some(json["entries"].as_array().into_iter().flatten().filter(|e| !e.is_null()).cloned().collect())
 }
 
 fn parse_mmss_to_sec(s: &str) -> Option<f64> {
@@ -578,6 +625,93 @@ fn collect_yt_html_videos(val: &Value, out: &mut Vec<Value>) {
     }
 }
 
+/// YouTube limits searches per IP: after a quick series the requests hang and end in 403, and about a minute
+/// later they work again (measured 2026-12-28).
+const SEARCH_PAUSE: Duration = Duration::from_secs(60);
+
+/// Pauses one search address after a refusal, so a big playlist does not wait for it with every track.
+struct SearchGate(std::sync::Mutex<Option<Instant>>);
+
+impl SearchGate {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// After a pause only one request tries again. The others would hang together with it (3-4 s each), so
+    /// they keep using the next source until it got its answer.
+    fn may_ask(&self) -> bool {
+        let mut paused_until = self.0.lock().unwrap();
+        let now = Instant::now();
+        if paused_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if paused_until.is_some() {
+            *paused_until = Some(now + SEARCH_PAUSE);
+        }
+        true
+    }
+
+    fn answered(&self, ok: bool) {
+        *self.0.lock().unwrap() = (!ok).then(|| Instant::now() + SEARCH_PAUSE);
+    }
+}
+
+/// YouTube's own search API (~0.4s), the one yt-dlp uses for `ytsearch`, without starting a process.
+/// `None` = refused or timed out, `Some(vec![])` = nothing found.
+async fn search_youtube_api(http: &Client, query: &str) -> Option<Vec<Value>> {
+    static GATE: SearchGate = SearchGate::new();
+    if !GATE.may_ask() {
+        return None;
+    }
+    let sent = Instant::now();
+    let body = serde_json::json!({
+        "context": { "client": { "clientName": "WEB", "clientVersion": "2.20260701.01.00", "hl": "en", "gl": "US" } },
+        "query": query,
+        "params": "EgIQAQ==" // videos only
+    });
+    let res = async {
+        http.post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .header("Origin", "https://www.youtube.com")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+            .timeout(Duration::from_secs(3)) // a refused request hangs ~6s before its 403
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    }
+    .await;
+    GATE.answered(res.is_ok());
+    let found = res.as_ref().ok().map(|json| {
+        let mut vids = Vec::new();
+        collect_yt_html_videos(json, &mut vids);
+        vids
+    });
+    trace::event("search_api", json!({
+        "ms": trace::ms(sent), "found": found.as_ref().map(Vec::len), "error": res.err().map(|e| e.to_string()),
+    }));
+    found
+}
+
+/// Search API first, the 4x heavier results page only when the API refuses.
+/// `None` = both refused, so asking again right away is pointless.
+async fn search_youtube(http: &Client, query: &str) -> Option<Vec<Value>> {
+    if let Some(found) = search_youtube_api(http, query).await {
+        return Some(found);
+    }
+    // The page is refused separately; then yt-dlp (~2s) is quicker than waiting ~3s for nothing
+    static GATE: SearchGate = SearchGate::new();
+    if !GATE.may_ask() {
+        return None;
+    }
+    let sent = Instant::now();
+    let found = search_youtube_html(http, query).await;
+    GATE.answered(!found.is_empty());
+    trace::event("search_page", json!({ "ms": trace::ms(sent), "found": found.len() }));
+    (!found.is_empty()).then_some(found)
+}
+
 /// Pure-Rust (~0.45s) YouTube HTML `/results?search_query=` scraper that parses `ytInitialData`
 /// directly — completely bypasses `POST /youtubei/v1/search` HTTP 403 tarpits AND avoids
 /// spawning `yt-dlp.exe`!
@@ -590,7 +724,7 @@ async fn search_youtube_html(http: &Client, query: &str) -> Vec<Value> {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
         )
         .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(std::time::Duration::from_secs(7))
+        .timeout(Duration::from_secs(7))
         .send()
         .await
     else {
@@ -636,8 +770,9 @@ pub async fn search_ytmatch_candidates(http: &Client, query: &str) -> Vec<YtMatc
     if q.is_empty() {
         return vec![];
     }
-    search_youtube_html(http, q)
+    search_youtube(http, q)
         .await
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|v| {
             let id = v["id"].as_str()?.trim().to_string();
@@ -664,17 +799,10 @@ pub async fn search_ytmatch_candidates(http: &Client, query: &str) -> Vec<YtMatc
 
 /// Fast (~0.35s) direct YouTube Music InnerTube official Songs search (no English auto-translation,
 /// no yt-dlp spawn overhead, hits official Art Tracks directly!).
-/// Includes an automatic 10-minute circuit breaker if YouTube returns HTTP 403/429 tarpit so
-/// bulk playlists NEVER stall 7.5s per track waiting on a rate-limited endpoint!
+/// A refusal (HTTP 403/429 or a request that hangs) pauses it for `SEARCH_PAUSE`.
 async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static YTM_BLOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if now_secs < YTM_BLOCKED_UNTIL.load(Ordering::Relaxed) {
+    static GATE: SearchGate = SearchGate::new();
+    if !GATE.may_ask() {
         return vec![];
     }
 
@@ -690,28 +818,27 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
         "query": query,
         "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ=="
     });
+    let sent = Instant::now();
     let resp = match http
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("Origin", "https://music.youtube.com")
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(Duration::from_secs(4))
         .json(&body)
         .send()
         .await
     {
         Ok(r) => r,
-        Err(_) => {
-            // Timeout (e.g. 7.5s Google tarpit) -> trip circuit breaker for 10 min
-            YTM_BLOCKED_UNTIL.store(now_secs + 600, Ordering::Relaxed);
+        Err(e) => {
+            trace::event("ytm_breaker", json!({ "ms": trace::ms(sent), "error": e.to_string() }));
+            GATE.answered(false);
             return vec![];
         }
     };
     let code = resp.status().as_u16();
-    if code == 403 || code == 429 {
-        YTM_BLOCKED_UNTIL.store(now_secs + 600, Ordering::Relaxed);
-        return vec![];
-    }
+    GATE.answered(code != 403 && code != 429);
     if !resp.status().is_success() {
+        trace::event("ytm_http", json!({ "ms": trace::ms(sent), "http": code }));
         return vec![];
     }
     let Ok(json) = resp.json::<Value>().await else {
@@ -723,107 +850,99 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
     songs
 }
 
+/// Same artist and title but clearly another length is usually another version (radio edit, live), so the
+/// search goes on before settling for it.
+fn is_right_length(entry: &Value, expected_dur_sec: Option<f64>) -> bool {
+    match (entry["duration"].as_f64(), expected_dur_sec) {
+        (Some(got), Some(expected)) => (got - expected).abs() <= 5.0,
+        _ => true,
+    }
+}
+
 /// Multi-source cascade fallback:
 /// 0. YouTube Music InnerTube Official Songs (~0.35s, auto-bypassed if 403/429 tarpitted!)
-/// 0.5 Pure-Rust YouTube HTML `/results` search (~0.45s, zero yt-dlp spawn, immune to InnerTube 403!)
+/// 0.5 YouTube search API, or its HTML results page when refused (~0.45s, zero yt-dlp spawn)
 /// 1-5. yt-dlp CLI fallback (YouTube / SoundCloud) only if pure-HTTP tiers fail to find a confident match
 async fn find_best_audio_source(
     http: &Client,
-    ytdlp: &str,
+    daemon: Option<&WarmYtDlpDaemon>,
     artist: &str,
     title: &str,
     expected_dur_sec: Option<f64>,
+    exclude: &[String],
 ) -> Result<(Value, i32, &'static str), String> {
-    let primary = extract_primary_artist(artist);
-    let clean_all = artist.replace(',', " ");
-    let clean_all_norm = clean_all.split_whitespace().collect::<Vec<_>>().join(" ");
+    let excluded = |e: &Value| {
+        ["id", "webpage_url", "url"].iter().filter_map(|k| e[*k].as_str()).any(|v| exclude.iter().any(|x| x == v))
+    };
+    type Found = (Value, i32, &'static str);
+    let mut best: Option<Found> = None;
+    let consider = |best: &mut Option<Found>, entries: Vec<Value>, source: &'static str| {
+        for entry in entries.into_iter().filter(|e| !excluded(e)) {
+            let score = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
+            if best.as_ref().is_none_or(|b| score > b.1) {
+                *best = Some((entry, score, source));
+            }
+        }
+    };
+    let is_sure = |(entry, score, _): &Found, needed: i32| *score >= needed && is_right_length(entry, expected_dur_sec);
 
-    let mut best: Option<(Value, i32, &'static str)> = None;
+    let primary = extract_primary_artist(artist);
+    let all_artists = artist.replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let is_artist_known = !primary.is_empty() && primary.to_lowercase() != "unknown artist";
+    let main_query = if is_artist_known { format!("{} {}", primary, title) } else { title.to_string() };
 
     // Tier 0: Direct YouTube Music official Songs search (~0.35s, zero yt-dlp startup!)
-    let ytm_query = if !primary.is_empty() && primary.to_lowercase() != "unknown artist" {
-        format!("{} {}", primary, title)
-    } else {
-        title.to_string()
-    };
-    for entry in search_ytmusic_songs(http, &ytm_query).await {
-        let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-        let replace = match &best {
-            None => true,
-            Some((_, b_sc, _)) => sc > *b_sc,
-        };
-        if replace {
-            best = Some((entry, sc, "YouTube"));
-        }
-    }
-    if let Some((_, b_sc, _)) = &best {
-        if *b_sc >= 200 {
-            let (e, s, src) = best.unwrap();
-            return Ok((e, s, src));
-        }
+    consider(&mut best, search_ytmusic_songs(http, &main_query).await, "YouTube");
+    if let Some(found) = best.take_if(|b| is_sure(b, 200)) {
+        return Ok(found);
     }
 
-    // Tier 0.5: Pure-Rust YouTube HTML `/results?search_query=` (~0.45s, immune to InnerTube 403 tarpit!)
-    for entry in search_youtube_html(http, &format!("{} topic", ytm_query)).await {
-        let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-        let replace = match &best {
-            None => true,
-            Some((_, b_sc, _)) => sc > *b_sc,
-        };
-        if replace {
-            best = Some((entry, sc, "YouTube"));
+    trace::event("search_html", json!({ "best_so_far": best.as_ref().map(|b| b.1) }));
+    // Tier 0.5: YouTube search without yt-dlp. "topic" favours the official art tracks but can hide small artists.
+    for query in [format!("{} topic", main_query), main_query.clone()] {
+        let Some(entries) = search_youtube(http, &query).await else { break };
+        consider(&mut best, entries, "YouTube");
+        // A copy on a stranger's channel only wins when the second query finds no official upload
+        if let Some(found) = best.take_if(|b| is_sure(b, 160) && is_artist_channel(&b.0, artist)) {
+            return Ok(found);
         }
     }
-    if let Some((_, b_sc, _)) = &best {
-        if *b_sc >= 160 {
-            let (e, s, src) = best.unwrap();
-            return Ok((e, s, src));
-        }
+    if let Some(found) = best.take_if(|b| is_sure(b, 160)) {
+        return Ok(found);
     }
 
-    let mut tiers: Vec<(String, &'static str)> = Vec::new();
-    if !primary.is_empty() && primary.to_lowercase() != "unknown artist" {
-        tiers.push((format!("ytsearch8:{} {}", primary, title), "YouTube"));
-        if clean_all_norm.to_lowercase() != primary.to_lowercase() {
-            tiers.push((format!("ytsearch8:{} {}", clean_all_norm, title), "YouTube"));
+    let mut tiers = vec![(format!("ytsearch8:{}", main_query), "YouTube")];
+    if is_artist_known {
+        if all_artists.to_lowercase() != primary.to_lowercase() {
+            tiers.push((format!("ytsearch8:{} {}", all_artists, title), "YouTube"));
         }
-    }
-    tiers.push((format!("ytsearch8:{}", title), "YouTube"));
-    if !primary.is_empty() && primary.to_lowercase() != "unknown artist" {
-        tiers.push((format!("scsearch8:{} {}", primary, title), "SoundCloud"));
+        tiers.push((format!("ytsearch8:{}", title), "YouTube"));
+        tiers.push((format!("scsearch8:{}", main_query), "SoundCloud"));
     }
     tiers.push((format!("scsearch8:{}", title), "SoundCloud"));
 
+    let mut unanswered = false;
     for (query, source) in tiers {
-        let entries = run_ytdlp_flat_search(ytdlp, &query).await;
-        for entry in entries {
-            let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-            let replace = match &best {
-                None => true,
-                Some((_, b_sc, _)) => sc > *b_sc,
-            };
-            if replace {
-                best = Some((entry, sc, source));
-            }
-        }
+        let entries = search_with_ytdlp(http, daemon, &query).await;
+        unanswered |= entries.is_none() && source == "YouTube";
+        consider(&mut best, entries.unwrap_or_default(), source);
         // Early exit on a high-confidence match (exact title + artist + duration)
-        if let Some((_, b_sc, _)) = &best {
-            if *b_sc >= 160 {
-                break;
-            }
+        if best.as_ref().is_some_and(|b| b.1 >= 160) {
+            break;
         }
     }
 
     match best {
-        Some((entry, sc, src)) if sc >= 40 => Ok((entry, sc, src)),
+        Some(found) if found.1 >= 40 => Ok(found),
+        _ if unanswered => Err("YouTube search did not answer.".into()),
         _ => Err(format!(
-            "Nie znaleziono dopasowania dla „{} — {}” ani na YouTube Music, ani na SoundCloud.",
+            "No match for \"{} — {}\" on YouTube Music or SoundCloud.",
             artist, title
         )),
     }
 }
 
-/// Resolve a Spotify / Apple Music / Tidal / Deezer track link by reading its public oEmbed &
+/// Second way for a Spotify track link, when its embed page fails: reading its public oEmbed &
 /// OpenGraph metadata (title, artist, album, year, cover art) and matching the best source
 /// across YouTube Music and SoundCloud backup via yt-dlp.
 async fn resolve_catalog_via_youtube(
@@ -849,13 +968,7 @@ async fn resolve_catalog_via_youtube(
     }
 
     // 2. Fetch public SSR OpenGraph tags using a non-browser UA so Spotify/Apple serve static meta tags
-    let html = http
-        .get(clean_url)
-        .header("User-Agent", "curl/8.0")
-        .send()
-        .await
-        .ok()
-        .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+    let html = http.get(clean_url).header("User-Agent", "curl/8.0").send().await.ok().filter(|r| r.status().is_success());
 
     let html_text = match html {
         Some(r) => r.text().await.unwrap_or_default(),
@@ -864,7 +977,7 @@ async fn resolve_catalog_via_youtube(
 
     let og_title = extract_meta_tag(&html_text, "og:title")
         .or(oembed_title)
-        .ok_or_else(|| "Nie udało się odczytać tytułu z tego linku (upewnij się, że to publiczny utwór).".to_string())?;
+        .ok_or_else(|| "Could not read the title from this link (make sure the track is public).".to_string())?;
     let og_desc = extract_meta_tag(&html_text, "og:description").unwrap_or_default();
     let og_image = extract_meta_tag(&html_text, "og:image").or(oembed_thumb);
     let musician = extract_meta_tag(&html_text, "music:musician_description");
@@ -887,9 +1000,8 @@ async fn resolve_catalog_via_youtube(
         .find_map(|p| if p.len() == 4 { p.parse::<u32>().ok() } else { None });
 
     // 3. Multi-source cascade search (YT Music Songs -> YouTube -> SoundCloud backup)
-    let ytdlp = ensure_ytdlp(http).await?;
     let (best_entry, _best_score, source_name) =
-        find_best_audio_source(http, &ytdlp, &artist, &og_title, expected_dur_sec).await?;
+        find_best_audio_source(http, None, &artist, &og_title, expected_dur_sec, &[]).await?;
 
     let mut track = parse_ytdlp_track(
         &best_entry,
@@ -937,21 +1049,79 @@ async fn resolve_catalog_via_youtube(
         permalink_url: track.permalink_url.clone(),
         tracks: vec![track],
         duplicate_count: 0,
+        missing_count: 0,
     })
 }
 
-/// Resolve a lazy `ytmatch::<artist>|||<title>|||<duration_sec>` stream spec into a verified
-/// audio page URL using our 5-tier cascade (with in-RAM session cache so restarting a cancelled
-/// playlist resolves already-matched tracks in 0 ms without re-hitting YouTube Music search!).
-pub async fn resolve_ytmatch_url(http: &Client, spec: &str) -> Result<String, String> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    use tokio::sync::RwLock;
+/// What a listener would question about a chosen recording: `(labels, probably wrong)`.
+fn review_match(entry: &Value, artist: &str, title: &str, expected_sec: Option<f64>, score: i32) -> (Vec<String>, bool) {
+    let found_title = entry["title"].as_str().unwrap_or("");
+    let norm_title = strip_diacritics_lower(found_title);
+    let norm_wanted = strip_diacritics_lower(title);
+    let uploader = strip_diacritics_lower(entry["uploader"].as_str().or_else(|| entry["channel"].as_str()).unwrap_or(""));
+    let mut reasons = Vec::new();
+    let mut weak = false;
 
-    static YTMATCH_SESSION_CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
-    let cache = YTMATCH_SESSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(hit) = cache.read().await.get(spec).cloned() {
-        return Ok(hit);
+    let (found_marks, wanted_marks) = (version_marks(found_title), version_marks(title));
+    let mut versions: Vec<String> = found_marks.difference(&wanted_marks).map(|m| m.to_string()).collect();
+    versions.extend(wanted_marks.difference(&found_marks).map(|m| format!("not {m}")));
+    for word in ["remix", "cover", "karaoke", "slowed", "sped up", "nightcore", "mashup", "bootleg", "reverb"] {
+        let has = |t: &str| format!(" {t} ").contains(&format!(" {word} "));
+        if has(&norm_title) && !has(&norm_wanted) {
+            versions.push(word.to_string());
+        }
+    }
+    versions.sort();
+    weak |= !versions.is_empty();
+    reasons.extend(versions);
+
+    if let Some((got, want)) = entry["duration"].as_f64().zip(expected_sec) {
+        let off = got - want;
+        if off.abs() > 5.0 {
+            reasons.push(format!("{}{:.0} s", if off > 0.0 { "+" } else { "−" }, off.abs()));
+            weak |= off.abs() > 20.0;
+        }
+    }
+
+    let artists = split_artists(artist);
+    let known = |a: &String| contains_name(&uploader, a) || contains_name(&norm_title, a);
+    if !artists.is_empty() && uploader != "release topic" && !artists.iter().any(known) {
+        reasons.push("other channel".into());
+    }
+
+    // "Song 2" for "Song"; a year or a number from the artist's name says nothing
+    let explained = format!("{norm_wanted} {} {uploader}", strip_diacritics_lower(artist));
+    let number = norm_title.split_whitespace().find(|w| {
+        w.len() <= 3 && w.chars().all(|c| c.is_ascii_digit()) && !explained.split_whitespace().any(|k| k == *w)
+    });
+    if let Some(number) = number {
+        reasons.push(format!("number {number}"));
+    }
+
+    // Titles in two scripts may be translations of each other, which the score cannot tell
+    let mut wanted_words = norm_wanted.split_whitespace().filter(|w| w.len() >= 2).peekable();
+    let no_common_word = wanted_words.peek().is_some() && !wanted_words.any(|w| norm_title.contains(w));
+    if no_common_word || (score < 160 && reasons.is_empty()) {
+        reasons.push("other title".into());
+        weak |= score < 160;
+    }
+    (reasons, weak)
+}
+
+/// Resolve a lazy `ytmatch::<artist>|||<title>|||<duration_sec>` stream spec into a verified
+/// recording. A match from this session or a remembered one needs no search at all.
+/// `dead` holds the video ids or page URLs that turned out not to be downloadable, e.g. age-restricted ones.
+pub async fn resolve_ytmatch_url(
+    http: &Client,
+    daemon: Option<&WarmYtDlpDaemon>,
+    spec: &str,
+    dead: &[String],
+) -> Result<SourceMatch, String> {
+    if dead.is_empty() {
+        if let Some(hit) = matches::lookup(spec) {
+            trace::event("remembered", json!({ "url": hit.url }));
+            return Ok(hit);
+        }
     }
 
     let parts: Vec<&str> = spec.split("|||").collect();
@@ -962,9 +1132,23 @@ pub async fn resolve_ytmatch_url(http: &Client, spec: &str) -> Result<String, St
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|d| *d > 5.0);
 
-    let ytdlp = ensure_ytdlp(http).await?;
-    let (best_entry, _best_score, source_name) =
-        find_best_audio_source(http, &ytdlp, artist, title, expected_dur_sec).await?;
+    let mut exclude = matches::refused(spec);
+    exclude.extend_from_slice(dead);
+    let (best_entry, best_score, source_name) =
+        find_best_audio_source(http, daemon, artist, title, expected_dur_sec, &exclude).await?;
+    if !dead.is_empty() && (best_score < 190 || !is_right_length(&best_entry, expected_dur_sec)) {
+        return Err("No other upload of this track is a safe match.".into());
+    }
+
+    let (mut reasons, weak) = review_match(&best_entry, artist, title, expected_dur_sec, best_score);
+    if expected_dur_sec.is_none() {
+        // The length is what tells a radio edit from the album version, so the user has to look
+        reasons.push("length not known".into());
+    }
+    trace::event("chosen", json!({
+        "score": best_score, "title": best_entry["title"], "uploader": best_entry["uploader"], "reasons": reasons,
+        "sec": best_entry["duration"], "want": format!("{} - {}", artist, title), "want_sec": expected_dur_sec,
+    }));
 
     let id = best_entry["id"].as_str().unwrap_or("");
     let url = best_entry["webpage_url"]
@@ -980,17 +1164,22 @@ pub async fn resolve_ytmatch_url(http: &Client, spec: &str) -> Result<String, St
             }
         })
         .filter(|u| !u.is_empty())
-        .ok_or_else(|| "Brak adresu URL dla dopasowanego utworu.".to_string())?;
+        .ok_or_else(|| "The matched track has no URL.".to_string())?;
 
-    {
-        let mut guard = cache.write().await;
-        if guard.len() > 2000 {
-            guard.clear();
-        }
-        guard.insert(spec.to_string(), url.clone());
-    }
-
-    Ok(url)
+    let found = SourceMatch {
+        url,
+        title: best_entry["title"].as_str().unwrap_or("").trim().to_string(),
+        channel: best_entry["uploader"].as_str().or_else(|| best_entry["channel"].as_str()).unwrap_or("").trim().to_string(),
+        duration_sec: best_entry["duration"].as_f64(),
+        wanted_sec: expected_dur_sec,
+        weak,
+        confirmed: false,
+        reasons,
+    };
+    // Without a known length a wrong version cannot be ruled out
+    let trusted = found.reasons.is_empty() && best_score >= 200 && expected_dur_sec.is_some() && found.duration_sec.is_some();
+    matches::remember(spec, &found, trusted);
+    Ok(found)
 }
 
 fn parse_spotify_kind_and_id(raw_url: &str) -> Option<(String, String)> {
@@ -1013,7 +1202,7 @@ fn extract_embed_cover(ent: &Value) -> Option<String> {
     None
 }
 
-fn extract_spotify_track_id(uri_or_url: &str) -> Option<String> {
+pub(crate) fn extract_spotify_track_id(uri_or_url: &str) -> Option<String> {
     let s = uri_or_url.trim();
     if let Some(rest) = s.strip_prefix("spotify:track:") {
         let id = rest.split([':', '?', '#']).next().unwrap_or("").trim();
@@ -1032,7 +1221,7 @@ fn extract_spotify_track_id(uri_or_url: &str) -> Option<String> {
 }
 
 fn upgrade_spotify_cover_hd(url: &str) -> String {
-    // Spotify oEmbed returns 300x300 (ab67616d00001e02); swap prefix to 640x640 HD (ab67616d0000b273).
+    // Spotify gives 300x300 (ab67616d00001e02); swap prefix to 640x640 HD (ab67616d0000b273).
     url.replace("ab67616d00001e02", "ab67616d0000b273")
 }
 
@@ -1097,7 +1286,7 @@ async fn fetch_spotify_pathfinder_page(
         )
         .header("Accept", "application/json")
         .header("app-platform", "WebPlayer")
-        .timeout(std::time::Duration::from_secs(12))
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .map_err(|e| format!("Pathfinder HTTP error: {}", e))?;
@@ -1106,7 +1295,7 @@ async fn fetch_spotify_pathfinder_page(
         return Err(format!("Pathfinder HTTP {}", resp.status().as_u16()));
     }
 
-    let j: Value = resp
+    let mut j: Value = resp
         .json()
         .await
         .map_err(|e| format!("Pathfinder JSON error: {}", e))?;
@@ -1115,9 +1304,9 @@ async fn fetch_spotify_pathfinder_page(
         return Err("Pathfinder GraphQL returned errors".into());
     }
 
-    let content = &j["data"]["playlistV2"]["content"];
+    let content = &mut j["data"]["playlistV2"]["content"];
     let total = content["totalCount"].as_u64().unwrap_or(0) as usize;
-    let items = content["items"].as_array().cloned().unwrap_or_default();
+    let items = content["items"].as_array_mut().map(std::mem::take).unwrap_or_default();
     Ok((total, items))
 }
 
@@ -1129,9 +1318,7 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
     playlist_id: &str,
     coll_artist: &str,
     fallback_year: Option<u32>,
-) -> Result<Vec<TrackInfo>, String> {
-    use futures::stream::{self, StreamExt};
-
+) -> Result<(Vec<TrackInfo>, usize), String> {
     const PAGE_SIZE: usize = 100;
     let (total, first_items) =
         fetch_spotify_pathfinder_page(http, token, playlist_id, 0, PAGE_SIZE).await?;
@@ -1139,42 +1326,41 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
         return Err("Pathfinder returned empty track list".into());
     }
 
+    let mut missing = 0usize;
     let mut pages: Vec<(usize, Vec<Value>)> = vec![(0, first_items)];
     if total > PAGE_SIZE {
         let offsets: Vec<usize> = (PAGE_SIZE..total).step_by(PAGE_SIZE).collect();
-        let mut fetches = stream::iter(offsets.into_iter().map(|off| {
-            let client = http.clone();
-            let tok = token.to_string();
-            let pid = playlist_id.to_string();
-            async move {
-                let res = fetch_spotify_pathfinder_page(&client, &tok, &pid, off, PAGE_SIZE).await;
+        let mut fetches = stream::iter(offsets)
+            .map(|off| async move {
+                let mut res = Err(String::new());
+                for delay_ms in [0, 700, 2000] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    res = fetch_spotify_pathfinder_page(http, token, playlist_id, off, PAGE_SIZE).await;
+                    if res.is_ok() {
+                        break;
+                    }
+                }
                 (off, res)
-            }
-        }))
-        .buffer_unordered(4);
+            })
+            .buffer_unordered(4)
+            .boxed();
 
         while let Some((off, res)) = fetches.next().await {
-            if let Ok((_t, items)) = res {
-                pages.push((off, items));
+            match res {
+                Ok((_t, items)) => pages.push((off, items)),
+                Err(_) => missing += PAGE_SIZE.min(total - off),
             }
         }
         pages.sort_by_key(|(off, _)| *off);
     }
 
-    let all_raw: Vec<Value> = pages.into_iter().flat_map(|(_, items)| items).collect();
-    let total_u32 = all_raw.len() as u32;
-    let mut tracks = Vec::with_capacity(all_raw.len());
-
-    for (idx, item) in all_raw.iter().enumerate() {
+    let mut tracks = Vec::with_capacity(total);
+    for (idx, item) in pages.iter().flat_map(|(_, items)| items).enumerate() {
         let td = &item["itemV2"]["data"];
-        let Some(t_title_raw) = td["name"].as_str() else {
+        let Some(title) = td["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let t_title = t_title_raw.trim().to_string();
-        if t_title.is_empty() {
-            continue;
-        }
-        let t_artist = td["artists"]["items"]
+        let artist = td["artists"]["items"]
             .as_array()
             .map(|arr| {
                 arr.iter()
@@ -1186,89 +1372,76 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| coll_artist.to_string());
+        let album = td["albumOfTrack"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
 
-        let t_album = td["albumOfTrack"]["name"]
-            .as_str()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| Some(t_title.clone()));
-
-        // Pick largest cover art (640x640) and medium (300x300) directly from albumOfTrack.coverArt.sources
-        let mut best_cover: Option<(u64, String)> = None;
-        let mut mid_cover: Option<(u64, String)> = None;
-        if let Some(sources) = td["albumOfTrack"]["coverArt"]["sources"].as_array() {
-            for s in sources {
-                if let Some(u) = s["url"].as_str() {
-                    let w = s["width"].as_u64().unwrap_or(0);
-                    if best_cover.as_ref().map(|(bw, _)| w > *bw).unwrap_or(true) {
-                        best_cover = Some((w, u.to_string()));
-                    }
-                    if w >= 250 && w <= 400 {
-                        mid_cover = Some((w, u.to_string()));
-                    }
-                }
-            }
-        }
-        let hi_res = best_cover.map(|(_, u)| u);
-        let std_art = mid_cover.map(|(_, u)| u).or_else(|| hi_res.clone());
-
-        let t_uri = td["uri"].as_str().unwrap_or("");
-        let t_id = extract_spotify_track_id(t_uri);
-        let t_permalink = t_id
-            .as_deref()
-            .map(|tid| format!("https://open.spotify.com/track/{}", tid))
-            .unwrap_or_else(|| format!("https://open.spotify.com/playlist/{}", playlist_id));
-
-        let duration_ms = td["trackDuration"]["totalMilliseconds"]
-            .as_u64()
-            .unwrap_or(0);
-        let dur_sec = (duration_ms as f64 / 1000.0).round() as u64;
-        let stream = StreamCandidate {
-            kind: StreamKind::Transcoding,
-            protocol: StreamProtocol::Progressive,
-            codec: StreamCodec::Original,
-            bitrate_kbps: 160,
-            url: format!("ytmatch::{}|||{}|||{}", t_artist, t_title, dur_sec),
-            badge: "YT Music".into(),
-            is_original_download: false,
+        // Largest cover art (640x640) and medium (300x300) directly from albumOfTrack.coverArt.sources
+        let covers = || {
+            let sources = td["albumOfTrack"]["coverArt"]["sources"].as_array().into_iter().flatten();
+            sources.filter_map(|s| Some((s["width"].as_u64().unwrap_or(0), s["url"].as_str()?)))
         };
+        let largest = covers().rev().max_by_key(|(width, _)| *width).map(|(_, url)| url.to_string());
+        let medium = covers().rfind(|(width, _)| (250..=400).contains(width)).map(|(_, url)| url.to_string());
 
+        let uri = td["uri"].as_str().unwrap_or("");
+        let duration_ms = td["trackDuration"]["totalMilliseconds"].as_u64().unwrap_or(0);
         tracks.push(TrackInfo {
-            id: hash_str_to_u64(&format!("spotify:playlist:{}:{}", t_uri, idx)),
-            title: t_title.clone(),
-            raw_title: t_title.clone(),
-            artist: t_artist.clone(),
-            uploader: t_artist.clone(),
-            album: t_album,
-            genre: None,
+            album: Some(album.unwrap_or(title).to_string()),
             year: fallback_year,
-            duration_ms,
-            playback_count: None,
-            permalink_url: t_permalink,
-            artwork_url: std_art,
-            artwork_url_hi_res: hi_res,
-            waveform_url: None,
-            track_number: Some((tracks.len() + 1) as u32),
-            track_total: Some(total_u32),
-            best_stream: Some(stream.clone()),
-            streams: vec![stream],
-            duplicate_status: DuplicateStatus::None,
-            suggested_filename: sanitize_filename(&t_title),
-            bpm: None,
-            initial_key: None,
+            permalink_url: spotify_track_page(uri).unwrap_or_else(|| format!("https://open.spotify.com/playlist/{}", playlist_id)),
+            artwork_url: medium.or_else(|| largest.clone()),
+            artwork_url_hi_res: largest,
+            // The place on the album, never on the playlist
+            track_number: td["trackNumber"].as_u64().map(|n| n as u32).filter(|n| *n > 0),
+            ..catalog_track(&format!("spotify:playlist:{}:{}", uri, idx), title, &artist, duration_ms)
         });
     }
 
-    let final_total = tracks.len() as u32;
-    for t in &mut tracks {
-        t.track_total = Some(final_total);
-    }
-    Ok(tracks)
+    Ok((tracks, missing))
 }
 
-/// Lightning-fast (~0.3s) Spotify Track, Album, and Playlist resolver using Spotify's public
-/// embed `__NEXT_DATA__` JSON + paginated Pathfinder GraphQL for full playlists (>100 tracks).
-/// Matches audio lazily via strict YT Music verification on Play/Download.
+/// A song of a catalog whose recording is looked up on YouTube Music when it is played or downloaded.
+pub(super) fn catalog_track(id: &str, title: &str, artist: &str, duration_ms: u64) -> TrackInfo {
+    let dur_sec = (duration_ms as f64 / 1000.0).round() as u64;
+    let stream = StreamCandidate {
+        kind: StreamKind::Transcoding,
+        protocol: StreamProtocol::Progressive,
+        codec: StreamCodec::Original,
+        bitrate_kbps: 160,
+        url: format!("ytmatch::{}|||{}|||{}", artist, title, dur_sec),
+        badge: "YT Music".into(),
+        is_original_download: false,
+    };
+    TrackInfo {
+        id: hash_str_to_u64(id),
+        title: title.into(),
+        raw_title: title.into(),
+        artist: artist.into(),
+        uploader: artist.into(),
+        album: Some(title.into()),
+        genre: None,
+        year: None,
+        duration_ms,
+        playback_count: None,
+        permalink_url: String::new(),
+        artwork_url: None,
+        artwork_url_hi_res: None,
+        waveform_url: None,
+        track_number: None,
+        track_total: None,
+        best_stream: Some(stream.clone()),
+        streams: vec![stream],
+        duplicate_status: DuplicateStatus::None,
+        suggested_filename: sanitize_filename(title),
+        bpm: None,
+        initial_key: None,
+        source_url: None,
+    }
+}
+
+fn spotify_track_page(uri: &str) -> Option<String> {
+    extract_spotify_track_id(uri).map(|id| format!("https://open.spotify.com/track/{}", id))
+}
+
 fn extract_spotify_og_album(html: &str) -> Option<String> {
     let og_desc = extract_meta_tag(html, "og:description")?;
     let parts: Vec<&str> = og_desc.split('·').map(|s| s.trim()).collect();
@@ -1284,6 +1457,9 @@ fn extract_spotify_og_album(html: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Lightning-fast (~0.3s) Spotify Track, Album, and Playlist resolver using Spotify's public
+/// embed `__NEXT_DATA__` JSON + paginated Pathfinder GraphQL for full playlists (>100 tracks).
+/// Matches audio lazily via strict YT Music verification on Play/Download.
 async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<ResolveResult, String> {
     let embed_url = format!("https://open.spotify.com/embed/{}/{}", kind, id);
     let embed_fut = async {
@@ -1291,10 +1467,10 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
             .header("User-Agent", "curl/8.0")
             .send()
             .await
-            .map_err(|e| format!("Błąd pobierania danych ze Spotify: {}", e))?
+            .map_err(|e| format!("Could not load data from Spotify: {}", e))?
             .text()
             .await
-            .map_err(|e| format!("Błąd odczytu danych Spotify: {}", e))
+            .map_err(|e| format!("Could not read Spotify data: {}", e))
     };
     // For single tracks, fetch open.spotify.com/track/{id} in parallel (~0 ms extra latency)
     // because Spotify's embed JSON omits the album name while og:description includes it!
@@ -1306,7 +1482,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
         let resp = http
             .get(&page_url)
             .header("User-Agent", "Mozilla/5.0")
-            .timeout(std::time::Duration::from_secs(4))
+            .timeout(Duration::from_secs(4))
             .send()
             .await
             .ok()?;
@@ -1322,82 +1498,48 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
         .captures(&html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
-        .ok_or_else(|| "Nie udało się odczytać danych utworu/playlisty ze Spotify.".to_string())?;
+        .ok_or_else(|| "Could not read the track or playlist from Spotify.".to_string())?;
 
     let root: Value = serde_json::from_str(json_str)
-        .map_err(|e| format!("Błąd parsowania danych Spotify: {}", e))?;
+        .map_err(|e| format!("Could not parse Spotify data: {}", e))?;
     let ent = &root["props"]["pageProps"]["state"]["data"]["entity"];
     if ent.is_null() {
-        return Err("Pusty zasób Spotify (upewnij się, że link jest publiczny).".into());
+        return Err("Spotify returned nothing (make sure the link is public).".into());
     }
 
     let cover = extract_embed_cover(ent);
+    let cover_hd = cover.as_deref().map(upgrade_spotify_cover_hd);
     let year = ent["releaseDate"]["isoString"]
         .as_str()
         .and_then(|s| s.get(0..4))
         .and_then(|y| y.parse::<u32>().ok());
 
     if kind == "track" {
-        let title = ent["name"]
-            .as_str()
-            .or_else(|| ent["title"].as_str())
-            .unwrap_or("Untitled")
-            .trim()
-            .to_string();
+        let title = ent["name"].as_str().or_else(|| ent["title"].as_str()).unwrap_or("Untitled").trim();
         let artist = ent["artists"]
             .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| a["name"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
+            .map(|arr| arr.iter().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", "))
             .filter(|s| !s.is_empty())
             .or_else(|| ent["subtitle"].as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "Unknown Artist".into());
-        let duration_ms = ent["duration"].as_u64().unwrap_or(0);
-        let dur_sec = (duration_ms as f64 / 1000.0).round() as u64;
-        let stream = StreamCandidate {
-            kind: StreamKind::Transcoding,
-            protocol: StreamProtocol::Progressive,
-            codec: StreamCodec::Original,
-            bitrate_kbps: 160,
-            url: format!("ytmatch::{}|||{}|||{}", artist, title, dur_sec),
-            badge: "YT Music".into(),
-            is_original_download: false,
-        };
+        let permalink_url = format!("https://open.spotify.com/track/{}", id);
         let track = TrackInfo {
-            id: hash_str_to_u64(&format!("spotify:track:{}", id)),
-            title: title.clone(),
-            raw_title: title.clone(),
-            artist: artist.clone(),
-            uploader: artist.clone(),
-            album: page_album.or_else(|| Some(title.clone())),
-            genre: None,
+            album: page_album.or_else(|| Some(title.to_string())),
             year,
-            duration_ms,
-            playback_count: None,
-            permalink_url: format!("https://open.spotify.com/track/{}", id),
+            permalink_url: permalink_url.clone(),
             artwork_url: cover.clone(),
-            artwork_url_hi_res: cover.clone(),
-            waveform_url: None,
-            track_number: None,
-            track_total: None,
-            best_stream: Some(stream.clone()),
-            streams: vec![stream],
-            duplicate_status: DuplicateStatus::None,
-            suggested_filename: sanitize_filename(&title),
-            bpm: None,
-            initial_key: None,
+            artwork_url_hi_res: cover_hd,
+            ..catalog_track(&format!("spotify:track:{}", id), title, &artist, ent["duration"].as_u64().unwrap_or(0))
         };
         return Ok(ResolveResult {
             kind: "track".into(),
-            title,
+            title: title.to_string(),
             artist,
             artwork_url: cover,
-            permalink_url: track.permalink_url.clone(),
+            permalink_url,
             tracks: vec![track],
             duplicate_count: 0,
+            missing_count: 0,
         });
     }
 
@@ -1414,138 +1556,70 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
         .trim()
         .to_string();
 
-    let raw_list = ent["trackList"].as_array().cloned().unwrap_or_default();
-    let total = raw_list.len() as u32;
-    let is_playlist = kind == "playlist";
+    let list = |tracks: Vec<TrackInfo>, missing_count: usize| ResolveResult {
+        kind: "playlist".into(),
+        title: coll_title.clone(),
+        artist: coll_artist.clone(),
+        artwork_url: cover.clone(),
+        permalink_url: format!("https://open.spotify.com/{}/{}", kind, id),
+        tracks,
+        duplicate_count: 0,
+        missing_count,
+    };
 
     // Spotify's /embed/playlist/ HTML caps `trackList` at 100 tracks. Use the anonymous session
     // `accessToken` already present in `__NEXT_DATA__` to paginate ALL tracks (100, 255, 1000+!)
     // via Spotify's Pathfinder GraphQL endpoint, including each track's real album & 640px cover!
-    if is_playlist {
-        if let Some(token) = root["props"]["pageProps"]["state"]["settings"]["session"]["accessToken"].as_str() {
-            if !token.is_empty() {
-                if let Ok(full_tracks) = fetch_all_spotify_playlist_tracks_pathfinder(
-                    http,
-                    token,
-                    id,
-                    &coll_artist,
-                    year,
-                )
-                .await
-                {
-                    if !full_tracks.is_empty() {
-                        return Ok(ResolveResult {
-                            kind: "playlist".into(),
-                            title: coll_title,
-                            artist: coll_artist,
-                            artwork_url: cover,
-                            permalink_url: format!("https://open.spotify.com/{}/{}", kind, id),
-                            tracks: full_tracks,
-                            duplicate_count: 0,
-                        });
-                    }
-                }
-            }
+    let is_playlist = kind == "playlist";
+    let token = root["props"]["pageProps"]["state"]["settings"]["session"]["accessToken"].as_str().unwrap_or("");
+    if is_playlist && !token.is_empty() {
+        match fetch_all_spotify_playlist_tracks_pathfinder(http, token, id, &coll_artist, year).await {
+            Ok((tracks, missing_count)) if !tracks.is_empty() => return Ok(list(tracks, missing_count)),
+            _ => {}
         }
     }
 
     // Fallback (or Album): use the embed trackList + per-track oEmbed covers for playlists
-    let per_track_covers: Vec<Option<String>> = if is_playlist {
-        use futures::stream::{self, StreamExt};
-        let track_ids: Vec<(usize, Option<String>)> = raw_list
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let tid = item["uri"]
-                    .as_str()
-                    .and_then(extract_spotify_track_id);
-                (i, tid)
-            })
-            .collect();
-        let mut results = vec![None; raw_list.len()];
-        let mut fetches = stream::iter(track_ids.into_iter().map(|(i, tid)| {
-            let client = http.clone();
-            async move {
-                let art = match tid {
-                    Some(id_s) => fetch_spotify_track_oembed_cover(&client, &id_s).await,
-                    None => None,
-                };
-                (i, art)
-            }
-        }))
-        .buffer_unordered(12);
-        while let Some((i, art)) = fetches.next().await {
-            results[i] = art;
-        }
-        results
+    let items = ent["trackList"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let uri = |item: &Value| item["uri"].as_str().unwrap_or("").to_string();
+    let covers: Vec<Option<String>> = if is_playlist {
+        let ids: Vec<Option<String>> = items.iter().map(|item| extract_spotify_track_id(&uri(item))).collect();
+        stream::iter(ids)
+            .map(|id| async move { fetch_spotify_track_oembed_cover(http, &id?).await })
+            .buffered(12)
+            .collect()
+            .await
     } else {
         // For albums, the album cover IS the cover for every track on the album.
-        vec![cover.clone(); raw_list.len()]
+        vec![cover.clone(); items.len()]
     };
 
-    let mut tracks = Vec::with_capacity(raw_list.len());
-
-    for (idx, item) in raw_list.iter().enumerate() {
-        let t_title = item["title"].as_str().unwrap_or("Untitled").trim().to_string();
-        let t_artist = item["subtitle"]
-            .as_str()
-            .unwrap_or(&coll_artist)
-            .replace('\u{a0}', " ")
-            .trim()
-            .to_string();
-        let t_uri = item["uri"].as_str().unwrap_or("");
-        let t_id = extract_spotify_track_id(t_uri);
-        let t_permalink = t_id
-            .as_deref()
-            .map(|tid| format!("https://open.spotify.com/track/{}", tid))
-            .unwrap_or_else(|| format!("https://open.spotify.com/{}/{}", kind, id));
-        let t_cover = per_track_covers.get(idx).cloned().flatten();
-        let duration_ms = item["duration"].as_u64().unwrap_or(0);
-        let dur_sec = (duration_ms as f64 / 1000.0).round() as u64;
-        let stream = StreamCandidate {
-            kind: StreamKind::Transcoding,
-            protocol: StreamProtocol::Progressive,
-            codec: StreamCodec::Original,
-            bitrate_kbps: 160,
-            url: format!("ytmatch::{}|||{}|||{}", t_artist, t_title, dur_sec),
-            badge: "YT Music".into(),
-            is_original_download: false,
-        };
-        tracks.push(TrackInfo {
-            id: hash_str_to_u64(&format!("spotify:{}:{}:{}", kind, t_uri, idx)),
-            title: t_title.clone(),
-            raw_title: t_title.clone(),
-            artist: t_artist.clone(),
-            uploader: t_artist.clone(),
-            album: if is_playlist { Some(t_title.clone()) } else { Some(coll_title.clone()) },
-            genre: None,
-            year,
-            duration_ms,
-            playback_count: None,
-            permalink_url: t_permalink,
-            artwork_url: t_cover.clone(),
-            artwork_url_hi_res: t_cover,
-            waveform_url: None,
-            track_number: Some((idx + 1) as u32),
-            track_total: Some(total),
-            best_stream: Some(stream.clone()),
-            streams: vec![stream],
-            duplicate_status: DuplicateStatus::None,
-            suggested_filename: sanitize_filename(&t_title),
-            bpm: None,
-            initial_key: None,
-        });
-    }
-
-    Ok(ResolveResult {
-        kind: "playlist".into(),
-        title: coll_title,
-        artist: coll_artist,
-        artwork_url: cover,
-        permalink_url: format!("https://open.spotify.com/{}/{}", kind, id),
-        tracks,
-        duplicate_count: 0,
-    })
+    let tracks = items
+        .iter()
+        .zip(covers)
+        .enumerate()
+        .map(|(idx, (item, cover))| {
+            let title = item["title"].as_str().unwrap_or("Untitled").trim();
+            let artist = item["subtitle"].as_str().unwrap_or(&coll_artist).replace('\u{a0}', " ");
+            let uri = uri(item);
+            TrackInfo {
+                album: Some(if is_playlist { title } else { &coll_title }.to_string()),
+                year,
+                permalink_url: spotify_track_page(&uri).unwrap_or_else(|| format!("https://open.spotify.com/{}/{}", kind, id)),
+                artwork_url_hi_res: cover.as_deref().map(upgrade_spotify_cover_hd),
+                artwork_url: cover,
+                track_number: (!is_playlist).then_some((idx + 1) as u32),
+                track_total: (!is_playlist).then_some(items.len() as u32),
+                ..catalog_track(
+                    &format!("spotify:{}:{}:{}", kind, uri, idx),
+                    title,
+                    artist.trim(),
+                    item["duration"].as_u64().unwrap_or(0),
+                )
+            }
+        })
+        .collect();
+    Ok(list(tracks, 0))
 }
 
 /// Resolve any non-SoundCloud URL (Spotify tracks/albums/playlists, YouTube, YT Music, Bandcamp, TikTok, 1000+ sites).
@@ -1556,7 +1630,7 @@ pub async fn resolve_universal(
 ) -> Result<ResolveResult, String> {
     let url = raw_url.trim();
     if url.is_empty() {
-        return Err("Pusty adres URL".into());
+        return Err("The link is empty".into());
     }
     if let Some((kind, id)) = parse_spotify_kind_and_id(url) {
         match resolve_spotify_embed(http, &kind, &id).await {
@@ -1569,7 +1643,10 @@ pub async fn resolve_universal(
             }
         }
     }
-    if is_drm_catalog_url(url) {
+    if catalog::is_link(url) {
+        return catalog::resolve(http, url).await;
+    }
+    if url.to_lowercase().contains("open.spotify.com/") {
         return resolve_catalog_via_youtube(http, url, smart_artist_split).await;
     }
     resolve_universal_direct(http, url, smart_artist_split).await
@@ -1596,14 +1673,14 @@ async fn resolve_universal_direct(
     let out = cmd
         .output()
         .await
-        .map_err(|e| format!("Nie udało się uruchomić yt-dlp: {}", e))?;
+        .map_err(|e| format!("Could not start yt-dlp: {}", e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if stderr.to_lowercase().contains("drm") {
-            return Err("Ten link jest chroniony DRM i nie można go pobrać bezpośrednio.".into());
+            return Err("This link is DRM-protected and cannot be downloaded directly.".into());
         }
         return Err(if stderr.is_empty() {
-            "Nie udało się przeanalizować tego linku.".into()
+            "Could not analyze this link.".into()
         } else {
             stderr
                 .lines()
@@ -1613,8 +1690,8 @@ async fn resolve_universal_direct(
         });
     }
 
-    let json: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("Błąd parsowania metadanych yt-dlp: {}", e))?;
+    let mut json: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Could not parse yt-dlp metadata: {}", e))?;
 
     let extractor = json["extractor_key"]
         .as_str()
@@ -1623,6 +1700,10 @@ async fn resolve_universal_direct(
         .to_string();
 
     if json["_type"].as_str() == Some("playlist") || json["entries"].is_array() {
+        if extractor == "BandcampAlbum" {
+            let link = json["webpage_url"].as_str().unwrap_or(url).to_string();
+            catalog::complete_bandcamp_album(http, &link, &mut json).await;
+        }
         let pl_title = json["title"]
             .as_str()
             .unwrap_or("Playlist")
@@ -1632,8 +1713,10 @@ async fn resolve_universal_direct(
             .or_else(|| json["channel"].as_str())
             .unwrap_or(&extractor)
             .to_string();
-        let entries = json["entries"].as_array().cloned().unwrap_or_default();
+        let entries = json["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
         let total = entries.len() as u32;
+        // Only an album gives its tracks numbers
+        let is_album = extractor == "BandcampAlbum" || json["id"].as_str().is_some_and(|id| id.starts_with("OLAK5uy_"));
         let mut tracks = Vec::with_capacity(entries.len());
 
         for (idx, entry) in entries.iter().enumerate() {
@@ -1644,8 +1727,8 @@ async fn resolve_universal_direct(
                 entry,
                 &extractor,
                 Some(&pl_title),
-                Some((idx + 1) as u32),
-                Some(total),
+                is_album.then_some((idx + 1) as u32),
+                is_album.then_some(total),
                 smart_artist_split,
             );
             tracks.push(t);
@@ -1662,6 +1745,7 @@ async fn resolve_universal_direct(
             permalink_url: json["webpage_url"].as_str().unwrap_or(url).to_string(),
             tracks,
             duplicate_count: 0,
+            missing_count: 0,
         })
     } else {
         let track = parse_ytdlp_track(&json, &extractor, None, None, None, smart_artist_split);
@@ -1673,6 +1757,7 @@ async fn resolve_universal_direct(
             permalink_url: track.permalink_url.clone(),
             tracks: vec![track],
             duplicate_count: 0,
+            missing_count: 0,
         })
     }
 }
@@ -1691,7 +1776,7 @@ fn best_thumbnail(v: &Value) -> Option<String> {
     None
 }
 
-fn hash_str_to_u64(s: &str) -> u64 {
+pub(crate) fn hash_str_to_u64(s: &str) -> u64 {
     let mut h: u64 = 14695981039346656037;
     for b in s.as_bytes() {
         h ^= *b as u64;
@@ -1806,6 +1891,7 @@ fn parse_ytdlp_track(
         suggested_filename,
         bpm: None,
         initial_key: None,
+        source_url: None,
     }
 }
 
@@ -1983,7 +2069,7 @@ fn apply_cookies_arg(cmd: &mut Command, cookies_browser: Option<&str>) {
 
 /// Download best audio for any yt-dlp URL to `dest_path` with live progress callbacks.
 /// When `fast_mode` is enabled, tries `android_vr` first (skipping slow Node.js JS challenge
-/// and remote component checks) and automatically falls back to standard `node + ejs:github`.
+/// and remote component checks) and automatically falls back to `node / quickjs + ejs:github`.
 pub async fn download_with_ytdlp<F>(
     http: &Client,
     page_url: &str,
@@ -1996,46 +2082,33 @@ pub async fn download_with_ytdlp<F>(
 where
     F: FnMut(f32, f32),
 {
+    const BEST_AUDIO: &str =
+        "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best";
+    // (format, with the fast client that needs no JS challenge)
+    let attempts = [(BEST_AUDIO, true), (BEST_AUDIO, false), ("bestaudio[ext=m4a]/bestaudio/best", false)];
+
     let ytdlp = ensure_ytdlp(http).await?;
-    // (format_selector, use_fast_android_vr_without_js_challenge)
-    let mut attempts: Vec<(&str, bool)> = Vec::new();
-    if fast_mode {
-        attempts.push((
-            "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-            true,
-        ));
-    }
-    attempts.push((
-        "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-        false,
-    ));
-    attempts.push(("bestaudio[ext=m4a]/bestaudio/best", false));
+    let mut last_err = String::from("yt-dlp failed while downloading audio");
 
-    let mut last_err = String::from("yt-dlp zakończył się błędem podczas pobierania audio");
-
-    for (attempt_idx, (fmt, use_fast_client)) in attempts.iter().enumerate() {
+    for (attempt_idx, (format, use_fast_client)) in attempts.into_iter().skip(usize::from(!fast_mode)).enumerate() {
+        let attempt_start = Instant::now();
         if attempt_idx > 0 {
             let _ = tokio::fs::remove_file(dest_path).await;
         }
         let mut cmd = Command::new(&ytdlp);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.kill_on_drop(true);
 
-        if !*use_fast_client {
-            cmd.args([
-                "--js-runtimes",
-                "node",
-                "--remote-components",
-                "ejs:github",
-            ]);
+        if !use_fast_client {
+            let qjs = js_runtime::for_full_profile(http, page_url).await;
+            cmd.args(js_runtime::ytdlp_args(qjs.as_deref()));
         }
 
         apply_cookies_arg(&mut cmd, cookies_browser);
 
         cmd.args([
             "-f",
-            *fmt,
+            format,
             "--no-playlist",
             "--no-part",
             "--concurrent-fragments",
@@ -2046,76 +2119,19 @@ where
             "-o",
         ])
         .arg(dest_path)
-        .arg(page_url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(page_url);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Nie udało się uruchomić yt-dlp: {}", e))?;
-
-        let stderr_handle = child.stderr.take().map(|err_pipe| {
-            tokio::spawn(async move {
-                let mut err_lines = Vec::new();
-                let mut reader = BufReader::new(err_pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if line.contains("ERROR:") {
-                        err_lines.push(line);
-                    }
-                }
-                err_lines.join(" | ")
-            })
-        });
-
-        let stdout = child.stdout.take();
-        if let Some(out) = stdout {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill().await;
-                    return Err("Anulowano".into());
-                }
-                if let Some(rest) = line.strip_prefix("PROG:") {
-                    if let Some((pct_s, spd_s)) = rest.split_once('|') {
-                        let pct = pct_s
-                            .trim()
-                            .trim_end_matches('%')
-                            .parse::<f32>()
-                            .unwrap_or(0.0);
-                        let speed_mbps = spd_s
-                            .trim()
-                            .parse::<f32>()
-                            .map(|bps| bps / 1_048_576.0)
-                            .unwrap_or(0.0);
-                        on_progress(pct.clamp(0.0, 100.0), speed_mbps.max(0.0));
-                    }
-                }
-            }
-        }
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("Błąd oczekiwania na yt-dlp: {}", e))?;
-        let stderr_msg = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Anulowano".into());
-        }
-        if status.success() && dest_path.exists() {
+        let (ok, errors) = run_with_progress(cmd, &cancel, &mut on_progress).await?;
+        trace::event("ytdlp_exe", json!({
+            "try": attempt_idx, "ms": trace::ms(attempt_start), "ok": ok, "error": errors,
+        }));
+        if ok && dest_path.exists() {
             on_progress(100.0, 0.0);
             return Ok(());
         }
-        if !stderr_msg.trim().is_empty() {
-            last_err = stderr_msg
-                .trim()
-                .strip_prefix("ERROR:")
-                .unwrap_or(stderr_msg.trim())
-                .trim()
-                .to_string();
+        let err = errors.trim();
+        if !err.is_empty() {
+            last_err = err.strip_prefix("ERROR:").unwrap_or(err).trim().to_string();
             let low = last_err.to_ascii_lowercase();
             if cookies_browser.is_none()
                 && (low.contains("confirm your age") || low.contains("age-restricted"))
@@ -2126,4 +2142,233 @@ where
     }
 
     Err(last_err)
+}
+
+/// yt-dlp reports every step and gives up on a dead connection after 20 s, so this long without a line means it hangs.
+const MAX_SILENCE: Duration = Duration::from_secs(120);
+
+/// Runs yt-dlp to its end: whether it succeeded, and its "ERROR:" lines. `Err` = not started or cancelled.
+async fn run_with_progress(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(f32, f32),
+) -> Result<(bool, String), String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not start yt-dlp: {}", e))?;
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped"));
+
+    let progress = async {
+        while let Some(line) = tokio::time::timeout(MAX_SILENCE, next_line(&mut stdout)).await.map_err(|_| ())? {
+            let Some((percent, speed)) = line.strip_prefix("PROG:").and_then(|p| p.split_once('|')) else { continue };
+            let percent = percent.trim().trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
+            let mbps = speed.trim().parse::<f32>().map_or(0.0, |bps| bps / 1_048_576.0);
+            on_progress(percent.clamp(0.0, 100.0), mbps.max(0.0));
+        }
+        Ok::<(), ()>(())
+    };
+    let errors = async {
+        let mut errors = Vec::new();
+        while let Some(line) = next_line(&mut stderr).await {
+            if line.contains("ERROR:") {
+                errors.push(line);
+            }
+        }
+        Ok(errors.join(" | "))
+    };
+
+    let output = tokio::select! {
+        output = async { tokio::try_join!(progress, errors) } => Some(output),
+        _ = cancelled(cancel) => None,
+    };
+    let Some(Ok((_, errors))) = output else {
+        kill_tree(&mut child).await;
+        // The pipe closes when the last of its processes is gone, and with it the unfinished file
+        let _ = tokio::time::timeout(Duration::from_secs(2), async { while next_line(&mut stderr).await.is_some() {} }).await;
+        return if output.is_none() { Err("Cancelled".into()) } else { Ok((false, "yt-dlp timed out".into())) };
+    };
+    let status = child.wait().await.map_err(|e| format!("yt-dlp did not finish: {}", e))?;
+    Ok((status.success(), errors))
+}
+
+/// yt-dlp prints file paths in the Windows code page, so a line does not have to be valid UTF-8.
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line).await.ok()?;
+    (read > 0).then(|| String::from_utf8_lossy(&line).trim_end().to_string())
+}
+
+/// yt-dlp.exe starts itself a second time. That copy does the work and survives, with the file still open,
+/// when only the first one is killed.
+async fn kill_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = child.id() {
+        let mut cmd = Command::new("taskkill");
+        cmd.creation_flags(CREATE_NO_WINDOW).args(["/T", "/F", "/PID", &pid.to_string()]);
+        let _ = cmd.output().await;
+    }
+    let _ = child.kill().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_ytdlp_with_wrong_checksum_keeps_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("yt-dlp.exe");
+        std::fs::write(&local, b"old").unwrap();
+        let sum = checksum::sha256_hex(b"new");
+        let list = format!("{sum}  yt-dlp.exe\n{sum}  yt-dlp\n");
+        let http = Client::new();
+
+        let files = |body: &[u8]| vec![("SHA2-256SUMS", list.clone().into_bytes()), ("yt-dlp.exe", body.to_vec()), ("yt-dlp", body.to_vec())];
+        let base = checksum::serve_for_test(files(b"tampered")).await;
+        assert!(install_ytdlp(&http, &base, &local).await.is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let base = checksum::serve_for_test(files(b"new")).await;
+        install_ytdlp(&http, &base, &local).await.unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_cancel_ends_a_silent_program_and_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.raw");
+        // Like yt-dlp.exe: the second process has the file open, and nothing is printed
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/c ping -n 30 127.0.0.1 > \"{}\"", file.display()));
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut no_progress = |_, _| {};
+        let (res, _) = tokio::join!(run_with_progress(cmd, &cancel, &mut no_progress), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(file.exists());
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(res, Err("Cancelled".into()));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        std::fs::remove_file(&file).expect("the second process is gone too");
+    }
+
+    #[tokio::test]
+    async fn test_a_path_in_the_windows_code_page_does_not_end_the_output() {
+        let mut out: &[u8] = b"Destination: C:\\Users\\\xa3ukasz\\a.raw\r\nPROG: 50.0%|1048576\n";
+        assert!(next_line(&mut out).await.unwrap().starts_with("Destination"));
+        assert_eq!(next_line(&mut out).await.as_deref(), Some("PROG: 50.0%|1048576"));
+        assert_eq!(next_line(&mut out).await, None);
+    }
+
+    #[test]
+    fn test_only_one_search_tries_again_after_a_pause() {
+        let gate = SearchGate::new();
+        assert!(gate.may_ask() && gate.may_ask(), "open until the first refusal");
+        gate.answered(false);
+        assert!(!gate.may_ask());
+
+        let pause_is_over = || *gate.0.lock().unwrap() = Some(Instant::now());
+        pause_is_over();
+        assert!(gate.may_ask());
+        assert!(!gate.may_ask(), "the others must not wait for a refused address too");
+        gate.answered(false);
+        assert!(!gate.may_ask());
+
+        pause_is_over();
+        assert!(gate.may_ask());
+        gate.answered(true);
+        assert!(gate.may_ask() && gate.may_ask());
+    }
+
+    #[test]
+    fn test_review_names_what_is_doubtful() {
+        let review = |found: &str, channel: &str, sec: f64, title: &str| {
+            let entry = json!({ "title": found, "uploader": channel, "duration": sec });
+            review_match(&entry, "Radiohead", title, Some(200.0), 300)
+        };
+        assert_eq!(review("Lucky", "Radiohead - Topic", 202.0, "Lucky"), (vec![], false));
+        assert_eq!(review("Radiohead - Lucky", "Some Fan", 199.0, "Lucky"), (vec![], false));
+        assert_eq!(review("Lucky", "Radiohead", 218.0, "Lucky"), (vec!["+18 s".to_string()], false));
+        assert_eq!(review("Lucky (Live in Prague)", "Radiohead", 170.0, "Lucky"), (vec!["live".to_string(), "−30 s".to_string()], true));
+        assert_eq!(review("Lucky", "Radiohead", 200.0, "Lucky (Live in Prague)").0, ["not live"]);
+        assert_eq!(review("Lucky", "Somebody Else", 200.0, "Lucky"), (vec!["other channel".to_string()], false));
+        assert_eq!(review("Lucky 2", "Radiohead", 200.0, "Lucky").0, ["number 2"]);
+        assert_eq!(review("Удача", "Radiohead", 200.0, "Lucky"), (vec!["other title".to_string()], false));
+        assert_eq!(review("Lucky (2017 Remaster)", "Radiohead", 200.0, "Lucky"), (vec![], false));
+    }
+
+    #[test]
+    fn test_same_title_by_another_artist_is_not_a_match() {
+        let score = |title: &str, uploader: &str, sec: f64| {
+            let entry = json!({ "title": title, "uploader": uploader, "duration": sec });
+            score_yt_music_candidate(&entry, "Cheem", "Pivot", Some(172.0))
+        };
+        assert!(score("Pivot (feat. LiLokiFrmDa3)", "LilReeseEBK - Topic", 157.0) < 40);
+        assert!(score("Pivot", "CHEEM ", 173.0) >= 200);
+
+        let entry = json!({ "title": "Death Wasn’t Your Type", "uploader": "Lord Nano", "duration": 177.0 });
+        assert!(score_yt_music_candidate(&entry, "nano, Sipper, 4evr", "Death", Some(193.0)) < 40);
+    }
+
+    #[test]
+    fn test_another_song_by_the_same_artist_is_not_a_match() {
+        let score = |want: &str, title: &str| {
+            let entry = json!({ "title": title, "uploader": "Artist", "duration": 131.0, "is_ytm_song": true });
+            score_yt_music_candidate(&entry, "Artist", want, Some(131.0))
+        };
+        assert!(score("wyszedłbym z klubu", "VETURILO") < 40);
+        assert!(score("Группа крови", "Звезда по имени Солнце") < 40);
+        assert!(score("Группа крови", "Группа крови") >= 200);
+        assert!(score("Группа крови", "Gruppa krovi") >= 200);
+    }
+
+    #[test]
+    fn test_other_versions_are_not_a_match() {
+        // Real wrong choices from a 1153-track playlist (2026-12-28)
+        let score = |artist: &str, want: &str, want_sec: f64, title: &str, uploader: &str, sec: f64| {
+            let entry = json!({ "title": title, "uploader": uploader, "duration": sec, "is_ytm_song": true });
+            score_yt_music_candidate(&entry, artist, want, Some(want_sec))
+        };
+        for (artist, want, title, uploader, off) in [
+            ("Linkin Park", "Somewhere I Belong", "Linkin Park - Somewhere I Belong (Live In Texas)", "Linkin Park", 2.0),
+            ("The Beaches", "Blame Brett", "The Beaches - Blame Brett (Live Performance) | Vevo", "The Beaches", 1.0),
+            ("Daft Punk", "Give Life Back to Music", "Daft Punk - Give Life Back to Music (Drumless Edition) (Official Audio)", "Daft Punk", 1.0),
+            ("Yes", "Roundabout - 2024 Remaster", "Roundabout (Early Rough Mix) [2024 Remaster]", "yesofficial", 0.0),
+            ("Baha Men", "Who Let The Dogs Out", "Who Let The Dogs Out (Barking Mad Mix)", "Baha Men", 1.0),
+            ("czubibubi", "Anime Dziefczynka", "Anime Dziefczynka 2", "czubibubi - Topic", 1.0),
+            ("youth®", "MIDNIGHT", "PLAYAMANE x Nateki - MIDNIGHT", "PLAYAMANE", 4.0),
+            ("Achi", "glory", "Glory Boy prod. Mulatto Beats", "LUCKI", 3.0),
+        ] {
+            let got = score(artist, want, 200.0, title, uploader, 200.0 + off);
+            assert!(got < 160, "{title}: {got}");
+        }
+        for (artist, want, title, uploader) in [
+            ("Linkin Park", "Somewhere I Belong", "Somewhere I Belong", "Linkin Park"),
+            ("Oasis", "Live Forever - Remastered", "Live Forever (Remastered)", "Oasis - Topic"),
+            ("U96", "Das Boot", "U 96 - Das Boot (Official Video)", "Some Channel"),
+            ("Nirvana", "About A Girl - Live", "About A Girl (Live At MTV Unplugged)", "Nirvana"),
+            ("Fisher", "Losing It - Extended Mix", "Losing It (Extended Mix)", "FISHER"),
+            ("Mr. Oizo", "Flat Beat", "Flat Beat (Original Mix)", "Mr. Oizo"),
+            ("Tyson Yen", "A Soul Can't Be Cut - Platinum Mix", "A Soul Can't Be Cut (Platinum Mix)", "Tyson Yen"),
+        ] {
+            let got = score(artist, want, 200.0, title, uploader, 200.0);
+            assert!(got >= 160, "{title}: {got}");
+        }
+    }
+
+    #[test]
+    fn test_is_right_length() {
+        let entry = json!({ "duration": 247.0 });
+        assert!(!is_right_length(&entry, Some(286.0)));
+        assert!(is_right_length(&entry, Some(250.0)));
+        assert!(is_right_length(&entry, None));
+        assert!(is_right_length(&json!({}), Some(250.0)));
+    }
 }

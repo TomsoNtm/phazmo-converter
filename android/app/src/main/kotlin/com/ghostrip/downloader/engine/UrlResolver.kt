@@ -1,18 +1,26 @@
 package com.ghostrip.downloader.engine
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-data class ResolvedCatalogTrack(
+data class CatalogTrack(
     val displayTitle: String,
-    val targetUrlOrQuery: String,
+    /** Empty when the page does not name the artist. */
+    val artist: String,
+    val title: String,
+    val durationSec: Double?,
 )
+
+/** Playlist, album or artist link from a DRM catalog: it has no single matching song. */
+class CollectionLinkException : Exception("Playlist and album links are not supported")
 
 object UrlResolver {
     private val urlRegex = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
-    private val videoIdRegex = Regex(""""videoId"\s*:\s*"([A-Za-z0-9_-]{11})"""")
+    private val jsonLdRegex = Regex("""<script[^>]*application/ld\+json[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
+    private val isoDurationRegex = Regex("""PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?""")
 
     fun extractUrl(raw: String): String? {
         val match = urlRegex.find(raw.trim())?.value ?: return null
@@ -28,6 +36,26 @@ object UrlResolver {
             lower.contains("deezer.com/")
     }
 
+    private val collectionSegments = setOf("playlist", "album", "artist", "show", "mix", "station", "prerelease")
+
+    internal fun isCatalogCollectionUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        // Apple Music links a single song as /album/<name>/<id>?i=<song id>
+        if (lower.contains("music.apple.com/") && appleSongId(url) != null) return false
+        val segments = lower.substringAfter("://").substringBefore('?').substringBefore('#').split('/').drop(1)
+        return "track" !in segments && "song" !in segments && segments.any { it in collectionSegments }
+    }
+
+    private fun appleSongId(url: String): String? =
+        Regex("""[?&]i=(\d+)""").find(url)?.groupValues?.get(1)
+
+    /** Drop tracking params but keep the song id Apple Music stores in the query. */
+    internal fun stripTracking(url: String): String {
+        val base = url.substringBefore('?').trim()
+        val songId = if (url.lowercase().contains("music.apple.com/")) appleSongId(url) else null
+        return if (songId != null) "$base?i=$songId" else base
+    }
+
     fun detectSupportedSourceKey(raw: String): String? {
         val url = extractUrl(raw)?.lowercase() ?: return null
         return when {
@@ -41,19 +69,18 @@ object UrlResolver {
     }
 
     /**
-     * Resolves a Spotify / Apple Music / Tidal / Deezer link using the exact same strategy as
-     * desktop GhostRip:
+     * Reads title, artist and length of a Spotify / Apple Music / Tidal / Deezer link the same way as the desktop app:
      * 1) Strip tracking params (?si=...) and query Spotify oEmbed with curl/8.0 UA.
      * 2) Fetch static SSR OpenGraph tags with curl/8.0 UA (browser UAs get JS shells on Spotify!).
-     * 3) Try direct YouTube Music InnerTube official Songs search, falling back to ytsearch1:.
      */
-    fun resolveCatalogTrack(rawUrl: String): ResolvedCatalogTrack? {
+    fun readCatalogTrack(rawUrl: String): CatalogTrack? {
         val expandedUrl = if (rawUrl.lowercase().contains("spotify.link/")) {
             resolveRedirectUrl(rawUrl.trim())
         } else {
             rawUrl.trim()
         }
-        val cleanUrl = expandedUrl.substringBefore('?').trim()
+        if (isCatalogCollectionUrl(expandedUrl)) throw CollectionLinkException()
+        val cleanUrl = stripTracking(expandedUrl)
 
         var oembedTitle: String? = null
         if (cleanUrl.lowercase().contains("open.spotify.com/")) {
@@ -67,59 +94,81 @@ object UrlResolver {
         }
 
         val html = fetchText(cleanUrl, userAgent = "curl/8.0").orEmpty()
-        val parsed = extractQueryFromHtml(html, fallbackTitle = oembedTitle) ?: return null
-
-        // Fast direct YouTube Music official song match (~0.35s)
-        val ytmVideoId = searchYouTubeMusicVideoId(parsed.searchTerms)
-        val target = if (ytmVideoId != null) {
-            "https://music.youtube.com/watch?v=$ytmVideoId"
-        } else {
-            "ytsearch1:${parsed.searchTerms}"
-        }
-        return ResolvedCatalogTrack(
-            displayTitle = parsed.displayTitle,
-            targetUrlOrQuery = target,
-        )
+        return parseCatalogHtml(html, fallbackTitle = oembedTitle)
     }
 
-    internal data class ParsedCatalogMeta(
-        val displayTitle: String,
-        val searchTerms: String,
-    )
+    fun youtubeSearchUrl(query: String): String =
+        "https://www.youtube.com/results?search_query=" + URLEncoder.encode(query, "UTF-8")
 
-    internal fun extractQueryFromHtml(html: String, fallbackTitle: String? = null): ParsedCatalogMeta? {
-        val title = extractMetaTag(html, "og:title")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fallbackTitle?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return null
+    internal fun parseCatalogHtml(html: String, fallbackTitle: String? = null): CatalogTrack? {
+        parseAppleSong(html)?.let { return it }
 
-        val musician = extractMetaTag(html, "music:musician_description")?.trim()?.takeIf { it.isNotEmpty() }
+        val ogTitle = extractMetaTag(html, "og:title")?.trim()?.takeIf { it.isNotEmpty() }
+        var title = ogTitle ?: fallbackTitle?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val desc = extractMetaTag(html, "og:description")?.trim().orEmpty()
 
+        // Spotify: "Artist · Album · Song · 2011"
         val artistFromDesc = desc
             .substringAfter("on Spotify.", desc)
             .split("·", "—", "|")
-            .firstOrNull()
+            .takeIf { it.size > 1 }
+            ?.first()
             ?.trim()
             ?.takeIf { it.isNotEmpty() && !it.equals(title, ignoreCase = true) }
 
-        val artist = musician ?: artistFromDesc
-        val display = if (artist != null && !title.contains(artist, ignoreCase = true)) {
-            "$artist - $title"
-        } else {
-            title
+        var artist = extractMetaTag(html, "music:musician_description")?.trim()?.takeIf { it.isNotEmpty() }
+            // Deezer
+            ?: extractMetaTag(html, "twitter:audio:artist_name")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: artistFromDesc
+        // Tidal: "Artist - Title"
+        if (artist == null && ogTitle != null && " - " in ogTitle) {
+            artist = ogTitle.substringBefore(" - ").trim()
+            title = ogTitle.substringAfter(" - ").trim()
         }
-        return ParsedCatalogMeta(
-            displayTitle = display,
-            searchTerms = display,
+        return CatalogTrack(
+            displayTitle = displayTitle(artist.orEmpty(), title),
+            artist = artist.orEmpty(),
+            title = title,
+            durationSec = extractMetaTag(html, "music:duration")?.trim()?.toDoubleOrNull()?.takeIf { it > 0 },
         )
+    }
+
+    /** Apple Music translates its title tag ("X by Y on Apple Music"), but not the data block. */
+    private fun parseAppleSong(html: String): CatalogTrack? {
+        for (match in jsonLdRegex.findAll(html)) {
+            val song = runCatching { JSONObject(match.groupValues[1]).optJSONObject("audio") }.getOrNull() ?: continue
+            val title = song.optString("name").trim().takeIf { it.isNotEmpty() } ?: continue
+            val artists = song.optJSONArray("byArtist") ?: continue
+            val artist = (0 until artists.length())
+                .mapNotNull { artists.optJSONObject(it)?.optString("name")?.trim()?.takeIf(String::isNotEmpty) }
+                .joinToString(", ")
+            return CatalogTrack(displayTitle(artist, title), artist, title, parseIsoDuration(song.optString("duration")))
+        }
+        return null
+    }
+
+    private fun displayTitle(artist: String, title: String): String =
+        if (artist.isNotEmpty() && !title.contains(artist, ignoreCase = true)) "$artist - $title" else title
+
+    /** "PT4M3S" */
+    internal fun parseIsoDuration(text: String): Double? {
+        val (h, m, s) = isoDurationRegex.matchEntire(text)?.destructured ?: return null
+        val total = (h.toIntOrNull() ?: 0) * 3600 + (m.toIntOrNull() ?: 0) * 60 + (s.toDoubleOrNull() ?: 0.0)
+        return total.takeIf { it > 0 }
     }
 
     internal fun extractMetaTag(html: String, name: String): String? {
         val esc = Regex.escape(name)
-        val p1 = Regex("""<meta[^>]+(?:property|name)=["']$esc["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-        p1.find(html)?.groupValues?.getOrNull(1)?.let { return unescapeHtml(it) }
-        val p2 = Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']$esc["']""", RegexOption.IGNORE_CASE)
-        p2.find(html)?.groupValues?.getOrNull(1)?.let { return unescapeHtml(it) }
+        // The value ends at the quote that opened it, so "Don't Stop Me Now" stays whole
+        val value = """content=(?:"([^"]+)"|'([^']+)')"""
+        val patterns = listOf(
+            """<meta[^>]+(?:property|name)=["']$esc["'][^>]+$value""",
+            """<meta[^>]+$value[^>]+(?:property|name)=["']$esc["']""",
+        )
+        for (pattern in patterns) {
+            val groups = Regex(pattern, RegexOption.IGNORE_CASE).find(html)?.groupValues ?: continue
+            return unescapeHtml(groups[1].ifEmpty { groups[2] })
+        }
         return null
     }
 
@@ -191,7 +240,8 @@ object UrlResolver {
         }
     }.getOrNull()
 
-    private fun searchYouTubeMusicVideoId(query: String): String? = runCatching {
+    /** Official songs from YouTube Music (~0.35s). Empty when it does not answer. */
+    fun searchYouTubeMusic(query: String): List<MatchCandidate> = runCatching {
         val payload = JSONObject().apply {
             put(
                 "context",
@@ -199,7 +249,7 @@ object UrlResolver {
                     "client",
                     JSONObject()
                         .put("clientName", "WEB_REMIX")
-                        .put("clientVersion", "1.20241201.01.00")
+                        .put("clientVersion", "1.20260707.12.00")
                         .put("hl", "pl")
                         .put("gl", "PL"),
                 ),
@@ -220,53 +270,80 @@ object UrlResolver {
         try {
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode in 200..299) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                pickBestYouTubeMusicVideoId(body, query)
+                parseYouTubeMusicSongs(conn.inputStream.bufferedReader().use { it.readText() })
             } else {
-                null
+                emptyList()
             }
         } finally {
             conn.disconnect()
         }
-    }.getOrNull()
+    }.getOrDefault(emptyList())
 
-    internal fun pickBestYouTubeMusicVideoId(body: String, query: String): String? {
-        val queryLower = query.lowercase()
-        val unwantedTerms = listOf(
-            "remix",
-            "slowed",
-            "nightcore",
-            "sped up",
-            "speed up",
-            "reverb",
-            "8d audio",
-            "karaoke",
-            "instrumental",
-        )
-        val seen = LinkedHashSet<String>()
-        var bestId: String? = null
-        var bestScore = Int.MIN_VALUE
-
-        for (match in videoIdRegex.findAll(body)) {
-            val vid = match.groupValues.getOrNull(1) ?: continue
-            if (!seen.add(vid)) continue
-            if (seen.size > 12) break
-
-            val start = (match.range.first - 260).coerceAtLeast(0)
-            val end = (match.range.last + 260).coerceAtMost(body.length)
-            val ctx = body.substring(start, end).lowercase()
-
-            var score = 100 - (seen.size * 5)
-            for (term in unwantedTerms) {
-                if (!queryLower.contains(term) && ctx.contains(term)) {
-                    score -= 60
-                }
-            }
-            if (score > bestScore) {
-                bestScore = score
-                bestId = vid
-            }
-        }
-        return bestId
+    internal fun parseYouTubeMusicSongs(body: String): List<MatchCandidate> {
+        val songs = mutableListOf<MatchCandidate>()
+        collectSongs(JSONObject(body), songs)
+        return songs.take(8)
     }
+
+    private fun collectSongs(node: Any?, out: MutableList<MatchCandidate>) {
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("musicResponsiveListItemRenderer")?.let { parseSong(it)?.let(out::add) }
+                for (key in node.keys()) collectSongs(node.opt(key), out)
+            }
+            is JSONArray -> for (i in 0 until node.length()) collectSongs(node.opt(i), out)
+        }
+    }
+
+    private fun parseSong(row: JSONObject): MatchCandidate? {
+        val videoId = row.optJSONObject("playlistItemData")?.optString("videoId").orEmpty()
+        val title = columnRuns(row, 0).joinToString("")
+        if (videoId.isEmpty() || title.isEmpty()) return null
+        val details = columnRuns(row, 1).map { it.trim() }.filter { it.isNotEmpty() && it != "•" && it != "·" }
+        return MatchCandidate(
+            url = "https://music.youtube.com/watch?v=$videoId",
+            title = title,
+            uploader = details.firstOrNull { it.lowercase() !in songTypeLabels && parseClock(it) == null }
+                .orEmpty().replace(" oraz ", ", "),
+            durationSec = details.asReversed().firstNotNullOfOrNull(::parseClock),
+            isYtmSong = true,
+        )
+    }
+
+    private fun columnRuns(row: JSONObject, column: Int): List<String> {
+        val runs = row.optJSONArray("flexColumns")?.optJSONObject(column)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs")
+            ?: return emptyList()
+        return (0 until runs.length()).mapNotNull { runs.optJSONObject(it)?.optString("text") }
+    }
+
+    /** "4:03" or "1:02:03" */
+    private fun parseClock(text: String): Double? {
+        val parts = text.split(':').map { it.toIntOrNull() ?: return null }
+        if (parts.size !in 2..3) return null
+        return parts.fold(0) { total, part -> total * 60 + part }.toDouble()
+    }
+
+    // YouTube Music puts one of these before the artist
+    private val songTypeLabels = setOf("utwór", "utwor", "song", "wideo", "video", "teledysk", "singiel", "single")
+
+    /** Lines of `yt-dlp --flat-playlist --dump-json "ytsearch8:..."`. */
+    internal fun parseYtDlpSearch(output: String): List<MatchCandidate> =
+        output.lineSequence().filter { it.startsWith("{") }.mapNotNull { line ->
+            val entry = runCatching { JSONObject(line) }.getOrNull() ?: return@mapNotNull null
+            val url = text(entry, "webpage_url") ?: text(entry, "url") ?: return@mapNotNull null
+            MatchCandidate(
+                url = url,
+                title = text(entry, "title") ?: return@mapNotNull null,
+                uploader = text(entry, "uploader") ?: text(entry, "channel") ?: "",
+                durationSec = entry.optDouble("duration").takeIf { it > 0 },
+                viewCount = entry.optLong("view_count"),
+            )
+        }.toList()
+
+    // optString turns a JSON null into the word "null"
+    private fun text(entry: JSONObject, key: String): String? =
+        if (entry.isNull(key)) null else entry.optString(key).takeIf { it.isNotEmpty() }
 }

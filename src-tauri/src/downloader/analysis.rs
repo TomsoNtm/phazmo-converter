@@ -1,15 +1,15 @@
+use crate::downloader::ffmpeg::decode_mono;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use tokio::process::Command;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW_LOW_PRIO: u32 = 0x08000000 | 0x00004000;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackMusicalAnalysis {
-    pub bpm: f32,
+    /// Not rounded; 0 when the audio has no beat to measure.
+    pub bpm: f64,
     pub key: String,        // e.g. "Am"
     pub camelot: String,    // e.g. "8A"
     pub beat_times_sec: Vec<f32>,
@@ -50,98 +50,205 @@ fn goertzel_energy(samples: &[f32], sr: f32, freq: f32) -> f32 {
     (q1 * q1 + q2 * q2 - q1 * q2 * coeff).max(0.0) / (n as f32 * n as f32)
 }
 
+/// Tempo range from the settings, as `min << 32 | max`.
+static BPM_RANGE: AtomicU64 = AtomicU64::new(DEFAULT_RANGE.0 << 32 | DEFAULT_RANGE.1);
+const DEFAULT_RANGE: (u64, u64) = (88, 176);
+
+/// Use a `min-max` setting. A range has to span an octave, or some tempos would fit nowhere in it.
+pub fn set_bpm_range(setting: &str) {
+    let (min, max) = parse_bpm_range(setting).unwrap_or(DEFAULT_RANGE);
+    BPM_RANGE.store(min << 32 | max, Ordering::Relaxed);
+}
+
+fn parse_bpm_range(setting: &str) -> Option<(u64, u64)> {
+    let (min, max) = setting.split_once('-')?;
+    let (min, max) = (min.trim().parse().ok()?, max.trim().parse().ok()?);
+    (min >= 40 && max <= 300 && max >= min * 2).then_some((min, max))
+}
+
+pub fn bpm_range() -> (f64, f64) {
+    let both = BPM_RANGE.load(Ordering::Relaxed);
+    ((both >> 32) as f64, (both & 0xFFFF_FFFF) as f64)
+}
+
+/// Samples per onset frame: about 86 frames a second at 11025 Hz.
+const HOP: usize = 128;
+
+struct Beats {
+    /// Frames between two beats
+    period: f64,
+    /// Frame of the first beat
+    first: f64,
+}
+
+/// Loudness steps in the low, middle and high band, one value per frame.
+/// Returned twice: on a logarithmic scale (finds quiet hits too) and on a linear one.
+fn onset_bands(pcm: &[f32], sr: f32) -> [(Vec<f32>, Vec<f32>); 3] {
+    let coef = |cutoff: f32| 1.0 - (-2.0 * PI * cutoff / sr).exp();
+    let (low_k, mid_k) = (coef(150.0), coef(1500.0));
+    let (mut l1, mut l2, mut m1, mut m2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut levels: [Vec<f32>; 3] = Default::default();
+    for frame in pcm.as_chunks::<HOP>().0 {
+        let mut sums = [0.0f32; 3];
+        for &s in frame {
+            l1 += low_k * (s - l1);
+            l2 += low_k * (l1 - l2);
+            m1 += mid_k * (s - m1);
+            m2 += mid_k * (m1 - m2);
+            for (sum, band) in sums.iter_mut().zip([l2, m2 - l2, s - m2]) {
+                *sum += band * band;
+            }
+        }
+        for (level, sum) in levels.iter_mut().zip(sums) {
+            level.push((sum / HOP as f32).sqrt());
+        }
+    }
+    levels.map(|level| {
+        let mean = level.iter().sum::<f32>() / level.len().max(1) as f32 + 1e-9;
+        let log: Vec<f32> = level.iter().map(|v| (1.0 + 4.0 * v / mean).ln()).collect();
+        (smooth(&rises(&log)), smooth(&rises(&level)))
+    })
+}
+
+fn rises(v: &[f32]) -> Vec<f32> {
+    std::iter::once(0.0).chain(v.windows(2).map(|w| (w[1] - w[0]).max(0.0))).collect()
+}
+
+fn smooth(v: &[f32]) -> Vec<f32> {
+    let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+    (0..v.len()).map(|i| 0.25 * at(i.wrapping_sub(1)) + 0.5 * at(i) + 0.25 * at(i + 1)).collect()
+}
+
+/// Zero mean and unit spread. False for a flat signal.
+fn normalize(v: &mut [f32]) -> bool {
+    let n = v.len().max(1) as f32;
+    let mean = v.iter().sum::<f32>() / n;
+    let spread = (v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n).sqrt();
+    if spread < 1e-7 {
+        return false;
+    }
+    v.iter_mut().for_each(|x| *x = (*x - mean) / spread);
+    true
+}
+
+fn at_fraction(v: &[f32], pos: f64) -> f32 {
+    let i = pos as usize;
+    let t = (pos - i as f64) as f32;
+    match (v.get(i), v.get(i + 1)) {
+        (Some(a), Some(b)) => a + (b - a) * t,
+        (Some(a), None) => *a,
+        _ => 0.0,
+    }
+}
+
+/// Try tempos up to `spread` around `period` and every start point; the best grid is the one whose
+/// beats fall on the strongest onsets. Returns (mean onset on the beat, grid).
+fn fit_grid(onset: &[f32], period: f64, spread: f64, steps: i32, phase_step: f64) -> (f32, Beats) {
+    let mut best = (f32::MIN, Beats { period, first: 0.0 });
+    for step in -steps..=steps {
+        let period = period * (1.0 + spread * step as f64 / steps as f64);
+        let beats = ((onset.len() as f64 / period) as usize).saturating_sub(1).max(1);
+        for start in 0..(period / phase_step) as usize {
+            let first = start as f64 * phase_step;
+            let sum: f32 = (0..beats).map(|n| at_fraction(onset, first + n as f64 * period)).sum();
+            let mean = sum / beats as f32;
+            if mean > best.0 {
+                best = (mean, Beats { period, first });
+            }
+        }
+    }
+    best
+}
+
+fn find_beats(pcm: &[f32], sr: f32, (min_bpm, max_bpm): (f64, f64)) -> Option<Beats> {
+    let frames_per_min = sr as f64 / HOP as f64 * 60.0;
+    let bands = onset_bands(pcm, sr);
+    let frames = bands[0].0.len();
+
+    // How well the rhythm repeats after half a beat, 1, 2, 4, 8, 16 and 32 beats. A wrong tempo may
+    // fit one of these distances, but rarely all of them, and the long ones make the result exact.
+    let longest_beat = frames_per_min / min_bpm;
+    let spans: Vec<f64> =
+        [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0].into_iter().filter(|k| k * longest_beat < frames as f64 * 0.6).collect();
+    let last_lag = (spans.last()? * longest_beat) as usize + 2;
+    let mut repeats = vec![0.0f32; last_lag + 1];
+    let mut heard = false;
+    for (log, _) in &bands {
+        let mut onset = log.clone();
+        if !normalize(&mut onset) {
+            continue;
+        }
+        heard = true;
+        for (lag, total) in repeats.iter_mut().enumerate().take(frames) {
+            let sum: f32 = onset.iter().zip(&onset[lag..]).map(|(a, b)| a * b).sum();
+            *total += sum / (frames - lag) as f32;
+        }
+    }
+    if !heard {
+        return None;
+    }
+
+    const BPM_STEP: f64 = 0.04;
+    let bpm_at = |i: usize| min_bpm + i as f64 * BPM_STEP;
+    let scores: Vec<f32> = (0..=((max_bpm - min_bpm) / BPM_STEP).round() as usize)
+        .map(|i| spans.iter().map(|k| at_fraction(&repeats, k * frames_per_min / bpm_at(i))).sum())
+        .collect();
+    let mut peaks: Vec<usize> = (0..scores.len())
+        .filter(|&i| {
+            let near = &scores[i.saturating_sub(20)..(i + 21).min(scores.len())];
+            near.iter().all(|s| *s <= scores[i])
+        })
+        .collect();
+    peaks.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    peaks.truncate(6);
+
+    // Kick and snare decide where the beat is
+    let mut onset: Vec<f32> =
+        (0..frames).map(|i| 2.0 * bands[0].1[i] + 3.0 * bands[1].1[i] + bands[2].1[i]).collect();
+    if !normalize(&mut onset) {
+        return None;
+    }
+    // The rhythm of 2/3 or 3/4 of the tempo repeats almost as well, but its beats miss the hits
+    let fits: Vec<(f32, f32, Beats)> = peaks
+        .iter()
+        .map(|&i| {
+            let (hits, beats) = fit_grid(&onset, frames_per_min / bpm_at(i), 0.001, 10, 1.0);
+            (scores[i], hits, beats)
+        })
+        .collect();
+    let best_score = fits.iter().map(|f| f.0).fold(1e-6, f32::max);
+    let best_hits = fits.iter().map(|f| f.1).fold(1e-6, f32::max);
+    let rank = |f: &(f32, f32, Beats)| f.0 / best_score + f.1 / best_hits;
+    let (_, _, rough) = fits.into_iter().max_by(|a, b| rank(a).total_cmp(&rank(b)))?;
+
+    // Both ends of a one-octave range describe the same rhythm; the faster one is meant
+    let mut period = rough.period;
+    if frames_per_min / period < min_bpm * 1.004 && frames_per_min / period * 2.0 <= max_bpm * 1.004 {
+        period /= 2.0;
+    }
+    Some(fit_grid(&onset, period, 0.0012, 60, 0.5).1)
+}
+
 /// Analyze BPM, musical key (Camelot), and beat timestamps directly from mono 11025 Hz PCM.
 pub fn analyze_pcm_musical(pcm: &[f32], sr: f32) -> TrackMusicalAnalysis {
-    if pcm.len() < (sr as usize * 3) {
-        return TrackMusicalAnalysis {
-            bpm: 120.0,
-            key: "C".into(),
-            camelot: "8B".into(),
-            beat_times_sec: vec![],
-        };
-    }
+    analyze_pcm_in_range(pcm, sr, bpm_range())
+}
 
-    // 1. Onset energy envelope (hop = 128 samples -> ~86.13 Hz frame rate at 11025 Hz for high BPM precision)
-    let hop = 128usize;
-    let frame_rate = sr / hop as f32;
-    let mut energies = Vec::with_capacity(pcm.len() / hop);
-    let mut pos = 0usize;
-    while pos + hop <= pcm.len() {
-        let mut sum = 0.0f32;
-        for &s in &pcm[pos..pos + hop] {
-            sum += s * s;
-        }
-        energies.push((sum / hop as f32).sqrt());
-        pos += hop;
-    }
-
-    // Half-wave rectified first-order difference = onset strength
-    let mut onset = vec![0.0f32; energies.len()];
-    for i in 1..energies.len() {
-        onset[i] = (energies[i] - energies[i - 1]).max(0.0);
-    }
-
-    // Autocorrelation over 70..=180 BPM with parabolic peak refinement
-    let min_lag = ((frame_rate * 60.0) / 180.0).floor().max(12.0) as usize;
-    let max_lag = ((frame_rate * 60.0) / 70.0).ceil().min((onset.len() / 2) as f32) as usize;
-    let mut scores = vec![0.0f32; max_lag + 2];
-    let mut best_lag = min_lag;
-    let mut best_score = -1.0f32;
-    for lag in min_lag..=max_lag {
-        let mut corr = 0.0f32;
-        let lim = onset.len() - lag;
-        for i in 0..lim {
-            corr += onset[i] * onset[i + lag];
-        }
-        let bpm_cand = (frame_rate * 60.0) / lag as f32;
-        let prior = (-0.5 * ((bpm_cand - 122.0) / 38.0).powi(2)).exp();
-        let score = (corr / lim.max(1) as f32) * (0.75 + 0.25 * prior);
-        scores[lag] = score;
-        if score > best_score {
-            best_score = score;
-            best_lag = lag;
-        }
-    }
-    let refined_lag = if best_lag > min_lag && best_lag < max_lag {
-        let y0 = scores[best_lag - 1];
-        let y1 = scores[best_lag];
-        let y2 = scores[best_lag + 1];
-        let denom = y0 - 2.0 * y1 + y2;
-        if denom.abs() > 1e-9 {
-            best_lag as f32 + 0.5 * (y0 - y2) / denom
-        } else {
-            best_lag as f32
-        }
-    } else {
-        best_lag as f32
-    };
-    let raw_bpm = (frame_rate * 60.0) / refined_lag.max(1.0);
-    let bpm = (raw_bpm * 2.0).round() / 2.0; // snap to 0.5 BPM
-
-    // Find strongest phase offset for beat grid
-    let period_frames = (frame_rate * 60.0) / bpm.max(60.0);
-    let p_int = period_frames.round().max(1.0) as usize;
-    let mut best_phase = 0usize;
-    let mut best_phase_sum = -1.0f32;
-    for ph in 0..p_int.min(onset.len()) {
-        let mut s = 0.0f32;
-        let mut idx = ph;
-        while idx < onset.len() {
-            s += onset[idx];
-            idx += p_int;
-        }
-        if s > best_phase_sum {
-            best_phase_sum = s;
-            best_phase = ph;
-        }
-    }
+fn analyze_pcm_in_range(pcm: &[f32], sr: f32, range: (f64, f64)) -> TrackMusicalAnalysis {
+    // 1. Tempo and beat grid
+    let frame_sec = HOP as f64 / sr as f64;
+    let mut bpm = 0.0;
     let mut beat_times_sec = Vec::new();
-    let total_sec = pcm.len() as f32 / sr;
-    let beat_interval = 60.0 / bpm.max(60.0);
-    let mut t = best_phase as f32 / frame_rate;
-    while t < total_sec && beat_times_sec.len() < 1024 {
-        beat_times_sec.push((t * 1000.0).round() / 1000.0);
-        t += beat_interval;
+    if let Some(beats) = find_beats(pcm, sr, range) {
+        let interval = beats.period * frame_sec;
+        bpm = 60.0 / interval;
+        let first = beats.first * frame_sec;
+        let total_sec = pcm.len() as f64 / sr as f64;
+        beat_times_sec = (0..1024)
+            .map(|n| first + n as f64 * interval)
+            .take_while(|t| *t < total_sec)
+            .map(|t| ((t * 1000.0).round() / 1000.0) as f32)
+            .collect();
     }
 
     // 2. 12-bin chromagram across 3 octaves (C3..B5, 130.8 Hz..987.8 Hz) on up to 32 slices
@@ -153,7 +260,7 @@ pub fn analyze_pcm_musical(pcm: &[f32], sr: f32) -> TrackMusicalAnalysis {
         let mut slices = 0usize;
         while p + slice_len <= pcm.len() && slices < 28 {
             let sl = &pcm[p..p + slice_len];
-            for pc in 0..12 {
+            for (pc, total) in chroma.iter_mut().enumerate() {
                 let mut e = 0.0f32;
                 for oct in [0, 1, 2] {
                     // MIDI 48 = C3 (130.81 Hz)
@@ -161,7 +268,7 @@ pub fn analyze_pcm_musical(pcm: &[f32], sr: f32) -> TrackMusicalAnalysis {
                     let freq = 440.0 * 2.0f32.powf((midi as f32 - 69.0) / 12.0);
                     e += goertzel_energy(sl, sr, freq);
                 }
-                chroma[pc] += e.sqrt();
+                *total += e.sqrt();
             }
             p += step;
             slices += 1;
@@ -219,45 +326,36 @@ pub async fn analyze_track_musical(
     if !path.exists() {
         return Err("Audio file not found.".into());
     }
-    let mut cmd = Command::new(ffmpeg_path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
-    cmd.kill_on_drop(true);
-    // Analyze up to first 90s (plenty for rock-solid BPM + Key, keeps decode <120ms even for 1-hr sets)
-    cmd.args([
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-threads",
-        "2",
-        "-t",
-        "90",
-        "-i",
-    ])
-    .arg(path)
-    .args(["-vn", "-ac", "1", "-ar", "11025", "-f", "f32le", "pipe:1"]);
-
-    let out = cmd
-        .output()
+    // Up to the first 90 s: plenty for BPM and key, and quick even for a set of an hour
+    let samples = decode_mono(ffmpeg_path, path, None, 90, 11025)
         .await
         .map_err(|e| format!("Musical analysis FFmpeg failed: {}", e))?;
-    if !out.status.success() || out.stdout.len() < 4096 {
+    if samples.is_empty() {
         return Err("Could not decode audio for BPM/Key analysis.".into());
     }
-    let raw = out.stdout;
-    tokio::task::spawn_blocking(move || {
-        let mut samples = Vec::with_capacity(raw.len() / 4);
-        for chunk in raw.chunks_exact(4) {
-            samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        analyze_pcm_musical(&samples, 11025.0)
-    })
-    .await
-    .map_err(|e| e.to_string())
+    if samples.len() < 3 * 11025 {
+        return Err("The file is too short to measure BPM and key.".into());
+    }
+    tokio::task::spawn_blocking(move || analyze_pcm_musical(&samples, 11025.0)).await.map_err(|e| e.to_string())
 }
 
-/// Append standard RIFF `cue ` + `LIST/adtl/labl` beat/downbeat markers to an exported WAV file.
+/// Continue the constant-tempo beat grid past the analyzed 90 s up to the end of the track.
+pub fn extend_beat_grid(beats: &mut Vec<f32>, bpm: f64, total_sec: f64) {
+    let Some(&first) = beats.first().filter(|_| bpm > 0.0) else { return };
+    let interval = 60.0 / bpm;
+    while beats.len() < MAX_WAV_MARKERS {
+        // Computed from the first beat so rounding errors never add up
+        let t = first as f64 + beats.len() as f64 * interval;
+        if t >= total_sec {
+            break;
+        }
+        beats.push(((t * 1000.0).round() / 1000.0) as f32);
+    }
+}
+
+const MAX_WAV_MARKERS: usize = 4096;
+
+/// Append standard RIFF `cue ` + `LIST/adtl/labl` beat markers to an exported WAV file.
 /// Adobe Premiere Pro, Audition, Reaper, and DaVinci Resolve natively read these chunks and render
 /// beat markers directly on the audio clip with zero plugins!
 pub fn append_wav_beat_markers(
@@ -268,16 +366,14 @@ pub fn append_wav_beat_markers(
     if beat_times_sec.is_empty() {
         return Ok(());
     }
-    let mut data = std::fs::read(wav_path).map_err(|e| e.to_string())?;
-    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(wav_path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0u8; 12];
+    if len < 44 || file.read_exact(&mut head).is_err() || &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
         return Err("Not a valid RIFF WAVE file".into());
     }
-    // Ensure even byte alignment before appending RIFF chunks
-    if data.len() % 2 == 1 {
-        data.push(0);
-    }
 
-    let count = beat_times_sec.len().min(512) as u32;
+    let count = beat_times_sec.len().min(MAX_WAV_MARKERS) as u32;
     // 1. Build `cue ` chunk: 4 bytes count + 24 bytes per CuePoint
     let cue_payload_len = 4 + count * 24;
     let mut cue_chunk = Vec::with_capacity(8 + cue_payload_len as usize);
@@ -295,16 +391,13 @@ pub fn append_wav_beat_markers(
         cue_chunk.extend_from_slice(&sample_pos.to_le_bytes()); // dwSampleOffset
     }
 
-    // 2. Build `LIST` (`adtl`) chunk containing `labl` subchunks ("Bar 1", "Beat", ...)
+    // 2. Build `LIST` (`adtl`) chunk containing `labl` subchunks ("Beat 1", "Beat 2", ...).
+    //    Bars are not detected, so no label claims to know where one starts.
     let mut adtl_body = Vec::new();
     adtl_body.extend_from_slice(b"adtl");
     for idx in 0..count {
         let cue_id = idx + 1;
-        let label = if idx % 4 == 0 {
-            format!("Bar {}\0", (idx / 4) + 1)
-        } else {
-            format!("Beat {}\0", (idx % 4) + 1)
-        };
+        let label = format!("Beat {}\0", cue_id);
         let label_bytes = label.as_bytes();
         let sub_len = 4 + label_bytes.len() as u32;
         adtl_body.extend_from_slice(b"labl");
@@ -320,14 +413,15 @@ pub fn append_wav_beat_markers(
     list_chunk.extend_from_slice(&(adtl_body.len() as u32).to_le_bytes());
     list_chunk.extend_from_slice(&adtl_body);
 
-    data.extend_from_slice(&cue_chunk);
-    data.extend_from_slice(&list_chunk);
-
-    // Update top-level RIFF size (total_len - 8)
-    let riff_size = (data.len() - 8) as u32;
-    data[4..8].copy_from_slice(&riff_size.to_le_bytes());
-    std::fs::write(wav_path, &data).map_err(|e| e.to_string())?;
-    Ok(())
+    // Only the end and the size field are written: a long WAV may be larger than the memory
+    let padding = (len % 2) as usize; // chunks start at even positions
+    let added = [&[0u8][..padding], &cue_chunk, &list_chunk].concat();
+    let riff_size = u32::try_from(len + added.len() as u64 - 8).map_err(|_| "The WAV file is too long for markers.")?;
+    file.seek(SeekFrom::End(0))
+        .and_then(|_| file.write_all(&added))
+        .and_then(|_| file.seek(SeekFrom::Start(4)))
+        .and_then(|_| file.write_all(&riff_size.to_le_bytes()))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -351,10 +445,18 @@ mod tests {
             pcm[i] = chord * 0.25 * env;
         }
         let res = analyze_pcm_musical(&pcm, sr);
-        assert!((res.bpm - 120.0).abs() <= 2.0, "Expected ~120 BPM, got {}", res.bpm);
+        assert!((res.bpm - 120.0).abs() <= 0.1, "Expected ~120 BPM, got {}", res.bpm);
         assert_eq!(res.key, "Am");
         assert_eq!(res.camelot, "8A");
         assert!(res.beat_times_sec.len() >= 15);
+    }
+
+    #[test]
+    fn test_beat_grid_extends_to_track_end() {
+        let mut beats = vec![0.25, 0.75, 1.25];
+        extend_beat_grid(&mut beats, 120.0, 240.0);
+        assert_eq!(beats.len(), 480);
+        assert_eq!(*beats.last().unwrap(), 239.75);
     }
 
     #[test]
@@ -378,7 +480,171 @@ mod tests {
         assert!(out.windows(4).any(|w| w == b"cue "));
         assert!(out.windows(4).any(|w| w == b"adtl"));
         assert!(out.windows(4).any(|w| w == b"labl"));
+        assert!(out.windows(7).any(|w| w == b"Beat 4\0") && !out.windows(4).any(|w| w == b"Bar "));
         let riff_len = u32::from_le_bytes([out[4], out[5], out[6], out[7]]) as usize;
         assert_eq!(riff_len, out.len() - 8);
+    }
+
+    /// The method used before, kept to compare results on the same signals.
+    fn old_bpm(pcm: &[f32], sr: f32) -> f64 {
+        let frame_rate = sr / 128.0;
+        let level: Vec<f32> =
+            pcm.chunks_exact(128).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / 128.0).sqrt()).collect();
+        let onset = rises(&level);
+        let min_lag = ((frame_rate * 60.0) / 180.0).floor().max(12.0) as usize;
+        let max_lag = ((frame_rate * 60.0) / 70.0).ceil() as usize;
+        let score = |lag: usize| {
+            let corr: f32 = onset.iter().zip(&onset[lag..]).map(|(a, b)| a * b).sum();
+            let bpm = (frame_rate * 60.0) / lag as f32;
+            corr / (onset.len() - lag) as f32 * (0.75 + 0.25 * (-0.5 * ((bpm - 122.0) / 38.0).powi(2)).exp())
+        };
+        let best = (min_lag..=max_lag).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+        let (y0, y1, y2) = (score(best - 1), score(best), score(best + 1));
+        let lag = best as f32 + 0.5 * (y0 - y2) / (y0 - 2.0 * y1 + y2);
+        ((frame_rate * 60.0 / lag * 2.0).round() / 2.0) as f64
+    }
+
+    const SR: f32 = 11025.0;
+    /// Beat of the first hit in every test signal, in seconds.
+    const START: f64 = 0.2;
+
+    struct Noise(u32);
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 as f32 / u32::MAX as f32 * 2.0 - 1.0
+        }
+    }
+
+    /// One bar per style: kick, snare, hi-hat and bass positions in beats.
+    fn pattern(style: &str) -> Vec<(f64, char)> {
+        let hats = |step: f64| (0..(4.0 / step) as usize).map(move |i| (i as f64 * step, 'h'));
+        let on = |kind: char, at: &[f64]| at.iter().map(|b| (*b, kind)).collect::<Vec<_>>();
+        let mut bar = match style {
+            "house" => [on('k', &[0., 1., 2., 3.]), on('s', &[1., 3.]), on('h', &[0.5, 1.5, 2.5, 3.5])].concat(),
+            "techno" => [on('k', &[0., 1., 2., 3.]), on('b', &[0.5, 0.75, 1.5, 1.75, 2.5, 2.75, 3.5, 3.75])].concat(),
+            "swing" => {
+                [on('k', &[0., 1., 2., 3.]), on('s', &[1., 3.]), on('h', &[0., 0.66, 1., 1.66, 2., 2.66, 3., 3.66])].concat()
+            }
+            "dnb" => [on('k', &[0., 2.5]), on('s', &[1., 3.])].concat(),
+            "trap" => [on('k', &[0., 1.5, 3.25]), on('s', &[2.])].concat(),
+            "broken" => [on('k', &[0., 0.75, 2.25, 3.5]), on('s', &[1., 3.]), on('h', &[1.75, 2.75])].concat(),
+            "garage" => [on('k', &[0., 2.66]), on('s', &[1., 3.]), on('h', &[0.5, 0.83, 1.5, 1.83, 2.5, 2.83, 3.5, 3.83])].concat(),
+            "hiphop" => [on('k', &[0., 1.66, 2.]), on('s', &[1., 3.]), on('h', &[0., 0.6, 1., 1.6, 2., 2.6, 3., 3.6])].concat(),
+            _ => unreachable!(),
+        };
+        match style {
+            "techno" => bar.extend(hats(0.25)),
+            "dnb" | "trap" | "broken" => bar.extend(hats(0.5)),
+            _ => {}
+        }
+        bar
+    }
+
+    fn drums(style: &str, bpm: f64, secs: f64, noise: f32, jitter: f64) -> Vec<f32> {
+        let mut rnd = Noise(0x9E37_79B9 ^ (bpm * 100.0) as u32 ^ (style.len() as u32) << 20);
+        let mut pcm: Vec<f32> = (0..(SR as f64 * secs) as usize).map(|_| rnd.next() * noise).collect();
+        let (beat, bar) = (60.0 / bpm, pattern(style));
+        let mut start = START;
+        while start < secs {
+            for (at, kind) in &bar {
+                let first = ((start + at * beat + rnd.next() as f64 * jitter) * SR as f64) as usize;
+                for i in 0..(SR * 0.12) as usize {
+                    let Some(out) = pcm.get_mut(first + i) else { break };
+                    let t = i as f32 / SR;
+                    *out += match kind {
+                        'k' => (2.0 * PI * (50.0 * t + 1.5 * (1.0 - (-t * 40.0).exp()))).sin() * (-t * 22.0).exp(),
+                        's' => (rnd.next() + 0.5 * (2.0 * PI * 190.0 * t).sin()) * (-t * 28.0).exp() * 0.8,
+                        'b' => (2.0 * PI * 70.0 * t).sin() * (-t * 8.0).exp() * 0.5,
+                        _ => rnd.next() * (-t * 90.0).exp() * 0.4,
+                    };
+                }
+            }
+            start += 4.0 * beat;
+        }
+        pcm
+    }
+
+    #[test]
+    fn test_bpm_on_signals_with_known_tempo() {
+        let set: &[(&str, &[f64])] = &[
+            ("house", &[100.0, 120.0, 124.0, 125.0, 127.5, 128.0, 133.0]),
+            ("techno", &[128.0, 132.3, 140.0, 150.0]),
+            ("swing", &[118.0, 126.5, 128.0]),
+            ("dnb", &[87.0, 170.0, 172.0, 174.0]),
+            ("trap", &[70.0, 140.0, 145.0, 160.0]),
+            ("broken", &[118.0, 128.0, 140.0]),
+            ("garage", &[130.0, 134.7]),
+            ("hiphop", &[90.0, 93.4, 104.0]),
+        ];
+        let mut cases = Vec::new();
+        for (style, tempos) in set {
+            for bpm in *tempos {
+                for (noise, jitter) in [(0.005, 0.0), (0.25, 0.005)] {
+                    cases.push((*style, *bpm, noise, jitter));
+                }
+            }
+        }
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(6);
+        let chunk = cases.len().div_ceil(workers);
+        // (tempo in range, old result, new result, distance of the grid from the real beats)
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let running: Vec<_> = cases
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|&(style, bpm, noise, jitter)| {
+                                let pcm = drums(style, bpm, 90.0, noise, jitter);
+                                let new = analyze_pcm_in_range(&pcm, SR, (88.0, 176.0));
+                                let expected = if bpm < 88.0 { bpm * 2.0 } else { bpm };
+                                let beat = 60.0 / expected;
+                                let last = *new.beat_times_sec.last().unwrap() as f64;
+                                let off = ((last - START + beat / 2.0).rem_euclid(beat) - beat / 2.0).abs();
+                                (style, noise, bpm, expected, old_bpm(&pcm, SR), new.bpm, off)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            running.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+
+        let count = |limit: f64, pick: &dyn Fn(f64, f64) -> f64| {
+            results.iter().filter(|r| (pick(r.4, r.5) - r.3).abs().min((pick(r.4, r.5) - r.2).abs()) <= limit).count()
+        };
+        println!(
+            "{} signals | within 0.1 BPM: old {}, new {} | within 1 BPM: old {}, new {}",
+            results.len(), count(0.1, &|o, _| o), count(0.1, &|_, n| n), count(1.0, &|o, _| o), count(1.0, &|_, n| n),
+        );
+        let wrong: Vec<_> = results.iter().filter(|r| (r.5 - r.3).abs() > 0.05).collect();
+        println!("wrong: {wrong:?}");
+        println!("largest grid error: {:.0} ms", results.iter().map(|r| r.6).fold(0.0, f64::max) * 1000.0);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert!(results.iter().all(|r| r.6 < 0.035), "beats drift: {results:?}");
+    }
+
+    #[test]
+    fn test_bpm_range_moves_the_result_by_an_octave() {
+        let pcm = drums("trap", 140.0, 40.0, 0.005, 0.0);
+        for (range, want) in [((88.0, 176.0), 140.0), ((70.0, 140.0), 140.0), ((60.0, 120.0), 70.0)] {
+            let bpm = analyze_pcm_in_range(&pcm, SR, range).bpm;
+            assert!((bpm - want).abs() < 0.1, "{range:?}: {bpm}");
+        }
+        assert_eq!(parse_bpm_range("70-140"), Some((70, 140)));
+        assert_eq!(parse_bpm_range(" 88 - 176 "), Some((88, 176)));
+        for bad in ["", "100", "100-150", "140-70", "a-b", "0-9999"] {
+            assert_eq!(parse_bpm_range(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_silence_and_very_short_audio_have_no_tempo() {
+        for len in [0, 100, 40_000] {
+            let res = analyze_pcm_in_range(&vec![0.0; len], SR, (88.0, 176.0));
+            assert!(res.bpm == 0.0 && res.beat_times_sec.is_empty());
+        }
     }
 }

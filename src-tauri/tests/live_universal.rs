@@ -148,9 +148,10 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let matched_url = resolve_ytmatch_url(&http, spec)
+    let matched_url = resolve_ytmatch_url(&http, None, spec, &[])
         .await
-        .expect("Expected strict YT match");
+        .expect("Expected strict YT match")
+        .url;
     println!("Lazy YT match resolved to: {}", matched_url);
     assert!(matched_url.contains("xnM1N8L4lgc"), "Must match official Ogryzek upload xnM1N8L4lgc, got {}", matched_url);
 
@@ -169,9 +170,10 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let c_url = resolve_ytmatch_url(&http, c_spec)
+    let c_url = resolve_ytmatch_url(&http, None, c_spec, &[])
         .await
-        .expect("3-artist collab must resolve via primary-artist / SoundCloud cascade");
+        .expect("3-artist collab must resolve via primary-artist / SoundCloud cascade")
+        .url;
     println!("3-artist collab resolved to: {}", c_url);
     assert!(
         c_url.contains("Oc16WH6FIss") || c_url.contains("soundcloud.com/"),
@@ -194,9 +196,10 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let jk_url = resolve_ytmatch_url(&http, jk_spec)
+    let jk_url = resolve_ytmatch_url(&http, None, jk_spec, &[])
         .await
-        .expect("Jedna Karta must match YT");
+        .expect("Jedna Karta must match YT")
+        .url;
     let tmp_dir = tempfile::tempdir().unwrap();
     let tmp_out = tmp_dir.path().join("jedna_karta.raw");
     download_with_ytdlp(&http, &jk_url, &tmp_out, false, None, Arc::new(AtomicBool::new(false)), |_, _| {})
@@ -221,9 +224,10 @@ async fn live_regression_spotify_instant_track_and_album() {
         .url
         .strip_prefix("ytmatch::")
         .expect("Expected lazy ytmatch:: stream");
-    let coco_url = resolve_ytmatch_url(&http, coco_spec)
+    let coco_url = resolve_ytmatch_url(&http, None, coco_spec, &[])
         .await
-        .expect("CO! CO! CO! must match YT Music Song");
+        .expect("CO! CO! CO! must match YT Music Song")
+        .url;
     println!("CO! CO! CO! matched YT Music Song: {}", coco_url);
     assert!(
         coco_url.contains("-Y_r2vZZNtE"),

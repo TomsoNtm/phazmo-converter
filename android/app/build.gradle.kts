@@ -11,8 +11,8 @@ android {
     applicationId = "com.phazmo.downloader"
     minSdk = 24
     targetSdk = 35
-    versionCode = 3
-    versionName = "0.5.6"
+    versionCode = 4
+    versionName = "0.6.5"
   }
 
   splits {
@@ -29,7 +29,6 @@ android {
       // Signed with debug keystore for direct sideloading; non-debuggable so ART runs at full 60/120fps speed
       signingConfig = signingConfigs.getByName("debug")
       isMinifyEnabled = false
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
 
@@ -73,14 +72,13 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
 
   implementation(libs.androidx.compose.ui)
-  implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.compose.material3)
-  implementation(libs.androidx.compose.material.icons.extended)
-  debugImplementation(libs.androidx.compose.ui.tooling)
+  implementation(libs.androidx.compose.material.icons.core)
 
   implementation(libs.youtubedl.android.library)
   implementation(libs.youtubedl.android.ffmpeg)
 
   testImplementation(libs.junit)
-  testImplementation(libs.kotlinx.coroutines.test)
+  // android.jar only has empty org.json stubs in unit tests
+  testImplementation(libs.json)
 }

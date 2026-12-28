@@ -1,0 +1,331 @@
+/** Quick Trim window: cuts one Library file, as a copy or in place. */
+import { invoke } from "@tauri-apps/api/core";
+import { fitCanvas } from "./canvas";
+import { syncCustomSelects } from "./customSelect";
+import { $, setText } from "./dom";
+import { friendlyError } from "./errors";
+import { createAudioBlobUrl, createStreamedAudio, decodePeaks, PLAY_AGAIN_SEC, shouldStream } from "./localAudio";
+import { formatMs } from "./text";
+import { clampEnd, clampStart, isTrimmed, nudgeSeconds } from "./trim";
+import type { LibraryTrack } from "./types";
+import { drawPlayhead, drawWaveBars, withoutSilence } from "./waveform";
+
+interface TrimHost {
+  showToast(msg: string, opts?: { type?: "error" }): void;
+  showUndoToast(msg: string, paths: string[]): void;
+  /** Gain for an audio element, 0-1 */
+  volume(): number;
+  pauseOtherPlayers(): void;
+  /** The file is going to be replaced. */
+  releaseFile(path: string): void;
+  onSaved(): Promise<void>;
+}
+let host: TrimHost;
+
+const modal = $<HTMLDivElement>("trim-modal");
+const title = $<HTMLDivElement>("lt-title");
+const sub = $<HTMLDivElement>("lt-sub");
+const btnPlay = $<HTMLButtonElement>("btn-lt-play");
+const iconPlay = $<SVGElement>("lt-icon-play");
+const iconPause = $<SVGElement>("lt-icon-pause");
+const playhead = $<HTMLSpanElement>("lt-playhead");
+const hint = $<HTMLSpanElement>("lt-hint");
+const fadeIn = $<HTMLSelectElement>("lt-fade-in");
+const fadeOut = $<HTMLSelectElement>("lt-fade-out");
+const waveWrap = $<HTMLDivElement>("lt-wave-wrap");
+const waveCanvas = $<HTMLCanvasElement>("lt-wave-canvas");
+const handleStart = $<HTMLDivElement>("lt-handle-start");
+const handleEnd = $<HTMLDivElement>("lt-handle-end");
+const startLabel = $<HTMLElement>("lt-start-lbl");
+const endLabel = $<HTMLElement>("lt-end-lbl");
+const clipDuration = $<HTMLSpanElement>("lt-clip-duration");
+const btnCopy = $<HTMLButtonElement>("btn-lt-copy");
+const btnOverwrite = $<HTMLButtonElement>("btn-lt-overwrite");
+
+type Handle = "start" | "end";
+let openPath: string | null = null;
+let audio: HTMLAudioElement | null = null;
+let audioUrl: string | null = null;
+let bars: number[] = [];
+let total = 0;
+let start = 0;
+let end = 0;
+let lastHandle: Handle = "start";
+let frame: number | null = null;
+let scrubSec: number | null = null;
+let loadSeq = 0;
+
+export const isTrimWindowOpen = () => !modal.classList.contains("hidden");
+export const isTrimmingFile = (path: string) => openPath === path;
+export const setTrimWindowVolume = (gain: number) => { if (audio) audio.volume = gain; };
+
+function syncPlayIcon() {
+  const isPlaying = audio !== null && !audio.paused;
+  iconPlay.classList.toggle("hidden", isPlaying);
+  iconPause.classList.toggle("hidden", !isPlaying);
+}
+
+export function pauseTrimWindow() {
+  audio?.pause();
+  syncPlayIcon();
+}
+
+function stopAudio() {
+  if (frame !== null) { cancelAnimationFrame(frame); frame = null; }
+  if (audio) { audio.pause(); audio.src = ""; audio = null; }
+  if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
+  syncPlayIcon();
+}
+
+export function closeTrimWindow() {
+  stopAudio();
+  openPath = null;
+  modal.classList.add("hidden");
+}
+
+function draw() {
+  const canvas = fitCanvas(waveCanvas, waveWrap);
+  if (!canvas) return;
+  const { ctx, w, h } = canvas;
+  ctx.clearRect(0, 0, w, h);
+  const shown = bars.length > 0 ? bars : Array<number>(120).fill(32);
+  const now = scrubSec ?? audio?.currentTime ?? start;
+  const dur = Math.max(0.1, total);
+  drawWaveBars(canvas, shown.length, 1.5, { start, end, now }, (i) => [((i + 0.5) / shown.length) * dur, Math.max(4, shown[i]) / 100]);
+  drawPlayhead(canvas, (now / dur) * w);
+
+  handleStart.style.left = `${(start / dur) * 100}%`;
+  handleEnd.style.left = `${(end / dur) * 100}%`;
+  setText(startLabel, formatMs(start));
+  setText(endLabel, formatMs(end));
+  setText(playhead, formatMs(now));
+  setText(clipDuration, `Clip: ${formatMs(Math.max(0, end - start))}`);
+  hint.classList.toggle("hidden", isTrimmed(start, end, dur));
+}
+
+function moveHandle(which: Handle, sec: number) {
+  lastHandle = which;
+  if (which === "start") {
+    start = clampStart(sec, end);
+    if (audio) audio.currentTime = start;
+  } else {
+    end = clampEnd(sec, start, total);
+  }
+  draw();
+}
+
+function followPlayback() {
+  if (frame !== null) cancelAnimationFrame(frame);
+  const tick = () => {
+    frame = null;
+    if (!audio || audio.paused) return;
+    if (audio.currentTime >= end) {
+      audio.pause();
+      audio.currentTime = start;
+      syncPlayIcon();
+    } else frame = requestAnimationFrame(tick);
+    draw();
+  };
+  frame = requestAnimationFrame(tick);
+}
+
+export async function openTrimWindow(item: LibraryTrack) {
+  const mySeq = ++loadSeq;
+  const isStale = () => mySeq !== loadSeq || openPath !== item.path;
+  stopAudio();
+  openPath = item.path;
+  title.textContent = item.title;
+  sub.textContent = `${item.filename} · preserves tags & cover art`;
+  fadeIn.value = "0";
+  fadeOut.value = "0";
+  syncCustomSelects();
+  total = Math.max(1, item.durationSec || 1);
+  start = 0;
+  end = total;
+  lastHandle = "start";
+  bars = [];
+  modal.classList.remove("hidden");
+  requestAnimationFrame(draw);
+
+  try {
+    let buf: ArrayBuffer | null = null;
+    const readBuf = async () => (buf ??= await invoke<ArrayBuffer>("read_local_audio", { path: item.path }));
+    const load = async (streamed: boolean): Promise<HTMLAudioElement | null> => {
+      const blobUrl = streamed ? null : createAudioBlobUrl(await readBuf(), item.ext);
+      const el = blobUrl ? new Audio(blobUrl) : createStreamedAudio(item);
+      el.volume = host.volume();
+      try {
+        await new Promise<void>((res, rej) => {
+          el.onloadedmetadata = () => res();
+          el.onerror = () => rej(new Error("Audio load failed"));
+        });
+      } catch (e) {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        throw e;
+      }
+      if (isStale()) {
+        el.src = "";
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        return null;
+      }
+      audioUrl = blobUrl;
+      audio = el;
+      return el;
+    };
+    const opened = shouldStream(item) ? await load(true).catch(() => load(false)) : await load(false);
+    if (!opened) return;
+    if (!audioUrl) {
+      // The file changed under a running stream: continue from a Blob at the same position
+      opened.onerror = async () => {
+        if (audio !== opened) return;
+        const sec = opened.currentTime;
+        const wasPlaying = !opened.paused;
+        try {
+          const el = await load(false);
+          if (!el) return;
+          el.currentTime = sec;
+          if (wasPlaying) { await el.play(); followPlayback(); }
+        } catch (err) {
+          if (!isStale()) host.showToast(`Trim load failed: ${err}`);
+        }
+      };
+    }
+    if (opened.duration && Number.isFinite(opened.duration)) {
+      const wasFull = !isTrimmed(0, end, total);
+      total = opened.duration;
+      end = wasFull ? total : Math.min(end, total);
+    }
+    draw();
+
+    let peaks = await invoke<number[]>("compute_waveform_peaks", { path: item.path, trackId: null }).catch(() => []);
+    if (isStale()) return;
+    if (peaks.length === 0) peaks = await decodePeaks((await readBuf()).slice(0), 140);
+    if (isStale()) return;
+    bars = peaks;
+    draw();
+  } catch (err) {
+    if (mySeq === loadSeq) host.showToast(`Trim load failed: ${err}`);
+  }
+}
+
+/** Space, arrows, I and O belong to this window while it is open. */
+export function handleTrimWindowKey(e: KeyboardEvent) {
+  const nudge = nudgeSeconds(e);
+  const key = e.key.toLowerCase();
+  if (e.code === "Space") {
+    btnPlay.click();
+  } else if (nudge !== null) {
+    moveHandle(lastHandle, (lastHandle === "start" ? start : end) + nudge);
+  } else if (!audio) {
+    return;
+  } else if (key === "arrowleft" || key === "arrowright") {
+    const step = e.shiftKey ? 10 : 2;
+    audio.currentTime = key === "arrowleft" ? Math.max(start, audio.currentTime - step) : Math.min(end, audio.currentTime + step);
+    draw();
+  } else if ((key === "i" || key === "o") && total > 0) {
+    moveHandle(key === "i" ? "start" : "end", audio.currentTime);
+    host.showToast(key === "i" ? `START set to ${formatMs(start)}` : `END set to ${formatMs(end)}`);
+  } else return;
+  e.preventDefault();
+}
+
+async function save(overwrite: boolean) {
+  const path = openPath;
+  if (!path) return;
+  if (overwrite) host.releaseFile(path);
+  stopAudio();
+  btnCopy.disabled = btnOverwrite.disabled = true;
+  btnOverwrite.textContent = "TRIMMING…";
+  try {
+    await invoke<string>("trim_local_file", {
+      path,
+      startSec: start,
+      endSec: end,
+      fadeInSec: Number(fadeIn.value) || null,
+      fadeOutSec: Number(fadeOut.value) || null,
+      overwrite,
+    });
+    if (openPath === path) closeTrimWindow(); // it may show another file by now
+    if (overwrite) host.showUndoToast("Trimmed & overwritten", [path]);
+    else host.showToast("Saved trimmed copy");
+    await host.onSaved();
+  } catch (err) {
+    host.showToast(`Trim failed: ${friendlyError(err).text}`, { type: "error" });
+  } finally {
+    btnCopy.disabled = btnOverwrite.disabled = false;
+    btnOverwrite.textContent = "OVERWRITE FILE";
+  }
+}
+
+/** Follows the pointer from pointerdown to its release. */
+function trackPointer(el: HTMLElement, e: PointerEvent, onMove: (sec: number) => void, onEnd?: () => void) {
+  el.setPointerCapture(e.pointerId);
+  const move = (ev: PointerEvent) => {
+    const rect = waveWrap.getBoundingClientRect();
+    onMove(Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width))) * total);
+  };
+  const stop = new AbortController();
+  const finish = () => { stop.abort(); onEnd?.(); };
+  el.addEventListener("pointermove", move, stop);
+  el.addEventListener("pointerup", finish, stop);
+  el.addEventListener("pointercancel", finish, stop);
+  return move;
+}
+
+export function bindTrimWindow(h: TrimHost) {
+  host = h;
+  $<HTMLButtonElement>("btn-lt-close").addEventListener("click", closeTrimWindow);
+  $<HTMLButtonElement>("btn-lt-cancel").addEventListener("click", closeTrimWindow);
+  modal.addEventListener("click", (e) => { if (e.target === modal) closeTrimWindow(); });
+  btnPlay.addEventListener("click", async () => {
+    if (!audio) return;
+    if (audio.paused) {
+      host.pauseOtherPlayers();
+      if (audio.currentTime < start || audio.currentTime >= end - PLAY_AGAIN_SEC) audio.currentTime = start;
+      await audio.play();
+      syncPlayIcon();
+      followPlayback();
+    } else {
+      pauseTrimWindow();
+      draw();
+    }
+  });
+  $<HTMLButtonElement>("btn-lt-silence").addEventListener("click", () => {
+    if (bars.length === 0 || total <= 0) return;
+    const loud = withoutSilence(bars, total);
+    if (!loud) { host.showToast("No silence detected"); return; }
+    ({ start, end } = loud);
+    if (audio) audio.currentTime = start;
+    draw();
+  });
+  $<HTMLButtonElement>("btn-lt-reset").addEventListener("click", () => {
+    start = 0;
+    end = total;
+    fadeIn.value = "0";
+    fadeOut.value = "0";
+    syncCustomSelects();
+    if (audio) audio.currentTime = 0;
+    draw();
+  });
+  for (const [el, which] of [[handleStart, "start"], [handleEnd, "end"]] as const) {
+    el.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      trackPointer(el, e, (sec) => moveHandle(which, sec));
+    });
+  }
+  waveWrap.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || total <= 0) return;
+    waveWrap.classList.add("is-scrubbing");
+    trackPointer(waveWrap, e, (sec) => {
+      scrubSec = sec;
+      if (audio) audio.currentTime = sec;
+      draw();
+    }, () => {
+      scrubSec = null;
+      waveWrap.classList.remove("is-scrubbing");
+      draw();
+    })(e);
+  });
+  btnCopy.addEventListener("click", () => save(false));
+  btnOverwrite.addEventListener("click", () => save(true));
+}

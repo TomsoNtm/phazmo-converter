@@ -2,7 +2,7 @@ use crate::models::{
     DuplicateStatus, ResolveResult, StreamCandidate, StreamCodec, StreamKind, StreamProtocol,
     TrackInfo,
 };
-use crate::soundcloud::client_id::{fetch_fresh_client_id, validate_client_id, ClientIdError};
+use crate::soundcloud::client_id::{fetch_fresh_client_id, ClientIdError};
 use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::Client;
@@ -15,17 +15,17 @@ const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 #[derive(Debug, Error)]
 pub enum SoundCloudError {
-    #[error("Nieprawidłowy link SoundCloud: {0}")]
+    #[error("Invalid SoundCloud link: {0}")]
     InvalidUrl(String),
-    #[error("Błąd sieciowy: {0}")]
+    #[error("Network error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Nie udało się uzyskać client_id SoundCloud: {0}")]
+    #[error("Could not get a SoundCloud client_id: {0}")]
     ClientId(#[from] ClientIdError),
-    #[error("Błąd API SoundCloud ({status}): {message}")]
+    #[error("SoundCloud API error ({status}): {message}")]
     Api { status: u16, message: String },
-    #[error("Nie znaleziono strumieni audio dla tego utworu (może wymagać konta SoundCloud Go+ lub być zablokowany regionalnie)")]
+    #[error("No audio streams found for this track (it may need SoundCloud Go+ or be blocked in your region)")]
     NoStreams,
-    #[error("Nieobsługiwany typ zasobu SoundCloud: {0}")]
+    #[error("Unsupported SoundCloud link type: {0}")]
     UnsupportedKind(String),
 }
 
@@ -61,28 +61,21 @@ impl SoundCloudClient {
     }
 
     pub async fn get_client_id(&self) -> Result<String, SoundCloudError> {
-        {
-            let guard = self.client_id.read().await;
-            if let Some(ref cid) = *guard {
-                if !cid.is_empty() {
-                    return Ok(cid.clone());
-                }
-            }
+        if let Some(cid) = self.client_id.read().await.as_ref().filter(|cid| !cid.is_empty()) {
+            return Ok(cid.clone());
         }
-        self.refresh_client_id().await
+        self.replace_client_id("").await
     }
 
-    pub async fn refresh_client_id(&self) -> Result<String, SoundCloudError> {
-        // Check if current cached ID is actually still valid
-        let existing = self.client_id.read().await.clone();
-        if let Some(ref cid) = existing {
-            if !cid.is_empty() && validate_client_id(&self.http, cid).await {
-                return Ok(cid.clone());
-            }
+    /// A new client_id instead of `refused`. Requests that were refused together wait here for one new id
+    /// instead of loading the SoundCloud page several times and dropping each other's result.
+    async fn replace_client_id(&self, refused: &str) -> Result<String, SoundCloudError> {
+        let mut current = self.client_id.write().await;
+        if let Some(cid) = current.as_ref().filter(|cid| !cid.is_empty() && *cid != refused) {
+            return Ok(cid.clone());
         }
         let fresh = fetch_fresh_client_id(&self.http).await?;
-        let mut guard = self.client_id.write().await;
-        *guard = Some(fresh.clone());
+        *current = Some(fresh.clone());
         Ok(fresh)
     }
 
@@ -113,12 +106,7 @@ impl SoundCloudClient {
             let resp = self.http.get(&url).headers(headers).send().await?;
             let status = resp.status();
             if status.as_u16() == 401 && attempt == 0 {
-                // Invalidate and retry once
-                {
-                    let mut guard = self.client_id.write().await;
-                    *guard = None;
-                }
-                cid = self.refresh_client_id().await?;
+                cid = self.replace_client_id(&cid).await?;
                 continue;
             }
             if !status.is_success() {
@@ -141,7 +129,7 @@ impl SoundCloudClient {
     pub async fn canonicalize_url(&self, raw_url: &str) -> Result<String, SoundCloudError> {
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
-            return Err(SoundCloudError::InvalidUrl("Pusty adres URL".into()));
+            return Err(SoundCloudError::InvalidUrl("The link is empty".into()));
         }
         let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             trimmed.to_string()
@@ -154,7 +142,7 @@ impl SoundCloudClient {
         let host = parsed.host_str().unwrap_or("").to_lowercase();
         if !host.contains("soundcloud.com") && !host.contains("snd.sc") {
             return Err(SoundCloudError::InvalidUrl(
-                "Link musi pochodzić z soundcloud.com lub on.soundcloud.com".into(),
+                "The link must be from soundcloud.com or on.soundcloud.com".into(),
             ));
         }
 
@@ -178,7 +166,7 @@ impl SoundCloudClient {
         let canonical = self.canonicalize_url(raw_url).await?;
         let encoded = url::form_urlencoded::byte_serialize(canonical.as_bytes()).collect::<String>();
         let resolve_url = format!("https://api-v2.soundcloud.com/resolve?url={}", encoded);
-        let data = self.api_get_json(&resolve_url).await?;
+        let mut data = self.api_get_json(&resolve_url).await?;
 
         let kind = data["kind"].as_str().unwrap_or("");
         match kind {
@@ -192,6 +180,7 @@ impl SoundCloudClient {
                     permalink_url: track.permalink_url.clone(),
                     tracks: vec![track],
                     duplicate_count: 0,
+                    missing_count: 0,
                 })
             }
             "playlist" => {
@@ -214,9 +203,10 @@ impl SoundCloudClient {
                     .unwrap_or(&canonical)
                     .to_string();
 
-                let raw_tracks = data["tracks"].as_array().cloned().unwrap_or_default();
-                let hydrated = self.hydrate_tracks(raw_tracks).await?;
+                let (hydrated, missing_count) = self.hydrate_tracks(take_array(&mut data["tracks"])).await;
                 let total = hydrated.len() as u32;
+                let is_album = data["is_album"].as_bool() == Some(true)
+                    || matches!(data["set_type"].as_str(), Some("album" | "ep" | "single" | "compilation"));
 
                 let tracks: Vec<TrackInfo> = hydrated
                     .iter()
@@ -225,8 +215,8 @@ impl SoundCloudClient {
                         parse_track(
                             val,
                             Some(&pl_title),
-                            Some((idx + 1) as u32),
-                            Some(total),
+                            is_album.then_some((idx + 1) as u32),
+                            is_album.then_some(total),
                             smart_artist_split,
                         )
                     })
@@ -240,6 +230,7 @@ impl SoundCloudClient {
                     permalink_url: pl_url,
                     tracks,
                     duplicate_count: 0,
+                    missing_count,
                 })
             }
             "user" => {
@@ -266,18 +257,13 @@ impl SoundCloudClient {
                 // Fetch up to 5 pages (1000 tracks)
                 for _ in 0..5 {
                     let Some(url) = next_href.take() else { break };
-                    let page = self.api_get_json(&url).await?;
-                    if let Some(items) = page["collection"].as_array() {
-                        for item in items {
-                            if is_likes {
-                                if let Some(t) = item.get("track") {
-                                    if t.is_object() {
-                                        collected.push(t.clone());
-                                    }
-                                }
-                            } else if item["kind"].as_str() == Some("track") {
-                                collected.push(item.clone());
-                            }
+                    let mut page = self.api_get_json(&url).await?;
+                    for mut item in take_array(&mut page["collection"]) {
+                        if is_likes {
+                            // Liked playlists have no "track"
+                            collected.extend(item.get_mut("track").map(Value::take).filter(Value::is_object));
+                        } else if item["kind"] == "track" {
+                            collected.push(item);
                         }
                     }
                     next_href = page["next_href"].as_str().map(|s| s.to_string());
@@ -288,16 +274,14 @@ impl SoundCloudClient {
                 } else {
                     format!("{} — Tracks", username)
                 };
-                let total = collected.len() as u32;
                 let tracks: Vec<TrackInfo> = collected
                     .iter()
-                    .enumerate()
-                    .map(|(idx, val)| {
+                    .map(|val| {
                         parse_track(
                             val,
                             Some(&label),
-                            Some((idx + 1) as u32),
-                            Some(total),
+                            None,
+                            None,
                             smart_artist_split,
                         )
                     })
@@ -315,6 +299,7 @@ impl SoundCloudClient {
                     permalink_url: canonical,
                     tracks,
                     duplicate_count: 0,
+                    missing_count: 0,
                 })
             }
             other => Err(SoundCloudError::UnsupportedKind(other.to_string())),
@@ -322,7 +307,8 @@ impl SoundCloudClient {
     }
 
     /// Hydrate stub tracks in a playlist by batch-fetching /tracks?ids=... in chunks of 50.
-    async fn hydrate_tracks(&self, raw_tracks: Vec<Value>) -> Result<Vec<Value>, SoundCloudError> {
+    /// Also returns how many tracks were lost to failed requests (deleted/private ones not counted).
+    async fn hydrate_tracks(&self, raw_tracks: Vec<Value>) -> (Vec<Value>, usize) {
         let mut missing_ids: Vec<u64> = Vec::new();
         for t in &raw_tracks {
             if t.get("title").is_none() || t.get("media").is_none() {
@@ -333,11 +319,11 @@ impl SoundCloudClient {
         }
 
         if missing_ids.is_empty() {
-            return Ok(raw_tracks);
+            return (raw_tracks, 0);
         }
 
         let chunks: Vec<Vec<u64>> = missing_ids.chunks(50).map(|c| c.to_vec()).collect();
-        let fetched_batches: Vec<Result<Value, SoundCloudError>> = stream::iter(chunks)
+        let fetched_batches: Vec<Result<Value, usize>> = stream::iter(chunks)
             .map(|chunk| async move {
                 let ids_str = chunk
                     .iter()
@@ -345,20 +331,31 @@ impl SoundCloudClient {
                     .collect::<Vec<_>>()
                     .join(",");
                 let url = format!("https://api-v2.soundcloud.com/tracks?ids={}", ids_str);
-                self.api_get_json(&url).await
+                for delay_ms in [0, 700, 2000] {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    if let Ok(batch) = self.api_get_json(&url).await {
+                        return Ok(batch);
+                    }
+                }
+                Err(chunk.len())
             })
             .buffer_unordered(4)
             .collect()
             .await;
 
         let mut map = std::collections::HashMap::<u64, Value>::new();
+        let mut lost = 0usize;
         for batch in fetched_batches {
-            if let Ok(Value::Array(arr)) = batch {
-                for item in arr {
-                    if let Some(id) = item["id"].as_u64() {
-                        map.insert(id, item);
+            match batch {
+                Ok(Value::Array(arr)) => {
+                    for item in arr {
+                        if let Some(id) = item["id"].as_u64() {
+                            map.insert(id, item);
+                        }
                     }
                 }
+                Ok(_) => {}
+                Err(n) => lost += n,
             }
         }
 
@@ -372,7 +369,7 @@ impl SoundCloudClient {
                 }
             }
         }
-        Ok(hydrated)
+        (hydrated, lost)
     }
 
     /// Resolve a SoundCloud transcoding URL (or download URL) into the actual signed CDN media URL.
@@ -385,6 +382,14 @@ impl SoundCloudClient {
             return Ok(url.to_string());
         }
         Err(SoundCloudError::NoStreams)
+    }
+}
+
+/// Moves a list out of a response; the entries of a big playlist are too large to copy.
+fn take_array(list: &mut Value) -> Vec<Value> {
+    match list.take() {
+        Value::Array(items) => items,
+        _ => vec![],
     }
 }
 
@@ -560,6 +565,7 @@ pub fn parse_track(
         suggested_filename,
         bpm: None,
         initial_key: None,
+        source_url: None,
     }
 }
 
@@ -677,13 +683,14 @@ pub fn extract_and_rank_streams(data: &Value) -> Vec<StreamCandidate> {
         }
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     candidates.into_iter().map(|(_, c)| c).collect()
 }
 
 fn extract_preset_bitrate(preset: &str) -> Option<u32> {
-    let re = regex::Regex::new(r"(\d{2,3})k").ok()?;
-    re.captures(preset)
+    static BITRATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(\d{2,3})k").unwrap());
+    BITRATE
+        .captures(preset)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
@@ -692,6 +699,14 @@ fn extract_preset_bitrate(preset: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn test_requests_refused_together_share_one_new_client_id() {
+        let client = SoundCloudClient::new(Some("new".into()), String::new());
+        // Another request has already replaced "old", so nothing is loaded and "new" stays
+        assert_eq!(client.replace_client_id("old").await.unwrap(), "new");
+        assert_eq!(client.get_client_id().await.unwrap(), "new");
+    }
 
     #[test]
     fn test_smart_artist_split() {

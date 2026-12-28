@@ -12,8 +12,11 @@ import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,17 +27,38 @@ data class SavedTrack(
     val displayName: String,
     val uri: Uri?,
     val mimeType: String,
+    /** Name of the folder the file is really in. */
+    val folderName: String,
+    /** The chosen folder could not be used, so the file went to the default one. */
+    val folderUnavailable: Boolean,
 )
 
 data class DownloadOutcome(
     val savedTracks: List<SavedTrack>,
+    val failedCount: Int = 0,
+    /** Files the phone already had. */
+    val skippedCount: Int = 0,
+    /** Why the rest is missing, when only a part was saved. */
+    val error: Throwable? = null,
 )
+
+/** Nothing on YouTube is surely the wanted song. */
+class NoSafeMatchException(val query: String) : Exception("No safe match")
 
 class DownloaderEngine(private val appContext: Context) {
     private val prefs = AppPrefs(appContext)
     private val initMutex = Mutex()
+
+    /** Held by whoever uses the yt-dlp file, so an update never replaces it under a running download. */
+    private val ytDlpMutex = Mutex()
     @Volatile
     private var initialized = false
+
+    init {
+        // There is one engine per process, so what lies here now was left by a process that Android has ended
+        appContext.cacheDir.listFiles { file -> file.name.startsWith(STAGING_PREFIX) || file.name.startsWith(BEAM_PREFIX) }
+            ?.forEach { it.deleteRecursively() }
+    }
 
     suspend fun ensureInitialized() = withContext(Dispatchers.IO) {
         if (initialized) return@withContext
@@ -48,105 +72,310 @@ class DownloaderEngine(private val appContext: Context) {
 
     suspend fun updateYtDlp(): String = withContext(Dispatchers.IO) {
         ensureInitialized()
-        val status = YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel._STABLE)
-        when (status) {
-            YoutubeDL.UpdateStatus.DONE -> appContext.getString(R.string.ytdlp_updated)
-            YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> appContext.getString(R.string.ytdlp_up_to_date)
-            null -> appContext.getString(R.string.ytdlp_update_failed)
+        ytDlpMutex.withLock {
+            val status = try {
+                YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel._STABLE)
+            } catch (e: Exception) {
+                // The library puts the built-in file back but keeps the old version name, which would block the next update
+                if (readYtDlpVersionName() != YoutubeDL.getInstance().version(appContext)) forgetUpdate()
+                throw e
+            }
+            when (status) {
+                YoutubeDL.UpdateStatus.DONE -> appContext.getString(R.string.ytdlp_updated)
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> appContext.getString(R.string.ytdlp_up_to_date)
+                null -> appContext.getString(R.string.ytdlp_update_failed)
+            }
         }
     }
 
+    /** Goes back to the yt-dlp that came with the app. */
+    suspend fun restoreBuiltInYtDlp(): String = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        ytDlpMutex.withLock {
+            ytDlpFile().delete()
+            forgetUpdate()
+            YoutubeDL.getInstance().init_ytdlp(appContext, ytDlpFile().parentFile!!)
+            appContext.getString(R.string.ytdlp_restored)
+        }
+    }
+
+    suspend fun ytDlpVersion(): EngineVersion? = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        readYtDlpVersionName()?.let { name ->
+            EngineVersion(
+                name = name,
+                ageDays = EngineVersion.ageDays(name, System.currentTimeMillis()),
+                isUpdated = YoutubeDL.getInstance().version(appContext) != null,
+            )
+        }
+    }
+
+    private fun ytDlpFile() =
+        File(appContext.noBackupFilesDir, "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}")
+
+    private fun readYtDlpVersionName(): String? =
+        runCatching { ytDlpFile().inputStream().use(EngineVersion::readName) }.getOrNull()
+
+    /** Clears the version name youtubedl-android keeps after an update. */
+    private fun forgetUpdate() {
+        appContext.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE).edit()
+            .remove("dlpVersion")
+            .remove("dlpVersionName")
+            .commit()
+    }
+
+    /**
+     * Downloads one link, which may be a playlist. Every track is saved as soon as it is ready, so one dead
+     * track, a cancel or a crash never loses the finished ones.
+     * [alreadySaved] holds the ids reported by [onSaved] in an earlier try; those tracks are skipped.
+     */
     suspend fun download(
         processId: String,
         rawUrl: String,
         format: AudioFormat,
+        alreadySaved: List<String>,
         onStage: (String) -> Unit,
         onProgress: (Float) -> Unit,
         onTitle: (String) -> Unit,
+        onSaved: (archiveId: String) -> Unit,
+        isCancelled: () -> Boolean,
     ): DownloadOutcome = withContext(Dispatchers.IO) {
         ensureInitialized()
+        ytDlpMutex.withLock {
+            runDownload(processId, rawUrl, format, alreadySaved, onStage, onProgress, onTitle, onSaved, isCancelled)
+        }
+    }
+
+    private suspend fun runDownload(
+        processId: String,
+        rawUrl: String,
+        format: AudioFormat,
+        alreadySaved: List<String>,
+        onStage: (String) -> Unit,
+        onProgress: (Float) -> Unit,
+        onTitle: (String) -> Unit,
+        onSaved: (archiveId: String) -> Unit,
+        isCancelled: () -> Boolean,
+    ): DownloadOutcome {
+        fun stopIfCancelled() {
+            if (isCancelled()) throw CancellationException("Cancelled")
+        }
+        stopIfCancelled()
 
         val cleanUrl = UrlResolver.extractUrl(rawUrl)
             ?: throw IllegalArgumentException("Invalid URL")
 
         val target = if (UrlResolver.isDrmCatalogUrl(cleanUrl)) {
             onStage(appContext.getString(R.string.stage_matching))
-            val resolved = UrlResolver.resolveCatalogTrack(cleanUrl)
-                ?: throw IOException("Could not read metadata from this link")
-            onTitle(resolved.displayTitle)
-            resolved.targetUrlOrQuery
+            val track = readCatalogTrack(cleanUrl)
+            onTitle(track.displayTitle)
+            stopIfCancelled()
+            findOnYouTube(track, processId).url
         } else {
             cleanUrl
         }
+        stopIfCancelled()
 
-        val stagingDir = File(appContext.cacheDir, "phazmo_$processId").apply {
+        val stagingDir = File(appContext.cacheDir, STAGING_PREFIX + processId).apply {
             if (exists()) deleteRecursively()
             mkdirs()
         }
 
         try {
             onStage(appContext.getString(R.string.stage_downloading))
-            val outputPattern = AppPrefs.buildYtDlpOutputTemplate(prefs.getFilenameTemplate())
-            val request = YoutubeDLRequest(target).apply {
-                addOption("-o", File(stagingDir, outputPattern).absolutePath)
-                addOption("-f", format.formatSelector)
-                addOption("-x")
-                addOption("--audio-format", format.extension)
-                addOption("--audio-quality", format.audioQuality)
-                addOption("--embed-metadata")
-                addOption("--embed-thumbnail")
-                addOption("--convert-thumbnails", "jpg")
-                addOption("--no-mtime")
-                addOption("--restrict-filenames")
-                addOption("--ignore-errors")
-            }
+            val finishedList = File(stagingDir, "finished.txt")
+            val archive = File(stagingDir, "archive.txt").apply { writeText(alreadySaved.joinToString("") { "$it\n" }) }
+            val finished = FinishedFiles(finishedList)
+            val saved = mutableListOf<SavedTrack>()
+            var saveError: Throwable? = null
 
-            YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
-                if (progress >= 0f) {
-                    onProgress((progress / 100f).coerceIn(0f, 1f))
+            // Runs on the yt-dlp reader thread, where an exception would crash the app
+            fun saveFinished() {
+                if (saveError != null) return
+                try {
+                    for ((archiveId, file) in finished.takeNew()) {
+                        if (!file.isFile) continue
+                        saved += saveAudioFile(file, file.name)
+                        onSaved(archiveId)
+                        file.parentFile?.deleteRecursively()
+                    }
+                } catch (e: Exception) {
+                    saveError = e
+                    cancel(processId)
                 }
-                if (line.contains("[ExtractAudio]") || line.contains("[Metadata]") || line.contains("[EmbedThumbnail]")) {
-                    onStage(appContext.getString(R.string.stage_converting))
+            }
+
+            fun runYtDlp(): Throwable? {
+                val request = audioRequest(target, format, stagingDir, archive, finishedList)
+                return try {
+                    YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
+                        // A cancel that came before the process had started
+                        if (isCancelled()) cancel(processId)
+                        saveFinished()
+                        if (progress >= 0f) {
+                            onProgress((progress / 100f).coerceIn(0f, 1f))
+                        }
+                        if (line.contains("[ExtractAudio]") || line.contains("[Metadata]") || line.contains("[EmbedThumbnail]")) {
+                            onStage(appContext.getString(R.string.stage_converting))
+                        }
+                        UrlResolver.parseTitleFromYtDlpLine(line)?.let(onTitle)
+                    }
+                    null
+                } catch (_: YoutubeDL.CanceledException) {
+                    null
+                } catch (e: YoutubeDLException) {
+                    e
                 }
-                UrlResolver.parseTitleFromYtDlpLine(line)?.let(onTitle)
             }
 
-            val produced = stagingDir.listFiles()
-                ?.filter { it.isFile && it.extension.equals(format.extension, ignoreCase = true) }
-                ?.ifEmpty {
-                    stagingDir.listFiles()?.filter {
-                        it.isFile && it.extension.lowercase() in setOf("mp3", "m4a", "flac", "opus", "ogg", "webm")
-                    }.orEmpty()
+            var failure = runYtDlp()
+            saveFinished()
+            if (failure != null && saveError == null && !isCancelled() &&
+                YtDlpErrors.isRejectedSession(failure.message.orEmpty())
+            ) {
+                onStage(appContext.getString(R.string.stage_retrying))
+                delay(REJECTED_SESSION_PAUSE_MS)
+                if (!isCancelled()) {
+                    failure = runYtDlp()
+                    saveFinished()
                 }
-                .orEmpty()
-
-            if (produced.isEmpty()) {
-                throw IOException("No audio file produced")
             }
 
-            onStage(appContext.getString(R.string.stage_saving))
-            val savedTracks = produced.map { file ->
-                saveAudioFile(file, format)
+            if (saved.isEmpty()) stopIfCancelled()
+            if (isCancelled()) return DownloadOutcome(savedTracks = saved)
+            val error = saveError ?: failure
+            if (saved.isEmpty()) {
+                if (error != null) throw error
+                if (alreadySaved.isEmpty()) throw IOException(appContext.getString(R.string.error_no_file))
             }
-            DownloadOutcome(savedTracks = savedTracks)
+            return DownloadOutcome(
+                savedTracks = saved,
+                failedCount = if (error == null) 0 else YtDlpErrors.countErrors(error.message.orEmpty()).coerceAtLeast(1),
+                error = error,
+            )
         } finally {
             stagingDir.deleteRecursively()
         }
+    }
+
+    private fun readCatalogTrack(url: String): CatalogTrack = try {
+        UrlResolver.readCatalogTrack(url)
+    } catch (_: CollectionLinkException) {
+        throw IOException(appContext.getString(R.string.error_collection_link))
+    } ?: throw IOException(appContext.getString(R.string.error_read_link))
+
+    private fun audioRequest(target: String, format: AudioFormat, stagingDir: File, archive: File, finishedList: File) =
+        YoutubeDLRequest(target).apply {
+            // Own folder per track: two tracks of a playlist may have the same name
+            val name = AppPrefs.buildYtDlpOutputTemplate(prefs.getFilenameTemplate())
+            addOption("-o", File(stagingDir, "%(autonumber)s/$name").absolutePath)
+            addOption("-f", format.formatSelector)
+            addOption("-x")
+            addOption("--audio-format", format.extension)
+            addOption("--audio-quality", format.audioQuality)
+            addOption("--embed-metadata")
+            addOption("--embed-thumbnail")
+            addOption("--convert-thumbnails", "jpg")
+            addOption("--no-mtime")
+            addOption("--windows-filenames")
+            addOption("--no-playlist")
+            addOption("--ignore-errors")
+            addOption("--download-archive", archive.absolutePath)
+            addCommands(listOf("--print-to-file", FinishedFiles.PRINT_TEMPLATE, finishedList.absolutePath))
+        }
+
+    private fun findOnYouTube(track: CatalogTrack, processId: String): MatchCandidate {
+        val query = "${TrackMatcher.primaryArtist(track.artist)} ${track.title}".trim()
+        var candidates = UrlResolver.searchYouTubeMusic(query)
+        var best = TrackMatcher.pickSafe(candidates, track.artist, track.title, track.durationSec)
+        if (best == null || !TrackMatcher.isRightLength(best, track.durationSec)) {
+            try {
+                candidates = candidates + searchYouTube(query, processId)
+            } catch (e: YoutubeDLException) {
+                if (best == null) throw e
+            }
+            best = TrackMatcher.pickSafe(candidates, track.artist, track.title, track.durationSec)
+        }
+        return best ?: throw NoSafeMatchException(query)
+    }
+
+    private fun searchYouTube(query: String, processId: String): List<MatchCandidate> {
+        val request = YoutubeDLRequest("ytsearch8:$query").apply {
+            addOption("--flat-playlist")
+            addOption("--dump-json")
+        }
+        val response = try {
+            YoutubeDL.getInstance().execute(request, processId)
+        } catch (_: YoutubeDL.CanceledException) {
+            throw CancellationException("Cancelled")
+        }
+        return UrlResolver.parseYtDlpSearch(response.out)
+    }
+
+    /** Copies everything the PC shares with Beam that the phone does not have yet. */
+    suspend fun receiveFromPc(
+        jobId: String,
+        address: BeamAddress,
+        onProgress: (fileNumber: Int, fileCount: Int, fraction: Float) -> Unit,
+        isCancelled: () -> Boolean,
+    ): DownloadOutcome = withContext(Dispatchers.IO) {
+        val files = BeamClient.fetchManifest(address)
+        val savedNamesBySize = prefs.loadLibraryTracks()
+            .groupBy({ it.sizeBytes }, { it.displayName })
+            .mapValues { it.value.toMutableList() }
+            .toMutableMap()
+        val totalBytes = files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
+        val tempFile = File(appContext.cacheDir, BEAM_PREFIX + jobId)
+        val saved = mutableListOf<SavedTrack>()
+        var skipped = 0
+        var failed = 0
+        var error: Throwable? = null
+        var doneBytes = 0L
+        try {
+            for ((index, file) in files.withIndex()) {
+                if (isCancelled()) break
+                fun report(fileBytes: Long) =
+                    onProgress(index + 1, files.size, ((doneBytes + fileBytes).toFloat() / totalBytes).coerceIn(0f, 1f))
+
+                val name = file.filename
+                if (name == null) {
+                    failed++
+                } else if (BeamClient.isAlreadySaved(name, file.sizeBytes, savedNamesBySize)) {
+                    skipped++
+                } else {
+                    report(0L)
+                    try {
+                        BeamClient.download(address, file, tempFile, isCancelled = isCancelled, onBytes = ::report)
+                        saved += saveAudioFile(tempFile, name)
+                        savedNamesBySize.getOrPut(file.sizeBytes) { mutableListOf() } += name
+                    } catch (e: BeamHttpException) {
+                        // Only this file is gone from the PC
+                        failed++
+                        error = e
+                    }
+                }
+                doneBytes += file.sizeBytes
+            }
+        } catch (e: Exception) {
+            if (!isCancelled()) {
+                if (saved.isEmpty()) throw e
+                failed = files.size - saved.size - skipped
+                error = e
+            }
+        } finally {
+            tempFile.delete()
+        }
+        if (isCancelled() && saved.isEmpty()) throw CancellationException("Cancelled")
+        if (saved.isEmpty() && skipped == 0) throw error ?: IOException(appContext.getString(R.string.error_no_file))
+        DownloadOutcome(savedTracks = saved, failedCount = failed, skippedCount = skipped, error = error)
     }
 
     fun cancel(processId: String) {
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
     }
 
-    private fun saveAudioFile(sourceFile: File, format: AudioFormat): SavedTrack {
-        val displayName = sourceFile.name
-        val mime = when (sourceFile.extension.lowercase()) {
-            "mp3" -> "audio/mpeg"
-            "m4a" -> "audio/mp4"
-            "flac" -> "audio/flac"
-            "opus", "ogg" -> "audio/ogg"
-            else -> format.mimeType
-        }
+    private fun saveAudioFile(sourceFile: File, displayName: String): SavedTrack {
+        val mime = AppPrefs.audioMime(displayName) ?: "audio/*"
 
         // 1. Custom SAF folder if user selected one in Settings
         val customTreeUri = prefs.getCustomFolderUri()
@@ -156,16 +385,25 @@ class DownloaderEngine(private val appContext: Context) {
                 val stem = displayName.substringBeforeLast('.', displayName)
                 val targetDoc = treeDir.createFile(mime, stem)
                     ?: throw IOException("Could not create file in selected folder")
-                appContext.contentResolver.openOutputStream(targetDoc.uri)?.use { out ->
-                    sourceFile.inputStream().use { it.copyTo(out) }
-                } ?: throw IOException("Could not write to selected folder")
+                try {
+                    appContext.contentResolver.openOutputStream(targetDoc.uri)?.use { out ->
+                        sourceFile.inputStream().use { it.copyTo(out) }
+                    } ?: throw IOException("Could not write to selected folder")
+                } catch (t: Throwable) {
+                    // Never leave a cut off track in the library
+                    runCatching { targetDoc.delete() }
+                    throw t
+                }
                 return SavedTrack(
                     displayName = targetDoc.name ?: displayName,
                     uri = targetDoc.uri,
                     mimeType = mime,
+                    folderName = prefs.getCustomFolderLabel() ?: AppPrefs.DEFAULT_FOLDER,
+                    folderUnavailable = false,
                 )
             }
         }
+        val folderUnavailable = customTreeUri != null
 
         // 2. Default MediaStore Music/Phazmo (indexed automatically on API 29+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -191,7 +429,7 @@ class DownloaderEngine(private val appContext: Context) {
                 resolver.delete(uri, null, null)
                 throw t
             }
-            return SavedTrack(displayName = displayName, uri = uri, mimeType = mime)
+            return SavedTrack(displayName, uri, mime, AppPrefs.DEFAULT_FOLDER, folderUnavailable)
         } else {
             @Suppress("DEPRECATION")
             val musicDir = File(
@@ -199,9 +437,14 @@ class DownloaderEngine(private val appContext: Context) {
                 "Phazmo",
             ).apply { mkdirs() }
             val dest = uniqueFile(musicDir, displayName)
-            sourceFile.copyTo(dest, overwrite = false)
+            try {
+                sourceFile.copyTo(dest, overwrite = false)
+            } catch (t: Throwable) {
+                dest.delete()
+                throw t
+            }
             MediaScannerConnection.scanFile(appContext, arrayOf(dest.absolutePath), arrayOf(mime), null)
-            return SavedTrack(displayName = dest.name, uri = Uri.fromFile(dest), mimeType = mime)
+            return SavedTrack(dest.name, Uri.fromFile(dest), mime, AppPrefs.DEFAULT_FOLDER, folderUnavailable)
         }
     }
 
@@ -216,5 +459,11 @@ class DownloaderEngine(private val appContext: Context) {
             i++
         }
         return candidate
+    }
+
+    private companion object {
+        const val REJECTED_SESSION_PAUSE_MS = 3_000L
+        const val STAGING_PREFIX = "phazmo_"
+        const val BEAM_PREFIX = "beam_"
     }
 }

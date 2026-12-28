@@ -5,6 +5,8 @@ import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -29,8 +31,15 @@ import com.ghostrip.downloader.ui.theme.GhostRipTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** Only Android 9 and older ask before an app may save to the shared folders. */
+internal fun Context.needsStoragePermission(): Boolean =
+    Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+
 class MainActivity : ComponentActivity() {
     private val viewModel: MainScreenViewModel by viewModels()
+
+    private var lastClipTimestamp = -1L
 
     @Volatile
     private var headerLogoBounds: Rect? = null
@@ -67,6 +76,7 @@ class MainActivity : ComponentActivity() {
         )
 
         requestRuntimePermissionsIfNeeded()
+        if (savedInstanceState == null) openSharedBeam(intent)
 
         setContent {
             GhostRipTheme {
@@ -78,12 +88,31 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openSharedBeam(intent)
+    }
+
+    /** A Beam address from Share -> Phazmo. */
+    private fun openSharedBeam(intent: Intent?) {
+        // The recent apps list starts the activity with the old intent again
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        intent.getStringExtra(EXTRA_BEAM_ADDRESS)?.let(viewModel::openBeam)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             val cm = getSystemService(ClipboardManager::class.java)
+            // The description is free to check; read the content once per newly copied text only
+            val desc = cm?.primaryClipDescription ?: return
+            if (!desc.hasMimeType("text/*")) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (desc.timestamp == lastClipTimestamp) return
+                lastClipTimestamp = desc.timestamp
+            }
             val clipText = runCatching {
-                cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
             }.getOrNull()
             viewModel.checkClipboardText(clipText)
         }
@@ -97,10 +126,7 @@ class MainActivity : ComponentActivity() {
         ) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (needsStoragePermission()) {
             needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         if (needed.isNotEmpty()) {
@@ -180,5 +206,9 @@ class MainActivity : ComponentActivity() {
             doOnEnd { onComplete() }
             start()
         }
+    }
+
+    companion object {
+        const val EXTRA_BEAM_ADDRESS = "extra_beam_address"
     }
 }

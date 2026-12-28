@@ -1,7 +1,8 @@
+use crate::universal::cancelled;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
@@ -9,13 +10,13 @@ use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
-    #[error("Błąd sieciowy podczas pobierania: {0}")]
+    #[error("Network error while downloading: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Błąd zapisu pliku: {0}")]
+    #[error("Could not write the file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Pusty lub nieprawidłowy plik playlisty HLS (.m3u8)")]
+    #[error("Empty or invalid HLS playlist (.m3u8)")]
     EmptyPlaylist,
-    #[error("Pobieranie zostało anulowane")]
+    #[error("Download cancelled")]
     Cancelled,
 }
 
@@ -30,41 +31,36 @@ pub async fn download_progressive<F>(
 where
     F: FnMut(f32, f32), // (percent 0..100, speed MB/s)
 {
-    let resp = http.get(url).send().await?.error_for_status()?;
-    let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(dest_path).await?;
-    let mut stream = resp.bytes_stream();
+    let save = async {
+        let resp = http.get(url).send().await?.error_for_status()?;
+        let total = resp.content_length().unwrap_or(0);
+        let mut file = tokio::fs::File::create(dest_path).await?;
+        let mut stream = resp.bytes_stream();
 
-    let start = Instant::now();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now();
+        let start = Instant::now();
+        let mut downloaded: u64 = 0;
+        let mut last_emit = Instant::now();
 
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DownloadError::Cancelled);
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            downloaded += bytes.len() as u64;
+
+            if last_emit.elapsed().as_millis() >= 100 {
+                let pct = if total > 0 { downloaded as f32 / total as f32 * 100.0 } else { 50.0 };
+                on_progress(pct.min(99.0), mbps(downloaded, start));
+                last_emit = Instant::now();
+            }
         }
-        let bytes = chunk?;
-        file.write_all(&bytes).await?;
-        downloaded += bytes.len() as u64;
 
-        if last_emit.elapsed().as_millis() >= 100 {
-            let elapsed = start.elapsed().as_secs_f32().max(0.05);
-            let mbps = (downloaded as f32 / 1_048_576.0) / elapsed;
-            let pct = if total > 0 {
-                (downloaded as f32 / total as f32) * 100.0
-            } else {
-                50.0
-            };
-            on_progress(pct.min(99.0), mbps);
-            last_emit = Instant::now();
-        }
+        file.flush().await?;
+        on_progress(100.0, mbps(downloaded, start));
+        Ok(())
+    };
+    tokio::select! {
+        res = save => res,
+        _ = cancelled(&cancel) => Err(DownloadError::Cancelled),
     }
-
-    file.flush().await?;
-    let elapsed = start.elapsed().as_secs_f32().max(0.05);
-    let mbps = (downloaded as f32 / 1_048_576.0) / elapsed;
-    on_progress(100.0, mbps);
-    Ok(())
 }
 
 /// Download an HLS (.m3u8) stream concurrently (up to 8 segments in parallel),
@@ -77,7 +73,7 @@ pub async fn download_hls<F>(
     on_progress: F,
 ) -> Result<(), DownloadError>
 where
-    F: Fn(f32, f32) + Send + Sync + 'static,
+    F: Fn(f32, f32) + Send + Sync,
 {
     let playlist_text = http
         .get(m3u8_url)
@@ -117,62 +113,49 @@ where
     }
 
     let total_segments = segment_urls.len();
-    let completed = Arc::new(AtomicU64::new(0));
-    let total_bytes = Arc::new(AtomicU64::new(0));
+    let progress = std::sync::Mutex::new((0usize, 0u64)); // segments and bytes so far
     let start = Instant::now();
-    let cb = Arc::new(on_progress);
 
-    // Fetch up to 8 segments concurrently while preserving order with `buffered(8)`!
-    let mut segment_stream = stream::iter(segment_urls.into_iter().enumerate())
-        .map(|(_idx, seg_url)| {
-            let client = http.clone();
-            let cancel_flag = cancel.clone();
-            let completed_ref = completed.clone();
-            let bytes_ref = total_bytes.clone();
-            let cb_ref = cb.clone();
-            async move {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err(DownloadError::Cancelled);
-                }
-                // Simple 2-attempt retry for transient CDN hiccups
-                let mut last_err = None;
-                for _ in 0..2 {
-                    match client.get(&seg_url).send().await {
-                        Ok(resp) => match resp.error_for_status() {
-                            Ok(ok_resp) => match ok_resp.bytes().await {
-                                Ok(b) => {
-                                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let bytes_so_far =
-                                        bytes_ref.fetch_add(b.len() as u64, Ordering::Relaxed)
-                                            + b.len() as u64;
-                                    let elapsed = start.elapsed().as_secs_f32().max(0.05);
-                                    let mbps = (bytes_so_far as f32 / 1_048_576.0) / elapsed;
-                                    let pct = (done as f32 / total_segments as f32) * 100.0;
-                                    cb_ref(pct.min(100.0), mbps);
-                                    return Ok(b);
-                                }
-                                Err(e) => last_err = Some(e),
-                            },
-                            Err(e) => last_err = Some(e),
-                        },
-                        Err(e) => last_err = Some(e),
-                    }
-                }
-                Err(DownloadError::Http(last_err.unwrap()))
-            }
-        })
-        .buffered(8);
-
-    let mut file = tokio::fs::File::create(dest_path).await?;
-    while let Some(res) = segment_stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(DownloadError::Cancelled);
+    let fetch = |url: String| async move {
+        let once = || async { http.get(&url).send().await?.error_for_status()?.bytes().await };
+        // Simple 2-attempt retry for transient CDN hiccups
+        match once().await {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => once().await,
         }
-        let bytes = res?;
-        file.write_all(&bytes).await?;
+    };
+    let save = async {
+        // Up to 8 segments at a time; `buffered` keeps their order
+        let mut segments = stream::iter(segment_urls)
+            .map(fetch)
+            .map(|segment| async {
+                let bytes = segment.await?;
+                let (done, total) = {
+                    let mut progress = progress.lock().unwrap();
+                    progress.0 += 1;
+                    progress.1 += bytes.len() as u64;
+                    *progress
+                };
+                on_progress(done as f32 / total_segments as f32 * 100.0, mbps(total, start));
+                Ok::<_, DownloadError>(bytes)
+            })
+            .buffered(8)
+            .boxed();
+        let mut file = tokio::fs::File::create(dest_path).await?;
+        while let Some(bytes) = segments.next().await {
+            file.write_all(&bytes?).await?;
+        }
+        file.flush().await?;
+        Ok(())
+    };
+    tokio::select! {
+        res = save => res,
+        _ = cancelled(&cancel) => Err(DownloadError::Cancelled),
     }
-    file.flush().await?;
-    Ok(())
+}
+
+fn mbps(bytes: u64, since: Instant) -> f32 {
+    (bytes as f32 / 1_048_576.0) / since.elapsed().as_secs_f32().max(0.05)
 }
 
 fn resolve_segment_url(base: Option<&url::Url>, raw: &str) -> String {
@@ -185,4 +168,45 @@ fn resolve_segment_url(base: Option<&url::Url>, raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::universal::checksum::serve_for_test;
+
+    #[tokio::test]
+    async fn segments_are_joined_in_the_order_of_the_playlist() {
+        let list = "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:1,\na\n#EXTINF:1,\nb\n#EXTINF:1,\nc\n";
+        let base = serve_for_test(vec![
+            ("list.m3u8", list.into()),
+            ("init", b"0".to_vec()),
+            ("a", vec![b'a'; 300_000]),
+            ("b", b"b".to_vec()),
+            ("c", b"c".to_vec()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("x.raw");
+        let http = Client::new();
+        let last = std::sync::Mutex::new(0.0);
+        download_hls(&http, &format!("{base}/list.m3u8"), &dest, Default::default(), |pct, _| *last.lock().unwrap() = pct).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), [b"0".to_vec(), vec![b'a'; 300_000], b"bc".to_vec()].concat());
+        assert_eq!(*last.lock().unwrap(), 100.0);
+
+        let gone = serve_for_test(vec![("list.m3u8", b"a\nb\n".to_vec()), ("a", b"a".to_vec())]).await;
+        assert!(download_hls(&http, &format!("{gone}/list.m3u8"), &dest, Default::default(), |_, _| {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_does_not_wait_for_a_silent_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.mp3", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let res = download_progressive(&Client::new(), &url, &dir.path().join("a"), cancel, |_, _| {}).await;
+        assert!(matches!(res, Err(DownloadError::Cancelled)));
+        assert!(started.elapsed().as_secs() < 3);
+    }
 }

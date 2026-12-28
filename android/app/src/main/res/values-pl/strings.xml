@@ -3,10 +3,6 @@
     <string name="brand_upper">PHAZMO</string>
 
     <!-- Status & Top Bar -->
-    <string name="status_ready">GOTOWY</string>
-    <string name="status_init">ŁADOWANIE</string>
-    <string name="status_updating">AKTUALIZACJA</string>
-    <string name="status_error">BŁĄD</string>
     <string name="engine_dialog_title">Silnik pobierania</string>
     <string name="engine_dialog_ready">yt-dlp i FFmpeg są gotowe do pracy.</string>
     <string name="engine_dialog_loading">Inicjalizacja wbudowanego yt-dlp i FFmpeg…</string>
@@ -75,20 +71,68 @@
     <string name="notif_done_single_title">Pobrano utwór</string>
     <string name="notif_done_batch_title">Zakończono kolejkę</string>
     <string name="notif_done_batch_text">Zapisano %1$d utworów w %2$s</string>
-    <string name="notif_error_title">Błąd pobierania</string>
 
     <!-- Stages -->
     <string name="stage_queued">W kolejce…</string>
     <string name="stage_matching">Dopasowywanie utworu…</string>
     <string name="stage_downloading">Pobieranie strumienia…</string>
     <string name="stage_converting">Konwersja i tagowanie…</string>
-    <string name="stage_saving">Zapisywanie pliku…</string>
     <string name="stage_done">Gotowe</string>
     <string name="stage_cancelled">Anulowano</string>
     <string name="stage_error">Błąd</string>
+    <string name="error_collection_link">Linki do playlist i albumów nie są jeszcze obsługiwane na Androidzie. Udostępnij pojedynczy utwór.</string>
     <string name="saved_single">Zapisano: %1$s</string>
     <string name="saved_multiple">Zapisano %1$d plików</string>
     <string name="ytdlp_updated">yt-dlp zaktualizowany</string>
     <string name="ytdlp_up_to_date">yt-dlp jest już aktualny</string>
     <string name="ytdlp_update_failed">Nie udało się sprawdzić aktualizacji</string>
+
+    <!-- Retry, engine version and saving -->
+    <string name="btn_retry">Ponów</string>
+    <string name="btn_update_retry">Zaktualizuj silnik i ponów</string>
+    <string name="btn_search_youtube">Szukaj na YouTube</string>
+    <string name="engine_version">yt-dlp %1$s</string>
+    <string name="engine_version_age">yt-dlp %1$s, wiek w dniach: %2$d</string>
+    <string name="engine_version_old">YouTube często przestaje działać ze starą wersją.</string>
+    <string name="engine_restore">Użyj wersji wbudowanej</string>
+    <string name="ytdlp_restored">Przywrócono wbudowany yt-dlp</string>
+    <string name="ytdlp_update_waiting">Silnik zostanie zmieniony po zakończeniu kolejki</string>
+    <string name="stage_retrying">Strona odmówiła, ponawiam raz…</string>
+    <string name="stage_receiving">Odbieranie %1$d z %2$d</string>
+    <string name="saved_partly">Zapisano %1$d, błędy: %2$d</string>
+    <string name="saved_skipped">Już w telefonie: %1$d</string>
+    <string name="saved_nothing_new">Brak nowych plików</string>
+    <string name="cancelled_saved">Anulowano, zapisano %1$d</string>
+    <string name="folder_unavailable">Folder niedostępny, zapisano w %1$s</string>
+    <string name="error_no_safe_match">Brak pewnego dopasowania na YouTube. Znajdź utwór i udostępnij go do Phazmo.</string>
+    <string name="error_read_link">Nie udało się odczytać linku. Sprawdź sieć i czy utwór jest publiczny.</string>
+    <string name="error_no_file">Nie powstał żaden plik audio</string>
+    <string name="error_no_space">Za mało miejsca w telefonie</string>
+    <string name="error_network">Brak połączenia. Sprawdź sieć i spróbuj ponownie.</string>
+    <string name="error_bot_check">YouTube chce potwierdzić, że nie jesteś botem. Odczekaj chwilę lub zmień sieć.</string>
+    <string name="error_rate_limit">Za dużo zapytań. Odczekaj chwilę i spróbuj ponownie.</string>
+    <string name="error_forbidden">Strona odmówiła pobrania</string>
+    <string name="error_private">Ten utwór jest prywatny</string>
+    <string name="error_age">Ten film ma ograniczenie wieku i wymaga zalogowania</string>
+    <string name="error_geo">Niedostępne w Twoim kraju</string>
+    <string name="error_drm">Ten utwór jest zabezpieczony i nie można go pobrać</string>
+    <string name="error_unavailable">Ten utwór usunięto lub jest niedostępny</string>
+    <string name="error_unsupported">Ten link nie jest obsługiwany</string>
+    <string name="error_outdated">Silnik nie odczytał tej strony. Pomóc może aktualizacja.</string>
+    <string name="error_time_limit">Android zatrzymał pobieranie po dziennym limicie czasu. Otwórz Phazmo i wybierz Ponów.</string>
+
+    <!-- Receive from PC (Beam) -->
+    <string name="beam_title">Odbierz z PC</string>
+    <string name="beam_badge">BEAM</string>
+    <string name="beam_hint">Uruchom Beam w Phazmo na PC i wklej adres albo zeskanuj kod QR i udostępnij go do Phazmo.</string>
+    <string name="beam_address">http://192.168.…</string>
+    <string name="beam_pin">6-cyfrowy PIN</string>
+    <string name="beam_connect">Połącz</string>
+    <string name="beam_connecting">Łączenie…</string>
+    <string name="beam_summary">Utwory: %1$d, %2$s</string>
+    <string name="beam_skip_hint">Utwory, które już są w telefonie, zostaną pominięte.</string>
+    <string name="beam_save_all">Zapisz wszystko</string>
+    <string name="beam_error_address">To nie jest adres Phazmo Beam w Twojej sieci Wi-Fi</string>
+    <string name="beam_error_pin">Zły PIN. Sprawdź kod na PC.</string>
+    <string name="beam_error_unreachable">Brak połączenia z PC. Zostaw Beam otwarty i użyj tej samej sieci Wi-Fi.</string>
 </resources>

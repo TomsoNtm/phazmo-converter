@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/hero-banner.png" alt="Phazmo — Desktop Audio Converter, Trimmer & Library Manager" width="100%" />
+  <img src="./docs/hero-banner.png" alt="Phazmo: Desktop Audio Converter, Trimmer & Library Manager" width="100%" />
 </p>
 
 <p align="center">
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Drop any link from 1,000+ sites (or local video/audio) — trim with waveform precision, edit tags &amp; cover art losslessly, and drag tracks straight out of your Library into Premiere, FL Studio, Ableton, or Discord.</strong>
+  <strong>Drop any link from 1,000+ sites (or local video/audio), trim with waveform precision, edit tags &amp; cover art losslessly, and drag tracks straight out of your Library into Premiere, FL Studio, Ableton, or Discord.</strong>
 </p>
 
 <p align="center">
@@ -23,14 +23,41 @@
 
 ## Download (Windows 10 / 11 & Android)
 
-Grab the latest **`v0.5.5`** builds from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**:
+Get **`v0.6.5`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**. Pick one file:
 
-- **Windows Installer (`Phazmo_0.5.5_x64-setup.exe`)** — Recommended (~3.8 MB). Creates a Start Menu shortcut and supports clean uninstall.
-- **Windows Portable (`Phazmo_0.5.5_x64-portable.exe`)** — Single standalone `.exe`, zero installation required.
-- **Checksums (`SHA256SUMS.txt`)** — SHA-256 verification hashes for all release binaries.
-- **Android APK (`Phazmo_0.5.5_android-arm64.apk`)** — Native Kotlin + Jetpack Compose mobile app (`minSdk 24` / Android 7.0+, ARM64).
+| File | Size | For |
+| :--- | :--- | :--- |
+| `Phazmo_0.6.5_x64-setup.exe` | 6 MB | **Most Windows PCs.** Installer with a Start Menu shortcut and an uninstaller |
+| `Phazmo_0.6.5_x64-portable.exe` | 22 MB | Windows without installing: one `.exe` you can run from any folder |
+| `Phazmo_0.6.5_android-arm64.apk` | 62 MB | Android 7.0 or newer, ARM64 phones |
+| `SHA256SUMS.txt` | | Checksums of the two Windows files |
 
-> On Windows first launch, Phazmo automatically checks and installs `FFmpeg` and `yt-dlp` into `%APPDATA%\SoundDrop\bin\` with one click.
+### First launch
+
+**Windows may show a blue "Windows protected your PC" window.** Phazmo has no paid code signing certificate, so SmartScreen does not know the publisher. Check the file before you run it:
+
+1. Download it only from the [Releases page](https://github.com/TomsoNtm/phazmo-converter/releases/latest) of this repository.
+2. Open PowerShell in the download folder and run:
+   ```powershell
+   Get-FileHash .\Phazmo_0.6.5_x64-setup.exe -Algorithm SHA256
+   ```
+3. Compare the result with the line for that file in `SHA256SUMS.txt`. Capital and small letters do not matter.
+4. Only if they are the same, choose **More info → Run anyway**. If they differ, delete the file and download it again.
+
+Phazmo then offers to download `FFmpeg`, which it needs to convert audio. `yt-dlp` and a small Python runtime are downloaded in the background.
+
+### Where files are kept, and how to remove them
+
+The portable version uses the same folders as the installed one:
+
+| Folder | What is inside |
+| :--- | :--- |
+| `%APPDATA%\SoundDrop` | Settings, download history, `FFmpeg`, `yt-dlp` and Python (`SoundDrop` is an older name of the app) |
+| `%LOCALAPPDATA%\com.phazmo.desktop` | Data of the app window (WebView2) |
+| `%LOCALAPPDATA%\Phazmo` | Icon for notifications |
+| `%TEMP%\sounddrop_tmp` | Audio previews and unfinished downloads |
+
+To remove Phazmo, right-click its tray icon and choose **Quit Phazmo**. Then uninstall it in Windows Settings, or delete the portable `.exe`, and delete the folders above. Your music stays in the folder you chose for downloads.
 
 ---
 
@@ -44,23 +71,57 @@ Grab the latest **`v0.5.5`** builds from **[GitHub Releases](https://github.com/
 
 ## Features
 
-- **Universal Audio Sources & Batch URLs** — Works with public links from SoundCloud, YouTube, YouTube Music, Bandcamp, Spotify metadata matching, and local audio/video files (`.mp4`, `.mkv`, `.webm`, `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg`, `.opus`). Paste multiple links at once to resolve them into a single batch queue.
-- **Drag & Drop Spotify Playlists, Tracks & Links** — Drag playlists, albums, or tracks straight out of the **Spotify Desktop App** or any browser into Phazmo (plus local `.mp4`, `.mkv`, `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg`, `.opus` files).
-- **High-Speed Engine & Encoding Speed Profiles (`Eco` / `Balanced` / `Turbo`)** — Pure-Rust streaming download + dynamic multi-core FFmpeg encoding (up to `2.4×` faster playlists, e.g. 18-track MP3 320k album in ~13s) with Windows `BELOW_NORMAL` priority so your PC stays responsive.
-- **Auto-Detected Browser Cookies (18+ YouTube Fallback), `Switch Source` & SponsorBlock** — Automatically detects Zen Browser, Firefox, Chrome, Edge, Brave, Opera, Vivaldi, LibreWolf, and more for age-restricted tracks; pick an alternate YouTube match in 1 click via **`Switch Source`**; optionally skip YouTube talking intros/outros via **SponsorBlock** (`music_offtopic`).
-- **Auto-Crop YouTube 1:1 Covers & Lossless `Clean Titles`** — Automatically trims black bars and center-crops wide YouTube thumbnails to crisp `1:1` square covers; clean `(Official Music Video)`, `[HD]`, `(Lyrics)` junk in `Batch Tag Tools`.
-- **Background Download Queue & System Tray** — Slide-over Queue drawer with per-track progress, speed, `Pause / Resume`, `Cancel`, `Retry`, and `Open in Folder`. Closing the window (`×`) minimizes Phazmo to the Windows System Tray so downloads keep running in the background (right-click the tray icon to Open or Quit).
-- **True High-Quality Streams** — Prioritizes native high-quality streams (`Opus ~20 kHz` / `AAC 256k` / stream copy remux) without unnecessary re-encoding.
-- **Built-in Waveform Trimmer & Fades** — Zoomable waveform (`1×–8×`), skeleton loading state, live `Clip:` duration readout, draggable playhead scrubbing, `Trim Silence`, Fade In/Out (`0–5s`), and optional `-14 LUFS` loudness normalization.
-- **Live Metadata & Cover Art Editor** — Edit `Title`, `Artist`, `Album`, `Year`, and custom cover art (`JPG / PNG / WEBP`) before export. Playlists feature live `Filter tracks...`, inline preview playback, and per-track HD artwork.
-- **Flexible Export Formats** — `M4A (AAC 1:1 Remux)`, `MP3 320 kbps (ID3v2.3 Latin-1 APIC)`, `FLAC (Levels 0–8)`, and `OPUS`.
-- **Built-in Library & Folder Browser**
-  - Browse folders and downloaded playlists (`← Back` / `Backspace`), filter by format or grouped duplicates (`DUPS`), auto-select lower-quality copies with **`Keep Best Quality`**, multi-select with `Shift+Click`, and play tracks with a docked bottom player featuring **true no-repeat bag Shuffle** and **Loop (All / Single)**.
-  - **Lossless In-Place Tag Editor (`Tags`) & Mp3tag-style `Batch Tags`** — Update metadata and cover art in `< 100 ms` without re-encoding audio, convert `Filename → Tags` (e.g. `{artist} - {title}`), rename `Tags → Filename`, or set common album/artist/year fields across a folder.
-  - **Standalone Trim Modal (`Trim`)** — Trim existing files on disk (`Save Copy` or `Overwrite`) while preserving all tags and cover art.
-  - **In-App Mini-Spek (`Spek`)** — FFT frequency ceiling detector + magma spectrogram with `kHz`, `dB`, and time axes.
-  - **Native Windows Drag-Out** — Drag tracks directly from Phazmo into Premiere Pro, After Effects, FL Studio, Ableton, Discord, or Explorer.
-- **Zero-Friction Engine Setup** — Lightweight (~4.6 MB) installer. On first launch, Phazmo checks and downloads `FFmpeg` and `yt-dlp` automatically with one click.
+### Download
+
+- **Links from 1,000+ sites**: SoundCloud, YouTube, YouTube Music, Bandcamp and more. Spotify links, and single songs from Apple Music, Deezer and Tidal, are matched to the same song on YouTube. Paste many links at once, or drag them from the browser or the Spotify app.
+- **Playlists in the background**: a queue with pause, retry and per-track progress that keeps working from the system tray.
+- **Ghost Sync**: press `Watch` on a playlist, and later `Sync Now` downloads only the new tracks.
+- **Export** to `M4A`, `MP3`, `FLAC`, `OPUS` or `WAV 24-bit`. When the source already has the chosen format, it is copied without re-encoding.
+- **Paste Tracklists** (turn it on in Settings): paste lines like `Artist - Title` and get a playlist.
+- **Switch Source**: if the YouTube match is not the one you want, pick another.
+
+### Prepare for DJing
+
+- **BPM and Camelot key** (for example `128 BPM · 8A`), found on your PC and saved in the file tags.
+- **Waveform trimmer** with zoom, loop, fades, `Trim Silence` and optional `-14 LUFS` loudness.
+- **Drag Slice**: click to save the trimmed part as a WAV, then drag the button into FL Studio, Ableton or Premiere Pro.
+- **Chapters**: trim to one chapter of a set, or save every chapter as its own file.
+- **Beat markers** in WAV files for Premiere Pro and Audition (optional).
+- **Spek**: a spectrogram that shows the real quality of a file.
+
+### Your Library
+
+- **Browse and play** your folders, filter by format, find duplicates and keep the best quality copy.
+- **Tag editor** for one file or a whole folder, without re-encoding: covers, `Filename → Tags`, `Tags → Filename` and `Clean Titles`.
+- **Drag tracks out** into a DAW, a video editor, Discord or Explorer.
+- **Phazmo Beam**: scan a QR code to send tracks to an Android phone or iPhone over your own Wi-Fi.
+
+### Keyboard shortcuts
+
+| Keys | Action |
+| :--- | :--- |
+| `Ctrl+K` | Command palette |
+| `Ctrl+V` | Paste a link and analyze it (Downloader) |
+| `Space` | Play or pause |
+| `←` / `→` | Back or forward 2 s, with `Shift` 10 s |
+| `I` / `O` | Set the start or end of the trim |
+| `Alt+←` / `Alt+→` | Move the last used trim handle by 10 ms (with `Shift` by 100 ms) |
+| `L` | Loop the trimmed part |
+| `↑` / `↓`, `M` | Volume, mute |
+| `Ctrl+F`, `Ctrl+A` | Search, select all (Library) |
+| `Shift+Click` | Select a range (Library) |
+| `Delete` | Delete the selected files (Library) |
+| `Backspace` | One folder up (Library) |
+
+---
+
+## Technical details
+
+- **Streams**: the best audio the site offers is used, usually Opus or AAC on YouTube. FFmpeg only re-encodes when the format, trim or loudness needs it.
+- **Tags**: MP3 files get ID3v2.3 tags and covers that Windows Explorer can show. YouTube covers are cropped to a square.
+- **Encoding speed**: `Eco`, `Balanced` and `Turbo` choose how many conversions run at once. FFmpeg runs with a lower priority, so the PC stays responsive.
+- **Age-restricted YouTube videos** can use cookies from a browser on your PC, if you turn it on in Settings.
+- **SponsorBlock** can cut parts without music from YouTube videos. It is off by default.
 
 ---
 
@@ -68,7 +129,7 @@ Grab the latest **`v0.5.5`** builds from **[GitHub Releases](https://github.com/
 
 - **Windows Desktop:** Rust, Tauri v2, Tokio, Reqwest, Lofty (tagger), `drag` (Win32 OLE drag-out), `window-vibrancy` (Windows 11 Mica), TypeScript, Vite, Canvas 2D, Web Audio API
 - **Android Mobile (`/android`):** Kotlin, Jetpack Compose, Material 3, `youtubedl-android` + FFmpeg
-- **External CLI Engines (Windows runtime download):** `FFmpeg`, `yt-dlp`
+- **Downloaded at runtime on Windows:** `FFmpeg`, `yt-dlp`, Python (embeddable package)
 
 ---
 
@@ -96,7 +157,7 @@ cd android
 
 - Phazmo is an **open-source frontend / GUI wrapper** around publicly available tools (`yt-dlp` and `FFmpeg`) and public metadata endpoints.
 - Phazmo **does not circumvent DRM** (no Widevine, FairPlay, or encrypted stream decryption) and does not bundle any proprietary keys.
-- **Windows Desktop** does not bundle any third-party binaries (`FFmpeg` and `yt-dlp` are downloaded separately at runtime by the user). **Android APK** packages open-source runtime libraries (`youtubedl-android` and `FFmpeg`) under their respective licenses (see below).
+- **Windows Desktop** does not bundle any third-party binaries (`FFmpeg`, `yt-dlp` and Python are downloaded separately at runtime). **Android APK** packages open-source runtime libraries (`youtubedl-android` and `FFmpeg`) under their respective licenses (see below).
 - This software is intended for **personal, educational, and archival use** with content you own or have permission to download. Users are solely responsible for complying with the Terms of Service of third-party platforms and applicable copyright laws in their jurisdiction.
 - All product names, logos, and brands mentioned in this document are property of their respective owners. Phazmo is an independent project and is not affiliated with, endorsed by, or connected to SoundCloud, Spotify, YouTube, or Google.
 
@@ -107,14 +168,15 @@ cd android
 ### Windows Desktop & Source Code
 Phazmo's source code (Windows Desktop & Android) is licensed under the **[GNU General Public License v3.0 (GPLv3)](./LICENSE)**.
 
-External runtime tools downloaded separately by the user on Windows (not statically linked or bundled in this repository):
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — Unlicense (Public Domain)
-- **[FFmpeg](https://ffmpeg.org/)** — LGPL / GPL (invoked as an external CLI process)
+External runtime tools downloaded separately on Windows (not statically linked or bundled in this repository):
+- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)**: Unlicense (Public Domain)
+- **[FFmpeg](https://ffmpeg.org/)**: LGPL / GPL (invoked as an external CLI process)
+- **[Python](https://www.python.org/)**: PSF License (runs `yt-dlp`)
 
 ### Android APK Distribution (`/android`)
 The compiled Android APK bundles open-source native/Python runtime components to run offline on mobile devices:
-- **[youtubedl-android](https://github.com/JunkFood02/youtubedl-android)** (fork of [yausername/youtubedl-android](https://github.com/yausername/youtubedl-android)) — **GPLv3**
-- **[FFmpeg](https://ffmpeg.org/)** (packaged via `youtubedl-android:ffmpeg`) — **LGPL / GPL**
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — Unlicense (Public Domain)
+- **[youtubedl-android](https://github.com/JunkFood02/youtubedl-android)** (fork of [yausername/youtubedl-android](https://github.com/yausername/youtubedl-android)): **GPLv3**
+- **[FFmpeg](https://ffmpeg.org/)** (packaged via `youtubedl-android:ffmpeg`): **LGPL / GPL**
+- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)**: Unlicense (Public Domain)
 
 Accordingly, distributed Android APK binaries are subject to the terms of the **GNU General Public License v3.0 (GPLv3)** and applicable LGPL/GPL terms for FFmpeg, with full corresponding source code linked above.

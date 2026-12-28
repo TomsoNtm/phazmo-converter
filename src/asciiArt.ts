@@ -1,0 +1,296 @@
+/** The moving ASCII art: the ambient pattern behind the window, the CD of the empty deck and the equalizer strip. */
+import { fitCanvas, type SharpCanvas } from "./canvas";
+import { $ } from "./dom";
+
+type Rgb = readonly [number, number, number];
+const TEAL: Rgb = [95, 135, 135];
+const AMBER: Rgb = [231, 138, 83];
+const CREAM: Rgb = [255, 232, 214];
+const COLORS = [TEAL, AMBER, CREAM];
+
+const MONO = `"Cascadia Mono", "Consolas", monospace`;
+
+interface GridLayout { cols: number; rows: number; cellW: number; cellH: number; left: number; top: number; font: string }
+
+/**
+ * A grid of coloured characters. Drawing text is the slow part, so the characters stay on a canvas of their own and
+ * only a changed one is drawn again. Their colours are one small image, a pixel per cell, that shows through them.
+ */
+class CharGrid {
+  private glyphs = document.createElement("canvas").getContext("2d")!;
+  private tint = document.createElement("canvas").getContext("2d")!;
+  private layout = "";
+  private grid!: GridLayout;
+  private pixels!: ImageData;
+  /** Character and colour of every cell, 0 for an empty one. */
+  private shown!: Uint8Array;
+  private wanted!: Uint8Array;
+
+  constructor(private chars: string) {}
+
+  /** Starts a new picture; every cell is empty. */
+  begin({ w, h }: SharpCanvas, grid: GridLayout) {
+    const layout = `${w}x${h} ${JSON.stringify(grid)}`;
+    if (layout !== this.layout) {
+      this.layout = layout;
+      this.grid = grid;
+      Object.assign(this.glyphs.canvas, { width: w, height: h });
+      Object.assign(this.tint.canvas, { width: grid.cols, height: grid.rows });
+      Object.assign(this.glyphs, { font: grid.font, textAlign: "center", textBaseline: "middle" });
+      this.pixels = this.tint.createImageData(grid.cols, grid.rows);
+      this.shown = new Uint8Array(grid.cols * grid.rows);
+      this.wanted = new Uint8Array(grid.cols * grid.rows);
+    }
+    this.pixels.data.fill(0);
+    this.wanted.fill(0);
+  }
+
+  set(cell: number, char: number, color: Rgb, alpha: number) {
+    this.wanted[cell] = 1 + char * COLORS.length + COLORS.indexOf(color);
+    const p = cell * 4;
+    const { data } = this.pixels;
+    data[p] = color[0];
+    data[p + 1] = color[1];
+    data[p + 2] = color[2];
+    data[p + 3] = Math.round(alpha * 255);
+  }
+
+  draw({ ctx }: SharpCanvas) {
+    const { cols, rows, cellW, cellH, left, top } = this.grid;
+    this.wanted.forEach((code, cell) => {
+      if (code === this.shown[cell]) return;
+      const col = cell % cols;
+      const row = Math.floor(cell / cols);
+      const x = Math.round(left + col * cellW);
+      const y = Math.round(top + row * cellH);
+      this.glyphs.clearRect(x, y, Math.round(left + (col + 1) * cellW) - x, Math.round(top + (row + 1) * cellH) - y);
+      if (code === 0) return;
+      this.glyphs.fillStyle = `rgb(${COLORS[(code - 1) % COLORS.length].join()})`;
+      this.glyphs.fillText(this.chars[Math.floor((code - 1) / COLORS.length)], left + (col + 0.5) * cellW, top + (row + 0.5) * cellH);
+    });
+    [this.shown, this.wanted] = [this.wanted, this.shown];
+
+    this.tint.putImageData(this.pixels, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.globalCompositeOperation = "copy";
+    ctx.drawImage(this.tint.canvas, left, top, cols * cellW, rows * cellH);
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.drawImage(this.glyphs.canvas, 0, 0);
+  }
+}
+
+const ambientCanvas = $<HTMLCanvasElement>("bg-ascii-canvas");
+const AMBIENT_CHARS = " .·:-=+*";
+const ambientGrid = new CharGrid(AMBIENT_CHARS);
+
+function drawAmbient(now: number) {
+  const canvas = fitCanvas(ambientCanvas);
+  if (!canvas) return;
+  const { w, h, dpr } = canvas;
+  const cellW = Math.round(16 * dpr);
+  const cellH = Math.round(18 * dpr);
+  const cols = Math.ceil(w / cellW);
+  const rows = Math.ceil(h / cellH);
+  const t = now * 0.00075;
+  ambientGrid.begin(canvas, { cols, rows, cellW, cellH, left: 0, top: 0, font: `500 ${Math.round(11 * dpr)}px ${MONO}` });
+
+  for (let r = 0; r < rows; r++) {
+    const ny = r / rows;
+    // Stronger gently along the lower half & subtle ambient drift across the whole window
+    const verticalFade = 0.35 + ny * 0.65;
+    const wobble = Math.cos(ny * 3.4 + t * 0.6);
+    for (let c = 0; c < cols; c++) {
+      const nx = c / cols;
+      const w1 = Math.sin(nx * 5.2 - t * 1.15 + wobble);
+      const w2 = Math.cos((nx * 3.1 + ny * 4.2) + t * 0.8);
+      const val = (w1 + w2) * 0.25 + 0.5; // 0..1
+      if (val < 0.42) continue;
+      const norm = (val - 0.42) / 0.58;
+      const char = Math.min(AMBIENT_CHARS.length - 1, Math.max(1, Math.floor(norm * (AMBIENT_CHARS.length - 1))));
+      // Teal and amber ribbons
+      ambientGrid.set(r * cols + c, char, w1 > 0.25 ? AMBER : TEAL, (0.04 + norm * 0.13) * verticalFade);
+    }
+  }
+  ambientGrid.draw(canvas);
+}
+
+const discCanvas = $<HTMLCanvasElement>("ascii-cd-3d");
+const DISC_CHARS = " .:-=+*#%@";
+const discGrid = new CharGrid(DISC_CHARS);
+const RINGS = 20;
+const SPOKES = 72;
+const spokes = Array.from({ length: SPOKES }, (_, i) => {
+  const angle = (i / SPOKES) * Math.PI * 2;
+  return { angle, cos: Math.cos(angle), sin: Math.sin(angle) };
+});
+
+/** A disc tilted in space: every point of it is projected with perspective, the nearest one in a cell wins. */
+function drawDisc(now: number, spin: number) {
+  const canvas = fitCanvas(discCanvas);
+  if (!canvas) return;
+  const { w, h, dpr } = canvas;
+  const tiltX = 0.88 + Math.sin(now * 0.00055) * 0.14;
+  const tiltY = Math.sin(now * 0.0008) * 0.28;
+  const cosX = Math.cos(tiltX), sinX = Math.sin(tiltX);
+  const cosY = Math.cos(tiltY), sinY = Math.sin(tiltY);
+  const scale = Math.min(w, h) * 0.44;
+  const cellW = 7.8 * dpr;
+  const cellH = cellW * 1.24;
+  const cols = Math.ceil(w / cellW) + 1;
+  const rows = Math.ceil(h / cellH) + 1;
+  discGrid.begin(canvas, { cols, rows, cellW, cellH, left: -cellW / 2, top: -cellH / 2, font: `600 ${Math.round(cellH * 0.9)}px ${MONO}` });
+
+  // Iridescent rotating reflections
+  const sheen = spokes.map(({ angle }) =>
+    Math.pow(0.5 + 0.5 * Math.cos(2 * (angle - spin)), 2.4) * 0.62 +
+    Math.pow(0.5 + 0.5 * Math.cos(2 * (angle + spin * 0.4 + 1.2)), 3.0) * 0.45 * 0.24);
+  const depth = new Float32Array(cols * rows).fill(-Infinity);
+  const light = new Float32Array(cols * rows);
+  for (let ring = 0; ring <= RINGS; ring++) {
+    const r = 0.18 + (ring / RINGS) * 0.82; // 0.18 = center hole, 1.0 = outer edge
+    const isRim = ring === RINGS || ring === 0;
+    const groove = 0.5 + 0.5 * Math.sin(r * 28.0 - spin * 1.6);
+    for (let i = 0; i < SPOKES; i++) {
+      const x0 = r * spokes[i].cos;
+      const y0 = r * spokes[i].sin;
+      const z1 = -x0 * sinY;
+      const z = y0 * sinX + z1 * cosX;
+      const persp = 2.6 / (2.6 - z * 0.75);
+      const col = Math.round((w * 0.5 + x0 * cosY * scale * persp) / cellW);
+      const row = Math.round((h * 0.5 + (y0 * cosX - z1 * sinX) * scale * persp) / cellH);
+      const cell = row * cols + col;
+      if (col < 0 || col >= cols || row < 0 || row >= rows || z <= depth[cell]) continue;
+      let lum = 0.18 + sheen[i] + groove * 0.10;
+      if (r < 0.34) lum *= 0.5;
+      if (isRim) lum = Math.min(1, lum + 0.25);
+      depth[cell] = z;
+      light[cell] = lum;
+    }
+  }
+
+  light.forEach((lum, cell) => {
+    if (lum === 0) return;
+    const char = Math.min(DISC_CHARS.length - 1, Math.max(1, Math.floor(lum * (DISC_CHARS.length - 1))));
+    if (lum > 0.78) discGrid.set(cell, char, CREAM, 0.82 + lum * 0.18);
+    else if (lum > 0.52) discGrid.set(cell, char, AMBER, 0.65 + lum * 0.30);
+    else discGrid.set(cell, char, TEAL, 0.42 + lum * 0.48);
+  });
+  discGrid.draw(canvas);
+}
+
+const eqCanvas = $<HTMLCanvasElement>("mini-eq-canvas");
+const EQ_BARS = 28;
+const eqLevels = new Float32Array(EQ_BARS).fill(0.05);
+let eqShown = "";
+
+/** False when the bars rest or cannot be seen, so nothing has to be drawn. */
+function drawEqualizer(now: number, isDownloading: boolean, isPlaying: boolean, spectrum: Uint8Array | null): boolean {
+  const canvas = fitCanvas(eqCanvas);
+  if (!canvas) return false;
+  const { ctx, w, h, dpr } = canvas;
+  const isLive = spectrum !== null && spectrum.some((v) => v > 2);
+  const gap = Math.max(2, Math.round(2.5 * dpr));
+  const barW = Math.max(2, (w - gap * (EQ_BARS - 1)) / EQ_BARS);
+
+  const heights = eqLevels.map((level, i) => {
+    let target = 0.06;
+    if (isDownloading) {
+      target = 0.22 + 0.58 * (0.5 + 0.5 * Math.sin(now * 0.009 - i * 0.35));
+    } else if (isPlaying && isLive) {
+      const bin = Math.min(spectrum.length - 1, Math.floor((i / EQ_BARS) * (spectrum.length * 0.88)));
+      target = Math.pow(spectrum[bin] / 255, 0.9);
+    } else if (isPlaying) {
+      target = 0.16 + 0.48 * (0.5 + 0.5 * Math.sin(now * 0.008 + i * 0.55));
+    }
+    eqLevels[i] = level + (target - level) * (target > level ? 0.45 : 0.16);
+    return Math.max(2 * dpr, eqLevels[i] * h);
+  });
+  const isMoving = isDownloading || isPlaying;
+  const picture = `${w}x${h} ${isMoving} ${Array.from(heights, (bar) => bar.toFixed(1)).join()}`;
+  if (picture === eqShown) return isMoving;
+  eqShown = picture;
+
+  ctx.clearRect(0, 0, w, h);
+  if (isMoving) {
+    const gradient = ctx.createLinearGradient(0, h, 0, 0);
+    gradient.addColorStop(0, "#5f8787");
+    gradient.addColorStop(0.62, "#5f8787");
+    gradient.addColorStop(0.85, "#e78a53");
+    gradient.addColorStop(1, "#ffb07c");
+    ctx.fillStyle = gradient;
+  } else {
+    ctx.fillStyle = "rgba(95, 135, 135, 0.32)";
+  }
+  heights.forEach((bar, i) => ctx.fillRect(i * (barW + gap), h - bar, barW, bar));
+  return true;
+}
+
+// The pattern and the CD move so slowly that more pictures a second would look the same and only burn CPU and GPU
+const AMBIENT_MS = 60;
+const DISC_MS = 28;
+const EQ_MS = 12;
+
+interface AsciiArtHost {
+  isPlaying(): boolean;
+  isDownloading(): boolean;
+  /** Loudness per frequency of what plays now. */
+  spectrum(): Uint8Array | null;
+}
+
+let isWindowShown = true;
+let start = () => {};
+
+/** Nothing moves while the window is minimized or in the tray. */
+export function setWindowShown(shown: boolean) {
+  isWindowShown = shown;
+  document.body.classList.toggle("window-away", !shown);
+  start();
+}
+
+export function startAsciiArt(host: AsciiArtHost) {
+  const idleStage = $<HTMLDivElement>("idle-stage");
+  const eqStrip = $<HTMLDivElement>("mini-cd-strip");
+  let spin = 0;
+  let speed = 0.42;
+  let lastMs = 0;
+  let ambientMs = -Infinity;
+  let isRunning = false;
+
+  const frame = (now: number) => {
+    if (document.hidden || !isWindowShown) {
+      isRunning = false;
+      return;
+    }
+    if (now - lastMs < EQ_MS) {
+      requestAnimationFrame(frame);
+      return;
+    }
+    const dt = Math.min(0.05, (now - lastMs) / 1000);
+    lastMs = now;
+    const isPlaying = host.isPlaying();
+    const isDownloading = host.isDownloading();
+    const targetSpeed = isDownloading ? 2.6 : isPlaying ? 1.15 : 0.42;
+    speed += (targetSpeed - speed) * (1 - Math.pow(0.94, dt * 60));
+    spin += speed * dt;
+
+    if (now - ambientMs >= AMBIENT_MS) {
+      ambientMs = now;
+      drawAmbient(now);
+    }
+    const isIdle = !idleStage.classList.contains("hidden") && idleStage.offsetParent !== null;
+    if (isIdle) drawDisc(now, spin);
+    if (!eqStrip.classList.contains("hidden") && drawEqualizer(now, isDownloading, isPlaying, isPlaying ? host.spectrum() : null)) {
+      requestAnimationFrame(frame);
+    } else {
+      window.setTimeout(() => requestAnimationFrame(frame), isIdle ? DISC_MS : AMBIENT_MS);
+    }
+  };
+  start = () => {
+    if (isRunning || document.hidden || !isWindowShown) return;
+    isRunning = true;
+    lastMs = performance.now();
+    requestAnimationFrame(frame);
+  };
+  document.addEventListener("visibilitychange", start);
+  start();
+}

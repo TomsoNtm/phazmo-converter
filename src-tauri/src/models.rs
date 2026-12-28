@@ -1,33 +1,23 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EncodingSpeed {
     Eco,
+    #[default]
     Balanced,
     Turbo,
 }
 
-impl Default for EncodingSpeed {
-    fn default() -> Self {
-        Self::Balanced
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioFormat {
+    #[default]
     M4a,
     Mp3,
     Flac,
     Opus,
     Wav,
-}
-
-impl Default for AudioFormat {
-    fn default() -> Self {
-        Self::M4a
-    }
 }
 
 impl AudioFormat {
@@ -42,9 +32,10 @@ impl AudioFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioQuality {
+    #[default]
     Best,
     #[serde(rename = "320")]
     Kbps320,
@@ -54,12 +45,6 @@ pub enum AudioQuality {
     Kbps192,
     #[serde(rename = "128")]
     Kbps128,
-}
-
-impl Default for AudioQuality {
-    fn default() -> Self {
-        Self::Best
-    }
 }
 
 impl AudioQuality {
@@ -74,19 +59,14 @@ impl AudioQuality {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DuplicateStatus {
+    #[default]
     None,
     InPlaylist,
     InFolder,
     InArchive,
-}
-
-impl Default for DuplicateStatus {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,9 +128,12 @@ pub struct TrackInfo {
     pub duplicate_status: DuplicateStatus,
     pub suggested_filename: String,
     #[serde(default)]
-    pub bpm: Option<u32>,
+    pub bpm: Option<f64>,
     #[serde(default)]
     pub initial_key: Option<String>,
+    /// Page the audio really came from, when it is not `permalink_url` (Spotify -> YouTube).
+    #[serde(default)]
+    pub source_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +146,9 @@ pub struct ResolveResult {
     pub permalink_url: String,
     pub tracks: Vec<TrackInfo>,
     pub duplicate_count: usize,
+    /// Playlist tracks that could not be loaded because of network/API errors.
+    #[serde(default)]
+    pub missing_count: usize,
 }
 
 fn default_filename_template() -> String {
@@ -171,6 +157,20 @@ fn default_filename_template() -> String {
 
 fn default_flac_compression() -> u8 {
     5
+}
+
+fn default_bpm_range() -> String {
+    "88-176".to_string()
+}
+
+/// Text written to the key tag.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KeyTag {
+    #[default]
+    #[serde(rename = "Am")]
+    Name,
+    #[serde(rename = "8A")]
+    Camelot,
 }
 
 fn default_true() -> bool {
@@ -229,6 +229,26 @@ pub struct AppConfig {
     pub auto_bpm_key: bool,
     #[serde(default)]
     pub watched_playlists: Vec<WatchedPlaylist>,
+    /// Look for new tracks in watched playlists when the app starts.
+    #[serde(default)]
+    pub sync_on_start: bool,
+    /// Keep an .m3u8 in the source order inside each playlist folder.
+    #[serde(default = "default_true")]
+    pub playlist_file: bool,
+    /// Keep confident and manual song matches on disk.
+    #[serde(default = "default_true")]
+    pub remember_matches: bool,
+    /// Turn a pasted list of songs into a playlist.
+    #[serde(default)]
+    pub paste_tracklist: bool,
+    #[serde(default)]
+    pub key_tag: KeyTag,
+    /// Tempo range `min-max`; a beat found outside it is doubled or halved.
+    #[serde(default = "default_bpm_range")]
+    pub bpm_range: String,
+    /// Measure BPM and key of new files when the queue is done.
+    #[serde(default)]
+    pub analyze_after_download: bool,
 }
 
 impl Default for AppConfig {
@@ -263,6 +283,13 @@ impl Default for AppConfig {
             embed_wav_markers: false,
             auto_bpm_key: true,
             watched_playlists: Vec::new(),
+            sync_on_start: false,
+            playlist_file: true,
+            remember_matches: true,
+            paste_tracklist: false,
+            key_tag: KeyTag::default(),
+            bpm_range: default_bpm_range(),
+            analyze_after_download: false,
         }
     }
 }
@@ -270,6 +297,9 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadTrackRequest {
+    /// Queue item id chosen by the UI; echoed in progress events and accepted by `cancel_track`.
+    #[serde(default)]
+    pub job_id: Option<String>,
     pub track: TrackInfo,
     pub custom_filename: Option<String>,
     pub trim_start_sec: Option<f64>,
@@ -324,6 +354,9 @@ pub struct DownloadProgressEvent {
     pub speed_mbps: f32,
     pub output_path: Option<String>,
     pub error: Option<String>,
+    /// Which recording was used, for finished tracks that had to be matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::universal::matches::SourceMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,9 +386,11 @@ pub struct LibraryTrack {
     pub ext: String,
     pub size_bytes: u64,
     pub modified_ms: u64,
-    pub artwork_data_url: Option<String>,
+    pub album: Option<String>,
+    pub year: Option<u32>,
+    pub track_number: Option<u32>,
     #[serde(default)]
-    pub bpm: Option<u32>,
+    pub bpm: Option<f64>,
     #[serde(default)]
     pub initial_key: Option<String>,
 }

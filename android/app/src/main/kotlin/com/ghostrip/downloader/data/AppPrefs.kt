@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.ghostrip.downloader.engine.AudioFormat
@@ -46,8 +47,6 @@ class AppPrefs(context: Context) {
             .apply()
     }
 
-    fun getFolderDisplayName(): String = getCustomFolderLabel() ?: "Music/Phazmo"
-
     fun getFilenameTemplate(): String =
         prefs.getString(KEY_FILENAME_TEMPLATE, DEFAULT_FILENAME_TEMPLATE)
             ?.trim()
@@ -59,6 +58,13 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(KEY_FILENAME_TEMPLATE, clean).apply()
     }
 
+    /** The queue as text, see UnfinishedJob. */
+    fun getUnfinishedJobs(): String = prefs.getString(KEY_UNFINISHED_JOBS, null).orEmpty()
+
+    fun setUnfinishedJobs(json: String) {
+        prefs.edit().putString(KEY_UNFINISHED_JOBS, json).apply()
+    }
+
     /**
      * Lists downloaded audio files from either the user-chosen SAF directory or Music/Phazmo.
      */
@@ -67,20 +73,7 @@ class AppPrefs(context: Context) {
         if (customUri != null) {
             val dir = DocumentFile.fromTreeUri(appContext, customUri)
             if (dir != null && dir.canRead()) {
-                return dir.listFiles()
-                    .filter { it.isFile && isAudioName(it.name.orEmpty()) }
-                    .map { doc ->
-                        val name = doc.name ?: "audio"
-                        LibraryTrackItem(
-                            id = doc.uri.toString(),
-                            displayName = name,
-                            uri = doc.uri,
-                            mimeType = doc.type ?: guessMime(name),
-                            sizeBytes = doc.length(),
-                            dateModifiedSec = doc.lastModified() / 1000L,
-                        )
-                    }
-                    .sortedByDescending { it.dateModifiedSec }
+                return listFolder(dir.uri).sortedByDescending { it.dateModifiedSec }
             }
         }
 
@@ -151,25 +144,69 @@ class AppPrefs(context: Context) {
         }
     }
 
-    private fun isAudioName(name: String): Boolean {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in setOf("mp3", "m4a", "flac", "opus", "ogg", "wav")
+    /** One query for the whole folder. DocumentFile would ask again for the name, type, size and date of every file. */
+    private fun listFolder(folder: Uri): List<LibraryTrackItem> {
+        val out = mutableListOf<LibraryTrackItem>()
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(folder, DocumentsContract.getDocumentId(folder))
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        runCatching {
+            appContext.contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+                val (idCol, nameCol, typeCol, sizeCol, dateCol) = projection.map(cursor::getColumnIndexOrThrow)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    val type = cursor.getString(typeCol)
+                    if (type.isNullOrEmpty() || type == DocumentsContract.Document.MIME_TYPE_DIR || !isAudioName(name)) continue
+                    val uri = DocumentsContract.buildDocumentUriUsingTree(folder, cursor.getString(idCol))
+                    out += LibraryTrackItem(
+                        id = uri.toString(),
+                        displayName = name,
+                        uri = uri,
+                        mimeType = type,
+                        sizeBytes = cursor.getLong(sizeCol),
+                        dateModifiedSec = cursor.getLong(dateCol) / 1000L,
+                    )
+                }
+            }
+        }
+        return out
     }
 
-    private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "mp3" -> "audio/mpeg"
-        "m4a" -> "audio/mp4"
-        "flac" -> "audio/flac"
-        "opus", "ogg" -> "audio/ogg"
-        else -> "audio/*"
+    /** False when the chosen folder is gone or lost its permission, e.g. after the SD card was removed. */
+    fun isCustomFolderReadable(): Boolean {
+        val uri = getCustomFolderUri() ?: return false
+        return runCatching { DocumentFile.fromTreeUri(appContext, uri)?.canRead() == true }.getOrDefault(false)
     }
+
+    private fun isAudioName(name: String): Boolean = audioMime(name) != null
+
+    private fun guessMime(name: String): String = audioMime(name) ?: "audio/*"
 
     companion object {
         private const val KEY_FORMAT = "default_format"
         private const val KEY_FOLDER_URI = "custom_folder_uri"
         private const val KEY_FOLDER_LABEL = "custom_folder_label"
         private const val KEY_FILENAME_TEMPLATE = "filename_template"
+        private const val KEY_UNFINISHED_JOBS = "unfinished_jobs"
         const val DEFAULT_FILENAME_TEMPLATE = "{artist} - {title}"
+        const val DEFAULT_FOLDER = "Music/Phazmo"
+
+        fun audioMime(name: String): String? = when (name.substringAfterLast('.', "").lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "flac" -> "audio/flac"
+            "opus", "ogg" -> "audio/ogg"
+            "wav" -> "audio/x-wav"
+            "aac" -> "audio/aac"
+            "aif", "aiff" -> "audio/x-aiff"
+            "wma" -> "audio/x-ms-wma"
+            else -> null
+        }
 
         fun buildYtDlpOutputTemplate(template: String): String {
             val sanitized = template.trim()
@@ -177,9 +214,10 @@ class AppPrefs(context: Context) {
                 .replace('/', '_')
                 .replace('\\', '_')
             val mapped = sanitized
-                .replace("{artist}", "%(artist,uploader,channel)s", ignoreCase = true)
-                .replace("{title}", "%(title)s", ignoreCase = true)
-                .replace("{album}", "%(album)s", ignoreCase = true)
+                .replace("{artist}", "%(artist,uploader,channel).60B", ignoreCase = true)
+                .replace("{title}", "%(title).140B", ignoreCase = true)
+                .replace("{album}", "%(album).40B", ignoreCase = true)
+            // Byte limits keep names under the 255-byte file system limit in any script
             return "$mapped.%(ext)s"
         }
     }

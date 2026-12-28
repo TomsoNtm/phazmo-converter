@@ -30,6 +30,10 @@
           <button id="btn-update-pill" type="button" class="update-pill hidden" title="New Phazmo update available">
             <span id="update-pill-text">Update</span>
           </button>
+          <button id="btn-cmd-open" type="button" class="cmd-trigger-btn" title="Command Palette (Ctrl+K)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <kbd>Ctrl K</kbd>
+          </button>
           <button id="btn-queue-drawer" type="button" class="queue-toggle-btn" title="Download Queue">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="8" y1="6" x2="21" y2="6"></line>
@@ -41,6 +45,7 @@
             </svg>
             <span>Queue</span>
             <span id="queue-badge" class="queue-badge hidden">0</span>
+            <span id="queue-error-badge" class="queue-badge is-error hidden" title="Failed downloads">0</span>
           </button>
           <div class="win-controls">
             <button id="btn-win-min" type="button" class="win-btn" title="Minimize" aria-label="Minimize">
@@ -111,6 +116,10 @@
               <div class="panel-head">
                 <div class="panel-head-left">
                   <button id="btn-back-playlist" type="button" class="btn-back-pl hidden">← Playlist</button>
+                  <span id="pl-step" class="pl-step hidden">
+                    <button id="btn-prev-track" type="button" class="btn-back-pl" title="Previous track" aria-label="Previous track">‹</button>
+                    <button id="btn-next-track" type="button" class="btn-back-pl" title="Next track" aria-label="Next track">›</button>
+                  </span>
                   <span>SIGNAL &amp; TRIM DECK</span>
                 </div>
                 <span id="deck-range-readout" class="mono-dim">READY</span>
@@ -158,7 +167,6 @@
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
-                      <span id="trim-summary" class="trim-summary"></span>
                       <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
                         <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
                           <svg class="vol-icon-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -199,10 +207,10 @@
                         </select>
                       </label>
                       <button id="btn-trim-loop" type="button" class="text-btn trim-loop-btn" title="Loop Selection (Hotkey: L)">Loop</button>
-                      <button id="btn-drag-slice" type="button" class="text-btn" title="Export &amp; drag trimmed WAV slice straight into FL Studio / Premiere">Drag Slice</button>
-                      <button id="btn-chapters" type="button" class="text-btn hidden" title="Experimental: detect &amp; split YouTube/SoundCloud chapters">Chapters</button>
+                      <button id="btn-drag-slice" type="button" class="text-btn drag-slice-btn" title="Click to save the selection as WAV, then drag this button into your DAW or a folder">Drag Slice</button>
+                      <button id="btn-chapters" type="button" class="text-btn hidden" title="Trim to a chapter, or save a whole set as separate files">Chapters</button>
                       <button id="btn-auto-trim" type="button" class="text-btn">Trim Silence</button>
-                      <button id="btn-reset-trim" type="button" class="text-btn hidden">Reset</button>
+                      <button id="btn-reset-trim" type="button" class="text-btn is-off">Reset</button>
                     </div>
                   </div>
 
@@ -218,18 +226,19 @@
                     </div>
                     <span id="zoom-badge" class="zoom-badge hidden">4.5× ZOOM</span>
                     <span id="waveform-hud" class="waveform-hud hidden">0:00.00</span>
-                    <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I)">
+                    <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
                       <span class="trim-grip"></span>
                     </div>
-                    <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O)">
+                    <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
                       <span class="trim-grip"></span>
                     </div>
+                    <div id="wave-zoom-track" class="wave-zoom-track hidden"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
                   </div>
 
                   <div class="trim-foot">
                     <span class="time-edit-wrap" title="Click to edit start time">START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
                     <span id="trim-clip-duration" class="trim-clip-pill" title="Selected clip duration">Clip: 0:00</span>
-                    <span class="trim-hint">Space: Play · I/O: In/Out · Scroll: Zoom</span>
+                    <span id="trim-hint" class="trim-hint">Space: Play · I/O: In/Out · Scroll: Zoom</span>
                     <span class="time-edit-wrap" title="Click to edit end time">END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
                   </div>
                 </div>
@@ -273,7 +282,8 @@
                     </div>
                     <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
                     <div class="playlist-actions">
-                      <button id="btn-watch-playlist" type="button" class="text-btn" title="Ghost Sync: pin playlist to auto-download newly added tracks">Watch</button>
+                      <button id="btn-pl-hide-long" type="button" class="text-btn" title="Hide tracks longer than 10 minutes">Hide &gt;10m</button>
+                      <button id="btn-watch-playlist" type="button" class="text-btn" title="Watch this playlist. Use Sync Now to get new tracks">Watch</button>
                       <button id="btn-select-new" class="text-btn">New Only</button>
                       <button id="btn-select-all" class="text-btn">Select All</button>
                       <button id="btn-select-none" class="text-btn">None</button>
@@ -285,7 +295,7 @@
             </section>
 
             <!-- RIGHT PANEL: Export Target + Mini Semi-3D ASCII CD + Morphing CTA -->
-            <section id="export-panel" class="studio-panel deck-right">
+            <section class="studio-panel deck-right">
               <div class="panel-head">
                 <span>EXPORT TARGET</span>
                 <span id="est-size" class="mono-teal"></span>
@@ -293,25 +303,25 @@
 
               <!-- 2x2 Tactile Format Selector -->
               <div class="fmt-grid">
-                <button type="button" class="fmt-btn active" data-fmt="m4a" data-q="best">
+                <button type="button" class="fmt-btn active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
                   <span class="fmt-name">M4A · Best</span>
-                  <span class="fmt-desc">AAC 1:1 Remux</span>
+                  <span class="fmt-desc">Original quality · Recommended</span>
                 </button>
-                <button type="button" class="fmt-btn" data-fmt="mp3" data-q="320">
+                <button type="button" class="fmt-btn" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
                   <span class="fmt-name">MP3 · 320k</span>
-                  <span class="fmt-desc">ID3v2.3 Universal</span>
+                  <span class="fmt-desc">Plays everywhere</span>
                 </button>
-                <button type="button" class="fmt-btn" data-fmt="flac" data-q="best">
+                <button type="button" class="fmt-btn" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best">
                   <span class="fmt-name">FLAC</span>
-                  <span class="fmt-desc">Lossless Archive</span>
+                  <span class="fmt-desc">Large · no gain from streams</span>
                 </button>
-                <button type="button" class="fmt-btn" data-fmt="opus" data-q="best">
+                <button type="button" class="fmt-btn" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best">
                   <span class="fmt-name">OPUS</span>
-                  <span class="fmt-desc">Original Stream</span>
+                  <span class="fmt-desc">Original · smallest files</span>
                 </button>
-                <button type="button" class="fmt-btn fmt-btn-wide" data-fmt="wav" data-q="best">
+                <button type="button" class="fmt-btn fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM" data-fmt="wav" data-q="best">
                   <span class="fmt-name">WAV · 24-bit</span>
-                  <span class="fmt-desc">48 kHz Uncompressed PCM · DAW Ready</span>
+                  <span class="fmt-desc">For DAWs · largest files</span>
                 </button>
               </div>
 
@@ -367,7 +377,10 @@
               <div class="field-block">
                 <div class="field-label-row">
                   <label class="mono-label" for="folder-input">SAVE DIRECTORY</label>
-                  <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
+                  <span class="folder-links">
+                    <button id="btn-open-slices" type="button" class="text-btn hidden" title="Open the folder with your Drag Slice files">Slices</button>
+                    <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
+                  </span>
                 </div>
                 <div class="folder-row">
                   <input id="folder-input" class="studio-in" type="text" readonly />
@@ -452,6 +465,7 @@
             <div class="view-header-actions">
               <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
               <button id="btn-beam-lib" type="button" class="btn-sec" title="Phazmo Beam: send tracks to phone over local Wi-Fi (QR)">Beam</button>
+              <button id="btn-export-playlist" type="button" class="btn-sec" title="Export visible or selected tracks to .m3u8 or Rekordbox XML">Export…</button>
               <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
               <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
             </div>
@@ -467,26 +481,37 @@
               <button type="button" class="filter-pill" data-ext="opus">OPUS</button>
               <button type="button" class="filter-pill" data-ext="wav">WAV</button>
               <button type="button" id="pill-dups" class="filter-pill filter-pill-dup hidden" data-ext="dups">DUPS <span id="lib-dup-count">0</span></button>
+              <button type="button" id="pill-harmonic" class="filter-pill filter-pill-harmonic hidden" title="Clear harmonic Camelot filter"></button>
             </div>
             <div class="lib-sort-group">
-              <span class="mono-label">SORT</span>
+              <button id="btn-lib-subfolders" type="button" class="lib-toggle" title="Show tracks from all subfolders in one list">Include subfolders</button>
+              <span id="lib-sort-label" class="mono-label">SORT</span>
               <select id="lib-sort" class="studio-select">
                 <option value="newest">Newest</option>
                 <option value="name">Name</option>
+                <option value="artist">Artist</option>
+                <option value="bpm">BPM</option>
+                <option value="key">Key</option>
                 <option value="size">Size</option>
               </select>
+              <div id="lib-tempo-range" class="lib-filter-pills hidden" role="group" aria-label="Tempo range"></div>
             </div>
           </div>
 
           <!-- Bulk Selection & Duplicate Cleanup Bar -->
           <div id="lib-bulk-bar" class="lib-bulk-bar hidden">
-            <span id="lib-bulk-count" class="mono-dim">0 selected</span>
             <div class="lib-bulk-actions">
-              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best Quality</button>
-              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
-              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize -14 LUFS</button>
-              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete Selected</button>
+              <span id="lib-bulk-count" class="mono-dim">0 selected</span>
+              <button id="btn-bulk-all" type="button" class="text-btn hidden" title="Select every track of this list (Ctrl+A)">Select All</button>
               <button id="btn-bulk-clear" type="button" class="text-btn hidden">Clear Selection</button>
+            </div>
+            <div class="lib-bulk-actions">
+              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best<span class="bulk-long"> Quality</span></button>
+              <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze<span class="bulk-long"> BPM/Key</span></button>
+              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
+              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize<span class="bulk-long"> -14 LUFS</span></button>
+              <button id="btn-bulk-usb" type="button" class="btn-sec btn-sm hidden" title="Copy the selected files with a playlist to a USB drive">Copy to USB…</button>
+              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete<span class="bulk-long"> Selected</span></button>
             </div>
           </div>
 
@@ -506,7 +531,7 @@
               <input id="settings-search" class="studio-in lib-search" type="search" placeholder="Search settings…" spellcheck="false" autocomplete="off" />
             </div>
           </div>
-          <div id="settings-empty" class="lib-empty hidden">No matching settings.</div>
+          <div id="settings-empty" class="lib-empty hidden"><span>No matching settings.</span><button id="btn-settings-clear" type="button" class="btn-sec btn-xs">Clear Search</button></div>
 
           <details class="studio-panel settings-acc" open>
             <summary class="settings-acc-head">
@@ -518,6 +543,24 @@
             </summary>
             <div class="settings-acc-body">
               <label class="check-row"><input id="chk-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto-detect BPM &amp; Camelot Key on preview (embeds TBPM / TKEY)</span></label>
+              <label class="check-row"><input id="chk-analyze-after" type="checkbox" /><span class="check-box"></span><span>Analyze BPM &amp; Key after download (when the queue is finished)</span></label>
+              <div class="inline-setting-row">
+                <span>BPM Range</span>
+                <select id="select-bpm-range" class="studio-select">
+                  <option value="60-120">60 to 120</option>
+                  <option value="70-140">70 to 140</option>
+                  <option value="80-160">80 to 160</option>
+                  <option value="88-176">88 to 176 (Default)</option>
+                  <option value="100-200">100 to 200</option>
+                </select>
+              </div>
+              <div class="inline-setting-row">
+                <span>Key Tag in Files</span>
+                <select id="select-key-tag" class="studio-select">
+                  <option value="Am">Am (Default)</option>
+                  <option value="8A">8A (Camelot)</option>
+                </select>
+              </div>
               <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
               <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
               <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
@@ -555,18 +598,30 @@
                 <span>YouTube Cookies (18+ Tracks)</span>
                 <select id="select-yt-cookies" class="studio-select">
                   <option value="">Off (Default)</option>
-                  <option value="firefox">Firefox</option>
-                  <option value="chrome">Chrome</option>
-                  <option value="edge">Edge</option>
-                  <option value="brave">Brave</option>
+                  <option value="firefox">Firefox · Recommended</option>
+                  <option value="chrome">Chrome · May not work</option>
+                  <option value="edge">Edge · May not work</option>
+                  <option value="brave">Brave · May not work</option>
                   <option value="opera">Opera</option>
                 </select>
               </div>
+              <p class="setting-note">Log in to YouTube in that browser first. Your cookies stay on this computer.</p>
               <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
               <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
+              <label class="check-row"><input id="chk-playlist-file" type="checkbox" checked /><span class="check-box"></span><span>Save Playlist Order in Its Subfolder (.m3u8)</span></label>
               <div class="inline-setting-row">
                 <span>Ghost Sync <span id="ghost-sync-count" class="mono-dim">(0 watched)</span></span>
-                <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
+                <div class="update-row-right">
+                  <button id="btn-ghost-sync-manage" type="button" class="btn-sec">Manage</button>
+                  <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
+                </div>
+              </div>
+              <label class="check-row"><input id="chk-sync-on-start" type="checkbox" /><span class="check-box"></span><span>Check Watched Playlists When Phazmo Starts</span></label>
+              <label class="check-row"><input id="chk-remember-matches" type="checkbox" checked /><span class="check-box"></span><span>Remember Song Matches (Certain Ones &amp; Your Own Picks)</span></label>
+              <label class="check-row"><input id="chk-paste-tracklist" type="checkbox" /><span class="check-box"></span><span>Paste Tracklists as Text (Artist - Title, One per Line)</span></label>
+              <div class="inline-setting-row">
+                <span>Remembered Matches</span>
+                <button id="btn-clear-matches" type="button" class="btn-sec">Clear Matches</button>
               </div>
               <div class="inline-setting-row">
                 <span>Download History Archive</span>
@@ -619,7 +674,7 @@
             </summary>
             <div class="settings-acc-body">
               <div class="inline-setting-row" style="border-top:none; padding-top:0;">
-                <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.5.6</span></span>
+                <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.6.5</span></span>
                 <div class="update-row-right">
                   <span id="dep-update-state" class="mono-teal"></span>
                   <button id="btn-check-update" type="button" class="btn-sec">Check Updates</button>
@@ -632,6 +687,10 @@
               <div class="inline-setting-row">
                 <span>FFmpeg Engine <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
                 <span id="dep-ffmpeg-state" class="mono-teal">Ready</span>
+              </div>
+              <div class="inline-setting-row">
+                <span>Report a Problem</span>
+                <button id="btn-copy-report" type="button" class="btn-sec">Copy Report</button>
               </div>
               <div class="inline-setting-row">
                 <span>Initial Setup Screen</span>
@@ -648,7 +707,7 @@
 
       <!-- Global Full-Width Docked Bottom Player Bar (visible across all tabs) -->
       <div id="mini-player" class="docked-player hidden">
-        <div class="dock-left">
+        <div id="dock-left-locate" class="dock-left dock-left-clickable" title="Click to locate playing track in Library">
           <img id="mini-art" class="mini-art hidden" alt="" />
           <div class="mini-meta">
             <div id="mini-title" class="mini-title"></div>
@@ -691,12 +750,20 @@
             <span id="mini-time-cur" class="mini-time">0:00</span>
             <div id="mini-seek-track" class="mini-progress-track" title="Click or drag to seek">
               <div id="mini-progress-fill" class="mini-progress-fill"></div>
+              <div id="mini-seek-thumb" class="mini-seek-thumb"></div>
+              <span id="mini-seek-tip" class="mini-seek-tip hidden">0:00</span>
             </div>
             <span id="mini-time-dur" class="mini-time">0:00</span>
           </div>
         </div>
 
         <div class="dock-right">
+          <button id="btn-mini-spek" type="button" class="mini-icon-btn" title="Mini-Spek spectrum of playing track">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="14"></line><line x1="9" y1="20" x2="9" y2="8"></line><line x1="14" y1="20" x2="14" y2="4"></line><line x1="19" y1="20" x2="19" y2="11"></line></svg>
+          </button>
+          <button id="btn-mini-trim" type="button" class="mini-icon-btn" title="Quick trim playing track">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>
+          </button>
           <div class="vol-control" id="mini-vol-wrap" title="Volume (scroll to adjust)">
             <button id="btn-mini-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
               <svg class="vol-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -769,7 +836,10 @@
             <div class="spek-title">Edit Tags (Lossless)</div>
             <div id="tags-file-sub" class="spek-meta">In-place metadata update · zero re-encoding</div>
           </div>
-          <button id="btn-tags-close" type="button" class="win-btn" title="Close">×</button>
+          <div class="spek-head-right">
+            <span id="tags-counter" class="mono-dim tags-counter hidden"></span>
+            <button id="btn-tags-close" type="button" class="win-btn" title="Close">×</button>
+          </div>
         </div>
         <div class="tags-body">
           <div class="tags-cover-row">
@@ -778,15 +848,18 @@
               <span class="preview-art-edit">EDIT</span>
             </div>
             <div class="tags-cover-info">
-              <div class="mono-label">COVER ART</div>
-              <button id="btn-tags-cover" type="button" class="btn-sec btn-sm">Change Cover…</button>
+              <div class="mono-label">COVER ART &amp; AUTO-ID</div>
+              <div class="update-row-right">
+                <button id="btn-tags-cover" type="button" class="btn-sec btn-sm">Change Cover…</button>
+                <button id="btn-tags-autoid" type="button" class="btn-sec btn-sm" title="Acoustic fingerprint &amp; smart catalog lookup to auto-fill Title, Artist, Album, Year">Auto-ID</button>
+              </div>
             </div>
           </div>
           <div class="meta-field tags-filename-field">
             <label for="tags-filename">FILE NAME</label>
             <div class="tags-filename-row">
               <input id="tags-filename" class="studio-in" type="text" spellcheck="false" />
-              <span id="tags-filename-ext" class="ext-pill">.mp3</span>
+              <span id="tags-filename-ext" class="ext-tag">.mp3</span>
             </div>
           </div>
           <div class="meta-grid">
@@ -806,9 +879,23 @@
               <label for="tags-year">YEAR</label>
               <input id="tags-year" class="studio-in" type="text" maxlength="4" inputmode="numeric" />
             </div>
+            <div class="meta-field">
+              <label for="tags-bpm">BPM</label>
+              <div class="tags-bpm-row">
+                <input id="tags-bpm" class="studio-in" type="text" maxlength="6" inputmode="decimal" autocomplete="off" />
+                <button id="btn-tags-bpm-half" type="button" class="lib-action-btn" title="Half tempo">÷2</button>
+                <button id="btn-tags-bpm-double" type="button" class="lib-action-btn" title="Double tempo">×2</button>
+                <button id="btn-tags-tap" type="button" class="lib-action-btn" title="Tap to the beat with the mouse or Space">Tap</button>
+              </div>
+            </div>
+            <div class="meta-field">
+              <label for="tags-key">KEY</label>
+              <input id="tags-key" class="studio-in" type="text" maxlength="12" placeholder="Am, F#m or 8A" spellcheck="false" autocomplete="off" />
+            </div>
           </div>
           <div class="tags-actions">
             <button id="btn-tags-cancel" type="button" class="btn-sec">Cancel</button>
+            <button id="btn-tags-next" type="button" class="btn-sec hidden" title="Save and open the next file (Ctrl+Enter)">Save &amp; Next</button>
             <button id="btn-tags-save" type="button" class="btn-analyze">SAVE TAGS</button>
           </div>
         </div>
@@ -833,7 +920,6 @@
               <svg id="lt-icon-pause" class="hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
             </button>
             <span id="lt-playhead" class="trim-time">0:00</span>
-            <span id="lt-summary" class="trim-summary"></span>
           </div>
           <div class="trim-actions">
             <label class="fade-pill" title="Fade In duration">
@@ -862,14 +948,14 @@
         <div class="trim-foot">
           <span>START <strong id="lt-start-lbl">0:00.0</strong></span>
           <span id="lt-clip-duration" class="trim-clip-pill">Clip: 0:00</span>
-          <span class="trim-hint">Drag handles to trim · Drag waveform to scrub</span>
+          <span id="lt-hint" class="trim-hint">Space: Play · I/O: In/Out · Alt+←→: 10ms</span>
           <span>END <strong id="lt-end-lbl">0:00.0</strong></span>
         </div>
 
         <div class="tags-actions">
           <button id="btn-lt-cancel" type="button" class="btn-sec">Cancel</button>
-          <button id="btn-lt-copy" type="button" class="btn-sec">Save Copy</button>
-          <button id="btn-lt-overwrite" type="button" class="btn-analyze">OVERWRITE FILE</button>
+          <button id="btn-lt-overwrite" type="button" class="btn-sec">OVERWRITE FILE</button>
+          <button id="btn-lt-copy" type="button" class="btn-analyze">SAVE COPY</button>
         </div>
       </div>
     </div>
@@ -898,21 +984,25 @@
         <div class="field-block">
           <span class="mono-label">DEFAULT EXPORT FORMAT</span>
           <div class="fmt-grid">
-            <button type="button" class="fmt-btn ob-fmt active" data-fmt="m4a" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
               <span class="fmt-name">M4A · Best</span>
-              <span class="fmt-desc">AAC 1:1 Remux</span>
+              <span class="fmt-desc">Original quality · Recommended</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" data-fmt="mp3" data-q="320">
+            <button type="button" class="fmt-btn ob-fmt" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
               <span class="fmt-name">MP3 · 320k</span>
-              <span class="fmt-desc">ID3v2.3 Universal</span>
+              <span class="fmt-desc">Plays everywhere</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" data-fmt="flac" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best">
               <span class="fmt-name">FLAC</span>
-              <span class="fmt-desc">Lossless Archive</span>
+              <span class="fmt-desc">Large · no gain from streams</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" data-fmt="opus" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best">
               <span class="fmt-name">OPUS</span>
-              <span class="fmt-desc">Original Stream</span>
+              <span class="fmt-desc">Original · smallest files</span>
+            </button>
+            <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM" data-fmt="wav" data-q="best">
+              <span class="fmt-name">WAV · 24-bit</span>
+              <span class="fmt-desc">For DAWs · largest files</span>
             </button>
           </div>
         </div>
@@ -940,16 +1030,15 @@
           <div class="ob-toggles">
             <label class="check-row"><input id="ob-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto BPM &amp; Camelot Key <span class="mono-dim">(embeds TBPM / TKEY)</span></span></label>
             <label class="check-row"><input id="ob-normalize" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness <span class="mono-dim">(-14 LUFS)</span></span></label>
-            <label id="ob-cookies-row" class="check-row hidden"><input id="ob-yt-cookies" type="checkbox" /><span class="check-box"></span><span id="ob-yt-cookies-label">Use browser cookies for YouTube 18+ tracks</span></label>
           </div>
         </div>
 
         <div class="onboard-deps">
           <span class="mono-dim">Audio Engine: <strong id="ob-ff-status" class="mono-teal">Checking…</strong></span>
-          <button id="btn-ob-install-ff" type="button" class="btn-sec btn-sm hidden">Install FFmpeg</button>
         </div>
 
         <div class="tags-actions">
+          <button id="btn-ob-skip" type="button" class="text-btn hidden">Skip for now</button>
           <button id="btn-ob-start" type="button" class="btn-analyze">GET STARTED →</button>
         </div>
       </div>
@@ -965,11 +1054,14 @@
           </div>
           <button id="btn-beam-close" type="button" class="win-btn" title="Stop Beam &amp; Close">×</button>
         </div>
+        <div id="beam-addresses" class="beam-addresses hidden"></div>
         <div id="beam-qr-wrap" class="beam-qr-wrap"></div>
         <div class="beam-info-row">
           <span id="beam-url" class="mono-dim"></span>
           <span id="beam-pin" class="mono-teal"></span>
         </div>
+        <div id="beam-status" class="spek-meta" role="status">Waiting for phone</div>
+        <div id="beam-hint" class="spek-meta hidden">Nothing connected yet. Check that the phone is on the same Wi-Fi and that Windows Firewall allows Phazmo on this network.</div>
       </div>
     </div>
 
@@ -986,12 +1078,24 @@
       <div class="onboard-card update-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Chapters (Experimental)</div>
-            <div id="chapters-sub" class="spek-meta">Click a chapter to jump trim points</div>
+            <div class="spek-title">Chapters</div>
+            <div id="chapters-sub" class="spek-meta">Trim to a chapter or save many</div>
           </div>
           <button id="btn-chapters-close" type="button" class="win-btn" title="Close">×</button>
         </div>
+        <div class="chapters-bar">
+          <span id="chapters-tools" class="chapters-tools">
+            <button id="btn-chapters-all" type="button" class="text-btn">Select All</button>
+            <button id="btn-chapters-none" type="button" class="text-btn">None</button>
+          </span>
+          <button id="btn-chapters-paste" type="button" class="text-btn">Paste Times…</button>
+        </div>
         <div id="chapters-list" class="source-list"></div>
+        <div id="chapters-paste" class="chapters-paste hidden">
+          <textarea id="chapters-text" class="studio-in" rows="9" placeholder="0:00 Artist - Title&#10;4:35 Artist - Title" spellcheck="false"></textarea>
+          <button id="btn-chapters-use" type="button" class="btn-sec">Use Times</button>
+        </div>
+        <button id="btn-chapters-export" type="button" class="btn-analyze">EXPORT ALL</button>
       </div>
     </div>
 
@@ -1043,6 +1147,7 @@
           <button type="button" class="bt-tab" data-mode="tag2fn">Tags → Filename</button>
           <button type="button" class="bt-tab" data-mode="common">Set Common</button>
           <button type="button" class="bt-tab" data-mode="clean">Clean Titles</button>
+          <button type="button" class="bt-tab" data-mode="undo" title="Take back an earlier batch change">Undo</button>
         </div>
 
         <div id="bt-clean-section" class="field-block hidden">
@@ -1086,24 +1191,158 @@
       </div>
     </div>
 
+    <!-- Copy to USB Modal -->
+    <div id="usb-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card usb-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Copy to USB</div>
+            <div id="usb-sub" class="spek-meta"></div>
+          </div>
+          <button id="btn-usb-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="usb-form" class="usb-form">
+          <div class="field-block">
+            <label class="mono-label" for="usb-dest">DRIVE OR FOLDER</label>
+            <div class="folder-row">
+              <input id="usb-dest" class="studio-in" type="text" readonly placeholder="Choose a folder" />
+              <button id="btn-usb-browse" type="button" class="btn-sec">Browse…</button>
+            </div>
+          </div>
+          <div class="field-block">
+            <label class="mono-label" for="usb-name">NEW FOLDER &amp; PLAYLIST NAME</label>
+            <input id="usb-name" class="studio-in" type="text" maxlength="80" spellcheck="false" autocomplete="off" />
+          </div>
+          <div id="usb-opus-row" class="inline-setting-row" title="Most DJ players cannot read OPUS files">
+            <span id="usb-opus-label"></span>
+            <select id="usb-opus-to" class="studio-select">
+              <option value="mp3">To MP3 320k</option>
+              <option value="aiff">To AIFF</option>
+              <option value="wav">To WAV</option>
+              <option value="keep">Keep OPUS</option>
+            </select>
+          </div>
+          <div id="usb-space" class="spek-meta"></div>
+          <p class="setting-note">Files are numbered in playlist order and your originals stay as they are. This is a plain folder, not a drive prepared by Rekordbox: beat grids and cue points are not copied.</p>
+        </div>
+        <div id="usb-progress" class="usb-progress hidden" role="status">
+          <div id="usb-progress-text" class="queue-item-sub"></div>
+          <div class="queue-item-bar"><div id="usb-progress-fill" class="queue-item-fill"></div></div>
+        </div>
+        <div class="tags-actions">
+          <button id="btn-usb-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-usb-copy" type="button" class="btn-analyze">COPY</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Keyboard Shortcuts Modal -->
+    <div id="shortcuts-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card shortcuts-card">
+        <div class="spek-head">
+          <div class="spek-title">Keyboard Shortcuts</div>
+          <button id="btn-shortcuts-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="shortcuts-list" class="shortcuts-list"></div>
+      </div>
+    </div>
+
     <!-- Slide-Over Download Queue Drawer -->
     <div id="queue-backdrop" class="queue-backdrop hidden"></div>
     <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Download Queue">
       <div class="queue-head">
-        <div>
-          <div class="spek-title">Download Queue</div>
-          <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
-        </div>
-        <div class="queue-head-actions">
-          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
-          <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
+        <div class="queue-item-top">
+          <div class="queue-item-meta">
+            <div class="spek-title">Download Queue</div>
+            <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
+          </div>
           <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
         </div>
+        <div id="queue-head-actions" class="queue-head-actions">
+          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
+          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs" title="Retry all failed downloads">Retry Failed</button>
+          <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
+          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs" title="Remove failed items from the list">Clear Failed</button>
+          <button id="btn-queue-filter-failed" type="button" class="filter-pill" title="Show failed items only">Failed</button>
+        </div>
       </div>
+      <div id="queue-resume-banner" class="queue-resume-banner hidden">
+        <span id="queue-resume-text" class="mono-dim">Interrupted queue saved</span>
+        <div class="update-row-right">
+          <button id="btn-queue-resume-go" type="button" class="btn-accent btn-xs">Resume</button>
+          <button id="btn-queue-resume-dismiss" type="button" class="text-btn">Dismiss</button>
+        </div>
+      </div>
+      <div id="queue-canceled-banner" class="queue-resume-banner hidden">
+        <span id="queue-canceled-text" class="mono-dim"></span>
+        <div class="update-row-right">
+          <button id="btn-queue-canceled-go" type="button" class="btn-accent btn-xs">Resume</button>
+          <button id="btn-queue-canceled-dismiss" type="button" class="text-btn">Dismiss</button>
+        </div>
+      </div>
+      <div id="queue-analyze" class="queue-resume-banner hidden">
+        <span id="queue-analyze-text" class="mono-dim"></span>
+        <button id="btn-queue-analyze-stop" type="button" class="text-btn" title="Stop measuring BPM &amp; Key">Stop</button>
+      </div>
+      <div id="queue-summaries" class="queue-summaries"></div>
       <div id="queue-list" class="queue-list"></div>
+      <div id="queue-usage" class="queue-usage hidden" title="Processor and memory used by Phazmo and the tools it runs"></div>
     </aside>
 
-    <div id="toast" class="toast hidden"></div>
+    <!-- Darkmatter Confirm Modal (replaces native window.confirm) -->
+    <div id="confirm-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card confirm-card">
+        <div class="spek-head">
+          <div>
+            <div id="confirm-title" class="spek-title">Confirm Action</div>
+            <div id="confirm-detail" class="spek-meta"></div>
+          </div>
+          <button id="btn-confirm-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div class="tags-actions">
+          <button id="btn-confirm-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-confirm-ok" type="button" class="btn-analyze">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Problem report: shown first, then copied -->
+    <div id="report-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Copy Report</div>
+            <div class="spek-meta">Titles, artists, links and your name are left out. Nothing is sent.</div>
+          </div>
+          <button id="btn-report-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <pre id="report-text" class="report-text" tabindex="0"></pre>
+        <div class="tags-actions">
+          <button id="btn-report-cancel" type="button" class="btn-sec">Close</button>
+          <button id="btn-report-copy" type="button" class="btn-analyze">COPY</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Ghost Sync Manager Modal -->
+    <div id="ghost-sync-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Ghost Sync Manager</div>
+            <div id="gs-sub" class="spek-meta">Watched playlists &amp; sync status</div>
+          </div>
+          <button id="btn-gs-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="gs-list" class="source-list"></div>
+      </div>
+    </div>
+
+    <!-- Darkmatter Library Right-Click Context Menu -->
+    <div id="lib-ctx-menu" class="dm-select-menu lib-ctx-menu hidden" role="menu"></div>
+
+    <!-- Semantic Toast Stack (max 3, supports Undo action) -->
+    <div id="toast-stack" class="toast-stack"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
