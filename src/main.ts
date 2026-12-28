@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
+import { bindChapters, canHaveChapters, openChapters, pageUrlOf, type Chapter } from "./chapters";
 import { $ } from "./dom";
 import {
   bindQueue, closeQueueDrawer, createQueueBatch, listenToQueue, openQueueDrawer, playlistOrder, pumpBackgroundQueue, queue, queueDrawer,
@@ -10,20 +11,33 @@ import {
   type QueueHost,
 } from "./queue";
 import {
-  cleanMusicTitleClient, dupLabel, extractUrlsFromText, foldText, formatBytes, formatDuration, formatSec, isSupportedStreamingUrl,
-  parseFilenamePreviewClient, parseTimeString, sanitizeFilenameClient,
+  cleanMusicTitleClient, dupLabel, extractUrlsFromText, foldText, formatBytes, formatDuration, formatMs, formatSec, isSupportedStreamingUrl,
+  parseFilenamePreviewClient, sanitizeFilenameClient,
 } from "./text";
+import { resolveTracklist, takeTracklist } from "./tracklist";
+import { MIN_CLIP_SEC, bindTimeEdit, clampEnd, clampStart, isTrimmed, nudgeSeconds, trimPoints, type TrimEdits } from "./trim";
 import type {
   AudioFormat, AudioQuality, EncodingSpeed, StreamCandidate, TrackInfo, SourceMatch, SourceCandidate, ResolveResult,
   WatchedPlaylist, AppConfig, FfmpegStatus, FfmpegDownloadEvent, LibraryTrack, LibraryFolder, LibraryBrowseResult,
-  AudioQualityReport, BatchTagsResult, CoreDepsInfo, UpdateCheckResult, EditableFileTags, BgQueueItem,
+  AudioQualityReport, BatchTagsResult, CoreDepsInfo, UpdateCheckResult, EditableFileTags, BgQueueItem, PlaylistEntry,
 } from "./types";
 
 let config: AppConfig;
 let resolved: ResolveResult | null = null;
 let selectedTrackIndices = new Set<number>();
 let inspectingPlaylistIdx: number | null = null;
-const playlistTrackEdits = new Map<number, { trimStartSec?: number; trimEndSec?: number; fadeInSec?: number; fadeOutSec?: number }>();
+const playlistTrackEdits = new Map<number, TrimEdits>();
+/** Folder names typed for a playlist; opening one of its tracks must not lose them. */
+const playlistFolders = new WeakMap<ResolveResult, string>();
+/** Tags typed by hand, which Chapters and Switch Source leave alone. */
+const handEdited = new WeakMap<TrackInfo, Set<"title" | "artist" | "album">>();
+/** The chapter a track is cut to, with the data to go back to on Reset. */
+interface ChapterPick {
+  startSec: number;
+  endSec: number;
+  base: Pick<TrackInfo, "title" | "artist" | "album" | "bpm" | "initialKey">;
+}
+const chapterPicks = new WeakMap<TrackInfo, ChapterPick>();
 let filenameManuallyEdited = false;
 let isDownloading = false;
 let ffmpegAvailable = false;
@@ -44,6 +58,7 @@ let waveformBars: number[] = [];
 let trackDurationSec = 0;
 let trimStartSec = 0;
 let trimEndSec = 0;
+let lastTrimHandle: "start" | "end" = "start";
 let previewAudio: HTMLAudioElement | null = null;
 let previewObjectUrl: string | null = null;
 let previewTrackId: number | null = null;
@@ -166,6 +181,9 @@ const bgAsciiCanvas = $<HTMLCanvasElement>("bg-ascii-canvas");
 const idleStage = $<HTMLDivElement>("idle-stage");
 const asciiCd3d = $<HTMLCanvasElement>("ascii-cd-3d");
 const btnBackPlaylist = $<HTMLButtonElement>("btn-back-playlist");
+const plStepEl = $<HTMLSpanElement>("pl-step");
+const btnPrevTrack = $<HTMLButtonElement>("btn-prev-track");
+const btnNextTrack = $<HTMLButtonElement>("btn-next-track");
 const miniCdStrip = $<HTMLDivElement>("mini-cd-strip");
 const miniEqCanvas = $<HTMLCanvasElement>("mini-eq-canvas");
 const deckRangeReadout = $<HTMLSpanElement>("deck-range-readout");
@@ -184,7 +202,6 @@ const iconPlay = $<SVGElement>("icon-play");
 const iconPause = $<SVGElement>("icon-pause");
 const playSpinner = $<HTMLSpanElement>("play-spinner");
 const trimPlayheadEl = $<HTMLSpanElement>("trim-playhead");
-const trimSummaryEl = $<HTMLSpanElement>("trim-summary");
 const trimVolWrap = $<HTMLDivElement>("trim-vol-wrap");
 const btnTrimMute = $<HTMLButtonElement>("btn-trim-mute");
 const trimVol = $<HTMLInputElement>("trim-vol");
@@ -203,6 +220,7 @@ const trimHandleEnd = $<HTMLDivElement>("trim-handle-end");
 const trimStartLabel = $<HTMLElement>("trim-start-label");
 const trimEndLabel = $<HTMLElement>("trim-end-label");
 const trimClipDuration = $<HTMLSpanElement>("trim-clip-duration");
+const trimHint = $<HTMLSpanElement>("trim-hint");
 
 const metaEditor = $<HTMLDivElement>("meta-editor");
 const metaTitleInput = $<HTMLInputElement>("meta-title");
@@ -229,6 +247,7 @@ const chkNormalize = $<HTMLInputElement>("chk-normalize");
 const folderInput = $<HTMLInputElement>("folder-input");
 const btnSelectFolder = $<HTMLButtonElement>("btn-select-folder");
 const btnOpenFolder = $<HTMLButtonElement>("btn-open-folder");
+const btnOpenSlices = $<HTMLButtonElement>("btn-open-slices");
 const filenameInput = $<HTMLInputElement>("filename-input");
 const filenameExt = $<HTMLSpanElement>("filename-ext");
 
@@ -301,19 +320,22 @@ const cmdModal = $<HTMLDivElement>("cmd-modal");
 const cmdInput = $<HTMLInputElement>("cmd-input");
 const cmdList = $<HTMLDivElement>("cmd-list");
 const chaptersModal = $<HTMLDivElement>("chapters-modal");
-const chaptersSub = $<HTMLDivElement>("chapters-sub");
-const chaptersList = $<HTMLDivElement>("chapters-list");
-const btnChaptersClose = $<HTMLButtonElement>("btn-chapters-close");
 let trimLoopEnabled = false;
 const bpmKeyCache = new Map<string, { bpm: number; key: string; camelot: string }>();
-const deckMusicalCache = new Map<number, { bpm: number; key: string; camelot: string }>();
-const deckMusicalInFlight = new Set<number>();
+/** By recording and chapter: another source or part of a set has its own BPM and key. */
+const deckMusicalCache = new Map<string, { bpm: number; key: string; camelot: string }>();
+const deckMusicalInFlight = new Set<string>();
+const musicalKeyOf = (t: TrackInfo) => {
+  const pick = chapterPicks.get(t);
+  return `${t.id}|${t.bestStream?.url ?? ""}|${pick ? `${pick.startSec}-${pick.endSec}` : ""}`;
+};
 
 
 function renderSingleTrackStats(t: TrackInfo) {
   previewStats.innerHTML = "";
   const durEl = document.createElement("span");
-  durEl.textContent = formatDuration(t.durationMs);
+  const pick = chapterPicks.get(t);
+  durEl.textContent = trackLength(pick ? (pick.endSec - pick.startSec) * 1000 : t.durationMs);
   previewStats.appendChild(durEl);
 
   if (t.duplicateStatus !== "none") {
@@ -323,7 +345,7 @@ function renderSingleTrackStats(t: TrackInfo) {
     previewStats.appendChild(dupEl);
   }
 
-  const cached = deckMusicalCache.get(t.id);
+  const cached = deckMusicalCache.get(musicalKeyOf(t));
   const bpmVal = t.bpm ?? (cached ? Math.round(cached.bpm) : undefined);
   const keyRaw = t.initialKey ?? (cached ? `${cached.camelot} (${cached.key})` : undefined);
 
@@ -348,31 +370,42 @@ function renderSingleTrackStats(t: TrackInfo) {
 
 function autoAnalyzeSingleTrackMusical(t: TrackInfo, localPath: string | null) {
   if (config?.autoBpmKey === false) return;
-  const existing = deckMusicalCache.get(t.id);
+  const key = musicalKeyOf(t);
+  const apply = (res: { bpm: number; key: string; camelot: string }) => {
+    const active = getActiveDeckTrack();
+    for (const tr of new Set([t, active])) {
+      // The source or the chapter may have changed during the analysis
+      if (!tr || musicalKeyOf(tr) !== key) continue;
+      tr.bpm = Math.round(res.bpm);
+      tr.initialKey = `${res.camelot} (${res.key})`;
+      if (tr === active) renderSingleTrackStats(tr);
+    }
+  };
+  const existing = deckMusicalCache.get(key);
   if (existing) {
-    t.bpm = Math.round(existing.bpm);
-    t.initialKey = `${existing.camelot} (${existing.key})`;
-    if (getActiveDeckTrack()?.id === t.id) renderSingleTrackStats(t);
+    apply(existing);
     return;
   }
-  if (deckMusicalInFlight.has(t.id)) return;
-  deckMusicalInFlight.add(t.id);
-  invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", {
-    path: localPath,
-    trackId: localPath ? null : t.id,
-    writeTags: false,
-  })
+  if (deckMusicalInFlight.has(key)) return;
+  deckMusicalInFlight.add(key);
+  const pick = chapterPicks.get(t);
+  (pick
+    ? invoke<{ bpm: number; key: string; camelot: string }>("analyze_clip_musical", {
+        trackId: t.id, localSourcePath: localPath, startSec: pick.startSec, endSec: pick.endSec,
+      })
+    : invoke<{ bpm: number; key: string; camelot: string }>("analyze_bpm_key", {
+        path: localPath,
+        trackId: localPath ? null : t.id,
+        writeTags: false,
+      })
+  )
     .then((res) => {
-      deckMusicalCache.set(t.id, res);
-      t.bpm = Math.round(res.bpm);
-      t.initialKey = `${res.camelot} (${res.key})`;
-      if (getActiveDeckTrack()?.id === t.id) {
-        renderSingleTrackStats(t);
-      }
+      deckMusicalCache.set(key, res);
+      apply(res);
     })
     .catch(() => {})
     .finally(() => {
-      deckMusicalInFlight.delete(t.id);
+      deckMusicalInFlight.delete(key);
     });
 }
 const miniIconPlay = $<SVGElement>("mini-icon-play");
@@ -404,6 +437,7 @@ const chkSubfolder = $<HTMLInputElement>("chk-subfolder");
 const chkPlaylistFile = $<HTMLInputElement>("chk-playlist-file");
 const chkSyncOnStart = $<HTMLInputElement>("chk-sync-on-start");
 const chkRememberMatches = $<HTMLInputElement>("chk-remember-matches");
+const chkPasteTracklist = $<HTMLInputElement>("chk-paste-tracklist");
 const rangeConcurrency = $<HTMLInputElement>("range-concurrency");
 const concurrencyVal = $<HTMLSpanElement>("concurrency-val");
 const selectEncodingSpeed = $<HTMLSelectElement>("select-encoding-speed");
@@ -486,7 +520,7 @@ const btnLtPlay = $<HTMLButtonElement>("btn-lt-play");
 const ltIconPlay = $<SVGElement>("lt-icon-play");
 const ltIconPause = $<SVGElement>("lt-icon-pause");
 const ltPlayhead = $<HTMLSpanElement>("lt-playhead");
-const ltSummary = $<HTMLSpanElement>("lt-summary");
+const ltHint = $<HTMLSpanElement>("lt-hint");
 const ltFadeIn = $<HTMLSelectElement>("lt-fade-in");
 const ltFadeOut = $<HTMLSelectElement>("lt-fade-out");
 const btnLtSilence = $<HTMLButtonElement>("btn-lt-silence");
@@ -508,6 +542,7 @@ let ltBars: number[] = [];
 let ltDur = 0;
 let ltStart = 0;
 let ltEnd = 0;
+let ltLastHandle: "start" | "end" = "start";
 let ltRafId: number | null = null;
 let ltScrubbing = false;
 let ltScrubSec: number | null = null;
@@ -606,15 +641,191 @@ function getActiveDeckTrack(): TrackInfo | null {
 
 function saveActivePlaylistEdits() {
   if (!resolved || resolved.kind === "track" || inspectingPlaylistIdx === null) return;
-  const trimmed = isTrimActive();
-  const fi = Number(selectFadeIn.value || 0);
-  const fo = Number(selectFadeOut.value || 0);
-  playlistTrackEdits.set(inspectingPlaylistIdx, {
-    trimStartSec: trimmed && trimStartSec > 0.1 ? trimStartSec : undefined,
-    trimEndSec: trimmed && trimEndSec < trackDurationSec - 0.1 ? trimEndSec : undefined,
-    fadeInSec: fi > 0 ? fi : undefined,
-    fadeOutSec: fo > 0 ? fo : undefined,
+  playlistTrackEdits.set(inspectingPlaylistIdx, deckEdits());
+}
+
+/** Trim and fades of the track on the deck. */
+const deckEdits = (): TrimEdits => ({
+  ...trimPoints(trimStartSec, trimEndSec, trackDurationSec),
+  fadeInSec: Number(selectFadeIn.value) || undefined,
+  fadeOutSec: Number(selectFadeOut.value) || undefined,
+});
+
+/** Shows one track of the playlist on the deck, or the list again. */
+function openPlaylistTrack(idx: number | null) {
+  saveActivePlaylistEdits();
+  if (exportSuccessTimer !== null) { clearTimeout(exportSuccessTimer); exportSuccessTimer = null; }
+  exportErrorEl.classList.add("hidden");
+  clearRevealState();
+  inspectingPlaylistIdx = idx;
+  // The button follows what is on the screen: another track can be added while one downloads
+  const shown = idx !== null ? [resolved?.tracks[idx]] : resolved?.tracks ?? [];
+  isDownloading = shown.some((t) => t && isTrackActive(t));
+  exportButtonState = "idle";
+  renderPreview();
+}
+
+const isTrackActive = (t: TrackInfo): boolean =>
+  Array.from(queue.activeById.values()).some((it) => it.track.id === t.id && (it.status === "queued" || it.status === "running"));
+
+const isPlaylistTrackOpen = () => Boolean(resolved) && resolved!.kind !== "track" && inspectingPlaylistIdx !== null;
+
+const playlistFolderName = (list: ResolveResult) => playlistFolders.get(list)?.trim() || list.title;
+
+function syncDeckFilename(t: TrackInfo) {
+  t.suggestedFilename = applyFilenameTemplate(t);
+  if (!filenameManuallyEdited) filenameInput.value = t.suggestedFilename;
+}
+
+function markEdited(t: TrackInfo, ...fields: ("title" | "artist" | "album")[]) {
+  const set = handEdited.get(t) ?? new Set();
+  fields.forEach((f) => set.add(f));
+  handEdited.set(t, set);
+}
+
+/** New tags for a track, except those typed by hand. */
+function applyTags(t: TrackInfo, tags: Pick<TrackInfo, "title" | "artist" | "album">) {
+  const kept = handEdited.get(t);
+  if (!kept?.has("title")) t.title = tags.title;
+  if (!kept?.has("artist")) t.artist = tags.artist;
+  if (!kept?.has("album")) t.album = tags.album;
+}
+
+function showDeckTags(t: TrackInfo) {
+  metaTitleInput.value = t.title;
+  metaArtistInput.value = t.artist;
+  metaAlbumInput.value = t.album ?? "";
+  syncDeckFilename(t);
+  syncSingleTrackHeader();
+  renderSingleTrackStats(t);
+}
+
+const localPathOf = (t: TrackInfo): string | null =>
+  t.bestStream?.url.startsWith("local::") ? t.bestStream.url.slice("local::".length) : null;
+
+function pickChapter(t: TrackInfo, ch: Chapter) {
+  const { title, artist, album, bpm, initialKey } = t;
+  const base = chapterPicks.get(t)?.base ?? { title, artist, album, bpm, initialKey };
+  const startSec = clampStart(ch.startSec, trackDurationSec);
+  const endSec = clampEnd(ch.endSec, startSec, trackDurationSec);
+  chapterPicks.set(t, { startSec, endSec, base });
+  applyTags(t, { title: ch.title, artist: ch.artist || base.artist, album: base.title });
+  t.bpm = undefined;
+  t.initialKey = undefined;
+  if (previewAudio) previewAudio.currentTime = startSec;
+  setTrim(startSec, endSec);
+  clearRevealState();
+  showDeckTags(t);
+  if (localPathOf(t) || previewTrackId === t.id) autoAnalyzeSingleTrackMusical(t, localPathOf(t));
+  showToast(`Selected chapter: ${ch.title}`);
+}
+
+/** Back to the whole recording with its own tags, BPM and key. */
+function dropChapterPick(t: TrackInfo) {
+  const pick = chapterPicks.get(t);
+  if (!pick) return;
+  chapterPicks.delete(t);
+  applyTags(t, pick.base);
+  t.bpm = pick.base.bpm;
+  t.initialKey = pick.base.initialKey;
+}
+
+/** Every chosen chapter becomes a file of its own. The set is downloaded once (engine: shared_sources). */
+async function exportChapters(t: TrackInfo, all: Chapter[], chosen: number[]) {
+  // A preview that is still loading brings the same audio
+  if (previewLoading && previewLoadingTrackId === t.id) await previewInflightPromise;
+  const total = trackDurationSec;
+  const { title: setTitle, artist: setArtist } = chapterPicks.get(t)?.base ?? t;
+  const pageUrl = pageUrlOf(t);
+  const width = Math.max(2, String(all.length).length);
+  const parts = all.map((ch, i) => {
+    const at = Math.floor(ch.startSec);
+    const track: TrackInfo = {
+      ...t,
+      title: ch.title,
+      rawTitle: ch.title,
+      artist: ch.artist || setArtist,
+      album: setTitle,
+      trackNumber: i + 1,
+      trackTotal: all.length,
+      durationMs: Math.round((ch.endSec - ch.startSec) * 1000),
+      // The playlist file finds saved tracks by their link, so every part needs its own
+      permalinkUrl: pageUrl && isYouTubeUrl(pageUrl) ? `${pageUrl}${pageUrl.includes("?") ? "&" : "?"}t=${at}s` : `${t.permalinkUrl}#t=${at}`,
+      bpm: undefined,
+      initialKey: undefined,
+    };
+    const fileName = `${String(i + 1).padStart(width, "0")} - ${applyFilenameTemplate(track)}`;
+    return { ch, track, fileName };
   });
+  await persistConfig();
+  const items = chosen.map((i) => {
+    const { ch, track, fileName } = parts[i];
+    // Cutting out sponsor parts would move all later times
+    return { ...newQueueItem(track, fileName, { ...trimPoints(ch.startSec, ch.endSec, total), trimEndSec: Math.min(ch.endSec, total) }, setTitle), sponsorblockEnabled: false };
+  });
+  const order: PlaylistEntry[] | undefined = chkSubfolder.checked
+    ? parts.map(({ track, fileName }) => ({
+        title: track.title, artist: track.artist, permalinkUrl: track.permalinkUrl, fileName, durationMs: track.durationMs,
+      }))
+    : undefined;
+  await queueExport(items, setTitle, order);
+}
+
+/** Queue item with the current export settings. */
+function newQueueItem(track: TrackInfo, customFilename: string, edits: TrimEdits, playlistTitle: string | null): BgQueueItem {
+  return {
+    id: `bg-${queue.seq++}`,
+    track: { ...track }, // later edits on the deck belong to the next export
+    customFilename,
+    trimStartSec: edits.trimStartSec ?? null,
+    trimEndSec: edits.trimEndSec ?? null,
+    fadeInSec: edits.fadeInSec ?? null,
+    fadeOutSec: edits.fadeOutSec ?? null,
+    playlistTitle,
+    outputDir: folderInput.value,
+    format: selectFormat.value as AudioFormat,
+    quality: selectQuality.value as AudioQuality,
+    embedArtwork: chkArtwork.checked,
+    embedMetadata: chkMetadata.checked,
+    createPlaylistSubfolder: chkSubfolder.checked && playlistTitle !== null,
+    normalizeAudio: chkNormalize.checked,
+    flacCompression: Number(selectFlacLevel.value || 5),
+    downloadLyrics: chkDownloadLyrics.checked,
+    encodingSpeed: (selectEncodingSpeed.value as EncodingSpeed) || "balanced",
+    ytCookiesBrowser: selectYtCookies.value || "",
+    sponsorblockEnabled: chkSponsorblock.checked,
+    embedWavMarkers: chkWavMarkers.checked,
+    status: "queued",
+    progress: 0,
+    speedMbps: 0,
+  };
+}
+
+/** Adds items to the queue and starts it; more than one item with a title becomes a batch. */
+async function queueExport(newItems: BgQueueItem[], batchTitle: string | null, order?: PlaylistEntry[]) {
+  if (!(await confirmDiskSpace(newItems))) return;
+  if (batchTitle && newItems.length > 1) {
+    const batch = createQueueBatch(batchTitle, folderInput.value, order);
+    newItems.forEach((it) => { it.batchId = batch.id; });
+  }
+  queue.items.push(...newItems);
+  exportErrorEl.classList.add("hidden");
+  renderQueueDrawer();
+
+  if (queue.activeId !== null || queue.paused) {
+    showToast(
+      queue.paused
+        ? `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to paused Queue`
+        : `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to Queue`
+    );
+    return;
+  }
+
+  clearRevealState();
+  dlPct.textContent = "0%";
+  isDownloading = true;
+  updateDownloadButton(0);
+  pumpBackgroundQueue();
 }
 
 const confirmModal = $<HTMLDivElement>("confirm-modal");
@@ -791,12 +1002,14 @@ function updateEstimatedFileSize() {
     return;
   }
   let totalSec = 0;
-  if (resolved.kind === "track") {
-    totalSec = Math.max(0.5, trimEndSec - trimStartSec);
+  const shown = getActiveDeckTrack();
+  if (shown) {
+    totalSec = isLengthKnown(shown) ? Math.max(MIN_CLIP_SEC, trimEndSec - trimStartSec) : UNKNOWN_LENGTH_SEC;
   } else {
     selectedTrackIndices.forEach((idx) => {
       const t = resolved!.tracks[idx];
-      if (t) totalSec += Math.max(1, t.durationMs / 1000);
+      const edits = playlistTrackEdits.get(idx);
+      if (t) totalSec += Math.max(MIN_CLIP_SEC, (edits?.trimEndSec ?? trackSeconds(t)) - (edits?.trimStartSec ?? 0));
     });
   }
   if (totalSec <= 0) {
@@ -810,6 +1023,12 @@ function updateEstimatedFileSize() {
 }
 let estSizeSeq = 0;
 
+/** A pasted song has no length until its audio is loaded; most songs are about this long. */
+const UNKNOWN_LENGTH_SEC = 210;
+const isLengthKnown = (t: TrackInfo) => t.durationMs > 0;
+const trackSeconds = (t: TrackInfo) => (isLengthKnown(t) ? t.durationMs / 1000 : UNKNOWN_LENGTH_SEC);
+const trackLength = (ms: number) => (ms > 0 ? formatDuration(ms) : "--:--");
+
 /** Expected size with the current export settings. The engine learns it from every file it saves. */
 function estimateDownloadSize(seconds: number) {
   return invoke<{ neededBytes: number; freeBytes: number | null }>("estimate_download_size", {
@@ -822,10 +1041,14 @@ function estimateDownloadSize(seconds: number) {
   });
 }
 
+/** Length of what one queue item saves. The parts of a split set carry their own length. */
+const itemSeconds = (it: BgQueueItem) =>
+  it.trimEndSec !== null ? it.trimEndSec - (it.trimStartSec ?? 0) : Math.max(0, trackSeconds(it.track) - (it.trimStartSec ?? 0));
+
 /** Asks before a download that probably does not fit on the drive, counting what is already queued. */
 async function confirmDiskSpace(items: BgQueueItem[]): Promise<boolean> {
   const seconds = [...queue.items.filter((it) => it.status === "queued" || it.status === "running"), ...items].reduce(
-    (sum, it) => sum + (it.trimEndSec ?? it.track.durationMs / 1000) - (it.trimStartSec ?? 0),
+    (sum, it) => sum + itemSeconds(it),
     0
   );
   const est = await estimateDownloadSize(seconds).catch(() => null);
@@ -1130,7 +1353,100 @@ function resetZoomInstant() {
 }
 
 function isTrimActive(): boolean {
-  return trackDurationSec > 0 && (trimStartSec > 0.1 || trimEndSec < trackDurationSec - 0.1);
+  return isTrimmed(trimStartSec, trimEndSec, trackDurationSec);
+}
+
+function setTrim(startSec: number, endSec: number) {
+  trimStartSec = startSec;
+  trimEndSec = endSec;
+  drawWaveform();
+  updateEstimatedFileSize();
+}
+
+/** Moves one end of the selection. */
+function moveTrimHandle(which: "start" | "end", sec: number) {
+  const t = getActiveDeckTrack();
+  // Before the audio of a pasted song is loaded there is nothing to trim
+  if (!t || !isLengthKnown(t)) return;
+  lastTrimHandle = which;
+  if (which === "start") {
+    const start = clampStart(sec, trimEndSec);
+    if (previewAudio) previewAudio.currentTime = start;
+    setTrim(start, trimEndSec);
+  } else {
+    const end = clampEnd(sec, trimStartSec, trackDurationSec);
+    if (previewAudio && previewAudio.currentTime > end) previewAudio.currentTime = Math.max(trimStartSec, end - 1);
+    setTrim(trimStartSec, end);
+  }
+}
+
+// A slice is a WAV of exactly the current selection; any change of it makes the slice useless.
+let slice: { path: string; sig: string } | null = null;
+let isSlicing = false;
+const sliceSig = () =>
+  [getActiveDeckTrack()?.id, getActiveDeckTrack()?.bestStream?.url, trimStartSec, trimEndSec, selectFadeIn.value, selectFadeOut.value].join("|");
+
+function syncSliceButton() {
+  if (slice && slice.sig !== sliceSig()) slice = null;
+  const label = isSlicing ? "Slicing…" : slice ? "Drag Me" : "Drag Slice";
+  if (btnDragSlice.textContent === label) return;
+  btnDragSlice.textContent = label;
+  btnDragSlice.disabled = isSlicing;
+  btnDragSlice.draggable = Boolean(slice);
+  btnDragSlice.classList.toggle("is-ready", Boolean(slice));
+}
+
+async function prepareSlice() {
+  const t = getActiveDeckTrack();
+  if (!t || isSlicing) return;
+  if (slice) {
+    showToast("Drag this button into your DAW or a folder");
+    return;
+  }
+  isSlicing = true;
+  syncSliceButton();
+  try {
+    if (!localPathOf(t) && !(await ensurePreviewAudioLoaded(t))) return;
+    const sig = sliceSig();
+    const outputDir = folderInput.value;
+    const edits = deckEdits();
+    const path = await invoke<string>("export_drag_slice", {
+      trackId: t.id,
+      title: filenameInput.value.trim() || t.title || "slice",
+      outputDir,
+      localSourcePath: localPathOf(t),
+      trimStartSec: edits.trimStartSec ?? null,
+      trimEndSec: edits.trimEndSec ?? null,
+      totalDurationSec: trackDurationSec,
+      fadeInSec: edits.fadeInSec ?? null,
+      fadeOutSec: edits.fadeOutSec ?? null,
+    });
+    localStorage.setItem("phazmo_has_slices", "1");
+    btnOpenSlices.classList.remove("hidden");
+    slice = { path, sig };
+    showToast(sig === sliceSig() ? "WAV slice ready: drag the button into your DAW" : "Slice saved, but the selection changed meanwhile", {
+      type: "ok", actionLabel: "Open Folder", onAction: openSlicesFolder,
+    });
+  } catch (err) {
+    showToast(`Drag Slice: ${err}`, { type: "error" });
+  } finally {
+    isSlicing = false;
+    syncSliceButton();
+  }
+}
+
+function openSlicesFolder() {
+  invoke("open_folder", { path: `${folderInput.value.replace(/[\\/]+$/, "")}\\Slices` })
+    .catch((err) => showToast(`Could not open the folder: ${err}`, { type: "error" }));
+}
+
+/** Hand a file to the system, so it can be dropped into another program. */
+function startFileDrag(e: DragEvent, path: string) {
+  e.preventDefault();
+  draggingLibraryPath = path;
+  invoke("start_file_drag", { path })
+    .catch(() => {})
+    .finally(() => { window.setTimeout(() => { draggingLibraryPath = null; }, 400); });
 }
 
 // Bumped on every load/reset, so a slow load of a previous track can never replace the current one.
@@ -1328,16 +1644,20 @@ function drawWaveform() {
   if (endVis) trimHandleEnd.style.left = `${Math.max(0, Math.min(100, endPct))}%`;
 
   const precise = zoomed || isTrimActive();
-  trimStartLabel.textContent = formatSec(trimStartSec, precise);
-  trimEndLabel.textContent = formatSec(trimEndSec, precise);
-  trimPlayheadEl.textContent = formatSec(currentSec, precise);
+  const time = precise ? formatMs : formatSec;
+  // Do not remove the input of a time that is being typed
+  if (!trimStartLabel.querySelector("input")) trimStartLabel.textContent = time(trimStartSec);
+  if (!trimEndLabel.querySelector("input")) trimEndLabel.textContent = time(trimEndSec);
+  trimPlayheadEl.textContent = time(currentSec);
+  trimPlayheadEl.style.minWidth = `${formatMs(trackDurationSec).length}ch`;
   const clipSec = Math.max(0, trimEndSec - trimStartSec);
-  trimClipDuration.textContent = `Clip: ${formatSec(clipSec, precise)}`;
+  trimClipDuration.textContent = `Clip: ${time(clipSec)}`;
   deckRangeReadout.textContent = `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}`;
 
   const trimmed = isTrimActive();
-  btnResetTrim.classList.toggle("hidden", !trimmed && !zoomed);
-  trimSummaryEl.textContent = trimmed ? `CUT ${formatSec(clipSec, precise)}` : "";
+  btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed);
+  trimHint.classList.toggle("hidden", precise);
+  syncSliceButton();
 }
 
 function startPlayheadLoop() {
@@ -1375,6 +1695,44 @@ function startPlayheadLoop() {
   animFrameId = requestAnimationFrame(tick);
 }
 
+interface OpenedPreview { audio: HTMLAudioElement; objectUrl: string | null }
+
+/** Opens the audio of a track: streamed from `file`, or as a copy in memory. */
+async function openPreview(track: TrackInfo, file: DiskAudio | null): Promise<OpenedPreview> {
+  let objectUrl: string | null = null;
+  if (!file) {
+    const buf = await invoke<ArrayBuffer>("load_audio_preview", { track });
+    const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+    const isWebm = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+    const isOgg = head[0] === 0x4f && head[1] === 0x67 && head[2] === 0x67 && head[3] === 0x53;
+    objectUrl = URL.createObjectURL(new Blob([buf], { type: isWebm ? "audio/webm" : isOgg ? "audio/ogg" : "audio/mp4" }));
+  }
+  const audio = file ? createStreamedAudio(file) : new Audio(objectUrl!);
+  audio.volume = Math.pow(globalVolume, 2.2);
+  audio.preload = "auto";
+  try {
+    await new Promise<void>((res, rej) => {
+      audio.onloadedmetadata = () => res();
+      audio.onerror = () => rej(new Error("Preview playback failed"));
+    });
+  } catch (err) {
+    closePreview({ audio, objectUrl });
+    throw err;
+  }
+  audio.onerror = null;
+  return { audio, objectUrl };
+}
+
+function closePreview(opened: OpenedPreview | null) {
+  if (!opened) return;
+  opened.audio.onerror = null;
+  opened.audio.src = "";
+  if (opened.objectUrl) URL.revokeObjectURL(opened.objectUrl);
+}
+
+/** Play starts from the beginning of the selection when less than this is left. */
+const PLAY_AGAIN_SEC = 0.02;
+
 async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = false): Promise<HTMLAudioElement | null> {
   if (previewAudio && previewTrackId === track.id) return previewAudio;
   // If this exact track is ALREADY preloading in the background, await that promise instead of dropping the click!
@@ -1391,49 +1749,62 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
     syncWaveformSkeleton(true, "Fetching audio preview…");
   }
 
+  const isStale = () => mySeq !== previewLoadSeq || (!allowPlaylistInline && getActiveDeckTrack()?.id !== track.id);
+
+  const adopt = ({ audio, objectUrl }: OpenedPreview) => {
+    attachAudioToVisualizer(audio);
+    audio.onended = () => {
+      syncPlayButtonUI();
+      if (!allowPlaylistInline) drawWaveform();
+      if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist();
+    };
+    previewAudio = audio; previewObjectUrl = objectUrl; previewTrackId = track.id;
+    bindMediaSession("preview", audio, () => {
+      setMediaMetadata(track.title, track.artist, track.album, track.artworkUrlHiRes || track.artworkUrl);
+    });
+    if (objectUrl) return;
+    // The file changed under a running stream: continue from a copy in memory at the same position
+    audio.onerror = async () => {
+      await libFileEdit;
+      if (previewAudio !== audio) return;
+      const sec = audio.currentTime;
+      const wasPlaying = !audio.paused;
+      const copy = await openPreview(track, null).catch(() => null);
+      if (previewAudio !== audio) { closePreview(copy); return; }
+      if (!copy) {
+        stopAndResetPreviewAudio();
+        showToast("Preview stopped: the file cannot be read any more", { type: "error" });
+        return;
+      }
+      disconnectAudioFromVisualizer(audio);
+      adopt(copy);
+      copy.audio.currentTime = sec;
+      if (wasPlaying) {
+        await copy.audio.play().catch(() => {});
+        startPlayheadLoop();
+      }
+      syncPlayButtonUI();
+    };
+  };
+
   const run = async (): Promise<HTMLAudioElement | null> => {
     try {
-      const buf = await invoke<ArrayBuffer>("load_audio_preview", { track });
-      if (mySeq !== previewLoadSeq) return null;
-      const activeTrack = getActiveDeckTrack();
-      if (!allowPlaylistInline && (!activeTrack || activeTrack.id !== track.id)) {
-        return null;
+      const file = await invoke<DiskAudio | null>("prepare_audio_preview", { track, minBytes: STREAM_MIN_BYTES });
+      if (isStale()) return null;
+      const opened = file ? await openPreview(track, file).catch(() => openPreview(track, null)) : await openPreview(track, null);
+      if (isStale()) { closePreview(opened); return null; }
+      const { audio } = opened;
+      if (audio.duration && Number.isFinite(audio.duration)) {
+        if (!isLengthKnown(track)) track.durationMs = Math.round(audio.duration * 1000);
+        if (!allowPlaylistInline) {
+          const isEndFree = !isTrimmed(0, trimEndSec, trackDurationSec);
+          trackDurationSec = audio.duration;
+          trimEndSec = isEndFree ? trackDurationSec : Math.min(trimEndSec, trackDurationSec);
+          renderSingleTrackStats(track);
+          updateEstimatedFileSize();
+        }
       }
-      const head = new Uint8Array(buf.slice(0, 12));
-      const isWebm = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
-      const isOgg = head[0] === 0x4f && head[1] === 0x67 && head[2] === 0x67 && head[3] === 0x53;
-      const mime = isWebm ? "audio/webm" : isOgg ? "audio/ogg" : "audio/mp4";
-      const objectUrl = URL.createObjectURL(new Blob([buf], { type: mime }));
-      previewObjectUrl = objectUrl;
-
-      // Ready Audio element FIRST so Play starts with zero decode delay!
-      const audio = new Audio(objectUrl);
-      audio.volume = Math.pow(globalVolume, 2.2);
-      audio.preload = "auto";
-      attachAudioToVisualizer(audio);
-      await new Promise<void>((res, rej) => {
-        audio.onloadedmetadata = () => res();
-        audio.onerror = () => rej(new Error("Preview playback failed"));
-      });
-      if (mySeq !== previewLoadSeq) {
-        disconnectAudioFromVisualizer(audio);
-        return null;
-      }
-      if (!allowPlaylistInline && audio.duration && Number.isFinite(audio.duration)) {
-        const wasFull = !isTrimActive();
-        trackDurationSec = audio.duration;
-        if (wasFull) trimEndSec = trackDurationSec;
-        else trimEndSec = Math.min(trimEndSec, trackDurationSec);
-      }
-      audio.onended = () => {
-        syncPlayButtonUI();
-        if (!allowPlaylistInline) drawWaveform();
-        if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist();
-      };
-      previewAudio = audio; previewTrackId = track.id;
-      bindMediaSession("preview", audio, () => {
-        setMediaMetadata(track.title, track.artist, track.album, track.artworkUrlHiRes || track.artworkUrl);
-      });
+      adopt(opened);
 
       // Fast Rust waveform peak extraction (~60-120ms via 8kHz mono pipe, zero WebView2 AudioContext stall!)
       const targetId = track.id;
@@ -1446,7 +1817,6 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
       }
       if (!allowPlaylistInline && waveformBars.length === 0) {
         syncWaveformSkeleton(true, "Generating waveform…");
-        const bufCopy = buf.slice(0);
         (async () => {
           try {
             const rustPeaks = await invoke<number[]>("compute_waveform_peaks", {
@@ -1464,7 +1834,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
           let ac: AudioContext | null = null;
           try {
             ac = new AudioContext();
-            const decoded = await ac.decodeAudioData(bufCopy);
+            const decoded = await ac.decodeAudioData(await invoke<ArrayBuffer>("load_audio_preview", { track }));
             const ch = decoded.getChannelData(0);
             const targetBars = 200;
             const step = Math.max(1, Math.floor(ch.length / targetBars));
@@ -1527,9 +1897,8 @@ function autoTrimSilence() {
   const newStart = Math.max(0, (firstIdx / waveformBars.length) * trackDurationSec - 0.3);
   const newEnd = Math.min(trackDurationSec, ((lastIdx + 1) / waveformBars.length) * trackDurationSec + 0.4);
   if (newStart < 0.5 && trackDurationSec - newEnd < 0.5) { showToast("Track has no leading or trailing silence"); return; }
-  trimStartSec = newStart; trimEndSec = newEnd;
-  if (previewAudio) previewAudio.currentTime = trimStartSec;
-  drawWaveform();
+  if (previewAudio) previewAudio.currentTime = newStart;
+  setTrim(newStart, newEnd);
 }
 
 // ============================================================
@@ -1598,6 +1967,7 @@ async function persistConfig() {
     syncOnStart: chkSyncOnStart.checked,
     playlistFile: chkPlaylistFile.checked,
     rememberMatches: chkRememberMatches.checked,
+    pasteTracklist: chkPasteTracklist.checked,
   };
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
   showLibraryPath(config.outputDir);
@@ -1650,15 +2020,18 @@ function updateDownloadButton(pct?: number) {
   dlErr.classList.add("hidden");
   dlLabel.classList.remove("hidden");
   btnCancel.textContent = "Clear";
-  if (!resolved || selectedTrackIndices.size === 0 || !ffmpegAvailable) {
+  const isOneOfList = isPlaylistTrackOpen();
+  const canExport = isOneOfList ? Boolean(getActiveDeckTrack()?.bestStream) : selectedTrackIndices.size > 0;
+  if (!resolved || !canExport || !ffmpegAvailable) {
     btnDownload.disabled = true;
-    dlLabel.textContent = "EXPORT AUDIO →";
+    dlLabel.textContent = isOneOfList ? "EXPORT THIS TRACK →" : "EXPORT AUDIO →";
     syncAnalyzeButtonState();
     return;
   }
   btnDownload.disabled = false;
-  dlLabel.textContent =
-    resolved.tracks.length > 1
+  dlLabel.textContent = isOneOfList
+    ? "EXPORT THIS TRACK →"
+    : resolved.tracks.length > 1
       ? `EXPORT (${selectedTrackIndices.size}) →`
       : "EXPORT AUDIO →";
   syncAnalyzeButtonState();
@@ -1792,7 +2165,7 @@ let trackRowRefs: TrackRowRefs[] = [];
 function syncTrackRowJob(r: TrackRowRefs) {
   const job = queue.trackJobs.get(r.track.id);
   // Only a duplicate that will be skipped is dimmed
-  r.wrap.classList.toggle("is-dup", r.isDup && !job && !selectedTrackIndices.has(r.idx));
+  r.wrap.classList.toggle("is-dup", (r.isDup || Boolean(r.track.skipReason)) && !job && !selectedTrackIndices.has(r.idx));
   const sig = job ? `${job.stage}|${Math.round(job.progress)}` : "";
   if (r.sig === sig) return;
   r.sig = sig;
@@ -1811,6 +2184,10 @@ function syncTrackRowJob(r: TrackRowRefs) {
     status = document.createElement("span");
     status.className = "badge-dup";
     status.textContent = dupLabel(r.track.duplicateStatus);
+  } else if (r.track.skipReason) {
+    status = document.createElement("span");
+    status.className = "badge-dup";
+    status.textContent = r.track.skipReason;
   }
   r.status?.remove();
   r.status = status;
@@ -1872,6 +2249,7 @@ function renderTracklist() {
     cbLbl.className = "check-row";
     const cb = document.createElement("input");
     cb.type = "checkbox"; cb.checked = isChecked;
+    cb.disabled = !track.bestStream;
     cb.addEventListener("click", (ev) => {
       if (ev.shiftKey && lastClickedPlIdx !== null) {
         const a = visiblePlIndices.indexOf(lastClickedPlIdx);
@@ -1879,7 +2257,7 @@ function renderTracklist() {
         if (a >= 0 && b >= 0) {
           const [lo, hi] = a < b ? [a, b] : [b, a];
           for (let k = lo; k <= hi; k++) {
-            if (cb.checked) selectedTrackIndices.add(visiblePlIndices[k]);
+            if (cb.checked && resolved?.tracks[visiblePlIndices[k]].bestStream) selectedTrackIndices.add(visiblePlIndices[k]);
             else selectedTrackIndices.delete(visiblePlIndices[k]);
           }
           lastClickedPlIdx = idx;
@@ -1956,24 +2334,18 @@ function renderTracklist() {
     const ts = document.createElement("div"); ts.className = "track-sub"; ts.textContent = track.artist;
     info.append(tn, ts);
     info.title = "Open full Trim Deck & Metadata Editor";
-    info.addEventListener("click", () => {
-      inspectingPlaylistIdx = idx;
-      renderPreview();
-    });
+    info.addEventListener("click", () => openPlaylistTrack(idx));
 
     const right = document.createElement("div");
     right.className = "track-right";
-    const dur = document.createElement("span"); dur.className = "track-dur"; dur.textContent = formatDuration(track.durationMs);
+    const dur = document.createElement("span"); dur.className = "track-dur"; dur.textContent = trackLength(track.durationMs);
     right.appendChild(dur);
 
     const ed = document.createElement("button");
     ed.type = "button"; ed.className = "track-edit-btn";
     ed.textContent = "✎";
     ed.title = "Open in full Signal & Trim Deck";
-    ed.addEventListener("click", () => {
-      inspectingPlaylistIdx = idx;
-      renderPreview();
-    });
+    ed.addEventListener("click", () => openPlaylistTrack(idx));
     right.appendChild(ed);
 
     row.append(cbLbl, num, playBtn, thumb, info, right);
@@ -1992,6 +2364,7 @@ function renderPreview() {
   if (!resolved) {
     inspectingPlaylistIdx = null;
     btnBackPlaylist.classList.add("hidden");
+    plStepEl.classList.add("hidden");
     idleStage.classList.remove("hidden");
     previewSection.classList.add("hidden");
     miniCdStrip.classList.add("hidden");
@@ -2017,6 +2390,10 @@ function renderPreview() {
     const t = activeSingle;
     const isFromPlaylist = resolved.kind !== "track";
     btnBackPlaylist.classList.toggle("hidden", !isFromPlaylist);
+    plStepEl.classList.toggle("hidden", !isFromPlaylist);
+    const at = isFromPlaylist ? visiblePlIndices.indexOf(inspectingPlaylistIdx!) : -1;
+    btnPrevTrack.disabled = at <= 0;
+    btnNextTrack.disabled = at < 0 || at >= visiblePlIndices.length - 1;
     previewArtWrap.classList.add("editable");
     previewArt.src = t.artworkUrl || resolved.artworkUrl || "";
     syncSingleTrackHeader();
@@ -2026,11 +2403,12 @@ function renderPreview() {
       autoAnalyzeSingleTrackMusical(t, streamUrl.slice("local::".length));
     }
     btnSwitchSource.classList.toggle("hidden", !canPickSource(t));
-    btnChapters.classList.toggle("hidden", !(t.durationMs > 300_000 && streamUrl.startsWith("ytdlp::")));
+    btnChapters.classList.toggle("hidden", !canHaveChapters(t));
     applyAdaptiveArtGlow(t.artworkUrlHiRes || t.artworkUrl || resolved.artworkUrl);
 
     const savedEdits = isFromPlaylist && inspectingPlaylistIdx !== null ? playlistTrackEdits.get(inspectingPlaylistIdx) : undefined;
     trackDurationSec = Math.max(1, t.durationMs / 1000);
+    lastTrimHandle = "start";
     trimStartSec = savedEdits?.trimStartSec ?? 0;
     trimEndSec = savedEdits?.trimEndSec ?? trackDurationSec;
     selectFadeIn.value = String(savedEdits?.fadeInSec ?? 0);
@@ -2074,6 +2452,7 @@ function renderPreview() {
     }
   } else {
     btnBackPlaylist.classList.add("hidden");
+    plStepEl.classList.add("hidden");
     previewArtWrap.classList.remove("editable");
     previewArt.src = resolved.artworkUrl || resolved.tracks[0]?.artworkUrl || "";
     previewTitle.textContent = resolved.title;
@@ -2084,7 +2463,7 @@ function renderPreview() {
     btnWatchPlaylist.classList.toggle("hidden", !/^https?:\/\/\S+$/.test(watchUrl));
     btnSelectNew.classList.toggle("hidden", isLocalDeck());
     const totalMs = resolved.tracks.reduce((a, b) => a + b.durationMs, 0);
-    previewStats.textContent = `${resolved.tracks.length} tracks · ${formatDuration(totalMs)}`;
+    previewStats.textContent = `${resolved.tracks.length} tracks${totalMs > 0 ? ` · ${formatDuration(totalMs)}` : ""}`;
     deckRangeReadout.textContent = `${resolved.tracks.length} TRACKS`;
     trimPanel.classList.add("hidden");
     metaEditor.classList.add("hidden");
@@ -2092,7 +2471,7 @@ function renderPreview() {
     if (chkSubfolder.checked) {
       filenameLabel.textContent = "PLAYLIST FOLDER";
       filenameInput.readOnly = false;
-      filenameInput.value = resolved.title;
+      filenameInput.value = playlistFolderName(resolved);
       filenameExt.classList.add("hidden");
     } else {
       filenameLabel.textContent = "OUTPUT FILENAME";
@@ -2237,6 +2616,20 @@ async function useSourceForTrack(t: TrackInfo, cand: SourceCandidate) {
   t.initialKey = undefined;
 }
 
+/** A song from a streaming service keeps its own tags; a video gets the data of the new one. */
+function applySourceTags(t: TrackInfo, cand: SourceCandidate) {
+  dropChapterPick(t);
+  t.bpm = undefined;
+  t.initialKey = undefined;
+  if (cand.durationSec > 0) t.durationMs = Math.round(cand.durationSec * 1000);
+  if (!isYouTubeUrl(t.permalinkUrl)) return;
+  const title = cleanMusicTitleClient(cand.title);
+  const split = chkSmartSplit.checked ? /^(.+?)\s+[-–—]\s+(.+)$/.exec(title) : null;
+  const channel = cand.channel.replace(/\s+-\s+Topic$/, "");
+  applyTags(t, { title: split?.[2] ?? title, artist: split?.[1] ?? channel, album: undefined });
+  t.uploader = channel;
+}
+
 /** Put another recording into a finished file. BPM and key are measured again. */
 async function replaceFileAudio(path: string, cand: SourceCandidate, spec: string, replaced: string | null, normalize: boolean) {
   if (playingLibPath === path) stopLibraryAudio();
@@ -2358,7 +2751,10 @@ function updateExportProgressFromQueue() {
     }
   });
   const avg = Math.min(100, Math.round(sum / Math.max(1, counted)));
-  if (isDownloading) updateDownloadButton(avg);
+  if (isDownloading) {
+    const own = isPlaylistTrackOpen() ? queue.trackJobs.get(getActiveDeckTrack()!.id) : undefined;
+    updateDownloadButton(own ? Math.round(own.progress) : avg);
+  }
   if (queue.activeId !== null) setTaskbarProgress(ProgressBarStatus.Normal, avg);
   scheduleProgressUiRefresh();
 }
@@ -2388,6 +2784,8 @@ async function handleResolve() {
 
   try {
     const multiUrls = extractUrlsFromText(raw);
+    const songs = chkPasteTracklist.checked ? await resolveTracklist(raw, folderInput.value, chkSubfolder.checked) : null;
+    if (mySeq !== resolveSeq) return;
     let res: ResolveResult;
 
     if (multiUrls.length >= 2) {
@@ -2438,6 +2836,8 @@ async function handleResolve() {
         duplicateCount: totalDups,
         missingCount: missing,
       };
+    } else if (songs) {
+      res = songs;
     } else {
       res = await invoke<ResolveResult>("resolve_url", {
         url: multiUrls[0] || raw,
@@ -2467,6 +2867,7 @@ async function handleResolve() {
     selectedTrackIndices.clear();
     res.tracks.forEach((t, idx) => {
       t.suggestedFilename = applyFilenameTemplate(t);
+      if (t.skipReason) return;
       if (res.kind === "track" || !chkSkipDups.checked || t.duplicateStatus === "none") {
         selectedTrackIndices.add(idx);
       }
@@ -2590,10 +2991,11 @@ const STREAM_MIN_BYTES = 24 * 1024 * 1024;
 const shouldStream = (item: LibraryTrack) => item.sizeBytes >= STREAM_MIN_BYTES;
 
 /** `v` pins the file version: after a change on disk the old URL fails instead of mixing two versions. */
-const localStreamUrl = (item: LibraryTrack) =>
+type DiskAudio = Pick<LibraryTrack, "path" | "sizeBytes" | "modifiedMs">;
+const localStreamUrl = (item: DiskAudio) =>
   `${convertFileSrc(item.path, "phazmo-media")}?v=${item.modifiedMs}-${item.sizeBytes}`;
 
-function createStreamedAudio(item: LibraryTrack): HTMLAudioElement {
+function createStreamedAudio(item: DiskAudio): HTMLAudioElement {
   const audio = new Audio();
   audio.crossOrigin = "anonymous"; // Must precede src: Web Audio plays silence for media without CORS
   audio.src = localStreamUrl(item);
@@ -3486,11 +3888,7 @@ function renderLibraryList() {
     row.draggable = true;
     row.title = "Click to play · Shift+Click checkbox for range select · Drag out to DAW/Desktop";
     row.addEventListener("dragstart", (e) => {
-      e.preventDefault();
-      draggingLibraryPath = item.path;
-      invoke("start_file_drag", { path: item.path })
-        .catch(() => {})
-        .finally(() => { window.setTimeout(() => { draggingLibraryPath = null; }, 400); });
+      startFileDrag(e, item.path);
     });
     row.addEventListener("click", () => playLibraryTrack(item));
     row.addEventListener("contextmenu", (e) => openLibCtxMenu(e, item));
@@ -3744,13 +4142,23 @@ function drawLibraryTrimWave() {
 
   ltHandleStart.style.left = `${(ltStart / dur) * 100}%`;
   ltHandleEnd.style.left = `${(ltEnd / dur) * 100}%`;
-  ltStartLbl.textContent = formatSec(ltStart, true);
-  ltEndLbl.textContent = formatSec(ltEnd, true);
-  ltPlayhead.textContent = formatSec(cur, true);
+  ltStartLbl.textContent = formatMs(ltStart);
+  ltEndLbl.textContent = formatMs(ltEnd);
+  ltPlayhead.textContent = formatMs(cur);
   const clipLen = Math.max(0, ltEnd - ltStart);
-  ltClipDuration.textContent = `Clip: ${formatSec(clipLen, true)}`;
-  const cut = ltStart > 0.1 || ltEnd < dur - 0.1;
-  ltSummary.textContent = cut ? `CUT ${formatSec(clipLen, true)}` : "";
+  ltClipDuration.textContent = `Clip: ${formatMs(clipLen)}`;
+  ltHint.classList.toggle("hidden", isTrimmed(ltStart, ltEnd, dur));
+}
+
+function moveLibraryTrimHandle(which: "start" | "end", sec: number) {
+  ltLastHandle = which;
+  if (which === "start") {
+    ltStart = clampStart(sec, ltEnd);
+    if (ltAudio) ltAudio.currentTime = ltStart;
+  } else {
+    ltEnd = clampEnd(sec, ltStart, ltDur);
+  }
+  drawLibraryTrimWave();
 }
 
 function startLibraryTrimLoop() {
@@ -3782,6 +4190,7 @@ async function openLibraryTrimModal(item: LibraryTrack) {
   ltDur = Math.max(1, item.durationSec || 1);
   ltStart = 0;
   ltEnd = ltDur;
+  ltLastHandle = "start";
   ltBars = [];
   trimModal.classList.remove("hidden");
   requestAnimationFrame(drawLibraryTrimWave);
@@ -3831,8 +4240,9 @@ async function openLibraryTrimModal(item: LibraryTrack) {
       };
     }
     if (audio.duration && Number.isFinite(audio.duration)) {
+      const wasFull = !isTrimmed(0, ltEnd, ltDur);
       ltDur = audio.duration;
-      ltEnd = ltDur;
+      ltEnd = wasFull ? ltDur : Math.min(ltEnd, ltDur);
     }
     drawLibraryTrimWave();
 
@@ -4125,9 +4535,13 @@ const queueHost: QueueHost = {
     finishTaskbarProgress();
   },
   onFinished: (error, onlyCanceled) => {
+    // An open playlist track shows only its own result
+    const isElsewhere = isPlaylistTrackOpen() && !isDownloading;
     isDownloading = false;
     finishTaskbarProgress();
-    if (error) {
+    if (isElsewhere) {
+      updateDownloadButton();
+    } else if (error) {
       triggerExportErrorState(error);
     } else if (onlyCanceled) {
       exportButtonState = "idle";
@@ -4170,6 +4584,7 @@ async function init() {
   chkPlaylistFile.checked = config.playlistFile !== false;
   chkSyncOnStart.checked = config.syncOnStart === true;
   chkRememberMatches.checked = config.rememberMatches !== false;
+  chkPasteTracklist.checked = config.pasteTracklist === true;
   rangeConcurrency.value = String(config.concurrency);
   concurrencyVal.textContent = String(config.concurrency);
   selectEncodingSpeed.value = config.encodingSpeed || "balanced";
@@ -4459,7 +4874,7 @@ async function init() {
     if (!ltAudio) return;
     if (ltAudio.paused) {
       pauseAllOtherPlayers("trim");
-      if (ltAudio.currentTime < ltStart || ltAudio.currentTime >= ltEnd - 0.1) ltAudio.currentTime = ltStart;
+      if (ltAudio.currentTime < ltStart || ltAudio.currentTime >= ltEnd - PLAY_AGAIN_SEC) ltAudio.currentTime = ltStart;
       await ltAudio.play();
       ltIconPlay.classList.add("hidden"); ltIconPause.classList.remove("hidden");
       startLibraryTrimLoop();
@@ -4495,14 +4910,7 @@ async function init() {
         const rect = ltWaveWrap.getBoundingClientRect();
         const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
         const sec = ratio * ltDur;
-        const minGap = Math.min(0.5, ltDur * 0.02);
-        if (which === "start") {
-          ltStart = Math.max(0, Math.min(sec, ltEnd - minGap));
-          if (ltAudio) ltAudio.currentTime = ltStart;
-        } else {
-          ltEnd = Math.min(ltDur, Math.max(sec, ltStart + minGap));
-        }
-        drawLibraryTrimWave();
+        moveLibraryTrimHandle(which, sec);
       };
       const onUp = () => {
         el.removeEventListener("pointermove", onMove);
@@ -5171,6 +5579,14 @@ function openBatchTagsModal() {
   urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") handleResolve(); });
   urlInput.addEventListener("paste", (e) => {
     const pasted = e.clipboardData?.getData("text")?.trim() ?? "";
+    const label = chkPasteTracklist.checked ? takeTracklist(pasted) : null;
+    if (label) {
+      e.preventDefault();
+      urlInput.value = label;
+      btnUrlClear.classList.remove("hidden");
+      handleResolve();
+      return;
+    }
     const urls = extractUrlsFromText(pasted);
     if (urls.length >= 1) {
       e.preventDefault();
@@ -5317,7 +5733,8 @@ function openBatchTagsModal() {
           showToast(`Switch source failed: ${err}`, { type: "error" });
           return;
         }
-        if (cand.durationSec > 0) active.durationMs = cand.durationSec * 1000;
+        applySourceTags(active, cand);
+        if (inspectingPlaylistIdx !== null) playlistTrackEdits.delete(inspectingPlaylistIdx);
         if (getActiveDeckTrack() === active) renderPreview();
         showToast(`Source switched: ${cand.channel}`);
       },
@@ -5353,77 +5770,12 @@ function openBatchTagsModal() {
   };
   btnTrimLoop.addEventListener("click", toggleTrimLoop);
 
-  btnDragSlice.addEventListener("click", async () => {
-    const t = getActiveDeckTrack();
-    if (!t) return;
-    btnDragSlice.disabled = true;
-    btnDragSlice.textContent = "Slicing…";
-    try {
-      const localSrc = t.bestStream?.url?.startsWith("local::")
-        ? t.bestStream.url.slice("local::".length)
-        : null;
-      const wavPath = await invoke<string>("export_drag_slice", {
-        trackId: t.id,
-        title: filenameInput.value.trim() || t.title || "slice",
-        localSourcePath: localSrc,
-        trimStartSec: trimStartSec > 0.05 ? trimStartSec : null,
-        trimEndSec: trimEndSec < trackDurationSec - 0.05 ? trimEndSec : null,
-        totalDurationSec: trackDurationSec,
-        fadeInSec: Number(selectFadeIn.value || 0) > 0 ? Number(selectFadeIn.value) : null,
-        fadeOutSec: Number(selectFadeOut.value || 0) > 0 ? Number(selectFadeOut.value) : null,
-      });
-      showToast("WAV slice ready — dragging to DAW / Explorer");
-      await invoke("start_file_drag", { path: wavPath });
-    } catch (err) {
-      showToast(`Drag Slice: ${err}`);
-    } finally {
-      btnDragSlice.disabled = false;
-      btnDragSlice.textContent = "Drag Slice";
-    }
+  btnDragSlice.addEventListener("click", prepareSlice);
+  btnDragSlice.addEventListener("dragstart", (e) => {
+    if (slice) startFileDrag(e, slice.path);
   });
 
-  // Experimental 3.3: Chapter / Setlist Splitter
-  btnChaptersClose.addEventListener("click", () => chaptersModal.classList.add("hidden"));
-  chaptersModal.addEventListener("click", (e) => { if (e.target === chaptersModal) chaptersModal.classList.add("hidden"); });
-  btnChapters.addEventListener("click", async () => {
-    const t = getActiveDeckTrack();
-    if (!t) return;
-    const rawUrl = t.bestStream?.url?.replace(/^ytdlp::/, "") || t.permalinkUrl;
-    chaptersSub.textContent = "Scanning chapters…";
-    chaptersList.innerHTML = `<div class="bt-prev-row"><span>Detecting chapters…</span></div>`;
-    chaptersModal.classList.remove("hidden");
-    try {
-      const chs = await invoke<{ title: string; startSec: number; endSec: number }[]>("detect_track_chapters", { url: rawUrl });
-      chaptersList.innerHTML = "";
-      if (!chs.length) {
-        chaptersSub.textContent = "No chapters found on this track";
-        chaptersList.innerHTML = `<div class="bt-prev-row"><span>No YouTube/SoundCloud chapters embedded.</span></div>`;
-        return;
-      }
-      chaptersSub.textContent = `${chs.length} chapters found — click one to select its trim range`;
-      chs.forEach((ch, idx) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "source-item";
-        b.innerHTML = `<div class="source-meta"><span class="source-title"></span><span class="source-sub"></span></div>`;
-        (b.querySelector(".source-title") as HTMLElement).textContent = `${idx + 1}. ${ch.title}`;
-        (b.querySelector(".source-sub") as HTMLElement).textContent = `${formatSec(ch.startSec, false)} → ${formatSec(ch.endSec, false)}`;
-        b.addEventListener("click", () => {
-          trimStartSec = Math.max(0, ch.startSec);
-          trimEndSec = Math.min(trackDurationSec, ch.endSec);
-          filenameInput.value = sanitizeFilenameClient(ch.title);
-          drawWaveform();
-          chaptersModal.classList.add("hidden");
-          showToast(`Selected chapter: ${ch.title}`);
-        });
-        chaptersList.appendChild(b);
-      });
-    } catch (err) {
-      chaptersSub.textContent = "Chapter scan failed";
-      chaptersList.innerHTML = `<div class="bt-prev-row"><span></span></div>`;
-      (chaptersList.querySelector("span") as HTMLElement).textContent = String(err);
-    }
-  });
+  bindChapters({ deckTrack: getActiveDeckTrack, durationSec: () => trackDurationSec, pick: pickChapter, exportAll: exportChapters });
 
   // Phazmo Beam (Wi-Fi LAN Transfer PC -> Phone)
   const closeBeamModal = async () => {
@@ -5588,8 +5940,9 @@ function openBatchTagsModal() {
         { label: `Export "${activeTrack.title}"`, sub: "Deck", run: () => btnDownload.click() },
         { label: "Toggle Loop Selection", sub: "Deck", kbd: "L", run: () => btnTrimLoop.click() },
         { label: "Trim Silence", sub: "Deck", run: () => btnAutoTrim.click() },
-        { label: "Drag Slice to DAW (WAV)", sub: "Deck", run: () => btnDragSlice.click() },
+        { label: "Prepare Drag Slice (WAV)", sub: "Deck", run: prepareSlice },
       );
+      if (canHaveChapters(activeTrack)) actions.push({ label: "Chapters & Split Set", sub: "Deck", run: openChapters });
       if (!btnSwitchSource.classList.contains("hidden")) {
         actions.push({ label: "Switch YouTube Audio Source", sub: "Deck", run: () => btnSwitchSource.click() });
       }
@@ -5661,41 +6014,42 @@ function openBatchTagsModal() {
       folderInput.value = dir; await persistConfig(); await refreshLibrary();
     }
   });
+  btnOpenSlices.classList.toggle("hidden", localStorage.getItem("phazmo_has_slices") !== "1");
+  btnOpenSlices.addEventListener("click", openSlicesFolder);
   btnOpenFolder.addEventListener("click", () => invoke("open_folder", { path: folderInput.value }).catch(() => {}));
 
   // Metadata bindings (works for both single tracks AND playlist track inspector!)
-  btnBackPlaylist.addEventListener("click", () => {
-    saveActivePlaylistEdits();
-    inspectingPlaylistIdx = null;
-    renderPreview();
-  });
+  btnBackPlaylist.addEventListener("click", () => openPlaylistTrack(null));
+  const stepPlaylistTrack = (delta: number) => {
+    const next = visiblePlIndices[visiblePlIndices.indexOf(inspectingPlaylistIdx ?? -1) + delta];
+    if (next !== undefined) openPlaylistTrack(next);
+  };
+  btnPrevTrack.addEventListener("click", () => stepPlaylistTrack(-1));
+  btnNextTrack.addEventListener("click", () => stepPlaylistTrack(1));
   metaTitleInput.addEventListener("input", () => {
     const t = getActiveDeckTrack();
     if (!t) return;
     const old = t.title;
     t.title = metaTitleInput.value;
+    markEdited(t, "title");
     if (!t.album || t.album === old) { t.album = t.title; metaAlbumInput.value = t.title; }
-    const clean = applyFilenameTemplate(t);
-    t.suggestedFilename = clean;
-    if (resolved?.kind === "track" && !filenameManuallyEdited) filenameInput.value = clean;
+    syncDeckFilename(t);
     syncSingleTrackHeader();
   });
   metaArtistInput.addEventListener("input", () => {
     const t = getActiveDeckTrack();
     if (!t) return;
     t.artist = metaArtistInput.value;
-    const clean = applyFilenameTemplate(t);
-    t.suggestedFilename = clean;
-    if (resolved?.kind === "track" && !filenameManuallyEdited) filenameInput.value = clean;
+    markEdited(t, "artist");
+    syncDeckFilename(t);
     syncSingleTrackHeader();
   });
   metaAlbumInput.addEventListener("input", () => {
     const t = getActiveDeckTrack();
     if (!t) return;
     t.album = metaAlbumInput.value.trim() || undefined;
-    const clean = applyFilenameTemplate(t);
-    t.suggestedFilename = clean;
-    if (resolved?.kind === "track" && !filenameManuallyEdited) filenameInput.value = clean;
+    markEdited(t, "album");
+    syncDeckFilename(t);
   });
   metaYearInput.addEventListener("input", () => {
     const t = getActiveDeckTrack();
@@ -5703,9 +6057,7 @@ function openBatchTagsModal() {
     const d = metaYearInput.value.replace(/\D/g, "").slice(0, 4);
     metaYearInput.value = d;
     t.year = d.length === 4 ? Number(d) : undefined;
-    const clean = applyFilenameTemplate(t);
-    t.suggestedFilename = clean;
-    if (resolved?.kind === "track" && !filenameManuallyEdited) filenameInput.value = clean;
+    syncDeckFilename(t);
   });
   // Cover Art Editor (pick custom JPG/PNG/WEBP from disk)
   const pickCustomCoverArt = async () => {
@@ -5736,23 +6088,24 @@ function openBatchTagsModal() {
     const t = getActiveDeckTrack();
     if (!t) return;
     const prev = t.title; t.title = t.artist; t.artist = prev;
+    markEdited(t, "title", "artist");
     metaTitleInput.value = t.title; metaArtistInput.value = t.artist;
-    const clean = applyFilenameTemplate(t);
-    t.suggestedFilename = clean;
-    if (resolved?.kind === "track" && !filenameManuallyEdited) filenameInput.value = clean;
+    syncDeckFilename(t);
     syncSingleTrackHeader();
   });
   btnUseUploader.addEventListener("click", () => {
     const t = getActiveDeckTrack();
     if (!t) return;
     t.artist = t.uploader;
+    markEdited(t, "artist");
     metaArtistInput.value = t.uploader;
-    const clean = applyFilenameTemplate(t);
-    t.suggestedFilename = clean;
-    if (resolved?.kind === "track" && !filenameManuallyEdited) filenameInput.value = clean;
+    syncDeckFilename(t);
     syncSingleTrackHeader();
   });
-  filenameInput.addEventListener("input", () => { filenameManuallyEdited = true; });
+  filenameInput.addEventListener("input", () => {
+    filenameManuallyEdited = true;
+    if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) playlistFolders.set(resolved, filenameInput.value);
+  });
 
   // Waveform & Zoom bindings (works for both single tracks AND playlist track inspector!)
   btnPlayPreview.addEventListener("click", async () => {
@@ -5761,7 +6114,7 @@ function openBatchTagsModal() {
     if (previewAudio && previewTrackId === t.id) {
       if (previewAudio.paused) {
         pauseLibraryIfPlaying();
-        if (previewAudio.currentTime < trimStartSec || previewAudio.currentTime >= trimEndSec - 0.1) previewAudio.currentTime = trimStartSec;
+        if (previewAudio.currentTime < trimStartSec || previewAudio.currentTime >= trimEndSec - PLAY_AGAIN_SEC) previewAudio.currentTime = trimStartSec;
         await previewAudio.play(); syncPlayButtonUI(); startPlayheadLoop();
       } else { previewAudio.pause(); syncPlayButtonUI(); drawWaveform(); }
       return;
@@ -5776,19 +6129,20 @@ function openBatchTagsModal() {
     const prevEnd = trimEndSec;
     autoTrimSilence();
     if (Math.abs(trimStartSec - prevStart) > 0.05 || Math.abs(trimEndSec - prevEnd) > 0.05) {
-      showToast(`Trimmed silence (${formatSec(trimStartSec, true)} → ${formatSec(trimEndSec, true)})`, {
+      showToast(`Trimmed silence (${formatMs(trimStartSec)} → ${formatMs(trimEndSec)})`, {
         type: "ok",
         actionLabel: "Undo",
-        onAction: () => {
-          trimStartSec = prevStart;
-          trimEndSec = prevEnd;
-          drawWaveform();
-          updateEstimatedFileSize();
-        },
+        onAction: () => { if (getActiveDeckTrack() === t) setTrim(prevStart, prevEnd); },
       });
     }
   });
   btnResetTrim.addEventListener("click", () => {
+    const t = getActiveDeckTrack();
+    if (t && chapterPicks.has(t)) {
+      dropChapterPick(t);
+      showDeckTags(t);
+      if (!t.bpm && previewTrackId === t.id) autoAnalyzeSingleTrackMusical(t, localPathOf(t));
+    }
     trimStartSec = 0; trimEndSec = trackDurationSec;
     selectFadeIn.value = "0";
     selectFadeOut.value = "0";
@@ -5812,21 +6166,12 @@ function openBatchTagsModal() {
         const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
         const { viewStart, viewEnd } = getViewWindow();
         const sec = viewStart + ratio * (viewEnd - viewStart);
-        const minGap = Math.min(1.0, trackDurationSec * 0.02);
-        if (which === "start") {
-          trimStartSec = Math.max(0, Math.min(sec, trimEndSec - minGap));
-          if (previewAudio) previewAudio.currentTime = trimStartSec;
-        } else {
-          trimEndSec = Math.min(trackDurationSec, Math.max(sec, trimStartSec + minGap));
-          if (previewAudio && previewAudio.currentTime > trimEndSec) previewAudio.currentTime = Math.max(trimStartSec, trimEndSec - 1);
-        }
+        moveTrimHandle(which, sec);
         const activeSec = which === "start" ? trimStartSec : trimEndSec;
         const pct = Math.max(6, Math.min(94, ((activeSec - viewStart) / Math.max(0.01, viewEnd - viewStart)) * 100));
-        waveformHud.textContent = `${formatSec(activeSec, true)} · Clip ${formatSec(Math.max(0, trimEndSec - trimStartSec), true)}`;
+        waveformHud.textContent = `${formatMs(activeSec)} · Clip ${formatMs(Math.max(0, trimEndSec - trimStartSec))}`;
         waveformHud.style.left = `${pct}%`;
         waveformHud.classList.remove("hidden");
-        drawWaveform();
-        updateEstimatedFileSize();
       };
       const onUp = () => {
         if (holdZoomTimer !== null) { clearTimeout(holdZoomTimer); holdZoomTimer = null; }
@@ -5868,7 +6213,7 @@ function openBatchTagsModal() {
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const { viewStart, viewEnd } = getViewWindow();
     waveHoverSec = Math.max(0, Math.min(trackDurationSec, viewStart + ratio * (viewEnd - viewStart)));
-    waveformHud.textContent = formatSec(waveHoverSec, true);
+    waveformHud.textContent = formatMs(waveHoverSec);
     waveformHud.style.left = `${Math.max(4, Math.min(96, ratio * 100))}%`;
     waveformHud.classList.remove("hidden");
     drawWaveform();
@@ -5904,7 +6249,7 @@ function openBatchTagsModal() {
       scrubPreviewSec = sec;
       const rect = waveformWrap.getBoundingClientRect();
       const pct = Math.max(4, Math.min(96, ((clientX - rect.left) / Math.max(1, rect.width)) * 100));
-      waveformHud.textContent = formatSec(sec, true);
+      waveformHud.textContent = formatMs(sec);
       waveformHud.style.left = `${pct}%`;
       waveformHud.classList.remove("hidden");
       if (previewAudio && previewTrackId === t.id) {
@@ -5960,7 +6305,7 @@ function openBatchTagsModal() {
   });
 
   // Settings & Playlist buttons
-  [chkArtwork, chkMetadata, chkSmartSplit, chkPreloadPreview, chkMinimizeTray, chkDownloadLyrics, chkAutoBpmKey, chkSponsorblock, chkSkipDups, chkSubfolder, chkPlaylistFile, chkSyncOnStart, chkRememberMatches].forEach((el) => {
+  [chkArtwork, chkMetadata, chkSmartSplit, chkPreloadPreview, chkMinimizeTray, chkDownloadLyrics, chkAutoBpmKey, chkSponsorblock, chkSkipDups, chkSubfolder, chkPlaylistFile, chkSyncOnStart, chkRememberMatches, chkPasteTracklist].forEach((el) => {
     el.addEventListener("change", async () => {
       await persistConfig();
       if (el === chkSubfolder && resolved && resolved.kind !== "track") renderPreview();
@@ -6018,41 +6363,13 @@ function openBatchTagsModal() {
   selectYtCookies.addEventListener("change", persistConfig);
   oauthInput.addEventListener("change", persistConfig);
   // Manual time editing on START / END labels
-  const bindInlineTimeEdit = (el: HTMLElement, which: "start" | "end") => {
-    el.addEventListener("click", () => {
-      if (trackDurationSec <= 0 || el.querySelector("input")) return;
-      const cur = which === "start" ? trimStartSec : trimEndSec;
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.className = "time-inline-input";
-      inp.value = formatSec(cur, true);
-      el.textContent = "";
-      el.appendChild(inp);
-      inp.focus();
-      inp.select();
-      const commit = () => {
-        const parsed = parseTimeString(inp.value);
-        if (parsed !== null) {
-          const minGap = Math.min(0.5, trackDurationSec * 0.02);
-          if (which === "start") {
-            trimStartSec = Math.max(0, Math.min(parsed, trimEndSec - minGap));
-            if (previewAudio) previewAudio.currentTime = trimStartSec;
-          } else {
-            trimEndSec = Math.min(trackDurationSec, Math.max(parsed, trimStartSec + minGap));
-          }
-        }
-        drawWaveform();
-        updateEstimatedFileSize();
-      };
-      inp.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") { ev.preventDefault(); inp.blur(); }
-        if (ev.key === "Escape") { inp.value = ""; inp.blur(); }
-      });
-      inp.addEventListener("blur", commit);
-    });
-  };
-  bindInlineTimeEdit(trimStartLabel, "start");
-  bindInlineTimeEdit(trimEndLabel, "end");
+  const bindDeckTime = (el: HTMLElement, which: "start" | "end") => bindTimeEdit(el, {
+    get: () => (trackDurationSec > 0 ? (which === "start" ? trimStartSec : trimEndSec) : null),
+    set: (sec) => moveTrimHandle(which, sec),
+    redraw: drawWaveform,
+  });
+  bindDeckTime(trimStartLabel, "start");
+  bindDeckTime(trimEndLabel, "end");
 
   // Global & Deck Keyboard Shortcuts (Escape, Space, Ctrl+V, I, O)
   window.addEventListener("keydown", async (e) => {
@@ -6180,9 +6497,13 @@ function openBatchTagsModal() {
 
     // 2. When Standalone Trim Modal is open, Space / Arrows / I / O control ONLY the trim player!
     if (!trimModal.classList.contains("hidden")) {
+      const nudge = nudgeSeconds(e);
       if (e.code === "Space") {
         e.preventDefault();
         btnLtPlay.click();
+      } else if (nudge !== null) {
+        e.preventDefault();
+        moveLibraryTrimHandle(ltLastHandle, (ltLastHandle === "start" ? ltStart : ltEnd) + nudge);
       } else if (e.key === "ArrowLeft" && ltAudio) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 2;
@@ -6195,14 +6516,12 @@ function openBatchTagsModal() {
         drawLibraryTrimWave();
       } else if (e.key.toLowerCase() === "i" && ltAudio && ltDur > 0) {
         e.preventDefault();
-        ltStart = Math.max(0, Math.min(ltAudio.currentTime, ltEnd - 0.5));
-        drawLibraryTrimWave();
-        showToast(`START set to ${formatSec(ltStart, true)}`);
+        moveLibraryTrimHandle("start", ltAudio.currentTime);
+        showToast(`START set to ${formatMs(ltStart)}`);
       } else if (e.key.toLowerCase() === "o" && ltAudio && ltDur > 0) {
         e.preventDefault();
-        ltEnd = Math.min(ltDur, Math.max(ltAudio.currentTime, ltStart + 0.5));
-        drawLibraryTrimWave();
-        showToast(`END set to ${formatSec(ltEnd, true)}`);
+        moveLibraryTrimHandle("end", ltAudio.currentTime);
+        showToast(`END set to ${formatMs(ltEnd)}`);
       }
       return;
     }
@@ -6227,6 +6546,13 @@ function openBatchTagsModal() {
         btnBulkDelete.click();
         return;
       }
+    }
+
+    const nudge = nudgeSeconds(e);
+    if (nudge !== null && currentTab === "home" && getActiveDeckTrack() !== null) {
+      e.preventDefault();
+      moveTrimHandle(lastTrimHandle, (lastTrimHandle === "start" ? trimStartSec : trimEndSec) + nudge);
+      return;
     }
 
     if (e.key === "ArrowLeft" && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -6296,17 +6622,13 @@ function openBatchTagsModal() {
       if (k === "i") {
         e.preventDefault();
         const pos = previewAudio ? previewAudio.currentTime : trimStartSec;
-        trimStartSec = Math.max(0, Math.min(pos, trimEndSec - 0.5));
-        drawWaveform();
-        updateEstimatedFileSize();
-        showToast(`START set to ${formatSec(trimStartSec, true)}`);
+        moveTrimHandle("start", pos);
+        showToast(`START set to ${formatMs(trimStartSec)}`);
       } else if (k === "o") {
         e.preventDefault();
         const pos = previewAudio ? previewAudio.currentTime : trimEndSec;
-        trimEndSec = Math.min(trackDurationSec, Math.max(pos, trimStartSec + 0.5));
-        drawWaveform();
-        updateEstimatedFileSize();
-        showToast(`END set to ${formatSec(trimEndSec, true)}`);
+        moveTrimHandle("end", pos);
+        showToast(`END set to ${formatMs(trimEndSec)}`);
       }
     }
   });
@@ -6329,7 +6651,7 @@ function openBatchTagsModal() {
 
   btnSelectNew.addEventListener("click", () => {
     if (!resolved) return; selectedTrackIndices.clear();
-    resolved.tracks.forEach((t, i) => { if (t.duplicateStatus === "none") selectedTrackIndices.add(i); });
+    resolved.tracks.forEach((t, i) => { if (t.duplicateStatus === "none" && !t.skipReason) selectedTrackIndices.add(i); });
     renderTracklist(); updateDownloadButton(); updateEstimatedFileSize();
   });
   $<HTMLButtonElement>("btn-select-all").addEventListener("click", () => {
@@ -6337,7 +6659,7 @@ function openBatchTagsModal() {
     const isFiltered = Boolean(playlistFilter.value.trim() || plHideLong);
     if (!isFiltered) selectedTrackIndices.clear();
     const targetIndices = isFiltered ? visiblePlIndices : resolved.tracks.map((_, i) => i);
-    targetIndices.forEach((i) => selectedTrackIndices.add(i));
+    targetIndices.forEach((i) => { if (!resolved!.tracks[i].skipReason) selectedTrackIndices.add(i); });
     renderTracklist(); updateDownloadButton(); updateEstimatedFileSize();
   });
   const btnPlHideLong = $<HTMLButtonElement>("btn-pl-hide-long");
@@ -6352,7 +6674,19 @@ function openBatchTagsModal() {
   });
 
   btnCancel.addEventListener("click", async () => {
-    if (isDownloading) {
+    if (isDownloading && isPlaylistTrackOpen()) {
+      // Only the track on the screen; the rest of the list keeps downloading
+      const shownId = getActiveDeckTrack()!.id;
+      for (const it of queue.activeById.values()) {
+        if (it.track.id !== shownId || (it.status !== "queued" && it.status !== "running")) continue;
+        it.status = "canceled";
+        invoke("cancel_track", { jobId: it.id }).catch(() => {});
+      }
+      isDownloading = false;
+      exportButtonState = "idle";
+      updateDownloadButton();
+      renderQueueDrawer();
+    } else if (isDownloading) {
       queue.activeIds.forEach((id) => {
         const it = queue.items.find((q) => q.id === id);
         if (it && (it.status === "queued" || it.status === "running")) it.status = "canceled";
@@ -6371,73 +6705,24 @@ function openBatchTagsModal() {
   });
 
   btnDownload.addEventListener("click", async () => {
-    if (!resolved || selectedTrackIndices.size === 0) return;
+    const list = resolved;
+    const isSingle = list?.kind === "track";
+    // The open track of a playlist is exported alone, whatever is selected in the list
+    const shownIdx = isSingle ? 0 : inspectingPlaylistIdx;
+    if (!list || (shownIdx === null ? selectedTrackIndices.size === 0 : !list.tracks[shownIdx]?.bestStream)) return;
     saveActivePlaylistEdits();
+    const indices = shownIdx !== null ? [shownIdx] : Array.from(selectedTrackIndices).sort((a, b) => a - b);
+    const singleName = filenameInput.value.trim();
+    const edits = indices.map((idx) => (isSingle ? deckEdits() : playlistTrackEdits.get(idx) ?? {}));
     await persistConfig();
-    const isSingle = resolved.kind === "track";
-    const trimActive = isSingle && isTrimActive();
-    const fadeIn = isSingle ? Number(selectFadeIn.value || 0) : 0;
-    const fadeOut = isSingle ? Number(selectFadeOut.value || 0) : 0;
-    const playlistTitle = !isSingle ? (filenameInput.value.trim() || resolved.title) : null;
-
-    const newItems: BgQueueItem[] = Array.from(selectedTrackIndices)
-      .sort((a, b) => a - b)
-      .map((idx) => {
-        const tr = resolved!.tracks[idx];
-        const pe = !isSingle ? playlistTrackEdits.get(idx) : undefined;
-        return {
-          id: `bg-${queue.seq++}`,
-          track: tr,
-          customFilename: isSingle ? filenameInput.value.trim() || applyFilenameTemplate(tr) : applyFilenameTemplate(tr),
-          trimStartSec: isSingle ? (trimActive && trimStartSec > 0.1 ? trimStartSec : null) : (pe?.trimStartSec ?? null),
-          trimEndSec: isSingle ? (trimActive && trimEndSec < trackDurationSec - 0.1 ? trimEndSec : null) : (pe?.trimEndSec ?? null),
-          fadeInSec: isSingle ? (fadeIn > 0 ? fadeIn : null) : (pe?.fadeInSec ?? null),
-          fadeOutSec: isSingle ? (fadeOut > 0 ? fadeOut : null) : (pe?.fadeOutSec ?? null),
-          playlistTitle,
-          outputDir: folderInput.value,
-          format: selectFormat.value as AudioFormat,
-          quality: selectQuality.value as AudioQuality,
-          embedArtwork: chkArtwork.checked,
-          embedMetadata: chkMetadata.checked,
-          createPlaylistSubfolder: chkSubfolder.checked && !isSingle,
-          normalizeAudio: chkNormalize.checked,
-          flacCompression: Number(selectFlacLevel.value || 5),
-          downloadLyrics: chkDownloadLyrics.checked,
-          encodingSpeed: (selectEncodingSpeed.value as EncodingSpeed) || "balanced",
-          ytCookiesBrowser: selectYtCookies.value || "",
-          sponsorblockEnabled: chkSponsorblock.checked,
-          embedWavMarkers: chkWavMarkers.checked,
-          status: "queued",
-          progress: 0,
-          speedMbps: 0,
-        };
-      });
-
-    const folder = playlistTitle && chkSubfolder.checked && !isLocalDeck();
-    const order = folder ? playlistOrder(resolved.tracks) : undefined;
-    if (!(await confirmDiskSpace(newItems))) return;
-    if (playlistTitle && newItems.length > 1) {
-      const batch = createQueueBatch(playlistTitle, folderInput.value, order);
-      newItems.forEach((it) => { it.batchId = batch.id; });
-    }
-    queue.items.push(...newItems);
-    exportErrorEl.classList.add("hidden");
-    renderQueueDrawer();
-
-    if (queue.activeId !== null || queue.paused) {
-      showToast(
-        queue.paused
-          ? `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to paused Queue`
-          : `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to Queue`
-      );
-      return;
-    }
-
-    clearRevealState();
-    dlPct.textContent = "0%";
-    isDownloading = true;
-    updateDownloadButton(0);
-    pumpBackgroundQueue();
+    const playlistTitle = isSingle ? null : playlistFolderName(list);
+    const newItems = indices.map((idx, i) => {
+      const tr = list.tracks[idx];
+      return newQueueItem(tr, (isSingle && singleName) || applyFilenameTemplate(tr), edits[i], playlistTitle);
+    });
+    const isLocal = list.tracks.every((t) => localPathOf(t) !== null);
+    const order = playlistTitle && chkSubfolder.checked && !isLocal ? playlistOrder(list.tracks) : undefined;
+    await queueExport(newItems, playlistTitle, order);
   });
 
   // --- v0.6.0 Wiring: Harmonic Filter, Bulk BPM, Export Playlist, Auto-ID, Docked Player, Ghost Sync Manager & Queue Persistence ---

@@ -68,6 +68,16 @@ export function formatSec(sec: number, showTenths = false): string {
   return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
+/** Time with milliseconds, for exact trim points. */
+export function formatMs(sec: number): string {
+  const ms = Math.round(Math.max(0, sec) * 1000);
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  const hours = Math.floor(ms / 3_600_000);
+  const mins = Math.floor(ms / 60_000) % 60;
+  const tail = `${pad(Math.floor(ms / 1000) % 60)}.${pad(ms % 1000, 3)}`;
+  return hours > 0 ? `${hours}:${pad(mins)}:${tail}` : `${mins}:${tail}`;
+}
+
 export function formatElapsedShort(ms: number): string {
   const s = Math.max(0.1, ms / 1000);
   if (s < 60) return `${s.toFixed(1)}s`;
@@ -84,7 +94,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function parseTimeString(raw: string): number | null {
-  const s = raw.trim();
+  const s = raw.trim().replace(",", ".");
   if (!s) return null;
   if (s.includes(":")) {
     const parts = s.split(":").map((p) => Number(p.trim()));

@@ -371,7 +371,9 @@ body.win-maximized .app-shell {
   font-family: var(--mono); font-size: 10px; font-weight: 700;
   padding: 2px 7px; cursor: pointer; transition: background 0.14s;
 }
-.btn-back-pl:hover { background: rgba(231, 138, 83, 0.14); }
+.pl-step { display: inline-flex; gap: 3px; margin-left: -4px; }
+.btn-back-pl:disabled { color: var(--muted); opacity: 0.5; cursor: default; }
+.btn-back-pl:hover:not(:disabled) { background: rgba(231, 138, 83, 0.14); }
 
 .mono-dim { color: var(--muted); font-variant-numeric: tabular-nums; }
 .mono-teal { color: var(--secondary); }
@@ -446,8 +448,12 @@ body.win-maximized .app-shell {
 .preview-stats { font-family: var(--mono); font-size: 11.5px; color: var(--secondary); margin-top: 2px; display: flex; gap: 8px; align-items: center; }
 
 /* Waveform Trim */
-.trim-panel { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-.trim-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.trim-panel { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; container: trim / inline-size; }
+/* Two rows or one, decided only by the width, so the waveform never moves while trimming */
+.trim-bar { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+@container trim (min-width: 660px) {
+  .trim-panel .trim-bar { flex-direction: row; align-items: center; justify-content: space-between; }
+}
 .trim-play-group { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .play-btn {
   width: 26px; height: 26px; border-radius: 50%; border: none;
@@ -456,9 +462,11 @@ body.win-maximized .app-shell {
   cursor: pointer; transition: transform 0.13s var(--ease);
 }
 .play-btn:active { transform: scale(0.92); }
-.trim-time { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--fg-bright); }
-.trim-summary { font-family: var(--mono); font-size: 11px; color: var(--primary); }
-.trim-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; flex-shrink: 0; }
+.trim-time { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--fg-bright); font-variant-numeric: tabular-nums; }
+.trim-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.trim-actions .is-off { visibility: hidden; }
+.drag-slice-btn { min-width: 62px; }
+.drag-slice-btn.is-ready { color: var(--primary); cursor: grab; }
 .trim-actions .text-btn { white-space: nowrap; flex-shrink: 0; font-size: 10.5px; padding: 2px 3px; }
 .fade-pill {
   display: inline-flex; align-items: center; gap: 3px;
@@ -478,7 +486,7 @@ body.win-maximized .app-shell {
 }
 .editable-time:hover { background: rgba(231, 138, 83, 0.14); color: var(--primary); }
 .time-inline-input {
-  width: 54px; padding: 1px 4px; border-radius: 4px;
+  box-sizing: content-box; padding: 0 3px; border-radius: 4px;
   border: 1px solid var(--primary); background: var(--recessed);
   color: var(--fg-bright); font-family: var(--mono); font-size: 10.5px; font-weight: 700;
   outline: none; user-select: text;
@@ -519,9 +527,12 @@ body.win-maximized .app-shell {
 .trim-handle::before { content: ""; position: absolute; top: 0; bottom: 0; width: 2px; background: var(--primary); }
 .trim-grip { width: 7px; height: 20px; border-radius: 3px; background: var(--primary); border: 1px solid #fff3eb; }
 .trim-foot {
-  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;
+  display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  height: 20px; white-space: nowrap;
   font-family: var(--mono); font-size: 10.5px; color: var(--muted);
 }
+.trim-foot > * { flex-shrink: 0; }
+.trim-foot .trim-hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .trim-foot strong { color: var(--fg-bright); }
 
 /* Metadata Editor — natural spacing without awkward gap */
@@ -572,6 +583,7 @@ body.win-maximized .app-shell {
   width: 18px; text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums;
 }
 .track-item-wrap.is-dup { opacity: 0.55; }
+.track-item-wrap .check-row:has(input:disabled) { cursor: default; opacity: 0.4; }
 .track-item-wrap.is-error { border-color: rgba(248, 113, 113, 0.4); }
 .track-item-wrap.is-done { border-color: rgba(52, 211, 153, 0.35); }
 .track-progress-bar {
@@ -660,6 +672,7 @@ body.win-maximized .app-shell {
 
 .field-block { display: flex; flex-direction: column; gap: 5px; }
 .field-label-row { display: flex; align-items: center; justify-content: space-between; }
+.folder-links { display: flex; gap: 6px; }
 .folder-row, .filename-row { display: flex; align-items: center; gap: 7px; }
 .ext-tag { font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: var(--secondary); flex-shrink: 0; }
 
@@ -1257,6 +1270,8 @@ body.win-maximized .app-shell {
   padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 10px;
 }
 
+.trim-modal-card .trim-bar { flex-direction: row; align-items: center; justify-content: space-between; }
+
 /* First-Run Onboarding Card */
 .onboard-card {
   width: 480px; max-width: 92vw; border-radius: 16px;
@@ -1418,6 +1433,16 @@ body.win-maximized .app-shell {
 .source-item:hover {
   border-color: var(--primary);
   background: rgba(231, 138, 83, 0.08);
+}
+.chapters-bar { display: flex; align-items: center; justify-content: space-between; min-height: 20px; }
+.chapters-bar > :last-child { margin-left: auto; }
+.chapters-tools { display: flex; gap: 6px; }
+.chapters-paste { display: flex; flex-direction: column; gap: 8px; }
+.chapters-paste textarea { resize: vertical; font-family: var(--mono); font-size: 11.5px; }
+.chapters-paste .btn-sec { align-self: flex-end; }
+.chapter-pick {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+  padding: 0; border: none; background: none; text-align: left; cursor: pointer;
 }
 .source-thumb {
   width: 56px;
@@ -1875,11 +1900,11 @@ body.has-docked-player .toast { bottom: 84px; }
 .btn-analyze.is-secondary:hover:not(:disabled) {
   border-color: var(--primary); color: var(--primary); filter: none;
 }
-.beam-wrap.is-primary-cta .beam-btn {
+.beam-wrap.is-primary-cta:not(.is-loading, .is-success, .is-error) .beam-btn {
   background: var(--primary);
   color: var(--primary-fg);
 }
-.beam-wrap.is-primary-cta .beam-btn:hover:not(:disabled) {
+.beam-wrap.is-primary-cta:not(.is-loading, .is-success, .is-error) .beam-btn:hover:not(:disabled) {
   background: #f09761;
   color: var(--primary-fg);
 }
