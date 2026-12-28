@@ -1,4 +1,4 @@
-# Phazmo — Pełna Dokumentacja Projektu (`v0.5.6`)
+# Phazmo — Pełna Dokumentacja Projektu (`v0.6.5`)
 
 **Phazmo** to szybki, darmowy i otwartoźródłowy konwerter audio, edytor fal dźwiękowych (trimmer), bezstratny edytor tagów oraz menedżer lokalnej biblioteki muzycznej dla **Windows (Rust + Tauri v2)** z towarzyszącą aplikacją na **Androida (Kotlin + Jetpack Compose)**.
 
@@ -7,7 +7,7 @@
 - **Licencja:**
   - **Windows Desktop i kod źródłowy:** GPLv3 (zero bundlowanych binariów; `FFmpeg` i `yt-dlp` są pobierane osobno i uruchamiane jako niezależne procesy CLI w ramach swoich licencji).
   - **Dystrybucja Android APK (`/android`):** zawiera spakowane biblioteki runtime [`youtubedl-android`](https://github.com/JunkFood02/youtubedl-android) (**GPLv3**) oraz [`FFmpeg`](https://ffmpeg.org/) (**LGPL / GPL**), dlatego skompilowany APK podlega warunkom GPLv3/LGPL.
-- **Aktualna wersja:** `0.5.6`
+- **Aktualna wersja:** `0.6.5`
 
 ---
 
@@ -276,8 +276,8 @@ npm run tauri build
 ```
 
 **Artefakty buildu produkcyjnego:**
-- Wersja portable: `src-tauri\target\release\sounddrop.exe` (publikowana w GitHub Releases jako `Phazmo_0.5.6_x64-portable.exe`)
-- Instalator Windows (NSIS): `src-tauri\target\release\bundle\nsis\Phazmo_0.5.6_x64-setup.exe`
+- Wersja portable: `src-tauri\target\release\sounddrop.exe` (publikowana w GitHub Releases jako `Phazmo_0.6.5_x64-portable.exe`)
+- Instalator Windows (NSIS): `src-tauri\target\release\bundle\nsis\Phazmo_0.6.5_x64-setup.exe`
 
 ---
 

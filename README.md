@@ -23,13 +23,13 @@
 
 ## Download (Windows 10 / 11 & Android)
 
-Get **`v0.5.6`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**. Pick one file:
+Get **`v0.6.5`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**. Pick one file:
 
 | File | Size | For |
 | :--- | :--- | :--- |
-| `Phazmo_0.5.6_x64-setup.exe` | 5 MB | **Most Windows PCs.** Installer with a Start Menu shortcut and an uninstaller |
-| `Phazmo_0.5.6_x64-portable.exe` | 22 MB | Windows without installing: one `.exe` you can run from any folder |
-| `Phazmo_0.5.6_android-arm64.apk` | 63 MB | Android 7.0 or newer, ARM64 phones |
+| `Phazmo_0.6.5_x64-setup.exe` | 6 MB | **Most Windows PCs.** Installer with a Start Menu shortcut and an uninstaller |
+| `Phazmo_0.6.5_x64-portable.exe` | 22 MB | Windows without installing: one `.exe` you can run from any folder |
+| `Phazmo_0.6.5_android-arm64.apk` | 62 MB | Android 7.0 or newer, ARM64 phones |
 | `SHA256SUMS.txt` | | Checksums of the two Windows files |
 
 ### First launch
@@ -39,7 +39,7 @@ Get **`v0.5.6`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-con
 1. Download it only from the [Releases page](https://github.com/TomsoNtm/phazmo-converter/releases/latest) of this repository.
 2. Open PowerShell in the download folder and run:
    ```powershell
-   Get-FileHash .\Phazmo_0.5.6_x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\Phazmo_0.6.5_x64-setup.exe -Algorithm SHA256
    ```
 3. Compare the result with the line for that file in `SHA256SUMS.txt`. Capital and small letters do not matter.
 4. Only if they are the same, choose **More info → Run anyway**. If they differ, delete the file and download it again.
@@ -73,7 +73,7 @@ To remove Phazmo, right-click its tray icon and choose **Quit Phazmo**. Then uni
 
 ### Download
 
-- **Links from 1,000+ sites**: SoundCloud, YouTube, YouTube Music, Bandcamp and more. Spotify links are matched to the same song on YouTube. Paste many links at once, or drag them from the browser or the Spotify app.
+- **Links from 1,000+ sites**: SoundCloud, YouTube, YouTube Music, Bandcamp and more. Spotify links, and single songs from Apple Music, Deezer and Tidal, are matched to the same song on YouTube. Paste many links at once, or drag them from the browser or the Spotify app.
 - **Playlists in the background**: a queue with pause, retry and per-track progress that keeps working from the system tray.
 - **Ghost Sync**: press `Watch` on a playlist, and later `Sync Now` downloads only the new tracks.
 - **Export** to `M4A`, `MP3`, `FLAC`, `OPUS` or `WAV 24-bit`. When the source already has the chosen format, it is copied without re-encoding.

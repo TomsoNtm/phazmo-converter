@@ -1,6 +1,6 @@
 [package]
 name = "sounddrop"
-version = "0.5.6"
+version = "0.6.5"
 description = "Fast, open-source Windows desktop audio ripper, trimmer, and library manager"
 authors = ["TomsoNtm"]
 edition = "2021"

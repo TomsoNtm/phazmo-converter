@@ -5,6 +5,95 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.5] - 2026-12-28
+
+The biggest update so far: a faster and tougher download engine, songs matched by sound, a queue that survives anything, new tools for DJs and a rebuilt Android app.
+
+### Added
+
+**Links and matching**
+- **Apple Music, Deezer and Tidal songs**: title, artist, album, year and cover are read from public data, and the song is matched like a Spotify one. Albums and playlists still need a Spotify or YouTube link.
+- **Doubtful matches are checked by sound**: the download is compared with the short Spotify sample of the wanted song. Another recording is replaced by an upload that sounds right, or marked for checking.
+- **Check matches**: songs with another length, version or channel are listed after a playlist, with Play, Keep and Replace.
+- **Find Source** for a failed song, and **Replace Audio** in the Library, which keeps the tags, cover and name of the file.
+- **Remembered matches**: certain matches and your own picks are kept, so the next download of a playlist skips the search. Can be turned off or cleared in Settings.
+- **Pasted tracklists**: lines like `Artist - Title` become a playlist (turn it on in Settings).
+- **QuickJS** is installed when Node.js is missing, so YouTube links that need JavaScript work on every PC.
+
+**Queue**
+- **Pause and Resume**, cancel of a single song, and Resume for a canceled or interrupted playlist, also after a restart.
+- **The queue waits by itself** when there is no internet or the disk is full, and then goes on.
+- **Second try** after a minute for songs that failed for a passing reason.
+- **Size estimate** that learns from saved files and warns before a download that will not fit.
+- **Report for every playlist**: what was saved, and failures grouped by reason. It stays on screen until you close it.
+- **Playlist file**: a playlist folder gets an `.m3u8` in the order of the source.
+- **Ghost Sync on start**: watched playlists can be checked when Phazmo starts (off by default), and have their own window in Settings.
+- **CPU and memory** of Phazmo and its tools at the bottom of the queue, taskbar progress, and no sleep while downloading (except on battery).
+
+**For DJs**
+- **Harmonic Mix Match**: click a key to see songs that mix with it, with a tempo range.
+- **New BPM detection** with a range setting and an exact beat grid, tap tempo, and editing of BPM and key.
+- **Key notation** in files: `Am` or Camelot (`8A`).
+- **Analyze after download**, and BPM and key for many files at once.
+- **Precise trimming**: type exact times, move handles by 10 ms, zoom at the cursor.
+- **Split sets**: save every chapter of a long recording as its own file, from chapters, the description or pasted times. The audio is downloaded once.
+- **Copy to USB**: numbered files and a playlist in a new folder.
+- **Export for other programs**: `.m3u8` and Rekordbox `.xml`.
+
+**Library**
+- **Sorting** by artist, BPM or key, **subfolders** in one list, and a search that ignores accents and covers albums.
+- **Recycle Bin**: deleted files go there and are never removed for good without a separate question.
+- **Undo** for batch tags, Overwrite and Normalize, also after a restart. Replaced audio can be restored for 7 days.
+- **Auto-ID**: finds title, artist, album and cover of an unknown file by its sound, or by its name and length.
+- **Save & Next** in the tag editor, a right-click menu, `Open Original` and `Get Again`.
+- **Media keys** work with the player, and large files start at once.
+
+**Phazmo Beam**
+- **PIN page**, downloads that continue after a break, choice of the network and live status.
+
+**Android**
+- **Receive from PC**: saves a whole Beam list and skips what the phone already has.
+- **Song matching** like on the PC. A doubtful match is refused instead of saving another song.
+- **Downloads that survive**: screen off, a lost connection, or Android closing the app. Unfinished ones come back with Retry.
+- Readable errors, and an engine update that can go back to the built-in version.
+
+**Help**
+- **Problem report** without titles, links or your name. You read it before you copy it, and nothing is sent.
+- **Short sentences** instead of technical errors.
+
+### Improved
+- **Speed**: the same playlist of about 1,150 songs took 44 minutes on an early build of this version and 13 minutes on the last one (MP3 320, 16-thread laptop, Turbo; most matches were already remembered). YouTube still slows a connection down after about 950 songs, but the downloads go on.
+- **Turbo** runs up to 12 conversions at once instead of 8, and **Balanced** 3 instead of 2 on PCs with 8 threads.
+- **YouTube refusals** no longer stop a big playlist: refused sessions are replaced, and refused searches rest for a minute while other ways are used.
+- **Sharper Spotify covers**: 640 px instead of 300 px.
+- **Lighter window**: less CPU when idle, nothing is animated while minimized, and long lists are much faster (refreshing 3,000 rows: 897 ms to 16 ms).
+- **Smaller program**: the Windows file is 16% smaller at the same speed.
+- **SponsorBlock** cuts a matched song only when that brings its length closer to the album version.
+- **The export label tells the truth** about M4A and OPUS: copied from the source, or re-encoded.
+- **Keyboard**: windows, menus and lists can be used without a mouse, and `Esc` closes only what is on top.
+
+### Fixed
+- Wrong songs saved for titles that are part of another title, other versions and other songs of the same artist.
+- FLAC files without free space for tags were damaged by a tag edit.
+- Tag edits lost data of other programs: album artist, lyrics, DJ cue points.
+- Year, BPM and key were not read back from every format, and track numbers came from the place on a playlist.
+- A failed part of a download could crash the engine, and long downloads were cut off after 6 seconds.
+- Cancel left hidden downloads and unfinished files behind.
+- Downloads failed on Windows accounts with letters like `Ł` in the name.
+- Bandcamp albums had no artist, cover or lengths.
+- SponsorBlock did nothing when the preview was already loaded.
+- A second start opened a second Phazmo. Now it shows the first one.
+- Settings, history and the queue could be lost after a power cut or when another program locked the file.
+- Fades of the previous song stayed on the buttons, and an unfinished year erased the tag.
+- WAV 24-bit files did not open in some DJ players.
+- Android: letters like `ż` in names, titles with an apostrophe, sharing a link on Android 7-9.
+
+### Security and privacy
+- FFmpeg, yt-dlp, Python and QuickJS are checked by SHA-256 before they are used.
+- Converted local files no longer carry their path, and with it your Windows account name, in the comment tag.
+- The clipboard is read only when you paste.
+- Beam limits wrong PINs and open connections.
+
 ## [0.5.6] - 2026-12-27
 
 ### Added
