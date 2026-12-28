@@ -1161,7 +1161,7 @@ pub mod tests {
         assert_eq!(tag.get_text(&id("TBPM")), Some("128"));
         assert_eq!(tag.comment().as_deref(), Some("my note"));
         assert!(tag.get(&id("GEOB")).is_some(), "DJ cue data must survive");
-        let pictures = |t: &Id3v2Tag| (&*t).into_iter().filter(|f| matches!(f, Frame::Picture(_))).count();
+        let pictures = |t: &Id3v2Tag| t.into_iter().filter(|f| matches!(f, Frame::Picture(_))).count();
         assert_eq!(pictures(&tag), 2);
 
         // A new cover replaces only the front cover

@@ -57,7 +57,7 @@ async fn main() {
         })
         .collect();
     let total = tracks.len();
-    let durations: Vec<u64> = tracks.iter().map(|t| t.track.duration_ms as u64).collect();
+    let durations: Vec<u64> = tracks.iter().map(|t| t.track.duration_ms).collect();
     let cancel_flags = tracks.iter().map(|_| Arc::new(AtomicBool::new(false))).collect();
     let req: DownloadBatchRequest = serde_json::from_value(serde_json::json!({
         "playlistTitle": null, "tracks": tracks, "outputDir": out_dir, "format": format, "quality": "320",

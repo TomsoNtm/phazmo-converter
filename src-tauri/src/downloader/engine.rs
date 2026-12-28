@@ -835,6 +835,7 @@ where
         ff_threads,
     );
     job.unless_cancelled(conversion).await?.map_err(|e| e.to_string())?;
+    job.check_cancelled()?;
     let encode_ms = trace::ms(encode_start);
     let Source { file, artwork, .. } = source;
     drop(file);

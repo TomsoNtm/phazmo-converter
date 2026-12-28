@@ -88,7 +88,7 @@ fn onset_bands(pcm: &[f32], sr: f32) -> [(Vec<f32>, Vec<f32>); 3] {
     let (low_k, mid_k) = (coef(150.0), coef(1500.0));
     let (mut l1, mut l2, mut m1, mut m2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut levels: [Vec<f32>; 3] = Default::default();
-    for frame in pcm.chunks_exact(HOP) {
+    for frame in pcm.as_chunks::<HOP>().0 {
         let mut sums = [0.0f32; 3];
         for &s in frame {
             l1 += low_k * (s - l1);
@@ -260,7 +260,7 @@ fn analyze_pcm_in_range(pcm: &[f32], sr: f32, range: (f64, f64)) -> TrackMusical
         let mut slices = 0usize;
         while p + slice_len <= pcm.len() && slices < 28 {
             let sl = &pcm[p..p + slice_len];
-            for pc in 0..12 {
+            for (pc, total) in chroma.iter_mut().enumerate() {
                 let mut e = 0.0f32;
                 for oct in [0, 1, 2] {
                     // MIDI 48 = C3 (130.81 Hz)
@@ -268,7 +268,7 @@ fn analyze_pcm_in_range(pcm: &[f32], sr: f32, range: (f64, f64)) -> TrackMusical
                     let freq = 440.0 * 2.0f32.powf((midi as f32 - 69.0) / 12.0);
                     e += goertzel_energy(sl, sr, freq);
                 }
-                chroma[pc] += e.sqrt();
+                *total += e.sqrt();
             }
             p += step;
             slices += 1;
