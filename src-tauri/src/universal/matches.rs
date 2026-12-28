@@ -70,7 +70,7 @@ fn video_id(url: &str) -> String {
 }
 
 impl Store {
-    fn from_disk(mut self) -> Self {
+    fn checked(mut self) -> Self {
         if self.version != RULES_VERSION {
             self.entries.retain(|_, e| e.source.confirmed);
             self.version = RULES_VERSION;
@@ -168,7 +168,7 @@ fn store() -> MutexGuard<'static, Store> {
         let saved = json_file::load_json::<Store>(&file_path());
         // A locked file is tried again next time
         LOADED.store(!matches!(saved, json_file::Loaded::Unread), Ordering::Relaxed);
-        let saved = saved.value().unwrap_or_default().from_disk();
+        let saved = saved.value().unwrap_or_default().checked();
         for (k, e) in saved.entries {
             guard.entries.entry(k).or_insert(e);
         }
@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn restart(store: &Store) -> Store {
-        serde_json::from_str::<Store>(&serde_json::to_string(&store.to_disk()).unwrap()).unwrap().from_disk()
+        serde_json::from_str::<Store>(&serde_json::to_string(&store.to_disk()).unwrap()).unwrap().checked()
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
         s.confirm("A|||Mine|||200", &found("bbbbbbbbbbb"), None, 1);
         let mut old = s.to_disk();
         old.version = RULES_VERSION + 1;
-        let s = old.from_disk();
+        let s = old.checked();
         assert!(s.lookup("A|||Auto|||200", true).is_none());
         assert!(s.lookup("A|||Mine|||200", true).is_some());
     }

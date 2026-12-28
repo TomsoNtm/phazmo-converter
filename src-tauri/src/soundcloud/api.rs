@@ -2,7 +2,7 @@ use crate::models::{
     DuplicateStatus, ResolveResult, StreamCandidate, StreamCodec, StreamKind, StreamProtocol,
     TrackInfo,
 };
-use crate::soundcloud::client_id::{fetch_fresh_client_id, validate_client_id, ClientIdError};
+use crate::soundcloud::client_id::{fetch_fresh_client_id, ClientIdError};
 use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::Client;
@@ -61,28 +61,21 @@ impl SoundCloudClient {
     }
 
     pub async fn get_client_id(&self) -> Result<String, SoundCloudError> {
-        {
-            let guard = self.client_id.read().await;
-            if let Some(ref cid) = *guard {
-                if !cid.is_empty() {
-                    return Ok(cid.clone());
-                }
-            }
+        if let Some(cid) = self.client_id.read().await.as_ref().filter(|cid| !cid.is_empty()) {
+            return Ok(cid.clone());
         }
-        self.refresh_client_id().await
+        self.replace_client_id("").await
     }
 
-    pub async fn refresh_client_id(&self) -> Result<String, SoundCloudError> {
-        // Check if current cached ID is actually still valid
-        let existing = self.client_id.read().await.clone();
-        if let Some(ref cid) = existing {
-            if !cid.is_empty() && validate_client_id(&self.http, cid).await {
-                return Ok(cid.clone());
-            }
+    /// A new client_id instead of `refused`. Requests that were refused together wait here for one new id
+    /// instead of loading the SoundCloud page several times and dropping each other's result.
+    async fn replace_client_id(&self, refused: &str) -> Result<String, SoundCloudError> {
+        let mut current = self.client_id.write().await;
+        if let Some(cid) = current.as_ref().filter(|cid| !cid.is_empty() && *cid != refused) {
+            return Ok(cid.clone());
         }
         let fresh = fetch_fresh_client_id(&self.http).await?;
-        let mut guard = self.client_id.write().await;
-        *guard = Some(fresh.clone());
+        *current = Some(fresh.clone());
         Ok(fresh)
     }
 
@@ -113,12 +106,7 @@ impl SoundCloudClient {
             let resp = self.http.get(&url).headers(headers).send().await?;
             let status = resp.status();
             if status.as_u16() == 401 && attempt == 0 {
-                // Invalidate and retry once
-                {
-                    let mut guard = self.client_id.write().await;
-                    *guard = None;
-                }
-                cid = self.refresh_client_id().await?;
+                cid = self.replace_client_id(&cid).await?;
                 continue;
             }
             if !status.is_success() {
@@ -178,7 +166,7 @@ impl SoundCloudClient {
         let canonical = self.canonicalize_url(raw_url).await?;
         let encoded = url::form_urlencoded::byte_serialize(canonical.as_bytes()).collect::<String>();
         let resolve_url = format!("https://api-v2.soundcloud.com/resolve?url={}", encoded);
-        let data = self.api_get_json(&resolve_url).await?;
+        let mut data = self.api_get_json(&resolve_url).await?;
 
         let kind = data["kind"].as_str().unwrap_or("");
         match kind {
@@ -215,8 +203,7 @@ impl SoundCloudClient {
                     .unwrap_or(&canonical)
                     .to_string();
 
-                let raw_tracks = data["tracks"].as_array().cloned().unwrap_or_default();
-                let (hydrated, missing_count) = self.hydrate_tracks(raw_tracks).await;
+                let (hydrated, missing_count) = self.hydrate_tracks(take_array(&mut data["tracks"])).await;
                 let total = hydrated.len() as u32;
                 let is_album = data["is_album"].as_bool() == Some(true)
                     || matches!(data["set_type"].as_str(), Some("album" | "ep" | "single" | "compilation"));
@@ -270,18 +257,13 @@ impl SoundCloudClient {
                 // Fetch up to 5 pages (1000 tracks)
                 for _ in 0..5 {
                     let Some(url) = next_href.take() else { break };
-                    let page = self.api_get_json(&url).await?;
-                    if let Some(items) = page["collection"].as_array() {
-                        for item in items {
-                            if is_likes {
-                                if let Some(t) = item.get("track") {
-                                    if t.is_object() {
-                                        collected.push(t.clone());
-                                    }
-                                }
-                            } else if item["kind"].as_str() == Some("track") {
-                                collected.push(item.clone());
-                            }
+                    let mut page = self.api_get_json(&url).await?;
+                    for mut item in take_array(&mut page["collection"]) {
+                        if is_likes {
+                            // Liked playlists have no "track"
+                            collected.extend(item.get_mut("track").map(Value::take).filter(Value::is_object));
+                        } else if item["kind"] == "track" {
+                            collected.push(item);
                         }
                     }
                     next_href = page["next_href"].as_str().map(|s| s.to_string());
@@ -400,6 +382,14 @@ impl SoundCloudClient {
             return Ok(url.to_string());
         }
         Err(SoundCloudError::NoStreams)
+    }
+}
+
+/// Moves a list out of a response; the entries of a big playlist are too large to copy.
+fn take_array(list: &mut Value) -> Vec<Value> {
+    match list.take() {
+        Value::Array(items) => items,
+        _ => vec![],
     }
 }
 
@@ -693,13 +683,14 @@ pub fn extract_and_rank_streams(data: &Value) -> Vec<StreamCandidate> {
         }
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     candidates.into_iter().map(|(_, c)| c).collect()
 }
 
 fn extract_preset_bitrate(preset: &str) -> Option<u32> {
-    let re = regex::Regex::new(r"(\d{2,3})k").ok()?;
-    re.captures(preset)
+    static BITRATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(\d{2,3})k").unwrap());
+    BITRATE
+        .captures(preset)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u32>().ok())
 }
@@ -708,6 +699,14 @@ fn extract_preset_bitrate(preset: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn test_requests_refused_together_share_one_new_client_id() {
+        let client = SoundCloudClient::new(Some("new".into()), String::new());
+        // Another request has already replaced "old", so nothing is loaded and "new" stays
+        assert_eq!(client.replace_client_id("old").await.unwrap(), "new");
+        assert_eq!(client.get_client_id().await.unwrap(), "new");
+    }
 
     #[test]
     fn test_smart_artist_split() {
