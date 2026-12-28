@@ -2,6 +2,7 @@ pub mod beam;
 pub mod downloader;
 pub mod local_media;
 pub mod models;
+pub mod recycle;
 pub mod soundcloud;
 pub mod storage;
 pub mod trace;
@@ -1240,7 +1241,11 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
 }
 
 #[tauri::command]
-async fn delete_library_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+async fn delete_library_file(
+    state: State<'_, AppState>,
+    path: String,
+    permanent: Option<bool>,
+) -> Result<(), String> {
     let raw = PathBuf::from(path.trim());
     let canonical = tokio::fs::canonicalize(&raw)
         .await
@@ -1262,9 +1267,15 @@ async fn delete_library_file(state: State<'_, AppState>, path: String) -> Result
     if !is_path_within_dir(&canonical, &canonical_out) {
         return Err("Refusing to delete file outside the configured output directory.".into());
     }
-    tokio::fs::remove_file(&canonical)
-        .await
-        .map_err(|e| format!("Failed to delete file: {}", e))?;
+    if permanent.unwrap_or(false) {
+        tokio::fs::remove_file(&canonical)
+            .await
+            .map_err(|e| format!("Failed to delete file: {}", e))?;
+    } else {
+        tokio::task::spawn_blocking(move || recycle::move_to_recycle_bin(&canonical))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
     state.library_cache.write().await.remove(&path);
     Ok(())
 }

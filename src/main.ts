@@ -3109,15 +3109,78 @@ function syncPlayingLibraryTrack() {
   if (libStreamUrl && libStreamUrl !== localStreamUrl(item)) reopenLibraryAudio(item, shouldStream(item));
 }
 
-function computeLibraryDuplicateKeys(): Set<string> {
-  const counts = new Map<string, number>();
+const CLEAN_TITLE_RE = /\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|music\s+video|lyric\s+video|lyrics|visualizer|full\s+audio|audio|video|hd|hq|4k|8k|1080p|explicit|clean\s+version|original\s+mix)\s*[\)\]]/gi;
+function cleanMusicTitleClient(raw: string): string {
+  return raw.replace(CLEAN_TITLE_RE, "").replace(/\s{2,}/g, " ").trim().replace(/[-|·]+$/, "").trim();
+}
+
+/** Lowercase text without accents, so "Żółw" and "zolw" compare equal. */
+function foldText(s: string): string {
+  return s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ł/g, "l").trim();
+}
+
+const DUP_MAX_LENGTH_DIFF_SEC = 3;
+
+/** Path -> duplicate group. Same title, artist and length: a trimmed copy or another version is not a duplicate. */
+function computeLibraryDuplicateGroups(): Map<string, string> {
+  const byName = new Map<string, LibraryTrack[]>();
   for (const it of libraryTracks) {
-    const key = `${it.title.trim().toLowerCase()}|${it.artist.trim().toLowerCase()}`;
-    counts.set(key, (counts.get(key) || 0) + 1);
+    if (it.durationSec <= 0) continue; // unknown length: nothing to compare
+    const key = `${foldText(cleanMusicTitleClient(it.title))}|${foldText(it.artist)}`;
+    const arr = byName.get(key);
+    if (arr) arr.push(it);
+    else byName.set(key, [it]);
   }
-  const dups = new Set<string>();
-  counts.forEach((n, k) => { if (n > 1) dups.add(k); });
-  return dups;
+  const groups = new Map<string, string>();
+  byName.forEach((items, key) => {
+    if (items.length < 2) return;
+    items.sort((a, b) => a.durationSec - b.durationSec);
+    for (let i = 0; i < items.length; ) {
+      let end = i + 1;
+      while (end < items.length && items[end].durationSec - items[i].durationSec <= DUP_MAX_LENGTH_DIFF_SEC) end++;
+      if (end - i > 1) {
+        for (const it of items.slice(i, end)) groups.set(it.path, `${key}|${items[i].durationSec}`);
+      }
+      i = end;
+    }
+  });
+  return groups;
+}
+
+/** Copies made on purpose with Trim or Normalize are never marked for deletion automatically. */
+const isPhazmoCopy = (it: LibraryTrack) => /\((trimmed|-14 LUFS)( \d+)?\)\.[^.]+$/i.test(it.filename);
+
+/** Move files to the Recycle Bin; asks before a permanent delete when the drive has no bin. */
+async function deleteLibraryFiles(paths: string[]) {
+  let deleted = 0;
+  const failed: string[] = [];
+  const noBin: string[] = [];
+  const remove = async (path: string, permanent: boolean) => {
+    if (playingLibPath === path) stopLibraryAudio();
+    closeModalsForDeletedPath(path);
+    try {
+      await invoke("delete_library_file", { path, permanent });
+      deleted++;
+      selectedLibPaths.delete(path);
+    } catch (err) {
+      if (err === "NO_RECYCLE_BIN") noBin.push(path);
+      else failed.push(String(err));
+    }
+  };
+  for (const p of paths) await remove(p, false);
+  const recycled = deleted;
+  if (noBin.length > 0 && (await confirmDialog({
+    title: "Delete Permanently?",
+    detail: `This drive has no Recycle Bin. Permanently delete ${noBin.length} ${noBin.length === 1 ? "file" : "files"}? This cannot be undone.`,
+    confirmLabel: "Delete Permanently",
+    danger: true,
+  }))) {
+    for (const p of noBin.splice(0)) await remove(p, true);
+  }
+  const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
+  if (failed.length > 0) showToast(`Deleted ${files(deleted)}, ${failed.length} failed: ${failed[0]}`, { type: "error" });
+  else if (deleted > 0) showToast(deleted === recycled ? `Moved ${files(deleted)} to Recycle Bin` : `Deleted ${files(deleted)}`);
+  await refreshLibrary();
 }
 
 async function openTagsModal(item: LibraryTrack) {
@@ -3194,14 +3257,8 @@ function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
     { sep: true },
     { label: "Reveal in Explorer", run: () => { invoke("reveal_in_explorer", { path: item.path }).catch(() => {}); } },
     { label: "Delete File", danger: true, run: async () => {
-      if (!(await confirmDialog({ title: "Delete File?", detail: `Permanently delete "${item.filename}" from disk?`, confirmLabel: "Delete", danger: true }))) return;
-      if (playingLibPath === item.path) stopLibraryAudio();
-      closeModalsForDeletedPath(item.path);
-      try {
-        await invoke("delete_library_file", { path: item.path });
-        showToast(`Deleted: ${item.filename}`);
-        await refreshLibrary();
-      } catch (err) { showToast(String(err), { type: "error" }); }
+      if (!(await confirmDialog({ title: "Delete File?", detail: `Move "${item.filename}" to the Recycle Bin?`, confirmLabel: "Move to Recycle Bin", danger: true }))) return;
+      await deleteLibraryFiles([item.path]);
     }},
   ];
   for (const ent of entries) {
@@ -3227,6 +3284,14 @@ function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   libCtxMenu.style.top = `${top}px`;
 }
 
+/** Selected files that the current search or filter does not show. */
+function countHiddenSelected(): number {
+  const visible = new Set(renderedLibPaths);
+  let n = 0;
+  selectedLibPaths.forEach((p) => { if (!visible.has(p)) n++; });
+  return n;
+}
+
 function syncLibraryBulkBar(dupTrackCount: number) {
   // Prune any paths no longer in current folder
   const existing = new Set(libraryTracks.map((t) => t.path));
@@ -3237,9 +3302,10 @@ function syncLibraryBulkBar(dupTrackCount: number) {
   const showKeepBest = dupTrackCount > 0 && (libFilterExt === "dups" || selCount > 0);
   const showBar = selCount > 0 || (libFilterExt === "dups" && dupTrackCount > 0);
   libBulkBar.classList.toggle("hidden", !showBar);
+  const hiddenCount = countHiddenSelected();
   libBulkCount.textContent =
     selCount > 0
-      ? `${selCount} selected`
+      ? `${selCount} selected${hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ""}`
       : `${dupTrackCount} duplicate files`;
   btnKeepBest.classList.toggle("hidden", !showKeepBest);
   btnBulkBpm.classList.toggle("hidden", selCount === 0);
@@ -3262,8 +3328,10 @@ function qualityRankForTrack(it: LibraryTrack): number {
 
 function selectLowerQualityDuplicates() {
   const groups = new Map<string, LibraryTrack[]>();
+  const { dupGroups } = getLibraryDuplicatesCached();
   for (const it of libraryTracks) {
-    const key = `${it.title.trim().toLowerCase()}|${it.artist.trim().toLowerCase()}`;
+    const key = dupGroups.get(it.path);
+    if (!key) continue;
     const arr = groups.get(key) || [];
     arr.push(it);
     groups.set(key, arr);
@@ -3279,6 +3347,7 @@ function selectLowerQualityDuplicates() {
     });
     // Keep sorted[0] (highest quality / largest), mark the rest for deletion
     for (let i = 1; i < sorted.length; i++) {
+      if (isPhazmoCopy(sorted[i])) continue;
       selectedLibPaths.add(sorted[i].path);
       marked++;
     }
@@ -3288,19 +3357,11 @@ function selectLowerQualityDuplicates() {
 }
 
 let libraryDirty = false;
-let cachedLibDupKeys: Set<string> | null = null;
-let cachedLibDupTrackCount = 0;
+let cachedLibDupGroups: Map<string, string> | null = null;
 
-function getLibraryDuplicatesCached(): { dupKeys: Set<string>; dupTrackCount: number } {
-  if (cachedLibDupKeys === null) {
-    cachedLibDupKeys = computeLibraryDuplicateKeys();
-    let cnt = 0;
-    for (const it of libraryTracks) {
-      if (cachedLibDupKeys.has(`${it.title.trim().toLowerCase()}|${it.artist.trim().toLowerCase()}`)) cnt++;
-    }
-    cachedLibDupTrackCount = cnt;
-  }
-  return { dupKeys: cachedLibDupKeys, dupTrackCount: cachedLibDupTrackCount };
+function getLibraryDuplicatesCached(): { dupGroups: Map<string, string>; dupTrackCount: number } {
+  cachedLibDupGroups ??= computeLibraryDuplicateGroups();
+  return { dupGroups: cachedLibDupGroups, dupTrackCount: cachedLibDupGroups.size };
 }
 
 // Rows are appended in chunks while scrolling, so big folders open and refresh quickly
@@ -3333,14 +3394,13 @@ function renderLibraryList() {
   libCountEl.textContent = String(libraryTracks.length);
   libRowObserver.disconnect();
   libListEl.innerHTML = "";
-  const { dupKeys, dupTrackCount } = getLibraryDuplicatesCached();
+  const { dupGroups, dupTrackCount } = getLibraryDuplicatesCached();
   libDupCount.textContent = String(dupTrackCount);
   pillDups.classList.toggle("hidden", dupTrackCount === 0);
   if (libFilterExt === "dups" && dupTrackCount === 0) {
     libFilterExt = "all";
     document.querySelectorAll<HTMLButtonElement>(".filter-pill").forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
   }
-  syncLibraryBulkBar(dupTrackCount);
 
   const compatibleKeys = harmonicFilterKey ? getHarmonicCompatibleKeys(harmonicFilterKey) : null;
   if (harmonicFilterKey && compatibleKeys) {
@@ -3356,9 +3416,8 @@ function renderLibraryList() {
       ? libraryFolders.filter((f) => !q || f.name.toLowerCase().includes(q))
       : [];
   let filtered = libraryTracks.filter((it) => {
-    const k = `${it.title.trim().toLowerCase()}|${it.artist.trim().toLowerCase()}`;
     if (libFilterExt === "dups") {
-      if (!dupKeys.has(k)) return false;
+      if (!dupGroups.has(it.path)) return false;
     } else if (libFilterExt !== "all" && it.ext.toLowerCase() !== libFilterExt) {
       return false;
     }
@@ -3387,8 +3446,8 @@ function renderLibraryList() {
   if (libFilterExt === "dups") {
     // Group duplicates together cleanly by title|artist, best quality first
     filtered = [...filtered].sort((a, b) => {
-      const ka = `${a.title.trim().toLowerCase()}|${a.artist.trim().toLowerCase()}`;
-      const kb = `${b.title.trim().toLowerCase()}|${b.artist.trim().toLowerCase()}`;
+      const ka = dupGroups.get(a.path) ?? "";
+      const kb = dupGroups.get(b.path) ?? "";
       if (ka !== kb) return ka.localeCompare(kb);
       const qr = qualityRankForTrack(b) - qualityRankForTrack(a);
       return qr !== 0 ? qr : b.sizeBytes - a.sizeBytes;
@@ -3402,8 +3461,14 @@ function renderLibraryList() {
   }
 
   renderedLibPaths = filtered.map((t) => t.path);
+  syncLibraryBulkBar(dupTrackCount);
 
   if (filtered.length === 0 && matchingFolders.length === 0) {
+    if (libLoadError) {
+      libListEl.innerHTML = `<div class="lib-empty"></div>`;
+      (libListEl.firstElementChild as HTMLElement).textContent = `Can't read this folder: ${libLoadError}`;
+      return;
+    }
     libListEl.innerHTML = `<div class="lib-empty">${q || libFilterExt !== "all" ? "No matching tracks or folders." : "This folder is empty."}</div>`;
     return;
   }
@@ -3451,8 +3516,8 @@ function renderLibraryList() {
 
   let lastDupGroupKey = "";
   const appendRow = (item: LibraryTrack, rowIdx: number) => {
-    const dupKey = `${item.title.trim().toLowerCase()}|${item.artist.trim().toLowerCase()}`;
-    if (libFilterExt === "dups" && dupKey !== lastDupGroupKey) {
+    const dupKey = dupGroups.get(item.path);
+    if (libFilterExt === "dups" && dupKey && dupKey !== lastDupGroupKey) {
       lastDupGroupKey = dupKey;
       const groupHead = document.createElement("div");
       groupHead.className = "lib-dup-group-head";
@@ -3531,8 +3596,7 @@ function renderLibraryList() {
 
     const meta = document.createElement("div"); meta.className = "lib-item-meta";
     const t = document.createElement("div"); t.className = "lib-item-title"; t.textContent = item.title;
-    const isDup = dupKeys.has(dupKey);
-    if (isDup) {
+    if (dupKey) {
       const tag = document.createElement("span");
       tag.className = "lib-dup-tag";
       tag.textContent = "DUP";
@@ -3636,7 +3700,7 @@ function renderLibraryList() {
     btnDel.type = "button";
     btnDel.className = `lib-action-btn danger${isConfirming ? " confirming" : ""}`;
     btnDel.textContent = isConfirming ? "Confirm?" : "Del";
-    btnDel.title = "Delete file from disk";
+    btnDel.title = "Move file to the Recycle Bin";
     btnDel.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (confirmingDeletePath !== item.path) {
@@ -3645,15 +3709,7 @@ function renderLibraryList() {
         return;
       }
       confirmingDeletePath = null;
-      if (playingLibPath === item.path) stopLibraryAudio();
-      closeModalsForDeletedPath(item.path);
-      try {
-        await invoke("delete_library_file", { path: item.path });
-        showToast(`Deleted: ${item.filename}`);
-        await refreshLibrary();
-      } catch (err) {
-        showToast(String(err));
-      }
+      await deleteLibraryFiles([item.path]);
     });
 
     actions.append(btnBpm, btnTags, btnTrim, btnSpek, btnRev, btnDel);
@@ -3914,11 +3970,17 @@ async function openOnboardingModal() {
   }
 }
 
+let libRefreshSeq = 0;
+let libLoadError = "";
+
 async function refreshLibrary() {
   libraryDirty = false;
   const targetDir = libCurrentDir || folderInput.value;
+  const seq = ++libRefreshSeq;
   try {
     const res = await invoke<LibraryBrowseResult>("list_library", { dir: targetDir });
+    if (seq !== libRefreshSeq) return; // a newer refresh, maybe of another folder, is on its way
+    libLoadError = "";
     libCurrentDir = res.currentDir;
     libParentDir = res.parentDir ?? null;
     libraryFolders = res.folders;
@@ -3926,11 +3988,13 @@ async function refreshLibrary() {
     libFolderPath.textContent = res.currentDir;
     btnLibBack.classList.toggle("hidden", !libParentDir);
     syncPlayingLibraryTrack();
-  } catch {
+  } catch (err) {
+    if (seq !== libRefreshSeq) return;
+    libLoadError = String(err);
     libraryFolders = [];
     libraryTracks = [];
   }
-  cachedLibDupKeys = null;
+  cachedLibDupGroups = null;
   renderLibraryList();
 }
 
@@ -4496,7 +4560,12 @@ async function init() {
     }
   };
   btnLtCopy.addEventListener("click", () => runLibraryTrimSave(false));
-  btnLtOverwrite.addEventListener("click", () => runLibraryTrimSave(true));
+  btnLtOverwrite.addEventListener("click", async () => {
+    const target = ltPath;
+    if (!target) return;
+    if (!(await confirmDialog({ title: "Overwrite File?", detail: "The original file will be replaced with the trimmed version. This cannot be undone.", confirmLabel: "Overwrite", danger: true }))) return;
+    if (ltPath === target) runLibraryTrimSave(true);
+  });
 
   // First-Run Onboarding bindings
   btnOpenOnboarding.addEventListener("click", openOnboardingModal);
@@ -4754,17 +4823,24 @@ function parseFilenamePreviewClient(stem: string, tpl: string): Record<string, s
   }
 }
 
+/** Selected files, or the visible ones when nothing is selected. */
 function getBatchTargetTracks(): LibraryTrack[] {
   if (selectedLibPaths.size > 0) {
     const sel = libraryTracks.filter((t) => selectedLibPaths.has(t.path));
     if (sel.length > 0) return sel;
   }
-  return libraryTracks;
+  const visible = new Set(renderedLibPaths);
+  return libraryTracks.filter((t) => visible.has(t.path));
 }
 
-const CLEAN_TITLE_RE = /\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|music\s+video|lyric\s+video|lyrics|visualizer|full\s+audio|audio|video|hd|hq|4k|8k|1080p|explicit|clean\s+version|original\s+mix)\s*[\)\]]/gi;
-function cleanMusicTitleClient(raw: string): string {
-  return raw.replace(CLEAN_TITLE_RE, "").replace(/\s{2,}/g, " ").trim().replace(/[-|·]+$/, "").trim();
+/** What the library tools will touch, e.g. "5 visible files". */
+function batchScopeLabel(count: number): string {
+  const files = count === 1 ? "file" : "files";
+  if (selectedLibPaths.size > 0) {
+    const hidden = countHiddenSelected();
+    return `${count} selected ${files}${hidden > 0 ? ` (${hidden} hidden by the current filter)` : ""}`;
+  }
+  return count < libraryTracks.length ? `${count} visible ${files}` : `all ${count} ${files} in this folder`;
 }
 
 function filenameFromTagsClient(tpl: string, it: LibraryTrack, stem: string): string {
@@ -4790,9 +4866,8 @@ function renderBatchTagsPreview() {
     btCommonYear.value.trim().length === 4;
 
   const targetTracks = getBatchTargetTracks();
-  const usingSelection = selectedLibPaths.size > 0 && targetTracks.length !== libraryTracks.length;
 
-  // Count ONLY matching files across the active target set (selected tracks or whole folder)
+  // Count ONLY matching files across the active target set (selected or visible tracks)
   let matchCount = 0;
   for (const it of targetTracks) {
     const stem = it.filename.replace(/\.[^.]+$/, "");
@@ -4812,14 +4887,13 @@ function renderBatchTagsPreview() {
     }
   }
 
-  const scopeLabel = usingSelection ? "selected files" : "files in current folder";
-  btSub.textContent = `${matchCount} / ${targetTracks.length} matching ${scopeLabel} · lossless in-place`;
+  btSub.textContent = `${matchCount} matching of ${batchScopeLabel(targetTracks.length)} · lossless in-place`;
   btnBtApply.textContent = `APPLY (${matchCount})`;
   btnBtApply.disabled = matchCount === 0;
 
   const sample = targetTracks.slice(0, 6);
   if (sample.length === 0) {
-    btPreviewBox.innerHTML = `<div class="bt-prev-row"><span>No audio files in this folder.</span></div>`;
+    btPreviewBox.innerHTML = `<div class="bt-prev-row"><span>No audio files to change.</span></div>`;
     return;
   }
   sample.forEach((it) => {
@@ -4889,10 +4963,7 @@ function openBatchTagsModal() {
     const targetTracks = getBatchTargetTracks();
     const paths = targetTracks.map((t) => t.path);
     if (paths.length === 0) return;
-    const scopeTxt =
-      selectedLibPaths.size > 0
-        ? `${paths.length} selected ${paths.length === 1 ? "file" : "files"}`
-        : `all ${paths.length} ${paths.length === 1 ? "file" : "files"} in this folder`;
+    const scopeTxt = batchScopeLabel(paths.length);
     const actionTxt =
       btMode === "fn2tag"
         ? "overwrite metadata tags from filenames"
@@ -5065,22 +5136,11 @@ function openBatchTagsModal() {
   btnBulkDelete.addEventListener("click", async () => {
     const targets = Array.from(selectedLibPaths);
     if (targets.length === 0) return;
-    if (!(await confirmDialog({ title: "Delete Selected Files?", detail: `Permanently delete ${targets.length} selected ${targets.length === 1 ? "file" : "files"} from disk?`, confirmLabel: "Delete", danger: true }))) return;
+    if (!(await confirmDialog({ title: "Delete Selected Files?", detail: `Move ${batchScopeLabel(targets.length)} to the Recycle Bin?`, confirmLabel: "Move to Recycle Bin", danger: true }))) return;
     btnBulkDelete.disabled = true;
     btnBulkDelete.textContent = "Deleting…";
-    let deleted = 0;
-    for (const p of targets) {
-      if (playingLibPath === p) stopLibraryAudio();
-      closeModalsForDeletedPath(p);
-      try {
-        await invoke("delete_library_file", { path: p });
-        deleted++;
-      } catch {}
-    }
-    selectedLibPaths.clear();
+    await deleteLibraryFiles(targets);
     btnBulkDelete.disabled = false;
-    showToast(`Deleted ${deleted} ${deleted === 1 ? "file" : "files"}`);
-    await refreshLibrary();
   });
 
   // 2.5 Playlist real-time filter (debounced 100ms for smooth 200+ track filtering)
@@ -5111,7 +5171,7 @@ function openBatchTagsModal() {
     if (!bgQueuePaused) pumpBackgroundQueue();
   });
   btnQueueClear.addEventListener("click", () => {
-    bgQueue = bgQueue.filter((it) => it.status === "queued" || it.status === "running");
+    bgQueue = bgQueue.filter((it) => it.status !== "done");
     renderQueueDrawer();
   });
 
@@ -5796,14 +5856,14 @@ function formatElapsedShort(ms: number): string {
   btnBeamLib.addEventListener("click", async () => {
     const targets = getBatchTargetTracks();
     if (!targets.length) {
-      showToast("No audio files in this folder to beam");
+      showToast("No visible audio files to beam");
       return;
     }
     try {
       const info = await invoke<{ url: string; pin: string; trackCount: number; qrSvg: string }>("start_beam_server", {
         paths: targets.map((t) => t.path),
       });
-      beamSub.textContent = `Beaming ${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over local Wi-Fi — scan QR on Android or iPhone`;
+      beamSub.textContent = `Beaming ${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over local Wi-Fi (${batchScopeLabel(targets.length)}) — scan QR on Android or iPhone`;
       beamQrWrap.innerHTML = info.qrSvg;
       beamUrl.textContent = info.url.split("?")[0];
       beamPin.textContent = `PIN: ${info.pin}`;
@@ -6977,6 +7037,7 @@ function formatElapsedShort(ms: number): string {
   const queueResumeText = $<HTMLSpanElement>("queue-resume-text");
   const btnQueueResumeGo = $<HTMLButtonElement>("btn-queue-resume-go");
   const btnQueueResumeDismiss = $<HTMLButtonElement>("btn-queue-resume-dismiss");
+  const btnQueueClearFailed = $<HTMLButtonElement>("btn-queue-clear-failed");
   let queueFilterFailedOnly = false;
 
   let unresumedItems: BgQueueItem[] = [];
@@ -7017,6 +7078,7 @@ function formatElapsedShort(ms: number): string {
     if (failedCount === 0 && queueFilterFailedOnly) {
       queueFilterFailedOnly = false;
       btnQueueFilterFailed.classList.remove("active");
+      btnQueueClearFailed.classList.add("hidden");
     }
     if (queueFilterFailedOnly) {
       queueCardMap.forEach((refs, id) => {
@@ -7028,8 +7090,13 @@ function formatElapsedShort(ms: number): string {
     }
   }, 600);
 
+  btnQueueClearFailed.addEventListener("click", () => {
+    bgQueue = bgQueue.filter((it) => it.status !== "error");
+    renderQueueDrawer();
+  });
   btnQueueFilterFailed.addEventListener("click", () => {
     queueFilterFailedOnly = !queueFilterFailedOnly;
+    btnQueueClearFailed.classList.toggle("hidden", !queueFilterFailedOnly);
     btnQueueFilterFailed.classList.toggle("active", queueFilterFailedOnly);
   });
   btnQueueRetryFailed.addEventListener("click", () => {

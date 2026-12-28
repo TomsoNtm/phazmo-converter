@@ -494,8 +494,8 @@
               <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze BPM/Key</button>
               <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
               <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize -14 LUFS</button>
-              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete Selected</button>
               <button id="btn-bulk-clear" type="button" class="text-btn hidden">Clear Selection</button>
+              <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete Selected</button>
             </div>
           </div>
 
@@ -891,8 +891,8 @@
 
         <div class="tags-actions">
           <button id="btn-lt-cancel" type="button" class="btn-sec">Cancel</button>
-          <button id="btn-lt-copy" type="button" class="btn-sec">Save Copy</button>
-          <button id="btn-lt-overwrite" type="button" class="btn-analyze">OVERWRITE FILE</button>
+          <button id="btn-lt-overwrite" type="button" class="btn-sec btn-danger-line">OVERWRITE FILE</button>
+          <button id="btn-lt-copy" type="button" class="btn-analyze">SAVE COPY</button>
         </div>
       </div>
     </div>
@@ -1120,6 +1120,7 @@
         <div class="queue-head-actions">
           <button id="btn-queue-filter-failed" type="button" class="btn-sec btn-xs hidden" title="Show failed items only">Failed</button>
           <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs hidden" title="Retry all failed downloads">Retry Failed</button>
+          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs hidden" title="Remove failed items from the list">Clear Failed</button>
           <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
           <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
           <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
