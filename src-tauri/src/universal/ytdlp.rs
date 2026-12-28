@@ -4,6 +4,7 @@ use crate::models::{
 };
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
 use crate::trace;
+use crate::universal::cancelled;
 use crate::universal::checksum;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::js_runtime;
@@ -12,11 +13,11 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -35,7 +36,7 @@ pub fn local_ytdlp_path() -> PathBuf {
 
 /// Serializes yt-dlp downloads and remembers when the last one failed.
 static YTDLP_DL_LOCK: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
-const UPDATE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+const UPDATE_COOLDOWN: Duration = Duration::from_secs(600);
 
 /// Download yt-dlp and replace `local` only if the file matches the checksum its authors published.
 async fn install_ytdlp(http: &Client, release: &str, local: &Path) -> Result<(), String> {
@@ -150,27 +151,16 @@ fn unescape_html(s: &str) -> String {
 }
 
 fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
-    let esc = regex::escape(name);
-    // Match both attribute orders: property="..." content="..." AND content="..." property="..."
-    let pat1 = format!(r#"<meta[^>]+(?:property|name)="{}"[^>]+content="([^"]+)""#, esc);
-    if let Ok(re) = regex::Regex::new(&pat1) {
-        if let Some(m) = re.captures(html).and_then(|c| c.get(1)) {
-            let v = unescape_html(m.as_str()).trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    let pat2 = format!(r#"<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{}""#, esc);
-    if let Ok(re) = regex::Regex::new(&pat2) {
-        if let Some(m) = re.captures(html).and_then(|c| c.get(1)) {
-            let v = unescape_html(m.as_str()).trim().to_string();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+    let name = regex::escape(name);
+    // Attributes come in both orders: property="..." content="..." AND content="..." property="..."
+    [
+        format!(r#"<meta[^>]+(?:property|name)="{}"[^>]+content="([^"]+)""#, name),
+        format!(r#"<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{}""#, name),
+    ]
+    .iter()
+    .filter_map(|pattern| regex::Regex::new(pattern).ok()?.captures(html)?.get(1))
+    .map(|m| unescape_html(m.as_str()).trim().to_string())
+    .find(|v| !v.is_empty())
 }
 
 use unicode_normalization::UnicodeNormalization;
@@ -643,7 +633,7 @@ fn collect_yt_html_videos(val: &Value, out: &mut Vec<Value>) {
 
 /// YouTube limits searches per IP: after a quick series the requests hang and end in 403, and about a minute
 /// later they work again (measured 2026-12-28).
-const SEARCH_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+const SEARCH_PAUSE: Duration = Duration::from_secs(60);
 
 /// Pauses one search address after a refusal, so a big playlist does not wait for it with every track.
 struct SearchGate(std::sync::Mutex<Option<Instant>>);
@@ -689,7 +679,7 @@ async fn search_youtube_api(http: &Client, query: &str) -> Option<Vec<Value>> {
         http.post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header("Origin", "https://www.youtube.com")
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
-            .timeout(std::time::Duration::from_secs(3)) // a refused request hangs ~6s before its 403
+            .timeout(Duration::from_secs(3)) // a refused request hangs ~6s before its 403
             .json(&body)
             .send()
             .await?
@@ -740,7 +730,7 @@ async fn search_youtube_html(http: &Client, query: &str) -> Vec<Value> {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
         )
         .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(std::time::Duration::from_secs(7))
+        .timeout(Duration::from_secs(7))
         .send()
         .await
     else {
@@ -839,7 +829,7 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("Origin", "https://music.youtube.com")
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(Duration::from_secs(4))
         .json(&body)
         .send()
         .await
@@ -984,13 +974,7 @@ async fn resolve_catalog_via_youtube(
     }
 
     // 2. Fetch public SSR OpenGraph tags using a non-browser UA so Spotify/Apple serve static meta tags
-    let html = http
-        .get(clean_url)
-        .header("User-Agent", "curl/8.0")
-        .send()
-        .await
-        .ok()
-        .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+    let html = http.get(clean_url).header("User-Agent", "curl/8.0").send().await.ok().filter(|r| r.status().is_success());
 
     let html_text = match html {
         Some(r) => r.text().await.unwrap_or_default(),
@@ -1308,7 +1292,7 @@ async fn fetch_spotify_pathfinder_page(
         )
         .header("Accept", "application/json")
         .header("app-platform", "WebPlayer")
-        .timeout(std::time::Duration::from_secs(12))
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .map_err(|e| format!("Pathfinder HTTP error: {}", e))?;
@@ -1361,7 +1345,7 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             async move {
                 let mut res = Err(String::new());
                 for delay_ms in [0, 700, 2000] {
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     res = fetch_spotify_pathfinder_page(&client, &tok, &pid, off, PAGE_SIZE).await;
                     if res.is_ok() {
                         break;
@@ -1523,7 +1507,7 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
         let resp = http
             .get(&page_url)
             .header("User-Agent", "Mozilla/5.0")
-            .timeout(std::time::Duration::from_secs(4))
+            .timeout(Duration::from_secs(4))
             .send()
             .await
             .ok()?;
@@ -1854,7 +1838,7 @@ async fn resolve_universal_direct(
             .or_else(|| json["channel"].as_str())
             .unwrap_or(&extractor)
             .to_string();
-        let entries = json["entries"].as_array().cloned().unwrap_or_default();
+        let entries = json["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
         let total = entries.len() as u32;
         // Only an album gives its tracks numbers
         let is_album = extractor == "BandcampAlbum" || json["id"].as_str().is_some_and(|id| id.starts_with("OLAK5uy_"));
@@ -2223,24 +2207,15 @@ pub async fn download_with_ytdlp<F>(
 where
     F: FnMut(f32, f32),
 {
-    let ytdlp = ensure_ytdlp(http).await?;
-    // (format_selector, use_fast_android_vr_without_js_challenge)
-    let mut attempts: Vec<(&str, bool)> = Vec::new();
-    if fast_mode {
-        attempts.push((
-            "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-            true,
-        ));
-    }
-    attempts.push((
-        "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-        false,
-    ));
-    attempts.push(("bestaudio[ext=m4a]/bestaudio/best", false));
+    const BEST_AUDIO: &str =
+        "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best";
+    // (format, with the fast client that needs no JS challenge)
+    let attempts = [(BEST_AUDIO, true), (BEST_AUDIO, false), ("bestaudio[ext=m4a]/bestaudio/best", false)];
 
+    let ytdlp = ensure_ytdlp(http).await?;
     let mut last_err = String::from("yt-dlp failed while downloading audio");
 
-    for (attempt_idx, (fmt, use_fast_client)) in attempts.iter().enumerate() {
+    for (attempt_idx, (format, use_fast_client)) in attempts.into_iter().skip(usize::from(!fast_mode)).enumerate() {
         let attempt_start = Instant::now();
         if attempt_idx > 0 {
             let _ = tokio::fs::remove_file(dest_path).await;
@@ -2248,9 +2223,8 @@ where
         let mut cmd = Command::new(&ytdlp);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.kill_on_drop(true);
 
-        if !*use_fast_client {
+        if !use_fast_client {
             let qjs = js_runtime::for_full_profile(http, page_url).await;
             cmd.args(js_runtime::ytdlp_args(qjs.as_deref()));
         }
@@ -2259,7 +2233,7 @@ where
 
         cmd.args([
             "-f",
-            *fmt,
+            format,
             "--no-playlist",
             "--no-part",
             "--concurrent-fragments",
@@ -2270,79 +2244,19 @@ where
             "-o",
         ])
         .arg(dest_path)
-        .arg(page_url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(page_url);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start yt-dlp: {}", e))?;
-
-        let stderr_handle = child.stderr.take().map(|err_pipe| {
-            tokio::spawn(async move {
-                let mut err_lines = Vec::new();
-                let mut reader = BufReader::new(err_pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if line.contains("ERROR:") {
-                        err_lines.push(line);
-                    }
-                }
-                err_lines.join(" | ")
-            })
-        });
-
-        let stdout = child.stdout.take();
-        if let Some(out) = stdout {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill().await;
-                    return Err("Cancelled".into());
-                }
-                if let Some(rest) = line.strip_prefix("PROG:") {
-                    if let Some((pct_s, spd_s)) = rest.split_once('|') {
-                        let pct = pct_s
-                            .trim()
-                            .trim_end_matches('%')
-                            .parse::<f32>()
-                            .unwrap_or(0.0);
-                        let speed_mbps = spd_s
-                            .trim()
-                            .parse::<f32>()
-                            .map(|bps| bps / 1_048_576.0)
-                            .unwrap_or(0.0);
-                        on_progress(pct.clamp(0.0, 100.0), speed_mbps.max(0.0));
-                    }
-                }
-            }
-        }
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("yt-dlp did not finish: {}", e))?;
-        let stderr_msg = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
-        }
+        let (ok, errors) = run_with_progress(cmd, &cancel, &mut on_progress).await?;
         trace::event("ytdlp_exe", json!({
-            "try": attempt_idx, "ms": trace::ms(attempt_start), "ok": status.success(), "error": stderr_msg,
+            "try": attempt_idx, "ms": trace::ms(attempt_start), "ok": ok, "error": errors,
         }));
-        if status.success() && dest_path.exists() {
+        if ok && dest_path.exists() {
             on_progress(100.0, 0.0);
             return Ok(());
         }
-        if !stderr_msg.trim().is_empty() {
-            last_err = stderr_msg
-                .trim()
-                .strip_prefix("ERROR:")
-                .unwrap_or(stderr_msg.trim())
-                .trim()
-                .to_string();
+        let err = errors.trim();
+        if !err.is_empty() {
+            last_err = err.strip_prefix("ERROR:").unwrap_or(err).trim().to_string();
             let low = last_err.to_ascii_lowercase();
             if cookies_browser.is_none()
                 && (low.contains("confirm your age") || low.contains("age-restricted"))
@@ -2353,6 +2267,76 @@ where
     }
 
     Err(last_err)
+}
+
+/// yt-dlp reports every step and gives up on a dead connection after 20 s, so this long without a line means it hangs.
+const MAX_SILENCE: Duration = Duration::from_secs(120);
+
+/// Runs yt-dlp to its end: whether it succeeded, and its "ERROR:" lines. `Err` = not started or cancelled.
+async fn run_with_progress(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(f32, f32),
+) -> Result<(bool, String), String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not start yt-dlp: {}", e))?;
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped"));
+
+    let progress = async {
+        while let Some(line) = tokio::time::timeout(MAX_SILENCE, next_line(&mut stdout)).await.map_err(|_| ())? {
+            let Some((percent, speed)) = line.strip_prefix("PROG:").and_then(|p| p.split_once('|')) else { continue };
+            let percent = percent.trim().trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
+            let mbps = speed.trim().parse::<f32>().map_or(0.0, |bps| bps / 1_048_576.0);
+            on_progress(percent.clamp(0.0, 100.0), mbps.max(0.0));
+        }
+        Ok::<(), ()>(())
+    };
+    let errors = async {
+        let mut errors = Vec::new();
+        while let Some(line) = next_line(&mut stderr).await {
+            if line.contains("ERROR:") {
+                errors.push(line);
+            }
+        }
+        Ok(errors.join(" | "))
+    };
+
+    let output = tokio::select! {
+        output = async { tokio::try_join!(progress, errors) } => Some(output),
+        _ = cancelled(cancel) => None,
+    };
+    let Some(Ok((_, errors))) = output else {
+        kill_tree(&mut child).await;
+        // The pipe closes when the last of its processes is gone, and with it the unfinished file
+        let _ = tokio::time::timeout(Duration::from_secs(2), async { while next_line(&mut stderr).await.is_some() {} }).await;
+        return if output.is_none() { Err("Cancelled".into()) } else { Ok((false, "yt-dlp timed out".into())) };
+    };
+    let status = child.wait().await.map_err(|e| format!("yt-dlp did not finish: {}", e))?;
+    Ok((status.success(), errors))
+}
+
+/// yt-dlp prints file paths in the Windows code page, so a line does not have to be valid UTF-8.
+async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line).await.ok()?;
+    (read > 0).then(|| String::from_utf8_lossy(&line).trim_end().to_string())
+}
+
+/// yt-dlp.exe starts itself a second time. That copy does the work and survives, with the file still open,
+/// when only the first one is killed.
+async fn kill_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = child.id() {
+        let mut cmd = Command::new("taskkill");
+        cmd.creation_flags(CREATE_NO_WINDOW).args(["/T", "/F", "/PID", &pid.to_string()]);
+        let _ = cmd.output().await;
+    }
+    let _ = child.kill().await;
 }
 
 #[cfg(test)]
@@ -2377,6 +2361,35 @@ mod tests {
         let base = checksum::serve_for_test(files(b"new")).await;
         install_ytdlp(&http, &base, &local).await.unwrap();
         assert_eq!(std::fs::read(&local).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_cancel_ends_a_silent_program_and_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.raw");
+        // Like yt-dlp.exe: the second process has the file open, and nothing is printed
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/c ping -n 30 127.0.0.1 > \"{}\"", file.display()));
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut no_progress = |_, _| {};
+        let (res, _) = tokio::join!(run_with_progress(cmd, &cancel, &mut no_progress), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(file.exists());
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(res, Err("Cancelled".into()));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        std::fs::remove_file(&file).expect("the second process is gone too");
+    }
+
+    #[tokio::test]
+    async fn test_a_path_in_the_windows_code_page_does_not_end_the_output() {
+        let mut out: &[u8] = b"Destination: C:\\Users\\\xa3ukasz\\a.raw\r\nPROG: 50.0%|1048576\n";
+        assert!(next_line(&mut out).await.unwrap().starts_with("Destination"));
+        assert_eq!(next_line(&mut out).await.as_deref(), Some("PROG: 50.0%|1048576"));
+        assert_eq!(next_line(&mut out).await, None);
     }
 
     #[test]
