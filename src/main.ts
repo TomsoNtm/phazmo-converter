@@ -2466,6 +2466,7 @@ function renderPreview() {
   } else {
     btnBackPlaylist.classList.add("hidden");
     plStepEl.classList.add("hidden");
+    btnSwitchSource.classList.add("hidden");
     previewArtWrap.classList.remove("editable");
     previewArt.src = resolved.artworkUrl || resolved.tracks[0]?.artworkUrl || "";
     previewTitle.textContent = resolved.title;

@@ -11,7 +11,7 @@ const SONG_LINE = /\S(?:\t+|\s+[-–—−]+\s*|\s*[–—]\s*|[-−]\s+)\S/;
 export function takeTracklist(text: string): string | null {
   const songs = text.split(/\r?\n/).filter((line) => SONG_LINE.test(line.replace(/https?:\/\/\S+/g, " ").trim()));
   if (songs.length < 2 || songs.length <= linksInText(text).length) return null;
-  pasted = { label: `Tracklist (${songs.length} lines)`, text };
+  pasted = { label: "Pasted tracklist", text };
   return pasted.label;
 }
 
