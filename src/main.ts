@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
+import { startAsciiArt } from "./asciiArt";
 import { bindBeam, closeBeam, isBeamOpen } from "./beam";
 import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } from "./analyze";
 import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
@@ -186,15 +187,12 @@ const btnInstallFfmpeg = $<HTMLButtonElement>("btn-install-ffmpeg");
 const ffmpegProgressTrack = $<HTMLDivElement>("ffmpeg-progress-track");
 const ffmpegProgressFill = $<HTMLDivElement>("ffmpeg-progress-fill");
 
-const bgAsciiCanvas = $<HTMLCanvasElement>("bg-ascii-canvas");
 const idleStage = $<HTMLDivElement>("idle-stage");
-const asciiCd3d = $<HTMLCanvasElement>("ascii-cd-3d");
 const btnBackPlaylist = $<HTMLButtonElement>("btn-back-playlist");
 const plStepEl = $<HTMLSpanElement>("pl-step");
 const btnPrevTrack = $<HTMLButtonElement>("btn-prev-track");
 const btnNextTrack = $<HTMLButtonElement>("btn-next-track");
 const miniCdStrip = $<HTMLDivElement>("mini-cd-strip");
-const miniEqCanvas = $<HTMLCanvasElement>("mini-eq-canvas");
 const deckRangeReadout = $<HTMLSpanElement>("deck-range-readout");
 
 const previewSection = $<HTMLDivElement>("preview-section");
@@ -1050,257 +1048,6 @@ async function confirmDiskSpace(items: BgQueueItem[]): Promise<boolean> {
     detail: `This download needs about ${formatBytes(est.neededBytes)}, the drive has ${formatBytes(est.freeBytes)} free. You can start anyway: the queue waits when the drive gets full.`,
     confirmLabel: "Start Anyway",
   });
-}
-
-// ============================================================
-// SEMI-3D PERSPECTIVE-TILTED SPINNING ASCII ART CD ENGINE
-// Renders a true 3D-projected compact disc (tilted in X, gentle
-// wobble in Y, continuous spin in Z, specular light reflections)
-// on both the large Idle Stage and the Mini Deck Turntable!
-// ============================================================
-function startSemi3dAsciiCd() {
-  const ramp = " .:-=+*#%@";
-  let spinZ = 0;
-  let speed = 0.42;
-  let lastT = performance.now();
-
-  const drawDiscOn = (canvas: HTMLCanvasElement, isMini: boolean, now: number) => {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.round(rect.width * dpr);
-    const h = Math.round(rect.height * dpr);
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    // 3D tilt angles (semi-3D perspective turntable feel!)
-    const tiltX = isMini ? 0.96 : 0.88 + Math.sin(now * 0.00055) * 0.14;
-    const tiltY = Math.sin(now * 0.0008) * (isMini ? 0.22 : 0.28);
-    const cosX = Math.cos(tiltX), sinX = Math.sin(tiltX);
-    const cosY = Math.cos(tiltY), sinY = Math.sin(tiltY);
-
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const scale = isMini ? Math.min(w, h) * 0.72 : Math.min(w, h) * 0.44;
-    const cellX = isMini ? 5.2 * dpr : 7.8 * dpr;
-    const cellY = cellX * 1.24;
-
-    ctx.font = `600 ${Math.round(cellY * 0.9)}px "Cascadia Mono", "Consolas", monospace`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    // Sample disc surface in polar grid and project into 3D with perspective
-    const rSteps = isMini ? 9 : 20;
-    const aSteps = isMini ? 36 : 72;
-    const cells = new Map<string, { z: number; ch: string; lum: number; isRim: boolean }>();
-
-    for (let ri = 0; ri <= rSteps; ri++) {
-      const r = 0.18 + (ri / rSteps) * 0.82; // 0.18 = center hole, 1.0 = outer edge
-      const isInner = r < 0.34;
-      const isRim = ri === rSteps || ri === 0;
-      for (let ai = 0; ai < aSteps; ai++) {
-        const theta = (ai / aSteps) * Math.PI * 2;
-        const x0 = r * Math.cos(theta);
-        const y0 = r * Math.sin(theta);
-        const z0 = 0;
-
-        // Rotate Y then X for semi-3D tilt
-        const x1 = x0 * cosY + z0 * sinY;
-        const z1 = -x0 * sinY + z0 * cosY;
-        const y2 = y0 * cosX - z1 * sinX;
-        const z2 = y0 * sinX + z1 * cosX;
-
-        const persp = 2.6 / (2.6 - z2 * 0.75);
-        const sx = cx + x1 * scale * persp;
-        const sy = cy + y2 * scale * persp;
-
-        const gx = Math.round(sx / cellX);
-        const gy = Math.round(sy / cellY);
-        const key = `${gx},${gy}`;
-
-        // Iridescent rotating specular reflection + concentric grooves
-        const sheen1 = Math.pow(0.5 + 0.5 * Math.cos(2 * (theta - spinZ)), 2.4);
-        const sheen2 = Math.pow(0.5 + 0.5 * Math.cos(2 * (theta + spinZ * 0.4 + 1.2)), 3.0) * 0.45;
-        const groove = 0.5 + 0.5 * Math.sin(r * 28.0 - spinZ * 1.6);
-        let lum = 0.18 + sheen1 * 0.62 + sheen2 * 0.24 + groove * 0.10;
-        if (isInner) lum *= 0.5;
-        if (isRim) lum = Math.min(1, lum + 0.25);
-
-        const prev = cells.get(key);
-        if (!prev || z2 > prev.z) {
-          const idx = Math.min(ramp.length - 1, Math.max(1, Math.floor(lum * (ramp.length - 1))));
-          cells.set(key, { z: z2, ch: ramp[idx], lum, isRim });
-        }
-      }
-    }
-
-    cells.forEach((cell, key) => {
-      const [gx, gy] = key.split(",").map(Number);
-      const px = gx * cellX;
-      const py = gy * cellY;
-      // Darkmatter Amber + Teal iridescent highlight palette
-      if (cell.lum > 0.78) {
-        ctx.fillStyle = `rgba(255, 232, 214, ${(0.82 + cell.lum * 0.18).toFixed(2)})`;
-      } else if (cell.lum > 0.52) {
-        ctx.fillStyle = `rgba(231, 138, 83, ${(0.65 + cell.lum * 0.30).toFixed(2)})`;
-      } else {
-        ctx.fillStyle = `rgba(95, 135, 135, ${(0.42 + cell.lum * 0.48).toFixed(2)})`;
-      }
-      ctx.fillText(cell.ch, px, py);
-    });
-  };
-
-  const drawAmbientBg = (now: number) => {
-    const rect = bgAsciiCanvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.round(rect.width * dpr);
-    const h = Math.round(rect.height * dpr);
-    if (bgAsciiCanvas.width !== w || bgAsciiCanvas.height !== h) {
-      bgAsciiCanvas.width = w;
-      bgAsciiCanvas.height = h;
-    }
-    const ctx = bgAsciiCanvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    const chars = " .·:-=+*";
-    const stepX = Math.round(16 * dpr);
-    const stepY = Math.round(18 * dpr);
-    const cols = Math.ceil(w / stepX);
-    const rows = Math.ceil(h / stepY);
-    const t = now * 0.00075;
-
-    ctx.font = `500 ${Math.round(11 * dpr)}px "Cascadia Mono", "Consolas", monospace`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-
-    for (let r = 0; r < rows; r++) {
-      const ny = r / rows;
-      // Stronger gently along the lower half & subtle ambient drift across the whole window
-      const verticalFade = 0.35 + ny * 0.65;
-      for (let c = 0; c < cols; c++) {
-        const nx = c / cols;
-        const w1 = Math.sin(nx * 5.2 - t * 1.15 + Math.cos(ny * 3.4 + t * 0.6));
-        const w2 = Math.cos((nx * 3.1 + ny * 4.2) + t * 0.8);
-        const val = (w1 + w2) * 0.25 + 0.5; // 0..1
-        if (val < 0.42) continue;
-        const norm = (val - 0.42) / 0.58;
-        const ci = Math.min(chars.length - 1, Math.max(1, Math.floor(norm * (chars.length - 1))));
-        const alpha = (0.04 + norm * 0.13) * verticalFade;
-        // Blend between Darkmatter teal and amber ribbons
-        if (w1 > 0.25) {
-          ctx.fillStyle = `rgba(231, 138, 83, ${alpha.toFixed(3)})`;
-        } else {
-          ctx.fillStyle = `rgba(95, 135, 135, ${alpha.toFixed(3)})`;
-        }
-        ctx.fillText(chars[ci], c * stepX + stepX * 0.5, r * stepY + stepY * 0.5);
-      }
-    }
-  };
-
-  const eqCols = 28;
-  const eqSmooth = new Float32Array(eqCols).fill(0.05);
-
-  const drawSolidEq = (now: number, playing: boolean) => {
-    const rect = miniEqCanvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.round(rect.width * dpr);
-    const h = Math.round(rect.height * dpr);
-    if (miniEqCanvas.width !== w || miniEqCanvas.height !== h) {
-      miniEqCanvas.width = w;
-      miniEqCanvas.height = h;
-    }
-    const ctx = miniEqCanvas.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-
-    let hasLiveFft = false;
-    if (playing && vizAnalyser && vizDataArray) {
-      vizAnalyser.getByteFrequencyData(vizDataArray);
-      for (let k = 0; k < vizDataArray.length; k++) {
-        if (vizDataArray[k] > 2) { hasLiveFft = true; break; }
-      }
-    }
-
-    const gap = Math.max(2, Math.round(2.5 * dpr));
-    const barW = Math.max(2, (w - gap * (eqCols - 1)) / eqCols);
-
-    let eqGrad: CanvasGradient | null = null;
-    if (playing || isDownloading) {
-      eqGrad = ctx.createLinearGradient(0, h, 0, 0);
-      eqGrad.addColorStop(0, "#5f8787");
-      eqGrad.addColorStop(0.62, "#5f8787");
-      eqGrad.addColorStop(0.85, "#e78a53");
-      eqGrad.addColorStop(1, "#ffb07c");
-    }
-    for (let i = 0; i < eqCols; i++) {
-      let target = 0.06;
-      if (isDownloading) {
-        target = 0.22 + 0.58 * (0.5 + 0.5 * Math.sin(now * 0.009 - i * 0.35));
-      } else if (playing && hasLiveFft && vizDataArray) {
-        const bin = Math.min(vizDataArray.length - 1, Math.floor((i / eqCols) * (vizDataArray.length * 0.88)));
-        target = Math.pow(vizDataArray[bin] / 255, 0.9);
-      } else if (playing) {
-        target = 0.16 + 0.48 * (0.5 + 0.5 * Math.sin(now * 0.008 + i * 0.55));
-      }
-      const rate = target > eqSmooth[i] ? 0.45 : 0.16;
-      eqSmooth[i] += (target - eqSmooth[i]) * rate;
-
-      const bh = Math.max(2 * dpr, eqSmooth[i] * h);
-      const x = i * (barW + gap);
-      const y = h - bh;
-      ctx.fillStyle = eqGrad ?? "rgba(95, 135, 135, 0.32)";
-      ctx.fillRect(x, y, barW, bh);
-    }
-  };
-
-  let bgTick = 0;
-  let rafActive = false;
-  const frame = (now: number) => {
-    if (document.hidden) {
-      rafActive = false;
-      return;
-    }
-    // Extra frames on high-refresh monitors (120/144/240 Hz) only burn CPU and GPU here
-    if (now - lastT < 12) {
-      requestAnimationFrame(frame);
-      return;
-    }
-    const dt = Math.min(0.05, (now - lastT) / 1000);
-    lastT = now;
-    const playing = !!(previewAudio && !previewAudio.paused) || !!(libAudio && !libAudio.paused);
-    const target = isDownloading ? 2.6 : playing ? 1.15 : 0.42;
-    speed += (target - speed) * 0.06;
-    spinZ += speed * dt;
-
-    if ((bgTick++ % 4) === 0) {
-      drawAmbientBg(now);
-    }
-    if (!idleStage.classList.contains("hidden")) {
-      drawDiscOn(asciiCd3d, false, now);
-    }
-    if (!miniCdStrip.classList.contains("hidden")) {
-      drawSolidEq(now, playing);
-    }
-    requestAnimationFrame(frame);
-  };
-  const startRaf = () => {
-    if (rafActive || document.hidden) return;
-    rafActive = true;
-    lastT = performance.now();
-    requestAnimationFrame(frame);
-  };
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) startRaf();
-  });
-  startRaf();
 }
 
 // ============================================================
@@ -6910,7 +6657,14 @@ function batchScopeLabel(count: number): string {
     showToast(notice, { type: "warn", durationMs: 30_000 });
   }
 
-  startSemi3dAsciiCd();
+  startAsciiArt({
+    isPlaying: () => Boolean((previewAudio && !previewAudio.paused) || (libAudio && !libAudio.paused)),
+    isDownloading: () => isDownloading,
+    spectrum: () => {
+      if (vizDataArray) vizAnalyser?.getByteFrequencyData(vizDataArray);
+      return vizDataArray;
+    },
+  });
   await refreshFfmpegStatus();
   await refreshLibrary();
   if (!config.onboardingCompleted) {

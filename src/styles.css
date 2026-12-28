@@ -742,7 +742,8 @@ body.win-maximized .app-shell {
     transparent 165deg
   );
   opacity: 0.42;
-  animation: beamSpin 14s linear infinite;
+  /* In steps, or the GPU would draw the whole window again for every frame of the screen */
+  animation: beamSpin 14s steps(280) infinite;
   transition: opacity 0.25s ease;
 }
 
