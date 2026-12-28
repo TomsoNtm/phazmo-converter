@@ -38,7 +38,7 @@ use crate::models::{
 use crate::soundcloud::api::SoundCloudClient;
 use crate::storage::config::{load_config, save_config};
 use crate::storage::dedup::DuplicateArchive;
-use crate::universal::daemon::WarmYtDlpDaemon;
+use crate::universal::daemon::{WarmYtDlpDaemon, NEEDS_FULL_PROFILE};
 use crate::universal::ytdlp::{
     download_with_ytdlp, is_soundcloud_url, resolve_universal, resolve_ytmatch_url,
 };
@@ -819,11 +819,10 @@ async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile
                         track.id,
                         uuid::Uuid::new_v4()
                     ));
-                    if state
+                    if let Err(fast_err) = state
                         .daemon
                         .fast_download_audio(&state.sc.http, &page_url, &part_path, cancel.clone(), |_, _| {})
                         .await
-                        .is_err()
                     {
                         let yt_cookies = state.config.read().await.yt_cookies_browser.clone();
                         let cookies_opt = if yt_cookies.trim().is_empty() {
@@ -831,7 +830,7 @@ async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile
                         } else {
                             Some(yt_cookies.as_str())
                         };
-                        if let Err(e) = download_with_ytdlp(&state.sc.http, &page_url, &part_path, true, cookies_opt, cancel.clone(), |_, _| {}).await {
+                        if let Err(e) = download_with_ytdlp(&state.sc.http, &page_url, &part_path, fast_err != NEEDS_FULL_PROFILE, cookies_opt, cancel.clone(), |_, _| {}).await {
                             let _ = tokio::fs::remove_file(&part_path).await;
                             return Err(e);
                         }
@@ -2365,10 +2364,10 @@ async fn replace_library_audio(state: State<'_, AppState>, path: String, url: St
 
     let made = async {
         let cancel = Arc::new(AtomicBool::new(false));
-        if state.daemon.fast_download_audio(&state.sc.http, &url, &raw, cancel.clone(), |_, _| {}).await.is_err() {
+        if let Err(fast_err) = state.daemon.fast_download_audio(&state.sc.http, &url, &raw, cancel.clone(), |_, _| {}).await {
             let cookies = state.config.read().await.yt_cookies_browser.clone();
             let cookies = Some(cookies.as_str()).filter(|c| !c.trim().is_empty());
-            download_with_ytdlp(&state.sc.http, &url, &raw, true, cookies, cancel, |_, _| {}).await?;
+            download_with_ytdlp(&state.sc.http, &url, &raw, fast_err != NEEDS_FULL_PROFILE, cookies, cancel, |_, _| {}).await?;
         }
 
         if ext == "wav" || ext == "ogg" {

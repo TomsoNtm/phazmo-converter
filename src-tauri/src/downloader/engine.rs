@@ -10,8 +10,8 @@ use crate::models::{
 use crate::soundcloud::api::{sanitize_filename, SoundCloudClient};
 use crate::storage::dedup::DuplicateArchive;
 use crate::trace;
-use crate::universal::daemon::WarmYtDlpDaemon;
-use crate::universal::arch6::AGE_RESTRICTED;
+use crate::universal::daemon::{WarmYtDlpDaemon, NEEDS_FULL_PROFILE};
+use crate::universal::arch6::{AGE_RESTRICTED, TRY_LATER};
 use crate::universal::matches::{self, SourceMatch};
 use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_url};
 use serde_json::json;
@@ -372,7 +372,7 @@ fn is_transient(err: &str) -> bool {
     [
         "timed out", "timeout", "connection", "network error", "error sending request", "error decoding", "not a bot",
         "403", "429", "500", "502", "503", "504", "forbidden", "too many requests", "unavailable", "incomplete",
-        "stalled", "reset", "did not answer",
+        "stalled", "reset", "did not answer", TRY_LATER,
     ]
     .iter()
     .any(|s| err.contains(s))
@@ -678,7 +678,7 @@ where
                     let res = if cookies_opt.is_none() && fast_err.contains(AGE_RESTRICTED) {
                         Err("This video is age-restricted (Sign in to confirm your age).".to_string())
                     } else {
-                        download_with_ytdlp(&sc.http, &url, &temp_input, true, cookies_opt, cancel.clone(), progress())
+                        download_with_ytdlp(&sc.http, &url, &temp_input, fast_err != NEEDS_FULL_PROFILE, cookies_opt, cancel.clone(), progress())
                             .await
                     };
                     let Err(err) = res else { return Ok(()) };
@@ -1007,6 +1007,10 @@ fn unique_path(
 /// yt-dlp errors that no retry or other client can fix, because the video itself is not served to guests.
 fn is_video_unavailable(err: &str) -> bool {
     let err = err.to_lowercase();
+    // "This content isn't available, try again later" is about the connection, not the video
+    if err.contains(TRY_LATER) {
+        return false;
+    }
     // Whole phrases: "503 Service Unavailable" or "Requested format is not available" must not count
     [
         AGE_RESTRICTED,
@@ -1037,6 +1041,7 @@ mod tests {
         assert!(!is_video_unavailable("HTTP Error 503: Service Unavailable"));
         assert!(!is_video_unavailable("Requested format is not available"));
         assert!(!is_video_unavailable("Sign in to confirm you're not a bot"));
+        assert!(!is_video_unavailable("ERROR: [youtube] x: This content isn't available, try again later."));
     }
 
     #[test]
@@ -1045,6 +1050,7 @@ mod tests {
         assert!(is_transient("HTTP Error 403: Forbidden"));
         assert!(is_transient("Sign in to confirm you're not a bot"));
         assert!(is_transient("HTTP Error 503: Service Unavailable"));
+        assert!(is_transient("This content isn't available, try again later."));
         assert!(!is_transient("No match for \"A — B\" on YouTube Music or SoundCloud."));
         assert!(!is_transient("ERROR: [youtube] x: Video unavailable"));
         assert!(!is_transient("This video is age-restricted (Sign in to confirm your age)."));

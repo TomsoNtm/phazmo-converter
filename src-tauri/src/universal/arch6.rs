@@ -14,6 +14,8 @@ pub const UA_VISIONOS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) Ap
 
 /// YouTube's wording for a video that guests cannot open; no client or new session changes that.
 pub const AGE_RESTRICTED: &str = "confirm your age";
+/// YouTube's answer to a connection that downloaded too much (seen after about 950 tracks). The video itself is fine.
+pub const TRY_LATER: &str = "try again later";
 
 #[derive(Debug, Clone)]
 pub struct Arch6Stream {
