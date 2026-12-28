@@ -161,7 +161,7 @@ export function bindChapters(chaptersHost: ChaptersHost) {
   $<HTMLButtonElement>("btn-chapters").addEventListener("click", openChapters);
   $<HTMLButtonElement>("btn-chapters-close").addEventListener("click", close);
   modal.addEventListener("click", (e) => { if (e.target === modal) close(); });
-  $<HTMLButtonElement>("btn-chapters-paste").addEventListener("click", () => showPaste(pasteBox.classList.contains("hidden")));
+  $<HTMLButtonElement>("btn-chapters-paste").addEventListener("click", () => showPaste(!shown || pasteBox.classList.contains("hidden")));
   $<HTMLButtonElement>("btn-chapters-use").addEventListener("click", usePastedTimes);
   const chooseAll = (isOn: boolean) => {
     if (!shown) return;
