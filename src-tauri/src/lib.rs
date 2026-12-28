@@ -91,7 +91,7 @@ pub struct AppState {
     pub tray_notified: Arc<AtomicBool>,
     pub library_cache: Arc<RwLock<HashMap<String, (u64, u64, Arc<LibraryTrack>)>>>,
     pub beam: Arc<beam::BeamServerState>,
-    pub in_flight_cache: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Notify>>>>,
+    pub in_flight_cache: InFlightMap,
 }
 
 #[cfg(target_os = "windows")]
@@ -422,6 +422,63 @@ async fn fetch_waveform(state: State<'_, AppState>, url: String) -> Result<Vec<u
     Ok(bars)
 }
 
+type InFlightMap = Arc<std::sync::Mutex<HashMap<u64, tokio::sync::watch::Receiver<()>>>>;
+
+/// Marks a preview download as running. Dropping it (success, error or panic) removes the entry
+/// and wakes every waiter, so a failed download can never leave later previews hanging.
+struct InFlightGuard {
+    map: InFlightMap,
+    id: u64,
+    _done: tokio::sync::watch::Sender<()>,
+}
+
+impl InFlightGuard {
+    /// Returns a guard if nobody is downloading `id`; otherwise waits for that download and returns None.
+    async fn claim_or_wait(map: &InFlightMap, id: u64) -> Option<Self> {
+        let mut running = {
+            let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+            match m.get(&id) {
+                Some(rx) => rx.clone(),
+                None => {
+                    let (tx, rx) = tokio::sync::watch::channel(());
+                    m.insert(id, rx);
+                    return Some(Self { map: map.clone(), id, _done: tx });
+                }
+            }
+        };
+        // Resolves with Err once the sender is dropped, even if that happened before this call.
+        let _ = running.changed().await;
+        None
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// Drop the cached raw audio of a track whose source changed, so preview and export use the new one.
+#[tauri::command]
+async fn discard_preview_cache(state: State<'_, AppState>, track_id: u64) -> Result<(), String> {
+    let cached_raw = std::env::temp_dir()
+        .join("sounddrop_tmp")
+        .join(format!("cache_v2_{}.raw", track_id));
+    // Hold the slot while deleting, so a download of the old source cannot recreate the file.
+    let _slot = loop {
+        if let Some(guard) = InFlightGuard::claim_or_wait(&state.in_flight_cache, track_id).await {
+            break guard;
+        }
+    };
+    match tokio::fs::remove_file(&cached_raw).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 async fn load_audio_preview(
     state: State<'_, AppState>,
@@ -505,19 +562,9 @@ async fn load_audio_preview(
                 if tokio::fs::metadata(&cached_raw).await.is_ok() {
                     break;
                 }
-                let maybe_wait = {
-                    let mut map = state.in_flight_cache.lock().await;
-                    if let Some(notify) = map.get(&track.id) {
-                        Some(notify.clone())
-                    } else {
-                        map.insert(track.id, Arc::new(tokio::sync::Notify::new()));
-                        None
-                    }
-                };
-                if let Some(notify) = maybe_wait {
-                    notify.notified().await;
+                let Some(_in_flight) = InFlightGuard::claim_or_wait(&state.in_flight_cache, track.id).await else {
                     continue;
-                }
+                };
                 let dl_res: Result<(), String> = async {
                     let page_url = if let Some(spec) = first.url.strip_prefix("ytmatch::") {
                         resolve_ytmatch_url(&state.sc.http, spec).await?
@@ -556,9 +603,6 @@ async fn load_audio_preview(
                     }
                     Ok(())
                 }.await;
-                if let Some(notify) = state.in_flight_cache.lock().await.remove(&track.id) {
-                    notify.notify_waiters();
-                }
                 dl_res?;
                 break;
             }
@@ -947,6 +991,25 @@ async fn reveal_in_explorer(path: String) -> Result<(), String> {
 mod lib_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn test_in_flight_guard_releases_waiters_on_panic() {
+        let map = InFlightMap::default();
+        let guard = InFlightGuard::claim_or_wait(&map, 1).await.expect("first caller claims");
+        let waiter = {
+            let map = map.clone();
+            tokio::spawn(async move { InFlightGuard::claim_or_wait(&map, 1).await.is_none() })
+        };
+        tokio::task::yield_now().await;
+        let crashed = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("simulated download panic");
+        });
+        assert!(crashed.await.is_err());
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await;
+        assert!(released.expect("waiter must not hang").unwrap());
+        assert!(InFlightGuard::claim_or_wait(&map, 1).await.is_some(), "slot is free again");
+    }
+
     #[test]
     fn test_explorer_select_keeps_flag_outside_quotes_for_spaces() {
         let arg = format_explorer_select_arg("C:/Users/tom/Music/Nie Jestes Nim.m4a");
@@ -1247,6 +1310,19 @@ async fn update_ytdlp_now(state: State<'_, AppState>) -> Result<String, String> 
     crate::universal::ytdlp::force_update_ytdlp(&state.sc.http).await
 }
 
+/// Keep 24-bit (and deeper) WAV sources at 24-bit when re-encoding; 16-bit files stay 16-bit.
+fn wav_pcm_codec(path: &std::path::Path) -> &'static str {
+    use lofty::prelude::*;
+    let depth = lofty::probe::Probe::open(path)
+        .and_then(|pr| pr.read())
+        .ok()
+        .and_then(|tf| tf.properties().bit_depth());
+    match depth {
+        Some(bits) if bits <= 16 => "pcm_s16le",
+        _ => "pcm_s24le",
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EditableFileTags {
@@ -1407,12 +1483,10 @@ async fn save_file_tags(
             initial_key: read_existing_musical_tags(&p_clone).1,
         };
 
-        crate::downloader::metadata::write_metadata(
+        crate::downloader::metadata::update_metadata(
             &p_clone,
             &format,
             &track,
-            true,
-            artwork_bytes.is_some(),
             artwork_bytes.as_deref(),
         )
         .map_err(|e| e.to_string())
@@ -1627,7 +1701,7 @@ async fn trim_local_file(
             cmd.arg("-af").arg(af);
         }
         if is_wav {
-            cmd.args(["-c:a", "pcm_s16le"]);
+            cmd.args(["-c:a", wav_pcm_codec(&src)]);
         } else {
             cmd.args(["-c:a", "libopus", "-b:a", "192k"]);
         }
@@ -1671,12 +1745,10 @@ async fn trim_local_file(
     let tmp_tag = tmp_out.clone();
     let fmt_tag = format.clone();
     let tag_res = tokio::task::spawn_blocking(move || {
-        crate::downloader::metadata::write_metadata(
+        crate::downloader::metadata::update_metadata(
             &tmp_tag,
             &fmt_tag,
             &existing_track,
-            true,
-            existing_art.is_some(),
             existing_art.as_deref(),
         )
     })
@@ -1834,13 +1906,14 @@ async fn normalize_local_file(
     let tmp_out = parent.join(format!(".sounddrop_norm_{}.{}", uuid::Uuid::new_v4(), out_ext));
 
     if ext == "wav" {
+        let wav_codec = wav_pcm_codec(&src);
         let mut cmd = tokio::process::Command::new(&ff);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000 | 0x00004000);
         cmd.kill_on_drop(true);
         cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
             .arg(&src)
-            .args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000", "-c:a", "pcm_s16le"])
+            .args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000", "-c:a", wav_codec])
             .arg(&tmp_out);
         let out = cmd.output().await.map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -1881,12 +1954,10 @@ async fn normalize_local_file(
     let tmp_tag = tmp_out.clone();
     let fmt_tag = format.clone();
     let tag_res = tokio::task::spawn_blocking(move || {
-        crate::downloader::metadata::write_metadata(
+        crate::downloader::metadata::update_metadata(
             &tmp_tag,
             &fmt_tag,
             &existing_track,
-            true,
-            existing_art.is_some(),
             existing_art.as_deref(),
         )
     })
@@ -2147,12 +2218,10 @@ async fn batch_tags_from_filename(
                 initial_key: read_existing_musical_tags(&p).1,
             };
 
-            crate::downloader::metadata::write_metadata(
+            crate::downloader::metadata::update_metadata(
                 &p,
                 &format,
                 &tr,
-                true,
-                artwork_bytes.is_some(),
                 artwork_bytes.as_deref(),
             )
             .map_err(|e| format!("Failed writing tags for {}: {}", stem, e))?;
@@ -2366,12 +2435,10 @@ async fn batch_set_common_tags(
                 initial_key: read_existing_musical_tags(&p).1,
             };
 
-            crate::downloader::metadata::write_metadata(
+            crate::downloader::metadata::update_metadata(
                 &p,
                 &format,
                 &tr,
-                true,
-                artwork_bytes.is_some(),
                 artwork_bytes.as_deref(),
             )
             .map_err(|e| format!("Failed writing tags for {}: {}", stem, e))?;
@@ -2491,12 +2558,10 @@ async fn batch_clean_titles(
                     bpm: read_existing_musical_tags(&p).0,
                     initial_key: read_existing_musical_tags(&p).1,
                 };
-                crate::downloader::metadata::write_metadata(
+                crate::downloader::metadata::update_metadata(
                     &p,
                     &format,
                     &tr,
-                    true,
-                    artwork_bytes.is_some(),
                     artwork_bytes.as_deref(),
                 )
                 .map_err(|e| format!("Failed cleaning tags for {}: {}", stem, e))?;
@@ -2596,16 +2661,18 @@ async fn analyze_bpm_key(
                         bpm: Some(bpm_val),
                         initial_key: Some(key_str),
                     };
-                    let _ = crate::downloader::metadata::write_metadata(
+                    let _ = crate::downloader::metadata::update_metadata(
                         &p_c,
                         &AudioFormat::Mp3,
                         &tr,
-                        true,
-                        art.is_some(),
                         art.as_deref(),
                     );
                 }
             } else if let Ok(mut tagged) = Probe::open(&p_c).and_then(|pr| pr.read()) {
+                if tagged.first_tag().is_none() {
+                    let tag_type = tagged.primary_tag_type();
+                    tagged.insert_tag(lofty::tag::Tag::new(tag_type));
+                }
                 let tag_opt = if tagged.primary_tag().is_some() {
                     tagged.primary_tag_mut()
                 } else {
@@ -3174,7 +3241,17 @@ async fn identify_audio_track(
                 if let Ok(v) = resp.json::<serde_json::Value>().await {
                     if let Some(rec) = v["results"]
                         .as_array()
-                        .and_then(|arr| arr.first())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .filter(|r| {
+                                    r["score"].as_f64().unwrap_or(0.0) >= 0.5
+                                        && r["recordings"].as_array().is_some_and(|a| !a.is_empty())
+                                })
+                                .max_by(|a, b| {
+                                    let score = |r: &serde_json::Value| r["score"].as_f64().unwrap_or(0.0);
+                                    score(a).total_cmp(&score(b))
+                                })
+                        })
                         .and_then(|r| r["recordings"].as_array())
                         .and_then(|recs| recs.first())
                     {
@@ -3229,16 +3306,15 @@ async fn identify_audio_track(
         .map_err(|e| format!("Auto-ID lookup failed: {}", e))?;
     let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let results = json["results"].as_array().ok_or("No matches found.")?;
+    // A text search always returns something, so reject songs whose length clearly differs.
+    let duration_diff = |r: &serde_json::Value| {
+        let r_dur = r["trackTimeMillis"].as_u64().unwrap_or(0) / 1000;
+        if dur_sec > 0 && r_dur > 0 { r_dur.abs_diff(dur_sec) } else { 0 }
+    };
     let best = results
         .iter()
-        .min_by_key(|r| {
-            let r_dur = r["trackTimeMillis"].as_u64().unwrap_or(0) / 1000;
-            if dur_sec > 0 && r_dur > 0 {
-                r_dur.abs_diff(dur_sec)
-            } else {
-                0
-            }
-        })
+        .filter(|r| duration_diff(r) <= 10)
+        .min_by_key(|r| duration_diff(r))
         .ok_or("No matching track found.")?;
 
     let title = best["trackName"].as_str().unwrap_or("").trim().to_string();
@@ -3285,7 +3361,7 @@ pub fn run() {
         tray_notified: Arc::new(AtomicBool::new(false)),
         library_cache: Arc::new(RwLock::new(HashMap::new())),
         beam: Arc::new(beam::BeamServerState::new()),
-        in_flight_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        in_flight_cache: InFlightMap::default(),
     };
 
     // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
@@ -3483,6 +3559,7 @@ pub fn run() {
             fetch_waveform,
             compute_waveform_peaks,
             load_audio_preview,
+            discard_preview_cache,
             read_clipboard,
             list_library,
             read_local_audio,

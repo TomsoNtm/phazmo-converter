@@ -1,6 +1,7 @@
 use crate::models::{AudioFormat, TrackInfo};
-use lofty::config::WriteOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame};
+use lofty::mpeg::MpegFile;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
 use lofty::probe::Probe;
@@ -129,7 +130,7 @@ fn build_track_comment(track: &TrackInfo) -> Option<String> {
     }
 }
 
-/// Write Spotify-compatible metadata tags and embedded cover art to the output audio file.
+/// Write Spotify-compatible metadata tags and embedded cover art to a freshly downloaded file.
 pub fn write_metadata(
     path: &Path,
     format: &AudioFormat,
@@ -138,21 +139,66 @@ pub fn write_metadata(
     embed_artwork: bool,
     artwork_bytes: Option<&[u8]>,
 ) -> Result<(), MetadataError> {
-    if !embed_metadata && !embed_artwork {
-        return Ok(());
-    }
-    // WAV 24-bit is kept pure PCM + optional RIFF cue markers for DAWs/Premiere
+    // WAV 24-bit exports are kept pure PCM + optional RIFF cue markers for DAWs/Premiere
     if *format == AudioFormat::Wav {
         return Ok(());
     }
+    write_tags(path, format, track, embed_metadata, embed_artwork, artwork_bytes, false)
+}
 
+/// Update tags of a file the user already owns. Frames Phazmo does not manage (album artist,
+/// lyrics, Serato/Traktor cue data, extra pictures...) are preserved.
+pub fn update_metadata(
+    path: &Path,
+    format: &AudioFormat,
+    track: &TrackInfo,
+    artwork_bytes: Option<&[u8]>,
+) -> Result<(), MetadataError> {
+    write_tags(path, format, track, true, artwork_bytes.is_some(), artwork_bytes, true)
+}
+
+fn read_id3v2(path: &Path) -> Option<Id3v2Tag> {
+    let mut file = std::fs::File::open(path).ok()?;
+    MpegFile::read_from(&mut file, ParseOptions::new())
+        .ok()?
+        .id3v2()
+        .cloned()
+}
+
+fn write_tags(
+    path: &Path,
+    format: &AudioFormat,
+    track: &TrackInfo,
+    embed_metadata: bool,
+    embed_artwork: bool,
+    artwork_bytes: Option<&[u8]>,
+    preserve_existing: bool,
+) -> Result<(), MetadataError> {
+    if !embed_metadata && !embed_artwork {
+        return Ok(());
+    }
     // For MP3, build a dedicated ID3v2.3 tag with an explicit Latin-1 APIC frame.
     // Lofty 0.22's generic Tag -> ID3v2.3 conversion encodes APIC with UTF-16 (0x01)
     // and a single-byte 0x00 description terminator, corrupting the JPEG BOM (0xFF)
     // for FFmpeg, Windows Explorer, Spotify, and Lofty's own reader.
     if *format == AudioFormat::Mp3 {
-        let mut id3 = Id3v2Tag::default();
+        let mut id3 = if preserve_existing {
+            read_id3v2(path).unwrap_or_default()
+        } else {
+            Id3v2Tag::default()
+        };
+        let mut kept_pictures: Vec<Picture> = Vec::new();
+        id3.retain(|frame| match frame {
+            Frame::Picture(apic) => {
+                kept_pictures.push(apic.picture.clone());
+                false
+            }
+            _ => true,
+        });
         if embed_metadata {
+            id3.remove_album();
+            id3.remove_genre();
+            id3.remove_year();
             id3.set_title(track.title.clone());
             id3.set_artist(track.artist.clone());
             if let Some(ref album) = track.album {
@@ -199,16 +245,29 @@ pub fn write_metadata(
 
         if embed_artwork {
             if let Some(bytes) = artwork_bytes {
-                let mime = detect_mime_type(bytes);
-                let picture = Picture::new_unchecked(
-                    PictureType::CoverFront,
-                    Some(mime),
-                    Some(String::new()),
-                    bytes.to_vec(),
-                );
-                let apic = AttachedPictureFrame::new(TextEncoding::Latin1, picture);
-                id3.insert(Frame::Picture(apic));
+                // An unchanged cover is already in `kept_pictures`; only a new one replaces it.
+                if !kept_pictures.iter().any(|p| p.data() == bytes) {
+                    kept_pictures.retain(|p| {
+                        !matches!(p.pic_type(), PictureType::CoverFront | PictureType::Other)
+                    });
+                    kept_pictures.insert(
+                        0,
+                        Picture::new_unchecked(
+                            PictureType::CoverFront,
+                            Some(detect_mime_type(bytes)),
+                            Some(String::new()),
+                            bytes.to_vec(),
+                        ),
+                    );
+                }
             }
+        }
+        for mut picture in kept_pictures {
+            if picture.description().is_some_and(|d| !d.is_ascii()) {
+                picture.set_description(None);
+            }
+            let apic = AttachedPictureFrame::new(TextEncoding::Latin1, picture);
+            id3.insert(Frame::Picture(apic));
         }
 
         id3.save_to_path(path, WriteOptions::new().use_id3v23(true))?;
@@ -415,6 +474,89 @@ mod tests {
             "FFmpeg did not see attached cover art:\n{}",
             stderr
         );
+    }
+
+    fn make_sine(dest: &Path, codec_args: &[&str]) -> bool {
+        let ff = crate::downloader::ffmpeg::local_ffmpeg_path();
+        let ff_bin = if ff.exists() { ff.into_os_string() } else { "ffmpeg".into() };
+        std::process::Command::new(ff_bin)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=1")
+            .args(codec_args)
+            .arg(dest)
+            .status()
+            .is_ok_and(|st| st.success())
+    }
+
+    fn edited_track(title: &str, album: Option<&str>) -> TrackInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": 0, "title": title, "rawTitle": title, "artist": "Artist", "uploader": "Artist",
+            "album": album, "durationMs": 1000, "permalinkUrl": "", "streams": [],
+            "duplicateStatus": "none", "suggestedFilename": title, "bpm": 128, "initialKey": "8A (Am)"
+        }))
+        .expect("track json")
+    }
+
+    #[test]
+    fn test_mp3_update_preserves_unmanaged_frames() {
+        use lofty::id3::v2::BinaryFrame;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mp3 = tmp.path().join("owned.mp3");
+        if !make_sine(&mp3, &["-c:a", "libmp3lame", "-b:a", "128k"]) {
+            return;
+        }
+        let cover = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 0xFF, 0xD9];
+        let id = |v: &'static str| FrameId::Valid(std::borrow::Cow::Borrowed(v));
+
+        let mut seed = Id3v2Tag::default();
+        seed.set_title("Old".into());
+        seed.set_album("Old Album".into());
+        seed.set_comment("my note".into());
+        seed.insert(Frame::Text(TextInformationFrame::new(id("TPE2"), TextEncoding::Latin1, "Album Artist".into())));
+        seed.insert(Frame::Binary(BinaryFrame::new(id("GEOB"), b"\0\0\0Serato Markers2\0cue-data".to_vec())));
+        for (kind, data) in [(PictureType::CoverFront, cover.clone()), (PictureType::CoverBack, vec![0xFF, 0xD8, 9])] {
+            let pic = Picture::new_unchecked(kind, Some(MimeType::Jpeg), Some(String::new()), data);
+            seed.insert(Frame::Picture(AttachedPictureFrame::new(TextEncoding::Latin1, pic)));
+        }
+        seed.save_to_path(&mp3, WriteOptions::new().use_id3v23(true)).expect("seed");
+
+        update_metadata(&mp3, &AudioFormat::Mp3, &edited_track("New", None), Some(&cover)).expect("update");
+        let tag = read_id3v2(&mp3).expect("tag");
+        assert_eq!(tag.title().as_deref(), Some("New"));
+        assert_eq!(tag.album(), None, "a cleared album must be removed");
+        assert_eq!(tag.get_text(&id("TPE2")), Some("Album Artist"));
+        assert_eq!(tag.get_text(&id("TBPM")), Some("128"));
+        assert_eq!(tag.comment().as_deref(), Some("my note"));
+        assert!(tag.get(&id("GEOB")).is_some(), "DJ cue data must survive");
+        let pictures = |t: &Id3v2Tag| (&*t).into_iter().filter(|f| matches!(f, Frame::Picture(_))).count();
+        assert_eq!(pictures(&tag), 2);
+
+        // A new cover replaces only the front cover
+        let new_cover = vec![0xFF, 0xD8, 0xFF, 0xE0, 7, 7, 7, 0xFF, 0xD9];
+        update_metadata(&mp3, &AudioFormat::Mp3, &edited_track("New", None), Some(&new_cover)).expect("cover");
+        let tagged = Probe::open(&mp3).unwrap().read().unwrap();
+        let pics = tagged.primary_tag().unwrap().pictures();
+        assert_eq!(pics.len(), 2);
+        assert!(pics.iter().any(|p| p.data() == new_cover) && !pics.iter().any(|p| p.data() == cover));
+    }
+
+    #[test]
+    fn test_wav_update_writes_tags_but_export_stays_pure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav = tmp.path().join("owned.wav");
+        if !make_sine(&wav, &["-c:a", "pcm_s24le", "-map_metadata", "-1"]) {
+            return;
+        }
+        let before = std::fs::read(&wav).unwrap();
+        write_metadata(&wav, &AudioFormat::Wav, &edited_track("T", None), true, false, None).unwrap();
+        assert_eq!(std::fs::read(&wav).unwrap(), before);
+
+        update_metadata(&wav, &AudioFormat::Wav, &edited_track("Tagged", Some("LP")), None).unwrap();
+        let tagged = Probe::open(&wav).unwrap().read().unwrap();
+        let tag = tagged.tag(TagType::Id3v2).expect("ID3v2 chunk in WAV");
+        assert_eq!(tag.title().as_deref(), Some("Tagged"));
+        assert_eq!(tag.album().as_deref(), Some("LP"));
+        assert_eq!(tagged.properties().bit_depth(), Some(24));
     }
 
     #[tokio::test]
