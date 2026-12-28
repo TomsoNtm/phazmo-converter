@@ -1,5 +1,6 @@
 use crate::trace;
 use crate::universal::arch6::{AGE_RESTRICTED, download_query_range_streaming, Arch6Client, UA_VISIONOS};
+use crate::universal::checksum;
 use crate::universal::js_runtime;
 use crate::universal::ytdlp::is_ytdlp_fresh;
 use reqwest::Client;
@@ -20,6 +21,10 @@ const CREATE_NO_WINDOW_LOW_PRIO: u32 = 0x08000000 | 0x00004000; // CREATE_NO_WIN
 
 /// Without `yt_dlp_ejs` yt-dlp cannot solve YouTube's challenges and every full attempt costs ~9 s for nothing.
 const PYTHON_CHECK: &str = "import yt_dlp, yt_dlp_ejs";
+
+const PYTHON_URL: &str = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip";
+/// From the SBOM and the Sigstore bundle that python.org publishes next to this file.
+const PYTHON_SHA256: &str = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb";
 
 const WORKER_SCRIPT: &str = r#"import sys, os, gc, json, time, threading
 from concurrent.futures import ThreadPoolExecutor
@@ -307,17 +312,7 @@ impl WarmYtDlpDaemon {
     }
 
     async fn download_ytdlp_zipapp(http: &Client) -> Result<Vec<u8>, String> {
-        http.get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
-            .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION")))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
-            .bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| e.to_string())
+        checksum::download_ytdlp(http, checksum::YTDLP_RELEASE, "yt-dlp").await
     }
 
     /// Keep the embedded yt-dlp as fresh as yt-dlp.exe: an old one cannot solve current YouTube challenges.
@@ -328,13 +323,7 @@ impl WarmYtDlpDaemon {
             return;
         }
         let Ok(bytes) = Self::download_ytdlp_zipapp(http).await else { return };
-        if bytes.len() < 1_000_000 {
-            return;
-        }
-        let tmp = zip.with_file_name(format!("yt_dlp.{}.tmp", uuid::Uuid::new_v4()));
-        if tokio::fs::write(&tmp, &bytes).await.is_err() || tokio::fs::rename(&tmp, &zip).await.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-        }
+        let _ = checksum::replace_file(&zip, &bytes).await;
     }
 
     /// One-time background bootstrap of official Windows Embedded Python (~10.5 MB) + yt-dlp wheel (~3.5 MB)
@@ -361,18 +350,7 @@ impl WarmYtDlpDaemon {
 
         let res: Result<(), String> = async {
             // Download Python 3.12.8 embeddable zip (~10.5 MB) and yt-dlp zipapp (~3.5 MB) in parallel!
-            let py_zip_url = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip";
-            let py_fut = async {
-                http.get(py_zip_url)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())
-            };
+            let py_fut = checksum::download(&http, PYTHON_URL, PYTHON_SHA256);
             let (py_res, yt_res) = tokio::join!(py_fut, Self::download_ytdlp_zipapp(&http));
             let py_bytes = py_res?;
             let ytdlp_bytes = yt_res?;
@@ -799,6 +777,12 @@ impl WarmYtDlpDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_python_matches_pinned_sum() {
+        assert!(checksum::download(&Client::new(), PYTHON_URL, PYTHON_SHA256).await.is_ok());
+    }
 
     #[tokio::test]
     #[ignore]
