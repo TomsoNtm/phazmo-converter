@@ -1,10 +1,12 @@
 package com.ghostrip.downloader
 
+import android.Manifest
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -60,6 +62,16 @@ import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
 
 class ShareSheetActivity : ComponentActivity() {
+    /** Starts the download that waited for the answer. After a refusal too: a folder chosen by the user works without it. */
+    private var onAnswer: (() -> Unit)? = null
+    private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { onAnswer?.invoke() }
+
+    /** Leaving the sheet closes it. `noHistory` would do that too, but then the permission answer never arrives. */
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) finish()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -94,13 +106,21 @@ class ShareSheetActivity : ComponentActivity() {
                     initialFormat = initialFormat,
                     onDismiss = { finish() },
                     onStartDownload = { chosenFormat ->
-                        DownloadService.enqueue(applicationContext, extractedUrl, chosenFormat)
-                        Toast.makeText(
-                            applicationContext,
-                            getString(R.string.share_started_toast),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        finish()
+                        val start = {
+                            DownloadService.enqueue(applicationContext, extractedUrl, chosenFormat)
+                            Toast.makeText(
+                                applicationContext,
+                                getString(R.string.share_started_toast),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            finish()
+                        }
+                        if (needsStoragePermission()) {
+                            onAnswer = start
+                            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            start()
+                        }
                     },
                 )
             }

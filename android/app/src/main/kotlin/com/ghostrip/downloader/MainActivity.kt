@@ -5,6 +5,7 @@ import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -29,6 +30,11 @@ import com.ghostrip.downloader.ui.main.MainScreenViewModel
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** Only Android 9 and older ask before an app may save to the shared folders. */
+internal fun Context.needsStoragePermission(): Boolean =
+    Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainScreenViewModel by viewModels()
@@ -120,10 +126,7 @@ class MainActivity : ComponentActivity() {
         ) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (needsStoragePermission()) {
             needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         if (needed.isNotEmpty()) {
