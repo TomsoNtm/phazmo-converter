@@ -764,6 +764,8 @@ body.win-maximized .app-shell {
   animation: none;
 }
 
+body.window-away :is(*, *::before, *::after) { animation-play-state: paused !important; }
+
 @keyframes beamSpin { to { transform: rotate(360deg); } }
 
 .beam-btn {

@@ -99,11 +99,20 @@ impl AppState {
     }
 }
 
+/// WebView2 calls the page visible even in the tray, so the page is told when it can stop its animations.
+fn tell_page_shown(app: &AppHandle, shown: bool) {
+    static SHOWN: AtomicBool = AtomicBool::new(true);
+    if SHOWN.swap(shown, Ordering::Relaxed) != shown {
+        let _ = app.emit("window-shown", shown);
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        tell_page_shown(app, true);
     }
 }
 
@@ -1213,6 +1222,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Resized(_) = event {
+                tell_page_shown(window.app_handle(), !window.is_minimized().unwrap_or(false));
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let st = window.app_handle().state::<AppState>();
                 let minimize_to_tray = st
@@ -1222,6 +1234,7 @@ pub fn run() {
                     .unwrap_or(true);
                 api.prevent_close();
                 let _ = window.hide();
+                tell_page_shown(window.app_handle(), false);
                 if minimize_to_tray {
                     #[cfg(target_os = "windows")]
                     if !st.tray_notified.swap(true, Ordering::Relaxed) {

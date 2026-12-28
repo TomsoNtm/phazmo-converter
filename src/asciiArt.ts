@@ -237,6 +237,16 @@ interface AsciiArtHost {
   spectrum(): Uint8Array | null;
 }
 
+let isWindowShown = true;
+let start = () => {};
+
+/** Nothing moves while the window is minimized or in the tray. */
+export function setWindowShown(shown: boolean) {
+  isWindowShown = shown;
+  document.body.classList.toggle("window-away", !shown);
+  start();
+}
+
 export function startAsciiArt(host: AsciiArtHost) {
   const idleStage = $<HTMLDivElement>("idle-stage");
   const eqStrip = $<HTMLDivElement>("mini-cd-strip");
@@ -247,7 +257,7 @@ export function startAsciiArt(host: AsciiArtHost) {
   let isRunning = false;
 
   const frame = (now: number) => {
-    if (document.hidden) {
+    if (document.hidden || !isWindowShown) {
       isRunning = false;
       return;
     }
@@ -275,8 +285,8 @@ export function startAsciiArt(host: AsciiArtHost) {
       window.setTimeout(() => requestAnimationFrame(frame), isIdle ? DISC_MS : AMBIENT_MS);
     }
   };
-  const start = () => {
-    if (isRunning || document.hidden) return;
+  start = () => {
+    if (isRunning || document.hidden || !isWindowShown) return;
     isRunning = true;
     lastMs = performance.now();
     requestAnimationFrame(frame);

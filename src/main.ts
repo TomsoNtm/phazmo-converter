@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
-import { startAsciiArt } from "./asciiArt";
+import { setWindowShown, startAsciiArt } from "./asciiArt";
 import { bindBeam, closeBeam, isBeamOpen } from "./beam";
 import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } from "./analyze";
 import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
@@ -4090,6 +4090,7 @@ async function bindWindowFrame(appWindow: ReturnType<typeof getCurrentWindow>) {
     });
     waveRo.observe(waveformWrap);
   }
+  await listen<boolean>("window-shown", (e) => setWindowShown(e.payload));
   await syncMaximizeUI();
   btnWinClose.addEventListener("click", () => appWindow.close());
 }
