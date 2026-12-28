@@ -10,7 +10,7 @@ use crate::models::{
 use crate::soundcloud::api::{sanitize_filename, SoundCloudClient};
 use crate::storage::dedup::DuplicateArchive;
 use crate::trace;
-use crate::universal::daemon::{WarmYtDlpDaemon, NEEDS_FULL_PROFILE};
+use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::arch6::{AGE_RESTRICTED, TRY_LATER};
 use crate::universal::matches::{self, SourceMatch};
 use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_url};
@@ -678,7 +678,7 @@ where
                     let res = if cookies_opt.is_none() && fast_err.contains(AGE_RESTRICTED) {
                         Err("This video is age-restricted (Sign in to confirm your age).".to_string())
                     } else {
-                        download_with_ytdlp(&sc.http, &url, &temp_input, fast_err != NEEDS_FULL_PROFILE, cookies_opt, cancel.clone(), progress())
+                        download_with_ytdlp(&sc.http, &url, &temp_input, true, cookies_opt, cancel.clone(), progress())
                             .await
                     };
                     let Err(err) = res else { return Ok(()) };

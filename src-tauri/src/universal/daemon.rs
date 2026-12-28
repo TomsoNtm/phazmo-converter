@@ -1,5 +1,5 @@
 use crate::trace;
-use crate::universal::arch6::{download_query_range_streaming, Arch6Client, RangeSource, AGE_RESTRICTED, TRY_LATER, UA_VISIONOS};
+use crate::universal::arch6::{download_query_range_streaming, Arch6Client, RangeSource, AGE_RESTRICTED, UA_VISIONOS};
 use crate::universal::cancelled;
 use crate::universal::checksum;
 use crate::universal::js_runtime;
@@ -215,19 +215,6 @@ for raw in sys.stdin:
         continue
     pool.submit(handle_request, req)
 "#;
-
-/// Error of `fast_download_audio` when only the full yt-dlp.exe profile is worth trying.
-pub const NEEDS_FULL_PROFILE: &str = "YouTube refuses the fast ways for now";
-
-/// While YouTube refuses this connection, some steps fail every time (measured: 80 of 80 downloads in the worker
-/// after a 403, 87 of 87 with its full profile) and cost about 14 s per track.
-fn is_dead_end(refused: bool, step: &str, error: &str) -> bool {
-    refused && match step {
-        "b_transfer" => error.contains("HTTP 403"),
-        "c_fast" => true,
-        _ => false,
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedStream {
@@ -679,7 +666,6 @@ impl WarmYtDlpDaemon {
         // The file server refuses some guest sessions with 403 for every file, while a new session on the
         // same connection works, so a refused transfer is retried with a new session. Other transfer
         // errors (a stalled part) get one more try with a new file address.
-        let mut refused = false;
         for attempt in 0..3 {
             let t = Instant::now();
             let a6 = tokio::select! {
@@ -690,10 +676,7 @@ impl WarmYtDlpDaemon {
             let a6 = match a6 {
                 Ok(a6) => a6,
                 Err(e) if e.contains(AGE_RESTRICTED) => return Err(e),
-                Err(e) => {
-                    refused = e.contains(TRY_LATER);
-                    break;
-                }
+                Err(_) => break,
             };
             let t = Instant::now();
             let source = RangeSource {
@@ -734,11 +717,10 @@ impl WarmYtDlpDaemon {
             };
             let res = download_query_range_streaming(http, source, dest_path, &cancel, &on_progress).await;
             step("b_transfer", t, res.as_ref().err());
-            let Err(err) = res else { return Ok(()) };
-            let _ = tokio::fs::remove_file(dest_path).await;
-            if is_dead_end(refused, "b_transfer", &err) && !cancel.load(Ordering::Relaxed) {
-                return Err(NEEDS_FULL_PROFILE.into());
+            if res.is_ok() {
+                return Ok(());
             }
+            let _ = tokio::fs::remove_file(dest_path).await;
         }
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
@@ -748,16 +730,13 @@ impl WarmYtDlpDaemon {
         let t = Instant::now();
         let res = self.download_in_daemon(page_url, dest_path, true, None, Some(&cancel)).await;
         step("c_fast", t, res.as_ref().err());
-        let Err(err) = res else {
+        if res.is_ok() {
             on_progress(100.0, 0.0);
             return Ok(());
-        };
+        }
         let _ = tokio::fs::remove_file(dest_path).await;
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
-        }
-        if is_dead_end(refused, "c_fast", &err) {
-            return Err(NEEDS_FULL_PROFILE.into());
         }
         let qjs = js_runtime::for_full_profile(http, page_url).await;
         let t = Instant::now();
@@ -775,16 +754,6 @@ impl WarmYtDlpDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_only_a_refused_connection_skips_steps() {
-        assert!(is_dead_end(true, "b_transfer", "Arch6 CDN HTTP 403"));
-        assert!(is_dead_end(true, "c_fast", "daemon download produced empty file"));
-        // A stalled file says nothing about the next step
-        assert!(!is_dead_end(true, "b_transfer", "Arch6 range 0-9 connect/send timed out"));
-        assert!(!is_dead_end(false, "b_transfer", "Arch6 CDN HTTP 403"));
-        assert!(!is_dead_end(false, "c_fast", "daemon download produced empty file"));
-    }
 
     #[tokio::test]
     #[ignore]
