@@ -10,7 +10,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -52,15 +51,13 @@ import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadService
 import com.ghostrip.downloader.ui.Download
+import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
-import com.ghostrip.downloader.ui.theme.AccentOrangeSoft
 import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
-import com.ghostrip.downloader.ui.theme.FgNormal
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
-import com.ghostrip.downloader.ui.theme.RecessedDark
 
 class ShareSheetActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -189,42 +186,7 @@ private fun ShareBottomSheetContent(
 
                 Spacer(Modifier.height(14.dp))
 
-                val formats = AudioFormat.entries
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ShareFormatChip(
-                        format = formats[0],
-                        selected = selectedFormat == formats[0],
-                        onClick = { selectedFormat = formats[0] },
-                        modifier = Modifier.weight(1f),
-                    )
-                    ShareFormatChip(
-                        format = formats[1],
-                        selected = selectedFormat == formats[1],
-                        onClick = { selectedFormat = formats[1] },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ShareFormatChip(
-                        format = formats[2],
-                        selected = selectedFormat == formats[2],
-                        onClick = { selectedFormat = formats[2] },
-                        modifier = Modifier.weight(1f),
-                    )
-                    ShareFormatChip(
-                        format = formats[3],
-                        selected = selectedFormat == formats[3],
-                        onClick = { selectedFormat = formats[3] },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                FormatPicker(selected = selectedFormat, onSelect = { selectedFormat = it }, textGap = 0.dp)
 
                 Spacer(Modifier.height(14.dp))
 
@@ -252,41 +214,6 @@ private fun ShareBottomSheetContent(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun ShareFormatChip(
-    format: AudioFormat,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = if (selected) AccentOrangeSoft else RecessedDark,
-        shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, if (selected) AccentOrange else BorderSubtle),
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
-            Text(
-                text = format.title,
-                color = if (selected) AccentOrange else FgBright,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-            )
-            Text(
-                text = format.subtitle,
-                color = if (selected) FgNormal else FgMuted,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }
