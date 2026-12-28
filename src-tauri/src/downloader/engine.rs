@@ -909,7 +909,8 @@ fn compute_cpu_permits(speed: EncodingSpeed, logical_cpus: usize) -> usize {
         EncodingSpeed::Eco => 4, // 2 heavy workers (weight=2) or 4 remux workers (weight=1), matches v1.2.0
         EncodingSpeed::Balanced if phys_est == 4 => 3, // 2 would be no faster than Eco
         EncodingSpeed::Balanced => phys_est.saturating_sub(2).clamp(2, 6),
-        EncodingSpeed::Turbo => phys_est.clamp(2, 8),
+        // One conversion keeps 1.3 threads busy, so this fills the processor. Low priority keeps the PC usable.
+        EncodingSpeed::Turbo => (logical_cpus * 3 / 4).clamp(2, 12),
     }
 }
 
@@ -927,7 +928,7 @@ fn compute_job_cpu_budget(
         EncodingSpeed::Balanced | EncodingSpeed::Turbo => {
             // Only FLAC benefits from multi-threaded FFmpeg encoding (-threads 2, 2 permits).
             // Single-threaded encoders (libmp3lame, native aac, libopus) AND loudnorm (-14 LUFS)
-            // scale linearly with 1 permit + `-threads 1`, keeping all 6/8 workers busy!
+            // scale linearly with 1 permit + `-threads 1`, keeping all workers busy!
             // With 3 permits, 2 per FLAC would leave a single conversion running.
             if matches!(format, AudioFormat::Flac) && cpu_max_permits != 3 {
                 (2u32.min(cpu_max_permits as u32), 2)
@@ -1069,7 +1070,7 @@ mod tests {
         // 16-thread (8-core) CPU
         assert_eq!(compute_cpu_permits(EncodingSpeed::Eco, 16), 4);
         assert_eq!(compute_cpu_permits(EncodingSpeed::Balanced, 16), 6);
-        assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 16), 8);
+        assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 16), 12);
         // 8-thread (4-core) laptop
         assert_eq!(compute_cpu_permits(EncodingSpeed::Balanced, 8), 3);
         for format in [AudioFormat::Mp3, AudioFormat::Flac] {
@@ -1079,15 +1080,15 @@ mod tests {
         for (threads, permits) in [(4, 2), (6, 2), (12, 4), (24, 6)] {
             assert_eq!(compute_cpu_permits(EncodingSpeed::Balanced, threads), permits);
         }
-        assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 8), 4);
+        assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 8), 6);
         // Single-threaded MP3 in Balanced/Turbo gets 1 permit & -threads 1
         assert_eq!(
             compute_job_cpu_budget(EncodingSpeed::Balanced, 6, false, &AudioFormat::Mp3),
             (1, 1)
         );
-        // FLAC in Turbo gets 2 permits & -threads 2 (4 concurrent FLAC workers on 8-core)
+        // FLAC in Turbo gets 2 permits & -threads 2
         assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Turbo, 8, false, &AudioFormat::Flac),
+            compute_job_cpu_budget(EncodingSpeed::Turbo, 12, false, &AudioFormat::Flac),
             (2, 2)
         );
         // Eco keeps v1.2.0 baseline (2 permits out of 4 = 2 heavy workers, -threads 2)
