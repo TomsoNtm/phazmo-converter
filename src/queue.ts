@@ -45,7 +45,7 @@ export interface QueueHost {
   onSaved(paths: string[]): void;
   onIdle(): void;
   onFinished(error: string | null, onlyCanceled: boolean): void;
-  showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string }): void;
+  showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; sticky?: boolean }): void;
   playLibraryTrack(item: LibraryTrack): Promise<void>;
   canPickSource(track: TrackInfo): boolean;
   matchSpecOf(track: TrackInfo): string;
@@ -774,7 +774,7 @@ export async function listenToQueue() {
             : finishedCount > 1
               ? `Downloaded ${finishedCount} tracks in ${queue.lastElapsed}`
               : `Saved track in ${queue.lastElapsed}`;
-        host.showToast(msg, { type: errInBatch > 0 ? "warn" : "ok" });
+        host.showToast(msg, { type: errInBatch > 0 ? "warn" : "ok", sticky: finishedCount > 1 });
       }
       queue.batches
         .filter((b) => queue.items.some((it) => it.batchId === b.id && batchIdSet.has(it.id)))

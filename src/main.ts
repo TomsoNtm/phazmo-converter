@@ -815,7 +815,7 @@ function placeToasts() {
 function showToast(
   msg: string,
   /** A newer toast with the same key replaces the older one. */
-  opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number }
+  opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number; /** Stays until its × is clicked. */ sticky?: boolean }
 ) {
   const inferredType =
     opts?.type ||
@@ -847,9 +847,20 @@ function showToast(
   }
   placeToasts();
   while (toastStackEl.childElementCount >= 3) {
-    toastStackEl.firstElementChild?.remove();
+    (toastStackEl.querySelector(".toast-item:not(.is-sticky)") ?? toastStackEl.firstElementChild)?.remove();
   }
   toastStackEl.appendChild(el);
+  if (opts?.sticky) {
+    el.classList.add("is-sticky");
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "toast-close-btn";
+    close.textContent = "×";
+    close.title = "Close";
+    close.addEventListener("click", () => el.remove());
+    el.appendChild(close);
+    return;
+  }
   const ttl = opts?.durationMs ?? (opts?.actionLabel ? 4800 : 2800);
   let timer = window.setTimeout(() => el.remove(), ttl);
   el.addEventListener("mouseenter", () => window.clearTimeout(timer));
