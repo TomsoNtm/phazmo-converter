@@ -1,34 +1,40 @@
 //! Unfinished files: they carry a work name until they are complete, and cleanup never touches one in use.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Every unfinished file next to the user's music starts with this; the Library hides such files.
 pub const WORK_PREFIX: &str = ".sounddrop_";
 
-static IN_USE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+/// How many users each protected file has: the parts of one set are cut from the same file at once.
+static IN_USE: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
 
 /// Protects a temp or work file from cleanup for as long as it lives.
 pub struct InUse(PathBuf);
 
 impl InUse {
     pub fn new(path: &Path) -> Self {
-        IN_USE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_path_buf());
+        *IN_USE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry(path.to_path_buf()).or_default() += 1;
         Self(path.to_path_buf())
     }
 }
 
 impl Drop for InUse {
     fn drop(&mut self) {
-        if let Some(set) = IN_USE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            set.remove(&self.0);
+        if let Some(files) = IN_USE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if let Some(users) = files.get_mut(&self.0) {
+                *users -= 1;
+                if *users == 0 {
+                    files.remove(&self.0);
+                }
+            }
         }
     }
 }
 
 pub fn is_in_use(path: &Path) -> bool {
-    IN_USE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(path))
+    IN_USE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|files| files.contains_key(path))
 }
 
 pub fn work_path(dir: &Path, ext: &str) -> PathBuf {
@@ -73,6 +79,7 @@ mod tests {
             std::fs::write(p, b"x").unwrap();
         }
         let guard = InUse::new(&active);
+        drop(InUse::new(&active)); // another user of the same file is done
         remove_leftovers(dir.path());
         assert!(!old.exists() && active.exists() && song.exists());
         drop(guard);

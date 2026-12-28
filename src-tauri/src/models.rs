@@ -244,6 +244,9 @@ pub struct AppConfig {
     /// Keep confident and manual song matches on disk.
     #[serde(default = "default_true")]
     pub remember_matches: bool,
+    /// Turn a pasted list of songs into a playlist.
+    #[serde(default)]
+    pub paste_tracklist: bool,
 }
 
 impl Default for AppConfig {
@@ -281,6 +284,7 @@ impl Default for AppConfig {
             sync_on_start: false,
             playlist_file: true,
             remember_matches: true,
+            paste_tracklist: false,
         }
     }
 }

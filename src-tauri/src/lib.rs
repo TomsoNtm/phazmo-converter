@@ -1,4 +1,5 @@
 pub mod beam;
+pub mod clips;
 pub mod downloader;
 pub mod local_media;
 pub mod models;
@@ -6,11 +7,12 @@ pub mod recycle;
 pub mod soundcloud;
 pub mod storage;
 pub mod trace;
+pub mod tracklist;
 pub mod universal;
 
 use crate::downloader::control::QueueControl;
 use crate::downloader::engine::run_download_batch;
-use crate::downloader::ffmpeg::{detect_ffmpeg, download_ffmpeg, process_audio};
+use crate::downloader::ffmpeg::{detect_ffmpeg, download_ffmpeg, effective_trim, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::metadata::{
     carry_over_id3v2, format_for_ext, read_existing_tags, update_metadata, ExistingTags,
@@ -80,6 +82,8 @@ pub struct AppState {
     pub beam: Arc<beam::BeamServerState>,
     pub in_flight_cache: InFlightMap,
     pub queue: Arc<QueueControl>,
+    /// Keeps the downloaded audio of the deck track in the temp folder while it is open.
+    deck_audio: std::sync::Mutex<Option<InUse>>,
 }
 
 impl AppState {
@@ -603,11 +607,73 @@ async fn discard_preview_cache(state: State<'_, AppState>, track_id: u64) -> Res
     }
 }
 
+/// Downloaded audio of a track, shared by the preview, slices and exports for two hours.
+pub(crate) fn preview_cache_path(track_id: u64) -> PathBuf {
+    std::env::temp_dir().join("sounddrop_tmp").join(format!("cache_v2_{}.raw", track_id))
+}
+
 #[tauri::command]
 async fn load_audio_preview(
     state: State<'_, AppState>,
     track: TrackInfo,
 ) -> Result<tauri::ipc::Response, String> {
+    let file = preview_file(&state, &track).await?;
+    let bytes = tokio::fs::read(&file.path).await.map_err(|e| e.to_string());
+    if file.is_temporary {
+        let _ = tokio::fs::remove_file(&file.path).await;
+    }
+    Ok(tauri::ipc::Response::new(bytes?))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewSource {
+    path: String,
+    size_bytes: u64,
+    modified_ms: u64,
+}
+
+/// File to stream for the preview, downloaded first when needed. `None` when it is smaller than
+/// `min_bytes` or has to be converted: `load_audio_preview` then returns the audio itself.
+#[tauri::command]
+async fn prepare_audio_preview(
+    state: State<'_, AppState>,
+    track: TrackInfo,
+    min_bytes: u64,
+) -> Result<Option<PreviewSource>, String> {
+    let Some(best) = track.best_stream.as_ref() else { return Ok(None) };
+    let is_streamable = match best.url.strip_prefix("local::") {
+        Some(path) => is_native_audio(std::path::Path::new(path)),
+        None => best.protocol == StreamProtocol::Progressive,
+    };
+    if !is_streamable {
+        return Ok(None);
+    }
+    let file = preview_file(&state, &track).await?;
+    if file.is_temporary {
+        let _ = tokio::fs::remove_file(&file.path).await;
+        return Ok(None);
+    }
+    let meta = tokio::fs::metadata(&file.path).await.map_err(|e| e.to_string())?;
+    Ok((meta.len() >= min_bytes).then(|| PreviewSource {
+        path: file.path.to_string_lossy().to_string(),
+        size_bytes: meta.len(),
+        modified_ms: local_media::modified_ms(&meta),
+    }))
+}
+
+/// Formats the WebView plays without converting.
+fn is_native_audio(path: &std::path::Path) -> bool {
+    matches!(path_ext_lower(path).as_str(), "mp3" | "m4a" | "wav" | "ogg" | "opus" | "webm" | "flac")
+}
+
+struct PreviewFile {
+    path: PathBuf,
+    /// Converted for this call only; the caller deletes it.
+    is_temporary: bool,
+}
+
+async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile, String> {
     let mut candidates = Vec::new();
     if let Some(ref best) = track.best_stream {
         candidates.push(best);
@@ -623,7 +689,9 @@ async fn load_audio_preview(
         .await
         .map_err(|e| e.to_string())?;
     // Cache raw downloaded audio per track_id (v2, 2h TTL) so Download after Preview is instant!
-    let cached_raw = temp_dir.join(format!("cache_v2_{}.raw", track.id));
+    let cached_raw = preview_cache_path(track.id);
+    let keep = InUse::new(&cached_raw);
+    *state.deck_audio.lock().unwrap_or_else(|e| e.into_inner()) = Some(keep);
     if let Ok(meta) = tokio::fs::metadata(&cached_raw).await {
         let stale = meta
             .modified()
@@ -640,11 +708,9 @@ async fn load_audio_preview(
     if let Some(first) = candidates.first() {
         if let Some(local_path) = first.url.strip_prefix("local::") {
             let p = PathBuf::from(local_path);
-            let ext = path_ext_lower(&p);
             // Browser-native audio formats can be streamed directly without transcoding
-            if matches!(ext.as_str(), "mp3" | "m4a" | "wav" | "ogg" | "opus" | "webm" | "flac") {
-                let bytes = tokio::fs::read(&p).await.map_err(|e| e.to_string())?;
-                return Ok(tauri::ipc::Response::new(bytes));
+            if is_native_audio(&p) {
+                return Ok(PreviewFile { path: p, is_temporary: false });
             }
             // Video containers (.mp4/.mkv): extract audio track into temporary M4A preview
             let ffmpeg_path = detect_ffmpeg()
@@ -677,9 +743,7 @@ async fn load_audio_preview(
                 let _ = tokio::fs::remove_file(&m4a_path).await;
                 return Err(e.to_string());
             }
-            let bytes = tokio::fs::read(&m4a_path).await.map_err(|e| e.to_string())?;
-            let _ = tokio::fs::remove_file(&m4a_path).await;
-            return Ok(tauri::ipc::Response::new(bytes));
+            return Ok(PreviewFile { path: m4a_path, is_temporary: true });
         } else if first.url.starts_with("ytdlp::") || first.url.starts_with("ytmatch::") {
             // Coalesce concurrent preview downloads for the same track_id
             loop {
@@ -731,10 +795,9 @@ async fn load_audio_preview(
                 break;
             }
             // WebView2 Chromium natively plays M4A (AAC) and WebM (Opus) with ZERO FFmpeg transcoding!
-            let bytes = tokio::fs::read(&cached_raw).await.map_err(|e| e.to_string())?;
             let td_prune = temp_dir.clone();
             tokio::task::spawn_blocking(move || prune_audio_cache_lru(&td_prune));
-            return Ok(tauri::ipc::Response::new(bytes));
+            return Ok(PreviewFile { path: cached_raw, is_temporary: false });
         } else {
             let mut resolved_stream = None;
             let mut last_err = String::from("No stream available for preview");
@@ -774,10 +837,9 @@ async fn load_audio_preview(
 
             // SoundCloud Progressive streams (MP3/Opus/M4A) play natively in WebView2 with zero FFmpeg latency!
             if matches!(stream.protocol, StreamProtocol::Progressive) {
-                let bytes = tokio::fs::read(&cached_raw).await.map_err(|e| e.to_string())?;
                 let td_prune = temp_dir.clone();
                 tokio::task::spawn_blocking(move || prune_audio_cache_lru(&td_prune));
-                return Ok(tauri::ipc::Response::new(bytes));
+                return Ok(PreviewFile { path: cached_raw, is_temporary: false });
             }
 
             let ffmpeg_path = detect_ffmpeg()
@@ -810,9 +872,7 @@ async fn load_audio_preview(
                 let _ = tokio::fs::remove_file(&m4a_path).await;
                 return Err(e.to_string());
             }
-            let bytes = tokio::fs::read(&m4a_path).await.map_err(|e| e.to_string())?;
-            let _ = tokio::fs::remove_file(&m4a_path).await;
-            return Ok(tauri::ipc::Response::new(bytes));
+            return Ok(PreviewFile { path: m4a_path, is_temporary: true });
         }
     }
 
@@ -1729,9 +1789,9 @@ async fn trim_local_file(
     if !src.exists() || !src.is_file() {
         return Err("Audio file not found.".into());
     }
-    if end_sec <= start_sec + 0.1 {
+    let (start_cut, Some(end_cut)) = effective_trim(Some(start_sec), Some(end_sec)) else {
         return Err("Trim range is too short.".into());
-    }
+    };
     let ff = detect_ffmpeg()
         .await
         .path
@@ -1791,16 +1851,16 @@ async fn trim_local_file(
             "-threads",
             "2",
         ]);
-        if start_sec > 0.05 {
-            cmd.arg("-ss").arg(format!("{:.3}", start_sec));
+        if let Some(start) = start_cut {
+            cmd.arg("-ss").arg(format!("{:.3}", start));
         }
-        cmd.arg("-to").arg(format!("{:.3}", end_sec));
+        cmd.arg("-to").arg(format!("{:.3}", end_cut));
         cmd.arg("-i")
             .arg(&src)
             .args(["-vn", "-sn", "-dn", "-map", "0:a:0"]);
         if let Some(af) = crate::downloader::ffmpeg::build_audio_filters(
-            if start_sec > 0.05 { Some(start_sec) } else { None },
-            Some(end_sec),
+            start_cut,
+            Some(end_cut),
             total_dur,
             fade_in_sec,
             fade_out_sec,
@@ -2436,98 +2496,6 @@ async fn analyze_bpm_key(
         state.forget_library_entries(&[p.to_string_lossy().to_string()]).await;
     }
     Ok(res)
-}
-
-#[tauri::command]
-async fn export_drag_slice(
-    track_id: u64,
-    title: String,
-    local_source_path: Option<String>,
-    trim_start_sec: Option<f64>,
-    trim_end_sec: Option<f64>,
-    total_duration_sec: f64,
-    fade_in_sec: Option<f64>,
-    fade_out_sec: Option<f64>,
-) -> Result<String, String> {
-    let ff = detect_ffmpeg()
-        .await
-        .path
-        .ok_or_else(|| "FFmpeg not installed.".to_string())?;
-    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
-    tokio::fs::create_dir_all(&temp_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let src = if let Some(lp) = local_source_path.filter(|s| !s.trim().is_empty()) {
-        PathBuf::from(lp)
-    } else {
-        temp_dir.join(format!("cache_v2_{}.raw", track_id))
-    };
-    if !src.exists() {
-        return Err("Play or preload the preview first so the slice is ready to drag.".into());
-    }
-    let safe: String = crate::soundcloud::api::sanitize_filename(&title).chars().take(60).collect();
-    let out_wav = temp_dir.join(format!("slice_{}_{}.wav", safe, uuid::Uuid::new_v4().simple()));
-    if let Err(e) = process_audio(
-        &ff,
-        &src,
-        &out_wav,
-        &StreamCodec::Original,
-        &AudioFormat::Wav,
-        &AudioQuality::Best,
-        trim_start_sec,
-        trim_end_sec,
-        total_duration_sec,
-        fade_in_sec,
-        fade_out_sec,
-        false,
-        5,
-        2,
-    )
-    .await
-    {
-        let _ = tokio::fs::remove_file(&out_wav).await;
-        return Err(e.to_string());
-    }
-    Ok(out_wav.to_string_lossy().to_string())
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChapterItem {
-    title: String,
-    start_sec: f64,
-    end_sec: f64,
-}
-
-#[tauri::command]
-async fn detect_track_chapters(
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<Vec<ChapterItem>, String> {
-    let ytdlp = crate::universal::ytdlp::ensure_ytdlp(&state.sc.http).await?;
-    let mut cmd = tokio::process::Command::new(&ytdlp);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000);
-    cmd.kill_on_drop(true);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "--skip-download", &url]);
-    let out = cmd.output().await.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Ok(vec![]);
-    }
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    let mut chapters = Vec::new();
-    if let Some(arr) = json["chapters"].as_array() {
-        for ch in arr {
-            let title = ch["title"].as_str().unwrap_or("Chapter").trim().to_string();
-            let s = ch["start_time"].as_f64().unwrap_or(0.0);
-            let e = ch["end_time"].as_f64().unwrap_or(0.0);
-            if e > s + 1.0 {
-                chapters.push(ChapterItem { title, start_sec: s, end_sec: e });
-            }
-        }
-    }
-    Ok(chapters)
 }
 
 #[tauri::command]
@@ -3245,6 +3213,7 @@ pub fn run() {
         beam: Arc::new(beam::BeamServerState::new()),
         in_flight_cache: InFlightMap::default(),
         queue: Arc::new(QueueControl::default()),
+        deck_audio: std::sync::Mutex::new(None),
     };
 
     // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
@@ -3449,8 +3418,12 @@ pub fn run() {
             analyze_bpm_key,
             export_library_playlist,
             identify_audio_track,
-            export_drag_slice,
-            detect_track_chapters,
+            clips::export_drag_slice,
+            clips::analyze_clip_musical,
+            tracklist::detect_track_chapters,
+            tracklist::parse_chapter_list,
+            tracklist::parse_tracklist,
+            prepare_audio_preview,
             start_beam_server,
             stop_beam_server,
             stage_dropped_local_file,

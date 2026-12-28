@@ -280,6 +280,18 @@ pub fn can_lossless_remux(
     )
 }
 
+/// Shorter cuts are not made; the editor stops at the same length.
+pub const MIN_CLIP_SEC: f64 = 0.1;
+/// Times are passed to FFmpeg in milliseconds, so anything below one is no change at all.
+const TRIM_EPS_SEC: f64 = 0.0005;
+
+/// The start and end that really cut something off.
+pub fn effective_trim(start: Option<f64>, end: Option<f64>) -> (Option<f64>, Option<f64>) {
+    let start = start.filter(|s| *s > TRIM_EPS_SEC);
+    let end = end.filter(|e| *e - start.unwrap_or(0.0) > MIN_CLIP_SEC - TRIM_EPS_SEC);
+    (start, end)
+}
+
 /// Build the FFmpeg `-af` filter string for optional Fade In, Fade Out, and -14 LUFS Loudnorm.
 pub fn build_audio_filters(
     trim_start_sec: Option<f64>,
@@ -290,11 +302,11 @@ pub fn build_audio_filters(
     normalize_audio: bool,
 ) -> Option<String> {
     let mut filters: Vec<String> = Vec::new();
-    let start = trim_start_sec.unwrap_or(0.0).max(0.0);
-    let explicit_end = trim_end_sec.filter(|e| *e > start + 0.1);
+    let (start, explicit_end) = effective_trim(trim_start_sec, trim_end_sec);
+    let start = start.unwrap_or(0.0);
     let has_known_end = explicit_end.is_some() || total_duration_sec > 0.1;
     let end = explicit_end.unwrap_or_else(|| total_duration_sec.max(start + 1.0));
-    let clip_len = (end - start).max(0.5);
+    let clip_len = (end - start).max(MIN_CLIP_SEC);
 
     if let Some(fi) = fade_in_sec {
         if fi > 0.05 {
@@ -356,8 +368,7 @@ pub async fn process_audio(
         .arg("-threads")
         .arg(ff_threads.clamp(1, 4).to_string());
 
-    let start_val = trim_start_sec.filter(|s| *s > 0.05);
-    let end_val = trim_end_sec.filter(|e| *e > start_val.unwrap_or(0.0) + 0.1);
+    let (start_val, end_val) = effective_trim(trim_start_sec, trim_end_sec);
     let is_trimmed = start_val.is_some() || end_val.is_some();
 
     // Input-side seek before -i ensures timestamps start at 0 for accurate afade=t=in/out
@@ -482,6 +493,16 @@ mod tests {
         assert!(f.contains("afade=t=in:st=0:d=2.000"));
         assert!(f.contains("afade=t=out:st=57.000:d=3.000"));
         assert!(f.contains("loudnorm=I=-14:TP=-1.5:LRA=11"));
+    }
+
+    #[test]
+    fn test_short_and_exact_cuts_are_kept() {
+        // A tenth of a second, as floating point numbers really arrive
+        assert_eq!(effective_trim(Some(1.1), Some(1.2)), (Some(1.1), Some(1.2)));
+        assert_eq!(effective_trim(Some(0.01), None), (Some(0.01), None), "one 10 ms nudge counts");
+        assert_eq!(effective_trim(Some(0.0), Some(0.0)), (None, None));
+        let f = build_audio_filters(Some(1.0), Some(1.2), 60.0, None, Some(1.0), false).unwrap();
+        assert_eq!(f, "afade=t=out:st=0.100:d=0.100", "the fade stays inside a short clip");
     }
 
     #[test]
