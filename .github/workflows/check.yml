@@ -32,6 +32,9 @@ jobs:
       - name: Check TypeScript and build the frontend
         run: npm run build
 
+      - name: Run frontend tests
+        run: node --test "tests/*.test.ts"
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
