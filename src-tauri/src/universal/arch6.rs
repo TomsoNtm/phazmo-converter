@@ -292,10 +292,10 @@ where
                 req = req.header(k.as_str(), v.as_str());
             }
         }
-        let resp = req
-            .timeout(std::time::Duration::from_secs(6))
-            .send()
+        // Only the connect/headers phase is capped at 6s; the body has its own stall timeouts below.
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(6), req.send())
             .await
+            .map_err(|_| "Arch6 GET connect/send timed out".to_string())?
             .map_err(|e| format!("Arch6 GET failed: {}", e))?;
         if !resp.status().is_success() {
             return Err(format!("Arch6 CDN HTTP {}", resp.status().as_u16()));
@@ -484,29 +484,7 @@ where
         }));
     }
 
-    let mut first_err: Option<String> = None;
-    for h in &mut handles {
-        match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                first_err = Some(e);
-                range_abort.store(true, Ordering::Relaxed);
-                break;
-            }
-            Err(e) => {
-                first_err = Some(e.to_string());
-                range_abort.store(true, Ordering::Relaxed);
-                break;
-            }
-        }
-    }
-    if let Some(err) = first_err {
-        for h in handles {
-            h.abort();
-            let _ = h.await;
-        }
-        return Err(err);
-    }
+    join_ranges(handles, &range_abort).await?;
     if downloaded.load(Ordering::Relaxed) < content_length {
         return Err("Incomplete multi-range download".into());
     }
@@ -514,9 +492,55 @@ where
     Ok(())
 }
 
+/// Await every range task exactly once. On the first failure the remaining tasks are aborted and
+/// drained; a finished `JoinHandle` must never be polled again, because that panics.
+async fn join_ranges(
+    handles: Vec<tokio::task::JoinHandle<Result<(), String>>>,
+    range_abort: &AtomicBool,
+) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    for h in handles {
+        if first_err.is_some() {
+            h.abort();
+            let _ = h.await;
+            continue;
+        }
+        let res = match h.await {
+            Ok(r) => r,
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = res {
+            range_abort.store(true, Ordering::Relaxed);
+            first_err = Some(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_join_ranges_failure_does_not_panic() {
+        let abort = AtomicBool::new(false);
+        let handles = vec![
+            tokio::spawn(async { Ok(()) }),
+            tokio::spawn(async { Err("HTTP 403".to_string()) }),
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(())
+            }),
+        ];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            join_ranges(handles, &abort),
+        )
+        .await
+        .expect("must not wait for the aborted task");
+        assert_eq!(res, Err("HTTP 403".to_string()));
+        assert!(abort.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn test_extract_youtube_video_id() {
