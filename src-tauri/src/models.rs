@@ -148,7 +148,7 @@ pub struct TrackInfo {
     pub duplicate_status: DuplicateStatus,
     pub suggested_filename: String,
     #[serde(default)]
-    pub bpm: Option<u32>,
+    pub bpm: Option<f64>,
     #[serde(default)]
     pub initial_key: Option<String>,
     /// Page the audio really came from, when it is not `permalink_url` (Spotify -> YouTube).
@@ -177,6 +177,20 @@ fn default_filename_template() -> String {
 
 fn default_flac_compression() -> u8 {
     5
+}
+
+fn default_bpm_range() -> String {
+    "88-176".to_string()
+}
+
+/// Text written to the key tag.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KeyTag {
+    #[default]
+    #[serde(rename = "Am")]
+    Name,
+    #[serde(rename = "8A")]
+    Camelot,
 }
 
 fn default_true() -> bool {
@@ -244,6 +258,14 @@ pub struct AppConfig {
     /// Keep confident and manual song matches on disk.
     #[serde(default = "default_true")]
     pub remember_matches: bool,
+    #[serde(default)]
+    pub key_tag: KeyTag,
+    /// Tempo range `min-max`; a beat found outside it is doubled or halved.
+    #[serde(default = "default_bpm_range")]
+    pub bpm_range: String,
+    /// Measure BPM and key of new files when the queue is done.
+    #[serde(default)]
+    pub analyze_after_download: bool,
 }
 
 impl Default for AppConfig {
@@ -281,6 +303,9 @@ impl Default for AppConfig {
             sync_on_start: false,
             playlist_file: true,
             remember_matches: true,
+            key_tag: KeyTag::default(),
+            bpm_range: default_bpm_range(),
+            analyze_after_download: false,
         }
     }
 }
@@ -381,7 +406,7 @@ pub struct LibraryTrack {
     pub year: Option<u32>,
     pub track_number: Option<u32>,
     #[serde(default)]
-    pub bpm: Option<u32>,
+    pub bpm: Option<f64>,
     #[serde(default)]
     pub initial_key: Option<String>,
 }

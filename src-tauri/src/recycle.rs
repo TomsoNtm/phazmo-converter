@@ -1,29 +1,34 @@
 //! Delete to the Windows Recycle Bin, never permanently by surprise.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Returned when the drive has no Recycle Bin (network share, USB stick, bin turned off).
 pub const NO_RECYCLE_BIN: &str = "NO_RECYCLE_BIN";
 
-#[cfg(target_os = "windows")]
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    recycle(path).map(|_| ())
+}
+
+/// Move a file to the bin and tell where Windows keeps it there (`$Recycle.Bin\...\$R....mp3`).
+#[cfg(target_os = "windows")]
+pub fn recycle(path: &Path) -> Result<Option<PathBuf>, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use windows::core::{implement, Ref, Result as WinResult, HRESULT, HSTRING, PCWSTR};
     use windows::Win32::Foundation::E_ABORT;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, IBindCtx, CLSCTX_ALL,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, CLSCTX_ALL,
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
         FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
         IShellItem, SHCreateItemFromParsingName, FOFX_EARLYFAILURE, FOF_ALLOWUNDO, FOF_NO_UI,
-        TSF_DELETE_RECYCLE_IF_POSSIBLE,
+        SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
     };
 
     /// Windows says just before deleting whether the file will really go to the bin; stop it if not.
     #[implement(IFileOperationProgressSink)]
-    struct RecycleOnly(Arc<AtomicBool>);
+    struct RecycleOnly(Arc<AtomicBool>, Arc<Mutex<Option<PathBuf>>>);
 
     #[allow(non_snake_case)]
     impl IFileOperationProgressSink_Impl for RecycleOnly_Impl {
@@ -42,7 +47,17 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
         fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> WinResult<()> { Ok(()) }
         fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> WinResult<()> { Ok(()) }
         fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> WinResult<()> { Ok(()) }
-        fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, _: HRESULT, _: Ref<IShellItem>) -> WinResult<()> { Ok(()) }
+        fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, _: HRESULT, in_bin: Ref<IShellItem>) -> WinResult<()> {
+            if let Some(item) = in_bin.as_ref() {
+                unsafe {
+                    let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    let path = name.to_string().ok().map(PathBuf::from);
+                    CoTaskMemFree(Some(name.0 as *const _));
+                    *self.1.lock().unwrap_or_else(|e| e.into_inner()) = path;
+                }
+            }
+            Ok(())
+        }
         fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> WinResult<()> { Ok(()) }
         fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> WinResult<()> { Ok(()) }
         fn UpdateProgress(&self, _: u32, _: u32) -> WinResult<()> { Ok(()) }
@@ -59,13 +74,14 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     };
 
     let no_bin = Arc::new(AtomicBool::new(false));
+    let in_bin = Arc::new(Mutex::new(None));
     let run = || -> WinResult<()> {
         unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_EARLYFAILURE)?;
             let item: IShellItem =
                 SHCreateItemFromParsingName(&HSTRING::from(plain.as_str()), None::<&IBindCtx>)?;
-            let sink: IFileOperationProgressSink = RecycleOnly(no_bin.clone()).into();
+            let sink: IFileOperationProgressSink = RecycleOnly(no_bin.clone(), in_bin.clone()).into();
             op.DeleteItem(&item, &sink)?;
             op.PerformOperations()?;
             if op.GetAnyOperationsAborted()?.as_bool() {
@@ -86,11 +102,22 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     if path.exists() {
         return Err("Could not move to Recycle Bin: the file is in use.".into());
     }
+    let place = in_bin.lock().unwrap_or_else(|e| e.into_inner()).take();
+    Ok(place.filter(|p| p.is_file()))
+}
+
+/// Take a file out of the bin. It lies there under another name on the same drive, so this is a
+/// plain move; afterwards its `$I` note has to go, or the bin would list a file it no longer has.
+pub fn restore(in_bin: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(in_bin, target)?;
+    if let Some(name) = in_bin.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("$R")) {
+        let _ = std::fs::remove_file(in_bin.with_file_name(format!("$I{name}")));
+    }
     Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn move_to_recycle_bin(_: &Path) -> Result<(), String> {
+pub fn recycle(_: &Path) -> Result<Option<PathBuf>, String> {
     Err(NO_RECYCLE_BIN.into())
 }
 
@@ -103,14 +130,17 @@ mod tests {
         assert!(move_to_recycle_bin(Path::new(r"C:\phazmo-no-such-file.mp3")).is_err());
     }
 
-    /// Puts one tiny file into the real Recycle Bin, so it only runs on request.
+    /// Puts one tiny file into the real Recycle Bin and takes it back, so it only runs on request.
     #[test]
     #[ignore]
     fn moves_a_file_to_the_bin() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("phazmo recycle test żółw.mp3");
         std::fs::write(&file, b"test").unwrap();
-        move_to_recycle_bin(&file.canonicalize().unwrap()).unwrap();
+        let in_bin = recycle(&file.canonicalize().unwrap()).unwrap().expect("path in the bin");
         assert!(!file.exists());
+        restore(&in_bin, &file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"test");
+        assert!(!in_bin.exists());
     }
 }
