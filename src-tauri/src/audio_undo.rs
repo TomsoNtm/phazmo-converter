@@ -6,7 +6,8 @@
 
 use crate::batch_tags::{BatchReport, FileResult};
 use crate::recycle::{self, NO_RECYCLE_BIN};
-use crate::storage::{config::app_config_dir, json_file};
+use crate::storage::config::app_config_dir;
+use crate::storage::json_file::{self, Loaded};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -65,9 +66,12 @@ impl Store {
         self.dir.join("audio_undo.json")
     }
 
-    fn load(&self) -> Vec<Entry> {
-        let file = self.file();
-        json_file::load(&file).and_then(|text| json_file::parse_or_back_up(&file, &text)).unwrap_or_default()
+    fn load(&self) -> Result<Vec<Entry>, String> {
+        match json_file::load_json(&self.file()) {
+            Loaded::Value(entries) => Ok(entries),
+            Loaded::Missing | Loaded::Broken(_) => Ok(Vec::new()),
+            Loaded::Unread => Err("The undo list is used by another program. Nothing was changed, try again.".into()),
+        }
     }
 
     fn save(&self, entries: &mut Vec<Entry>) -> Result<(), String> {
@@ -108,6 +112,7 @@ impl Store {
     /// Put the finished file `new` in the place of `old`. On any error `old` is still there.
     fn replace(&self, new: &Path, old: &Path, action: &str) -> Result<(), String> {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.load()?;
         let size = std::fs::metadata(old).map_err(|e| e.to_string())?.len();
         let (kept, in_bin) = match (self.recycle)(old) {
             Ok(place) => (place, true),
@@ -129,7 +134,6 @@ impl Store {
         }
         // Windows did not name the place: the file is in the bin, but only the user can take it back
         if let Some(kept) = kept {
-            let mut entries = self.load();
             let path = old.to_string_lossy().into_owned();
             entries.push(Entry { path, action: action.into(), time_ms: now_ms(), kept, in_bin, size });
             // The new file is in place and the original is safe, so a failed note is not an error
@@ -141,7 +145,7 @@ impl Store {
     /// Bring back what was in `path` before its last change.
     fn undo(&self, path: &str) -> Result<(), String> {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut entries = self.load();
+        let mut entries = self.load()?;
         let Some(index) = entries.iter().rposition(|e| same_path(&e.path, path)) else {
             return Err("There is nothing to undo for this file.".into());
         };
@@ -222,12 +226,12 @@ pub struct AudioUndoItem {
 pub async fn list_audio_undo() -> Result<Vec<AudioUndoItem>, String> {
     tokio::task::spawn_blocking(|| {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let entries = Store::app().load();
+        let entries = Store::app().load()?;
         let usable = entries.into_iter().rev().filter(Entry::available);
-        usable.map(|e| AudioUndoItem { path: e.path, action: e.action, time_ms: e.time_ms }).collect()
+        Ok(usable.map(|e| AudioUndoItem { path: e.path, action: e.action, time_ms: e.time_ms }).collect())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 /// Undo the last Trim, Normalize or audio replacement of each file.
@@ -297,7 +301,7 @@ mod tests {
             std::fs::write(&song, "original").unwrap();
             assert!(store.replace(&dir.path().join("missing.mp3"), &song, "trim").is_err());
             assert_eq!(read(&song), "original");
-            assert!(store.load().is_empty());
+            assert!(store.load().unwrap().is_empty());
         }
     }
 
@@ -325,7 +329,7 @@ mod tests {
         std::fs::write(&work, "edited!").unwrap();
         store.replace(&work, &song, "trim").unwrap();
         assert_eq!(read(&song), "edited!");
-        assert!(store.load()[0].in_bin);
+        assert!(store.load().unwrap()[0].in_bin);
         std::fs::remove_file(&song).unwrap();
         store.undo(&song.to_string_lossy()).unwrap();
         assert_eq!(read(&song), "original");

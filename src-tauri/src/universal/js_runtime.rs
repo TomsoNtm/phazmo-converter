@@ -1,8 +1,8 @@
 //! Managed QuickJS-ng runtime. yt-dlp needs a JavaScript runtime for every YouTube client except
 //! visionos; Node.js is preferred when installed (yt-dlp ranks it higher), this covers everyone else.
 
+use crate::universal::checksum::{self, sha256_hex};
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,10 +25,6 @@ fn qjs_path() -> PathBuf {
     crate::universal::ytdlp::local_ytdlp_path().with_file_name("qjs.exe")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{:02x}", b)).collect()
-}
-
 fn is_pinned_build(bytes: &[u8]) -> bool {
     bytes.len() == QJS_SIZE && sha256_hex(bytes) == QJS_SHA256
 }
@@ -45,32 +41,8 @@ async fn verified(path: &Path) -> Option<PathBuf> {
 }
 
 async fn install(http: &Client, path: &Path) -> Result<(), String> {
-    let bytes = http
-        .get(QJS_URL)
-        .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION")))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !is_pinned_build(&bytes) {
-        return Err("QuickJS download failed verification".into());
-    }
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_file_name(format!("qjs.{}.tmp", uuid::Uuid::new_v4()));
-    let res = match tokio::fs::write(&tmp, &bytes).await {
-        Ok(()) => tokio::fs::rename(&tmp, path).await,
-        Err(e) => Err(e),
-    };
-    if res.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    res.map_err(|e| e.to_string())
+    let bytes = checksum::download(http, QJS_URL, QJS_SHA256).await?;
+    checksum::replace_file(path, &bytes).await
 }
 
 async fn ensure_at(http: &Client, path: &Path) -> Option<PathBuf> {
@@ -130,11 +102,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hashes_and_rejects_anything_but_the_pinned_build() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+    fn rejects_anything_but_the_pinned_build() {
         assert!(!is_pinned_build(b""));
         assert!(!is_pinned_build(&vec![0u8; QJS_SIZE]));
     }

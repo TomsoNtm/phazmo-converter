@@ -4,6 +4,7 @@ use crate::models::{
 };
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
 use crate::trace;
+use crate::universal::checksum;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::js_runtime;
 use crate::universal::matches::{self, SourceMatch};
@@ -32,7 +33,18 @@ pub fn local_ytdlp_path() -> PathBuf {
         })
 }
 
-static YTDLP_DL_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+/// Serializes yt-dlp downloads and remembers when the last one failed.
+static YTDLP_DL_LOCK: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+const UPDATE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Download yt-dlp and replace `local` only if the file matches the checksum its authors published.
+async fn install_ytdlp(http: &Client, release: &str, local: &Path) -> Result<(), String> {
+    let file = if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" };
+    let bytes = checksum::download_ytdlp(http, release, file).await?;
+    checksum::replace_file(local, &bytes)
+        .await
+        .map_err(|e| format!("Failed replacing yt-dlp (close active downloads first): {}", e))
+}
 
 pub(crate) fn is_ytdlp_fresh(local: &Path) -> bool {
     if !local.exists() {
@@ -55,39 +67,18 @@ pub async fn ensure_ytdlp(http: &Client) -> Result<String, String> {
         return Ok(local.to_string_lossy().to_string());
     }
 
-    let lock = YTDLP_DL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
+    let mut last_failure = YTDLP_DL_LOCK.lock().await;
 
     // Re-check after acquiring lock in case another task just downloaded it
     if is_ytdlp_fresh(&local) {
         return Ok(local.to_string_lossy().to_string());
     }
 
-    // Download/refresh latest official standalone yt-dlp into %APPDATA%/SoundDrop/bin/yt-dlp.exe
-    if let Some(parent) = local.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let dl_url = if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    };
-    if let Ok(resp) = http.get(dl_url).send().await {
-        if let Ok(ok_resp) = resp.error_for_status() {
-            if let Ok(bytes) = ok_resp.bytes().await {
-                if bytes.len() > 1_000_000 {
-                    let tmp = local.with_file_name(format!("yt-dlp.{}.tmp", uuid::Uuid::new_v4()));
-                    if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                        if tokio::fs::rename(&tmp, &local).await.is_ok() {
-                            return Ok(local.to_string_lossy().to_string());
-                        }
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                    } else {
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                    }
-                }
-            }
-        }
+    // An old copy still works, so a failed update is not repeated for every queued track
+    let recently_failed = last_failure.is_some_and(|t| t.elapsed() < UPDATE_COOLDOWN);
+    if !(local.exists() && recently_failed) {
+        let res = install_ytdlp(http, checksum::YTDLP_RELEASE, &local).await;
+        *last_failure = res.is_err().then(Instant::now);
     }
 
     if local.exists() {
@@ -130,40 +121,9 @@ pub async fn get_ytdlp_version() -> Option<String> {
 }
 
 pub async fn force_update_ytdlp(http: &Client) -> Result<String, String> {
-    let local = local_ytdlp_path();
-    if let Some(parent) = local.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let dl_url = if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    };
-    let resp = http
-        .get(dl_url)
-        .send()
-        .await
-        .map_err(|e| format!("Network error downloading yt-dlp: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub download failed: {}", e))?;
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading yt-dlp binary: {}", e))?;
-    if bytes.len() < 1_000_000 {
-        return Err("Downloaded yt-dlp binary looks incomplete.".into());
-    }
-    let lock = YTDLP_DL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
-    let tmp = local.with_file_name(format!("yt-dlp.{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("Failed writing yt-dlp: {}", e));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, &local).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(format!("Failed replacing yt-dlp.exe (close active downloads first): {}", e));
-    }
+    let mut last_failure = YTDLP_DL_LOCK.lock().await;
+    install_ytdlp(http, checksum::YTDLP_RELEASE, &local_ytdlp_path()).await?;
+    *last_failure = None;
     Ok(get_ytdlp_version().await.unwrap_or_else(|| "latest".into()))
 }
 
@@ -2425,6 +2385,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_ytdlp_with_wrong_checksum_keeps_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("yt-dlp.exe");
+        std::fs::write(&local, b"old").unwrap();
+        let sum = checksum::sha256_hex(b"new");
+        let list = format!("{sum}  yt-dlp.exe\n{sum}  yt-dlp\n");
+        let http = Client::new();
+
+        let files = |body: &[u8]| vec![("SHA2-256SUMS", list.clone().into_bytes()), ("yt-dlp.exe", body.to_vec()), ("yt-dlp", body.to_vec())];
+        let base = checksum::serve_for_test(files(b"tampered")).await;
+        assert!(install_ytdlp(&http, &base, &local).await.is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let base = checksum::serve_for_test(files(b"new")).await;
+        install_ytdlp(&http, &base, &local).await.unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"new");
+    }
 
     #[test]
     fn test_review_names_what_is_doubtful() {

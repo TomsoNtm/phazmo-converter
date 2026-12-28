@@ -546,6 +546,10 @@ mod tests {
             assert_eq!(format_name(&parse_template(template).unwrap(), &song).unwrap(), "OKI - SIRI {artist}");
         }
         assert_eq!(format_name(&parse_template("{track} {year}").unwrap(), &song).unwrap(), "03 2024");
+        // Tags can hold anything, but the result must stay a plain file name
+        let odd = format_name(&parse_template("{artist} - {title}").unwrap(), &tags("a/b\\..\\c: d?", "", "", 0, 0)).unwrap();
+        assert!(!odd.is_empty() && !odd.contains(['/', '\\', ':', '?']), "{odd}");
+        assert_eq!(format_name(&parse_template("{track} {title}").unwrap(), &tags("Song", "", "", 0, 0)).unwrap(), "Song");
         assert_eq!(format_name(&parse_template("{album}").unwrap(), &TagEdit::default()), None);
     }
 

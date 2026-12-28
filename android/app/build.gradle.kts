@@ -82,5 +82,7 @@ dependencies {
   implementation(libs.youtubedl.android.ffmpeg)
 
   testImplementation(libs.junit)
+  // android.jar only has empty org.json stubs in unit tests
+  testImplementation(libs.json)
   testImplementation(libs.kotlinx.coroutines.test)
 }

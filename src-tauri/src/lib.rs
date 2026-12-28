@@ -2,6 +2,7 @@ pub mod audio_undo;
 pub mod batch_tags;
 pub mod beam;
 pub mod downloader;
+pub mod lan;
 pub mod library_export;
 pub mod local_media;
 pub mod models;
@@ -309,6 +310,7 @@ async fn resolve_url(
     } else {
         None
     };
+    state.archive.write().await.reload_if_unread();
     let archive_r = state.archive.read().await;
     let dup_count = archive_r.annotate_tracks(&mut result.tracks, &PathBuf::from(&out_dir), pl_sub);
     result.duplicate_count = dup_count;
@@ -431,13 +433,34 @@ async fn save_queue(base: Option<String>, state: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn load_queue() -> (Option<String>, Option<String>) {
-    let (base, state) = queue_file_paths();
-    (storage::json_file::load(&base), storage::json_file::load(&state))
+    tokio::task::spawn_blocking(|| {
+        let (base, state) = queue_file_paths();
+        let saved = (storage::json_file::load(&base), storage::json_file::load(&state));
+        // The two files belong together: without one, the other must not be used or replaced
+        if storage::json_file::is_unread(&base) || storage::json_file::is_unread(&state) {
+            storage::json_file::set_unread(&base, true);
+            storage::json_file::set_unread(&state, true);
+            return (None, None);
+        }
+        (saved.0.value(), saved.1.value())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Problems with the settings or history files found at start.
+#[tauri::command]
+fn get_storage_notices() -> Vec<String> {
+    storage::json_file::notices()
 }
 
 #[tauri::command]
 async fn clear_saved_queue() {
     let (base, state) = queue_file_paths();
+    // A queue that could not be read is still the user's
+    if storage::json_file::is_unread(&base) || storage::json_file::is_unread(&state) {
+        return;
+    }
     let _ = tokio::fs::remove_file(base).await;
     let _ = tokio::fs::remove_file(state).await;
 }
@@ -2218,6 +2241,11 @@ async fn stop_beam_server(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_beam_status(state: State<'_, AppState>) -> Result<Option<beam::BeamStatus>, String> {
+    Ok(state.beam.status().await)
+}
+
+#[tauri::command]
 async fn find_local_file_in_library(
     state: State<'_, AppState>,
     filename: String,
@@ -3013,6 +3041,7 @@ pub fn run() {
             write_playlist_file,
             get_library_cover,
             clear_duplicate_archive,
+            get_storage_notices,
             fetch_waveform,
             compute_waveform_peaks,
             load_audio_preview,
@@ -3065,6 +3094,7 @@ pub fn run() {
             detect_track_chapters,
             start_beam_server,
             stop_beam_server,
+            get_beam_status,
             stage_dropped_local_file,
             find_local_file_in_library,
             check_app_update,

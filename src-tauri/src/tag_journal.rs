@@ -68,8 +68,10 @@ fn load_all(dir: &Path) -> Vec<Journal> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .map(|e| e.path())
+        // A damaged journal is renamed to `<id>.corrupt-<time>.json`
+        .filter(|p| p.extension().is_some_and(|x| x == "json") && !p.to_string_lossy().contains(".corrupt-"))
+        .filter_map(|p| json_file::load_json(&p).value())
         .collect();
     all.sort_by_key(|j| std::cmp::Reverse(j.time_ms));
     all

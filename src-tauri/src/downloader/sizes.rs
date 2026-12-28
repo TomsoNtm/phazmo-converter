@@ -50,10 +50,7 @@ fn guess_kbps(format: &AudioFormat, quality: &AudioQuality) -> f64 {
 
 impl SizeModel {
     pub fn load() -> Self {
-        let path = file_path();
-        json_file::load(&path)
-            .and_then(|content| json_file::parse_or_back_up(&path, &content))
-            .unwrap_or_default()
+        json_file::load_json(&file_path()).value().unwrap_or_default()
     }
 
     pub fn save(&self) {
