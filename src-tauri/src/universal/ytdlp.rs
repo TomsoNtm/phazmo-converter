@@ -1209,7 +1209,7 @@ fn extract_embed_cover(ent: &Value) -> Option<String> {
     None
 }
 
-fn extract_spotify_track_id(uri_or_url: &str) -> Option<String> {
+pub(crate) fn extract_spotify_track_id(uri_or_url: &str) -> Option<String> {
     let s = uri_or_url.trim();
     if let Some(rest) = s.strip_prefix("spotify:track:") {
         let id = rest.split([':', '?', '#']).next().unwrap_or("").trim();

@@ -16,6 +16,7 @@ use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::arch6::{AGE_RESTRICTED, TRY_LATER};
 use crate::universal::cancelled;
 use crate::universal::matches::{self, SourceMatch};
+use crate::universal::recording_check;
 use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_url};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -481,13 +482,12 @@ async fn fetch_lrclib_lyrics(
         .filter(|s| !s.is_empty())
 }
 
+type Trim = (Option<f64>, Option<f64>);
+
 /// Query SponsorBlock public API for `music_offtopic` segments (YouTube talking intros/outros).
 /// Runs concurrently with audio download (~0 ms extra latency) and fails silently on 404/network errors.
-async fn fetch_sponsorblock_trim(
-    http: &reqwest::Client,
-    video_id: &str,
-    duration_sec: f64,
-) -> (Option<f64>, Option<f64>) {
+/// `wanted_sec`: length of the song in its catalog; None for a link the user pasted.
+async fn fetch_sponsorblock_trim(http: &reqwest::Client, video_id: &str, video_sec: Option<f64>, wanted_sec: Option<f64>) -> Trim {
     let url = format!(
         "https://sponsor.ajay.app/api/skipSegments?videoID={}&category=music_offtopic",
         video_id
@@ -502,29 +502,37 @@ async fn fetch_sponsorblock_trim(
         Ok(r) if r.status().is_success() => r,
         _ => return (None, None),
     };
-    let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await else {
-        return (None, None);
-    };
+    let segments = resp.json::<Vec<serde_json::Value>>().await.unwrap_or_default();
+    sponsorblock_trim(&segments, video_sec, wanted_sec)
+}
+
+fn sponsorblock_trim(segments: &[serde_json::Value], video_sec: Option<f64>, wanted_sec: Option<f64>) -> Trim {
+    let measured = segments.iter().filter_map(|s| s["videoDuration"].as_f64()).find(|d| *d > 0.0);
+    let video_sec = measured.or(video_sec).unwrap_or(0.0);
     let mut trim_start: Option<f64> = None;
     let mut trim_end: Option<f64> = None;
-    for item in arr {
-        let Some(seg) = item["segment"].as_array() else { continue };
-        let (Some(s), Some(e)) = (seg.first().and_then(|v| v.as_f64()), seg.get(1).and_then(|v| v.as_f64())) else {
-            continue;
-        };
+    for item in segments {
+        let (Some(s), Some(e)) = (item["segment"][0].as_f64(), item["segment"][1].as_f64()) else { continue };
         if e <= s + 1.0 {
             continue;
         }
         // Intro segment starting near 0s
-        if s <= 2.5 && (duration_sec <= 0.0 || e < duration_sec * 0.45) {
+        if s <= 2.5 && (video_sec <= 0.0 || e < video_sec * 0.45) {
             trim_start = Some(trim_start.map_or(e, |cur| cur.max(e)));
         }
         // Outro segment ending near track end
-        if duration_sec > 20.0 && e >= duration_sec - 3.5 && s > duration_sec * 0.55 {
+        if video_sec > 20.0 && e >= video_sec - 3.5 && s > video_sec * 0.55 {
             trim_end = Some(trim_end.map_or(s, |cur| cur.min(s)));
         }
     }
-    (trim_start, trim_end)
+    let Some(wanted) = wanted_sec else { return (trim_start, trim_end) };
+    if video_sec <= 0.0 {
+        return (None, None);
+    }
+    // The album version may have the same intro or ending, so only a cut that brings its length closer is made
+    let off = |(start, end): &Trim| (end.unwrap_or(video_sec) - start.unwrap_or(0.0) - wanted).abs();
+    let choices = [(None, None), (trim_start, None), (None, trim_end), (trim_start, trim_end)];
+    choices.into_iter().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or_default()
 }
 
 /// The audio of a track as it came from the service.
@@ -549,7 +557,7 @@ struct Source {
     codec: StreamCodec,
     artwork: Option<Vec<u8>>,
     /// Start and end of the music according to SponsorBlock.
-    music: (Option<f64>, Option<f64>),
+    music: Trim,
 }
 
 /// The streams of a track, best one first.
@@ -591,8 +599,8 @@ where
         age.is_some_and(|age| age.as_secs() < 7200)
     };
     let match_spec = first.url.strip_prefix("ytmatch::");
-    // A song without a known length has to be marked for checking, which needs its match
-    let is_match_forgotten = match_spec.is_some_and(|spec| spec.ends_with("|||") && matches::lookup(spec).is_none());
+    // Only doubtful matches are forgotten after a restart, and those have to be checked again
+    let is_match_forgotten = match_spec.is_some_and(|spec| matches::lookup(spec).is_none());
     if !is_match_forgotten && cached.exists() && (shared.as_ref().is_some_and(|s| s.is_ready) || is_recent(&cached)) {
         // The temp folder is cleaned after 30 minutes; a file waiting for FFmpeg must survive that
         let file = InUse::new(&cached);
@@ -603,9 +611,16 @@ where
         if let Some(spec) = match_spec {
             *job.source() = matches::lookup(spec);
         }
-        let artwork = cover(batch, track).await;
-        let codec = detect_downloaded_codec(&cached, first.codec.clone());
-        return Ok(Source { file: SourceFile::Kept(file), codec, artwork, music: (None, None) });
+        let checked = async {
+            let (Some(spec), Some(doubtful)) = (match_spec, doubtful_match(job)) else { return Ok(None) };
+            let sample = recording_check::fetch_sample(&batch.sc.http, &batch.ffmpeg_path, &doubtful).await;
+            let Some(sample) = sample else { return Ok(None) };
+            check_recording(batch, job, spec, &sample, &cached).await
+        };
+        let (artwork, better) = tokio::join!(cover(batch, track), checked);
+        let file = better?.map_or(SourceFile::Kept(file), SourceFile::Own);
+        let codec = detect_downloaded_codec(file.path(), first.codec.clone());
+        return Ok(Source { file, codec, artwork, music: (None, None) });
     }
 
     let raw = TempFile::new(temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
@@ -671,26 +686,12 @@ where
 
     let started = Instant::now();
     let switched_source = AtomicBool::new(false);
-    let progress = || {
-        let (batch, job) = (batch.clone(), job.clone());
-        move |pct: f32, mbps: f32| batch.report_progress(&job, "downloading", pct * 0.8, mbps, None, None)
-    };
+    let doubtful = doubtful_match(job);
     let download = async {
         let mut url = page_url.clone();
         let mut refused: Vec<String> = Vec::new();
         loop {
-            // Arch 6 / 5 / 4 Hyper-Engine (pure Rust, then the warm in-RAM daemon)
-            let fast = daemon.fast_download_audio(&sc.http, &url, raw.path(), cancel.clone(), progress()).await;
-            let Err(fast_err) = fast else { return Ok(()) };
-            job.check_cancelled()?;
-            // Final safety-net fallback to yt-dlp.exe CLI
-            let cookies = Some(req.yt_cookies_browser.as_str()).filter(|c| !c.trim().is_empty());
-            let res = if cookies.is_none() && fast_err.contains(AGE_RESTRICTED) {
-                Err("This video is age-restricted (Sign in to confirm your age).".to_string())
-            } else {
-                download_with_ytdlp(&sc.http, &url, raw.path(), true, cookies, cancel.clone(), progress()).await
-            };
-            let Err(err) = res else { return Ok(()) };
+            let Err(err) = download_page_audio(batch, job, &url, raw.path()).await else { return Ok(()) };
 
             // An age-restricted or removed video: the same song usually has another upload
             let Some(spec) = match_spec else { return Err(err) };
@@ -698,7 +699,7 @@ where
                 return Err(err);
             }
             matches::forget(spec, &url);
-            refused.push(crate::universal::arch6::extract_youtube_video_id(&url).unwrap_or_else(|| url.clone()));
+            refused.push(page_id(&url));
             let other = job.unless_cancelled(resolve_ytmatch_url(&sc.http, Some(daemon), spec, &refused)).await?;
             trace::event("other_source", json!({ "url": other.as_ref().ok().map(|m| &m.url), "error": other.as_ref().err() }));
             let Ok(other) = other else { return Err(err) };
@@ -716,14 +717,29 @@ where
         let has_manual_trim = effective_trim(job.item.trim_start_sec, job.item.trim_end_sec) != (None, None);
         if req.sponsorblock_enabled && !has_manual_trim {
             if let Some(vid) = crate::universal::arch6::extract_youtube_video_id(&page_url) {
-                return fetch_sponsorblock_trim(&sc.http, &vid, track.duration_ms as f64 / 1000.0).await;
+                let seconds = track.duration_ms as f64 / 1000.0;
+                let (video_sec, wanted_sec) = match match_spec {
+                    Some(_) => (job.source().as_ref().and_then(|m| m.duration_sec), Some(seconds).filter(|s| *s > 0.0)),
+                    None => (Some(seconds), None),
+                };
+                return fetch_sponsorblock_trim(&sc.http, &vid, video_sec, wanted_sec).await;
             }
         }
         (None, None)
     };
-    let (downloaded, artwork, music) = tokio::join!(download, cover(batch, track), sponsorblock);
+    let sample = async {
+        recording_check::fetch_sample(&sc.http, &batch.ffmpeg_path, &doubtful?).await
+    };
+    let (downloaded, artwork, music, sample) = tokio::join!(download, cover(batch, track), sponsorblock, sample);
     trace::event("slot", json!({ "ms": trace::ms(started) })); // download + cover + SponsorBlock
     downloaded?;
+    let mut raw = raw;
+    if let Some((spec, sample)) = match_spec.zip(sample) {
+        if let Some(better) = check_recording(batch, job, spec, &sample, raw.path()).await? {
+            raw = better;
+            switched_source.store(true, Ordering::Relaxed);
+        }
+    }
     Ok(Source {
         codec: detect_downloaded_codec(raw.path(), StreamCodec::Original),
         file: SourceFile::Own(raw),
@@ -731,6 +747,86 @@ where
         // SponsorBlock times belong to the first video only
         music: if switched_source.load(Ordering::Relaxed) { (None, None) } else { music },
     })
+}
+
+/// One page with every download method, the fastest first.
+async fn download_page_audio<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, url: &str, to: &Path) -> Result<(), String>
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let Batch { sc, daemon, req, .. } = &**batch;
+    let progress = || {
+        let (batch, job) = (batch.clone(), job.clone());
+        move |pct: f32, mbps: f32| batch.report_progress(&job, "downloading", pct * 0.8, mbps, None, None)
+    };
+    // Arch 6 / 5 / 4 Hyper-Engine (pure Rust, then the warm in-RAM daemon)
+    let fast = daemon.fast_download_audio(&sc.http, url, to, job.cancel.clone(), progress()).await;
+    let Err(fast_err) = fast else { return Ok(()) };
+    job.check_cancelled()?;
+    // Final safety-net fallback to yt-dlp.exe CLI
+    let cookies = Some(req.yt_cookies_browser.as_str()).filter(|c| !c.trim().is_empty());
+    if cookies.is_none() && fast_err.contains(AGE_RESTRICTED) {
+        return Err("This video is age-restricted (Sign in to confirm your age).".to_string());
+    }
+    download_with_ytdlp(&sc.http, url, to, true, cookies, job.cancel.clone(), progress()).await
+}
+
+/// Link of the wanted song, when its automatic match has something questionable about it. A track the user already
+/// cut or faded stays with the recording they heard.
+fn doubtful_match(job: &Job) -> Option<String> {
+    let item = &job.item;
+    let is_edited = [item.trim_start_sec, item.trim_end_sec, item.fade_in_sec, item.fade_out_sec].iter().any(Option::is_some);
+    let is_doubtful = job.source().as_ref().is_some_and(|m| !m.reasons.is_empty() && !m.confirmed);
+    (is_doubtful && !is_edited).then(|| item.track.permalink_url.clone())
+}
+
+/// Compares a doubtful download with the sample of the wanted song. When it is another song, up to two other
+/// uploads are tried. One is returned only if it sounds right; otherwise the first stays, marked for checking.
+async fn check_recording<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, spec: &str, sample: &[u32], file: &Path) -> Result<Option<TempFile>, String>
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let Some(mut first) = job.source().clone() else { return Ok(None) };
+    let is_right = |path: PathBuf| async move {
+        job.unless_cancelled(recording_check::is_same_recording(&batch.ffmpeg_path, &path, sample)).await
+    };
+    let accept = |mut found: SourceMatch| {
+        recording_check::approve(&mut found);
+        matches::remember(spec, &found, found.reasons.is_empty() && found.duration_sec.is_some());
+        *job.source() = Some(found);
+    };
+    match is_right(file.to_path_buf()).await? {
+        None => return Ok(None),
+        Some(true) => {
+            accept(first);
+            return Ok(None);
+        }
+        Some(false) => {}
+    }
+
+    let mut wrong = vec![page_id(&first.url)];
+    for _ in 0..2 {
+        let other = job.unless_cancelled(resolve_ytmatch_url(&batch.sc.http, Some(&batch.daemon), spec, &wrong)).await?;
+        trace::event("other_recording", json!({ "url": other.as_ref().ok().map(|m| &m.url), "error": other.as_ref().err() }));
+        let Ok(other) = other else { break };
+        wrong.push(page_id(&other.url));
+        let raw = TempFile::new(temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
+        let downloaded = download_page_audio(batch, job, &other.url, raw.path()).await;
+        job.check_cancelled()?;
+        if downloaded.is_ok() && is_right(raw.path().to_path_buf()).await? == Some(true) {
+            accept(other);
+            return Ok(Some(raw));
+        }
+    }
+    recording_check::mark_wrong(&mut first);
+    matches::remember(spec, &first, false);
+    *job.source() = Some(first);
+    Ok(None)
+}
+
+/// How a page is named in the list of uploads that must not be picked again.
+fn page_id(url: &str) -> String {
+    crate::universal::arch6::extract_youtube_video_id(url).unwrap_or_else(|| url.to_string())
 }
 
 /// SoundCloud: the best stream that still has a working address.
@@ -989,6 +1085,20 @@ fn is_video_unavailable(err: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sponsorblock_cut_has_to_bring_the_length_closer() {
+        let part = |s: f64, e: f64, video: f64| json!({ "segment": [s, e], "videoDuration": video });
+        // The album version has the same ending
+        let hidden = [part(265.4, 290.0, 289.5)];
+        assert_eq!(sponsorblock_trim(&hidden, None, Some(289.5)), (None, None));
+        assert_eq!(sponsorblock_trim(&hidden, None, None), (None, Some(265.4)), "a pasted link is cut as before");
+        // A label's intro that is not in the song
+        assert_eq!(sponsorblock_trim(&[part(0.0, 7.5, 874.7)], None, Some(867.0)), (Some(7.5), None));
+        // Only the end is extra
+        assert_eq!(sponsorblock_trim(&[part(0.0, 11.7, 153.9), part(148.0, 153.9, 0.0)], None, Some(148.0)), (None, Some(148.0)));
+        assert_eq!(sponsorblock_trim(&[part(0.0, 7.5, 0.0)], None, Some(867.0)), (None, None), "length of the video unknown");
+    }
 
     #[test]
     fn test_only_a_missing_video_switches_the_source() {

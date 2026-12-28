@@ -49,8 +49,19 @@ fn length_and_query(path: &Path) -> (u64, String) {
 
 /// Chromaprint of the first minute, in the form AcoustID takes.
 async fn fingerprint(path: &Path) -> Option<String> {
-    let mut cmd = background_ffmpeg(&detect_ffmpeg().await.path?);
-    cmd.args(["-loglevel", "error", "-t", "60", "-i"]).arg(path);
+    let raw = raw_fingerprint(&detect_ffmpeg().await.path?, path, Some(60)).await?;
+    let packed = rusty_chromaprint::FingerprintCompressor::from(&rusty_chromaprint::Configuration::preset_test2()).compress(&raw);
+    Some(encode_base64(&packed).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string())
+}
+
+/// Chromaprint of a file or of its first `seconds`.
+pub async fn raw_fingerprint(ffmpeg: &str, path: &Path, seconds: Option<u32>) -> Option<Vec<u32>> {
+    let mut cmd = background_ffmpeg(ffmpeg);
+    cmd.args(["-loglevel", "error"]);
+    if let Some(seconds) = seconds {
+        cmd.args(["-t", &seconds.to_string()]);
+    }
+    cmd.arg("-i").arg(path).arg("-vn");
     let out = cmd.args(["-ac", "1", "-ar", "11025", "-f", "s16le", "pipe:1"]).output().await.ok()?;
     if !out.status.success() || out.stdout.len() < 4096 {
         return None;
@@ -62,9 +73,7 @@ async fn fingerprint(path: &Path) -> Option<String> {
         printer.start(11025, 1).ok()?;
         printer.consume(&samples);
         printer.finish();
-        let raw = Some(printer.fingerprint()).filter(|raw| !raw.is_empty())?;
-        let packed = rusty_chromaprint::FingerprintCompressor::from(&config).compress(raw);
-        Some(encode_base64(&packed).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string())
+        Some(printer.fingerprint().to_vec()).filter(|raw| !raw.is_empty())
     };
     tokio::task::spawn_blocking(print).await.ok().flatten()
 }
