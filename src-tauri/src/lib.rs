@@ -1,24 +1,32 @@
+pub mod audio_undo;
+pub mod batch_tags;
 pub mod beam;
 pub mod clips;
 pub mod downloader;
 pub mod lan;
+pub mod library_export;
 pub mod local_media;
 pub mod models;
 pub mod recycle;
 pub mod report;
 pub mod soundcloud;
 pub mod storage;
+pub mod tag_journal;
+pub mod tempo_key;
 pub mod trace;
 pub mod tracklist;
 pub mod universal;
+pub mod usb_export;
 
 use crate::downloader::control::QueueControl;
 use crate::downloader::engine::run_download_batch;
 use crate::downloader::ffmpeg::{detect_ffmpeg, download_ffmpeg, effective_trim, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::metadata::{
-    carry_over_id3v2, format_for_ext, read_existing_tags, update_metadata, ExistingTags,
+    carry_over_id3v2, edit_tags, format_for_ext, musical_tags, open_tagged, read_existing_tags, update_metadata,
+    ExistingTags, TagEdit,
 };
+use crate::downloader::musical_key;
 use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
 use crate::downloader::workfiles::{is_in_use, InUse, WORK_PREFIX};
@@ -230,6 +238,11 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     Ok(state.config.read().await.clone())
 }
 
+fn use_audio_settings(config: &AppConfig) {
+    downloader::musical_key::set_tag_style(config.key_tag);
+    downloader::analysis::set_bpm_range(&config.bpm_range);
+}
+
 #[tauri::command]
 async fn update_config(state: State<'_, AppState>, mut config: AppConfig) -> Result<AppConfig, String> {
     let mut guard = state.config.write().await;
@@ -241,6 +254,7 @@ async fn update_config(state: State<'_, AppState>, mut config: AppConfig) -> Res
         .map_err(|e| e.to_string())??;
     state.sc.set_oauth_token(config.oauth_token.clone()).await;
     universal::matches::set_enabled(config.remember_matches);
+    use_audio_settings(&config);
     *guard = config.clone();
     Ok(config)
 }
@@ -1171,10 +1185,7 @@ fn read_library_track(p: &std::path::Path, size_bytes: u64, modified_ms: u64) ->
         initial_key: None,
     };
     // Covers are loaded separately (`get_library_cover`), only for rows that are on screen
-    let tagged = lofty::probe::Probe::open(p)
-        .map(|pr| pr.options(ParseOptions::new().read_cover_art(false)))
-        .and_then(|pr| pr.read());
-    if let Ok(tagged) = tagged {
+    if let Ok((tagged, mp4_tempo)) = open_tagged(p, ParseOptions::new().read_cover_art(false)) {
         track.duration_sec = tagged.properties().duration().as_secs();
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(t) = tag.title().filter(|t| !t.trim().is_empty()) {
@@ -1184,7 +1195,8 @@ fn read_library_track(p: &std::path::Path, size_bytes: u64, modified_ms: u64) ->
             track.album = tag.album().map(|a| a.into_owned());
             track.year = tag.year();
             track.track_number = tag.track();
-            (track.bpm, track.initial_key) = crate::downloader::metadata::musical_tags(tag);
+            let (bpm, key) = musical_tags(tag, mp4_tempo);
+            (track.bpm, track.initial_key) = (bpm, key.map(|k| musical_key::label(&k)));
         }
     }
     track
@@ -1313,27 +1325,6 @@ mod lib_tests {
     fn test_explorer_select_keeps_flag_outside_quotes_for_spaces() {
         let arg = format_explorer_select_arg("C:/Users/tom/Music/Nie Jestes Nim.m4a");
         assert_eq!(arg, r#"/select,"C:\Users\tom\Music\Nie Jestes Nim.m4a""#);
-    }
-
-    #[test]
-    fn test_mp3tag_filename_to_tags_and_reverse() {
-        let m1 = parse_filename_by_template("OKI - SIRI", "{artist} - {title}");
-        assert_eq!(m1.get("artist").map(String::as_str), Some("OKI"));
-        assert_eq!(m1.get("title").map(String::as_str), Some("SIRI"));
-
-        let m2 = parse_filename_by_template("03 - Don Toliver - NEW LIFE - Bonus", "%track% - %artist% - %title%");
-        assert_eq!(m2.get("track").map(String::as_str), Some("03"));
-        assert_eq!(m2.get("artist").map(String::as_str), Some("Don Toliver"));
-        assert_eq!(m2.get("title").map(String::as_str), Some("NEW LIFE - Bonus"));
-
-        let stem = format_stem_from_tags("{artist} - {title}", "SIRI", "OKI", "ERA47", Some(2024), Some(3));
-        assert_eq!(stem, "OKI - SIRI");
-
-        // Tags can hold anything, but the result must stay a plain file name
-        let stem = format_stem_from_tags("{artist} - {title}", "a/b\\..\\c: d?", "", "", None, None);
-        assert!(!stem.is_empty() && !stem.contains(['/', '\\', ':', '?']), "{stem}");
-        assert_eq!(format_stem_from_tags("{track} {title}", "Song", "", "", None, None), "Song");
-        assert!(parse_filename_by_template("no dash here", "{artist} - {title}").is_empty());
     }
 
     #[test]
@@ -1473,7 +1464,7 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         let pm = p.clone();
         move || {
             let t = crate::downloader::metadata::read_existing_tags(&pm).track;
-            (t.bpm, t.initial_key)
+            (t.bpm, t.initial_key.map(|k| musical_key::label(&k)))
         }
     })
     .await
@@ -1659,6 +1650,9 @@ struct EditableFileTags {
     artist: String,
     album: String,
     year: Option<u32>,
+    bpm: Option<f64>,
+    /// Shown form, for example `8A (Am)`
+    initial_key: Option<String>,
     artwork_data_url: Option<String>,
 }
 
@@ -1675,13 +1669,13 @@ async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
         .to_string();
     tokio::task::spawn_blocking(move || {
         use lofty::prelude::*;
-        use lofty::probe::Probe;
         let mut title = stem;
         let mut artist = String::new();
         let mut album = String::new();
         let mut year = None;
+        let (mut bpm, mut initial_key) = (None, None);
         let mut artwork_data_url = None;
-        if let Ok(tagged) = Probe::open(&p).and_then(|pr| pr.read()) {
+        if let Ok((tagged, mp4_tempo)) = open_tagged(&p, lofty::config::ParseOptions::new()) {
             if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
                 if let Some(t) = tag.title() {
                     if !t.trim().is_empty() {
@@ -1695,6 +1689,7 @@ async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
                     album = al.into_owned();
                 }
                 year = tag.year();
+                (bpm, initial_key) = musical_tags(tag, mp4_tempo);
                 if let Some(pic) = tag.pictures().first() {
                     let data = pic.data();
                     if !data.is_empty() && data.len() <= 8 * 1024 * 1024 {
@@ -1714,6 +1709,8 @@ async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
             artist,
             album,
             year,
+            bpm,
+            initial_key: initial_key.map(|k| musical_key::label(&k)),
             artwork_data_url,
         })
     })
@@ -1741,7 +1738,7 @@ async fn save_file_tags(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let format = format_for_ext(&ext)
+    format_for_ext(&ext)
         .filter(|f| *f != AudioFormat::Wav)
         .ok_or_else(|| format!("Lossless tag editing is not supported for .{} files.", ext))?;
 
@@ -1761,7 +1758,7 @@ async fn save_file_tags(
         track.album = album.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
         track.year = year;
 
-        update_metadata(&p_clone, &format, &track, artwork.as_deref())
+        update_metadata(&p_clone, &track, artwork.as_deref())
         .map_err(|e| e.to_string())
     })
     .await
@@ -1804,6 +1801,14 @@ async fn save_file_tags(
         }
     }
 
+    if final_path != p {
+        let moved = [(p.clone(), final_path.clone())];
+        let _ = tokio::task::spawn_blocking(move || {
+            let _lock = tag_journal::lock();
+            tag_journal::files_moved(&tag_journal::app_dir(), "", &moved);
+        })
+        .await;
+    }
     let final_str = final_path.to_string_lossy().to_string();
     // Invalidate library cache entry so Library reloads updated tags/artwork/filename immediately
     let mut cache = state.library_cache.write().await;
@@ -1948,9 +1953,11 @@ async fn trim_local_file(
 
     // Re-apply preserved metadata & cover art onto the trimmed output and propagate any tag error
     let tmp_tag = tmp_out.clone();
-    let fmt_tag = format.clone();
     let tag_res = tokio::task::spawn_blocking(move || {
-        update_metadata(&tmp_tag, &fmt_tag, &existing.track, existing.artwork.as_deref())
+        if is_wav {
+            crate::downloader::ffmpeg::plain_wav_header(&tmp_tag)?;
+        }
+        update_metadata(&tmp_tag, &existing.track, existing.artwork.as_deref())
     })
     .await
     .map_err(|e| e.to_string());
@@ -1968,13 +1975,7 @@ async fn trim_local_file(
     }
 
     let final_path = if overwrite {
-        if let Err(e) = tokio::fs::rename(&tmp_out, &src).await {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(format!(
-                "Could not overwrite file (stop playback first): {}",
-                e
-            ));
-        }
+        overwrite_with_undo(&tmp_out, &src, "trim").await?;
         src.clone()
     } else {
         let mut candidate = parent.join(format!("{} (trimmed).{}", stem, out_ext));
@@ -1995,6 +1996,19 @@ async fn trim_local_file(
     cache.remove(&path);
     cache.remove(&final_str);
     Ok(final_str)
+}
+
+/// Put a finished file in the place of the original, which can be brought back with Undo.
+async fn overwrite_with_undo(finished: &std::path::Path, original: &std::path::Path, action: &'static str) -> Result<(), String> {
+    let (new, old) = (finished.to_path_buf(), original.to_path_buf());
+    let res = tokio::task::spawn_blocking(move || audio_undo::replace_with_undo(&new, &old, action))
+        .await
+        .map_err(|e| e.to_string())?;
+    // If the original could not be put back the new file has to stay
+    if res.is_err() && original.exists() {
+        let _ = tokio::fs::remove_file(finished).await;
+    }
+    res
 }
 
 /// Post-download EBU R128 loudness normalization (-14 LUFS) on any existing Library audio file,
@@ -2086,6 +2100,7 @@ async fn normalize_local_file(
     }
 
     // Re-apply preserved metadata & cover art
+    let is_wav = ext == "wav";
     let src_tag = src.clone();
     let tmp_tag = tmp_out.clone();
     let fmt_tag = format.clone();
@@ -2093,7 +2108,10 @@ async fn normalize_local_file(
         if fmt_tag == AudioFormat::Mp3 {
             carry_over_id3v2(&src_tag, &tmp_tag)?;
         }
-        update_metadata(&tmp_tag, &fmt_tag, &existing.track, existing.artwork.as_deref())
+        if is_wav {
+            crate::downloader::ffmpeg::plain_wav_header(&tmp_tag)?;
+        }
+        update_metadata(&tmp_tag, &existing.track, existing.artwork.as_deref())
     })
     .await
     .map_err(|e| e.to_string());
@@ -2103,10 +2121,7 @@ async fn normalize_local_file(
     }
 
     let final_path = if overwrite {
-        if let Err(e) = tokio::fs::rename(&tmp_out, &src).await {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(format!("Could not overwrite file (stop playback first): {}", e));
-        }
+        overwrite_with_undo(&tmp_out, &src, "normalize").await?;
         src.clone()
     } else {
         let mut candidate = parent.join(format!("{} (-14 LUFS).{}", stem, out_ext));
@@ -2156,341 +2171,6 @@ async fn start_file_drag(window: tauri::WebviewWindow, path: String) -> Result<(
     rx.await.map_err(|e| e.to_string())?
 }
 
-/// Parse a filename stem using a template like `{artist} - {title}` or `%artist% - %title%`.
-pub fn parse_filename_by_template(stem: &str, template: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let norm_tpl = template
-        .replace("%artist%", "{artist}")
-        .replace("%title%", "{title}")
-        .replace("%album%", "{album}")
-        .replace("%year%", "{year}")
-        .replace("%track%", "{track}");
-
-    let token_re = match regex::Regex::new(r"\{(artist|title|album|year|track)\}") {
-        Ok(r) => r,
-        Err(_) => return out,
-    };
-
-    let mut pattern = String::from("^");
-    let mut last = 0usize;
-    let mut fields: Vec<String> = Vec::new();
-    for cap in token_re.captures_iter(&norm_tpl) {
-        let m = cap.get(0).unwrap();
-        pattern.push_str(&regex::escape(&norm_tpl[last..m.start()]));
-        let field = cap.get(1).unwrap().as_str().to_string();
-        fields.push(field);
-        pattern.push_str("(.+?)");
-        last = m.end();
-    }
-    if fields.is_empty() {
-        return out;
-    }
-    pattern.push_str(&regex::escape(&norm_tpl[last..]));
-    pattern.push('$');
-
-    // Make the final capture greedy so titles with dashes still match cleanly
-    if let Some(pos) = pattern.rfind("(.+?)") {
-        pattern.replace_range(pos..pos + 5, "(.+)");
-    }
-
-    if let Ok(re) = regex::Regex::new(&pattern) {
-        if let Some(caps) = re.captures(stem.trim()) {
-            for (i, field) in fields.iter().enumerate() {
-                if let Some(val) = caps.get(i + 1) {
-                    let cleaned = val.as_str().trim().to_string();
-                    if !cleaned.is_empty() {
-                        out.insert(field.clone(), cleaned);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn format_stem_from_tags(
-    template: &str,
-    title: &str,
-    artist: &str,
-    album: &str,
-    year: Option<u32>,
-    track_num: Option<u32>,
-) -> String {
-    let mut s = template
-        .replace("%artist%", "{artist}")
-        .replace("%title%", "{title}")
-        .replace("%album%", "{album}")
-        .replace("%year%", "{year}")
-        .replace("%track%", "{track}");
-    s = s
-        .replace("{title}", title)
-        .replace("{artist}", artist)
-        .replace("{album}", album)
-        .replace("{year}", &year.map(|y| y.to_string()).unwrap_or_default())
-        .replace(
-            "{track}",
-            &track_num.map(|n| format!("{:02}", n)).unwrap_or_default(),
-        );
-    let cleaned = s.trim().trim_matches('-').trim();
-    crate::soundcloud::api::sanitize_filename(cleaned)
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BatchTagsResult {
-    updated: usize,
-    skipped: usize,
-    failed: usize,
-}
-
-/// Write the edited tags of one file; batch commands count failures instead of stopping halfway.
-fn write_back(path: &std::path::Path, format: &AudioFormat, tags: &ExistingTags) -> bool {
-    update_metadata(path, format, &tags.track, tags.artwork.as_deref()).is_ok()
-}
-
-#[tauri::command]
-async fn batch_tags_from_filename(
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    template: String,
-) -> Result<BatchTagsResult, String> {
-    let paths_clone = paths.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut res = BatchTagsResult { updated: 0, skipped: 0, failed: 0 };
-        for path_str in paths_clone {
-            let p = PathBuf::from(&path_str);
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let parsed = parse_filename_by_template(stem, &template);
-            let format = match format_for_ext(&path_ext_lower(&p)) {
-                Some(f) if p.is_file() && !parsed.is_empty() => f,
-                _ => {
-                    res.skipped += 1;
-                    continue;
-                }
-            };
-
-            let mut tags = read_existing_tags(&p);
-            let tr = &mut tags.track;
-            if let Some(v) = parsed.get("title") {
-                tr.title = v.clone();
-            }
-            if let Some(v) = parsed.get("artist") {
-                tr.artist = v.clone();
-            }
-            if let Some(v) = parsed.get("album") {
-                tr.album = Some(v.clone());
-            }
-            if let Some(v) = parsed.get("year").and_then(|s| s.parse::<u32>().ok()) {
-                tr.year = Some(v);
-            }
-            if let Some(v) = parsed.get("track").and_then(|s| s.parse::<u32>().ok()) {
-                tr.track_number = Some(v);
-            }
-            if write_back(&p, &format, &tags) {
-                res.updated += 1;
-            } else {
-                res.failed += 1;
-            }
-        }
-        res
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    state.forget_library_entries(&paths).await;
-    Ok(res)
-}
-
-#[tauri::command]
-async fn batch_rename_from_tags(
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    template: String,
-) -> Result<usize, String> {
-    let paths_clone = paths.clone();
-    let renamed = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        let mut count = 0usize;
-        for path_str in paths_clone {
-            let p = PathBuf::from(&path_str);
-            if !p.exists() || !p.is_file() {
-                continue;
-            }
-            let Some(parent) = p.parent() else { continue };
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
-
-            let t = read_existing_tags(&p).track;
-            let new_stem = format_stem_from_tags(
-                &template,
-                &t.title,
-                &t.artist,
-                t.album.as_deref().unwrap_or(""),
-                t.year,
-                t.track_number,
-            );
-            if new_stem.is_empty() || new_stem == stem {
-                continue;
-            }
-            let mut dest = parent.join(if ext.is_empty() {
-                new_stem.clone()
-            } else {
-                format!("{}.{}", new_stem, ext)
-            });
-            let is_case_only = new_stem.to_lowercase() == stem.to_lowercase();
-            if is_case_only {
-                // Two-step rename for Windows NTFS case-only changes
-                let tmp = parent.join(format!(".phazmo_case_{}.tmp", uuid::Uuid::new_v4()));
-                if std::fs::rename(&p, &tmp).is_ok() {
-                    if std::fs::rename(&tmp, &dest).is_ok() {
-                        count += 1;
-                    } else {
-                        let _ = std::fs::rename(&tmp, &p);
-                    }
-                }
-                continue;
-            }
-            if dest.exists() && dest != p {
-                let mut n = 2u32;
-                while dest.exists() {
-                    dest = parent.join(if ext.is_empty() {
-                        format!("{} ({})", new_stem, n)
-                    } else {
-                        format!("{} ({}).{}", new_stem, n, ext)
-                    });
-                    n += 1;
-                }
-            }
-            if std::fs::rename(&p, &dest).is_ok() {
-                count += 1;
-            }
-        }
-        Ok(count)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    state.forget_library_entries(&paths).await;
-    Ok(renamed)
-}
-
-#[tauri::command]
-async fn batch_set_common_tags(
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    artist: Option<String>,
-    album: Option<String>,
-    year: Option<u32>,
-) -> Result<BatchTagsResult, String> {
-    let paths_clone = paths.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let (artist, album) = (clean(artist), clean(album));
-        let mut res = BatchTagsResult { updated: 0, skipped: 0, failed: 0 };
-        for path_str in paths_clone {
-            let p = PathBuf::from(&path_str);
-            let format = match format_for_ext(&path_ext_lower(&p)) {
-                Some(f) if p.is_file() => f,
-                _ => {
-                    res.skipped += 1;
-                    continue;
-                }
-            };
-            let mut tags = read_existing_tags(&p);
-            if let Some(ref a) = artist {
-                tags.track.artist = a.clone();
-            }
-            if album.is_some() {
-                tags.track.album = album.clone();
-            }
-            if year.is_some() {
-                tags.track.year = year;
-            }
-            if write_back(&p, &format, &tags) {
-                res.updated += 1;
-            } else {
-                res.failed += 1;
-            }
-        }
-        res
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    state.forget_library_entries(&paths).await;
-    Ok(res)
-}
-
-pub fn clean_music_title(raw: &str) -> String {
-    static JUNK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = JUNK_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|music\s+video|lyric\s+video|lyrics|visualizer|full\s+audio|audio|video|hd|hq|4k|8k|1080p|explicit|clean\s+version|original\s+mix)\s*[\)\]]"
-        ).unwrap()
-    });
-    let mut s = re.replace_all(raw, "").to_string();
-    while s.contains("  ") {
-        s = s.replace("  ", " ");
-    }
-    s.trim().trim_end_matches(['-', '|', '·']).trim().to_string()
-}
-
-#[tauri::command]
-async fn batch_clean_titles(
-    state: State<'_, AppState>,
-    paths: Vec<String>,
-    rename_files: bool,
-) -> Result<BatchTagsResult, String> {
-    let paths_clone = paths.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut res = BatchTagsResult { updated: 0, skipped: 0, failed: 0 };
-        for raw_path in &paths_clone {
-            let p = PathBuf::from(raw_path);
-            let ext = path_ext_lower(&p);
-            let format = match format_for_ext(&ext) {
-                Some(f) if f != AudioFormat::Wav && p.is_file() => f,
-                _ => {
-                    res.skipped += 1;
-                    continue;
-                }
-            };
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let mut tags = read_existing_tags(&p);
-            let cleaned_title = clean_music_title(&tags.track.title);
-            let cleaned_stem = clean_music_title(&stem);
-            let title_changed = !cleaned_title.is_empty() && cleaned_title != tags.track.title;
-            let stem_changed = rename_files && !cleaned_stem.is_empty() && cleaned_stem != stem;
-            if !title_changed && !stem_changed {
-                res.skipped += 1;
-                continue;
-            }
-
-            if title_changed {
-                tags.track.title = cleaned_title;
-                if !write_back(&p, &format, &tags) {
-                    res.failed += 1;
-                    continue;
-                }
-            }
-            if stem_changed {
-                let safe_stem = crate::soundcloud::api::sanitize_filename(&cleaned_stem);
-                if let Some(parent) = p.parent() {
-                    let target = parent.join(format!("{}.{}", safe_stem, ext));
-                    if !target.exists() {
-                        let _ = std::fs::rename(&p, &target);
-                    }
-                }
-            }
-            res.updated += 1;
-        }
-        res
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    state.forget_library_entries(&paths).await;
-    Ok(res)
-}
-
 #[tauri::command]
 async fn analyze_bpm_key(
     state: State<'_, AppState>,
@@ -2514,24 +2194,11 @@ async fn analyze_bpm_key(
         .await
         .path
         .ok_or_else(|| "FFmpeg not installed.".to_string())?;
-    let res = crate::downloader::analysis::analyze_track_musical(&ff, &p).await?;
-    if write_tags {
-        let p_c = p.clone();
-        let bpm_val = res.bpm.round() as u32;
-        let key_str = format!("{} ({})", res.camelot, res.key);
-        tokio::task::spawn_blocking(move || {
-            let format = format_for_ext(&path_ext_lower(&p_c))
-                .ok_or_else(|| "this file type has no BPM tag".to_string())?;
-            let mut tags = read_existing_tags(&p_c);
-            tags.track.bpm = Some(bpm_val);
-            tags.track.initial_key = Some(key_str);
-            update_metadata(&p_c, &format, &tags.track, tags.artwork.as_deref()).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Analyzed, but saving the tags failed: {}", e))?;
-        state.forget_library_entries(&[p.to_string_lossy().to_string()]).await;
+    if !write_tags {
+        return crate::downloader::analysis::analyze_track_musical(&ff, &p).await;
     }
+    let res = tempo_key::analyze_and_tag(&ff, &p).await?;
+    state.forget_library_entries(&[p.to_string_lossy().to_string()]).await;
     Ok(res)
 }
 
@@ -2748,14 +2415,13 @@ async fn replace_library_audio(state: State<'_, AppState>, path: String, url: St
             if format == AudioFormat::Mp3 {
                 carry_over_id3v2(&old, &new).map_err(|e| e.to_string())?;
             }
-            // WAV and OGG are tagged by their extension, like in the trim command
-            let tag_format = if ext == "wav" || ext == "ogg" { AudioFormat::M4a } else { format };
-            update_metadata(&new, &tag_format, &existing.track, existing.artwork.as_deref()).map_err(|e| e.to_string())?;
-
-            match recycle::move_to_recycle_bin(&old) {
-                Err(e) if e != recycle::NO_RECYCLE_BIN => Err(e),
-                _ => std::fs::rename(&new, &old).map_err(|e| format!("Could not save the finished file: {}", e)),
+            if ext == "wav" {
+                crate::downloader::ffmpeg::plain_wav_header(&new).map_err(|e| e.to_string())?;
             }
+            update_metadata(&new, &existing.track, existing.artwork.as_deref()).map_err(|e| e.to_string())?;
+            let no_values = TagEdit { bpm: Some(0.0), initial_key: Some(String::new()), ..Default::default() };
+            edit_tags(&new, &no_values).map_err(|e| e.to_string())?;
+            audio_undo::replace_with_undo(&new, &old, "replace")
         })
         .await
         .map_err(|e| e.to_string())?
@@ -2960,80 +2626,6 @@ struct IdentifiedTrack {
 }
 
 #[tauri::command]
-async fn export_library_playlist(
-    dest_path: String,
-    format: String,
-    tracks: Vec<LibraryTrack>,
-) -> Result<usize, String> {
-    if tracks.is_empty() {
-        return Err("No tracks to export.".into());
-    }
-    let out = PathBuf::from(dest_path.trim());
-    let fmt = format.trim().to_lowercase();
-    let count = tracks.len();
-
-    let content = if fmt == "rekordbox" || out.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("xml")).unwrap_or(false) {
-        let esc_xml = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        };
-        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        xml.push_str("<DJ_PLAYLISTS Version=\"1.0.0\">\n");
-        xml.push_str(concat!("  <PRODUCT Name=\"Phazmo\" Version=\"", env!("CARGO_PKG_VERSION"), "\" Company=\"Phazmo\"/>\n"));
-        xml.push_str(&format!("  <COLLECTION Entries=\"{}\">\n", count));
-        for (idx, tr) in tracks.iter().enumerate() {
-            let tid = idx + 1;
-            let norm_path = tr.path.replace('\\', "/");
-            let encoded = url::Url::from_file_path(&tr.path)
-                .map(|u| u.to_string().replace("file:///", "file://localhost/"))
-                .unwrap_or_else(|_| format!("file://localhost/{}", norm_path));
-            let bpm_attr = tr.bpm.map(|b| format!(" AverageBpm=\"{:.2}\"", b as f32)).unwrap_or_default();
-            let key_attr = tr.initial_key.as_deref()
-                .map(|k| k.split_whitespace().next().unwrap_or(k))
-                .filter(|k| !k.is_empty())
-                .map(|k| format!(" Tonality=\"{}\"", esc_xml(k)))
-                .unwrap_or_default();
-            xml.push_str(&format!(
-                "    <TRACK TrackID=\"{}\" Name=\"{}\" Artist=\"{}\" TotalTime=\"{}\" Size=\"{}\"{}{} Location=\"{}\"/>\n",
-                tid,
-                esc_xml(&tr.title),
-                esc_xml(&tr.artist),
-                tr.duration_sec,
-                tr.size_bytes,
-                bpm_attr,
-                key_attr,
-                esc_xml(&encoded),
-            ));
-        }
-        xml.push_str("  </COLLECTION>\n  <PLAYLISTS>\n    <NODE Type=\"0\" Name=\"ROOT\" Count=\"1\">\n");
-        xml.push_str(&format!("      <NODE Name=\"Phazmo Crate\" Type=\"1\" KeyType=\"0\" Entries=\"{}\">\n", count));
-        for idx in 0..count {
-            xml.push_str(&format!("        <TRACK Key=\"{}\"/>\n", idx + 1));
-        }
-        xml.push_str("      </NODE>\n    </NODE>\n  </PLAYLISTS>\n</DJ_PLAYLISTS>\n");
-        xml
-    } else {
-        let mut m3u = String::from("#EXTM3U\n");
-        for tr in &tracks {
-            let disp = if tr.artist.trim().is_empty() {
-                tr.title.clone()
-            } else {
-                format!("{} - {}", tr.artist.trim(), tr.title.trim())
-            };
-            m3u.push_str(&format!("#EXTINF:{},{}\n{}\n", tr.duration_sec, disp, tr.path));
-        }
-        m3u
-    };
-
-    tokio::fs::write(&out, content.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write playlist: {}", e))?;
-    Ok(count)
-}
-
-#[tauri::command]
 async fn identify_audio_track(
     state: State<'_, AppState>,
     path: String,
@@ -3235,6 +2827,7 @@ async fn identify_audio_track(
 pub fn run() {
     let cfg = load_config();
     universal::matches::set_enabled(cfg.remember_matches);
+    use_audio_settings(&cfg);
     let sc = Arc::new(SoundCloudClient::new(
         cfg.cached_client_id.clone(),
         cfg.oauth_token.clone(),
@@ -3452,13 +3045,26 @@ pub fn run() {
             trim_local_file,
             normalize_local_file,
             start_file_drag,
-            batch_tags_from_filename,
-            batch_rename_from_tags,
-            batch_set_common_tags,
-            batch_clean_titles,
+            batch_tags::batch_tags_from_filename,
+            batch_tags::batch_rename_from_tags,
+            batch_tags::batch_set_common_tags,
+            batch_tags::batch_clean_titles,
+            batch_tags::preview_batch_tags,
+            batch_tags::apply_batch_tags,
+            batch_tags::list_batch_undo,
+            batch_tags::undo_batch_tags,
+            audio_undo::list_audio_undo,
+            audio_undo::undo_audio_edits,
+            tempo_key::analyze_files,
+            tempo_key::cancel_analyze_files,
+            tempo_key::set_bpm_key,
+            tempo_key::scale_bpm,
+            usb_export::estimate_usb_copy,
+            usb_export::copy_to_usb,
+            usb_export::cancel_usb_copy,
             search_yt_sources,
             analyze_bpm_key,
-            export_library_playlist,
+            library_export::export_library_playlist,
             identify_audio_track,
             clips::export_drag_slice,
             clips::analyze_clip_musical,

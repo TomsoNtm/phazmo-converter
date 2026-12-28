@@ -218,6 +218,8 @@ impl SoundCloudClient {
                 let raw_tracks = data["tracks"].as_array().cloned().unwrap_or_default();
                 let (hydrated, missing_count) = self.hydrate_tracks(raw_tracks).await;
                 let total = hydrated.len() as u32;
+                let is_album = data["is_album"].as_bool() == Some(true)
+                    || matches!(data["set_type"].as_str(), Some("album" | "ep" | "single" | "compilation"));
 
                 let tracks: Vec<TrackInfo> = hydrated
                     .iter()
@@ -226,8 +228,8 @@ impl SoundCloudClient {
                         parse_track(
                             val,
                             Some(&pl_title),
-                            Some((idx + 1) as u32),
-                            Some(total),
+                            is_album.then_some((idx + 1) as u32),
+                            is_album.then_some(total),
                             smart_artist_split,
                         )
                     })
@@ -290,16 +292,14 @@ impl SoundCloudClient {
                 } else {
                     format!("{} — Tracks", username)
                 };
-                let total = collected.len() as u32;
                 let tracks: Vec<TrackInfo> = collected
                     .iter()
-                    .enumerate()
-                    .map(|(idx, val)| {
+                    .map(|val| {
                         parse_track(
                             val,
                             Some(&label),
-                            Some((idx + 1) as u32),
-                            Some(total),
+                            None,
+                            None,
                             smart_artist_split,
                         )
                     })
