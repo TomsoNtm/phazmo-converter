@@ -1387,7 +1387,7 @@ async fn fetch_all_spotify_playlist_tracks_pathfinder(
             sources.filter_map(|s| Some((s["width"].as_u64().unwrap_or(0), s["url"].as_str()?)))
         };
         let largest = covers().rev().max_by_key(|(width, _)| *width).map(|(_, url)| url.to_string());
-        let medium = covers().filter(|(width, _)| (250..=400).contains(width)).last().map(|(_, url)| url.to_string());
+        let medium = covers().rfind(|(width, _)| (250..=400).contains(width)).map(|(_, url)| url.to_string());
 
         let uri = td["uri"].as_str().unwrap_or("");
         let duration_ms = td["trackDuration"]["totalMilliseconds"].as_u64().unwrap_or(0);
