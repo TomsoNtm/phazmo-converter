@@ -14,7 +14,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -38,6 +40,8 @@ data class DownloadJobUi(
     /** Set when no safe match was found: what to look for on YouTube by hand. */
     val searchQuery: String? = null,
     val isBeam: Boolean = false,
+    /** The process ended before the job did; it stays on disk until the user retries or clears it. */
+    val wasInterrupted: Boolean = false,
 ) {
     val isActive: Boolean get() = status == JobStatus.RUNNING || status == JobStatus.QUEUED
 }
@@ -70,6 +74,8 @@ object DownloadCoordinator {
     private val _jobs = MutableStateFlow<List<DownloadJobUi>>(emptyList())
     val jobs: StateFlow<List<DownloadJobUi>> = _jobs.asStateFlow()
 
+    private var unfinishedJobsRestored = false
+
     private val _libraryTracks = MutableStateFlow<List<LibraryTrackItem>>(emptyList())
     val libraryTracks: StateFlow<List<LibraryTrackItem>> = _libraryTracks.asStateFlow()
 
@@ -82,8 +88,22 @@ object DownloadCoordinator {
         }
     }
 
+    /** Shows the jobs a killed process left behind as failed ones with Retry, and keeps the queue on disk from now on. */
+    @Synchronized
+    fun restoreUnfinishedJobs(context: Context) {
+        if (unfinishedJobsRestored) return
+        unfinishedJobsRestored = true
+        val prefs = AppPrefs(context)
+        val left = UnfinishedJob.decode(prefs.getUnfinishedJobs())
+        _jobs.update { list -> list + left.map { it.toFailedJob(context.getString(R.string.stage_error)) } }
+        scope.launch {
+            _jobs.map(UnfinishedJob::of).distinctUntilChanged().collect { prefs.setUnfinishedJobs(UnfinishedJob.encode(it)) }
+        }
+    }
+
     fun warmUp(context: Context) {
         val appCtx = context.applicationContext
+        restoreUnfinishedJobs(appCtx)
         if (!_engineReady.value) {
             scope.launch {
                 runCatching { getEngine(appCtx).ensureInitialized() }
