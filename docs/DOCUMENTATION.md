@@ -215,7 +215,7 @@ Wszystkie komendy eksponowane z `src-tauri/src/lib.rs` do frontendu:
 
 | Kategoria | Komendy IPC |
 | :--- | :--- |
-| **Konfiguracja i okno** | `get_config`, `update_config`, `set_window_glass`, `open_folder`, `open_external_url`, `read_clipboard` |
+| **Konfiguracja i okno** | `get_config`, `update_config`, `set_window_glass`, `open_folder`, `open_external_url`, `get_problem_report` |
 | **Zależności i aktualizacje** | `check_ffmpeg`, `install_ffmpeg`, `get_core_dependencies`, `update_ytdlp_now`, `check_app_update` |
 | **Analiza i pobieranie** | `resolve_url`, `resolve_local_file`, `start_download`, `cancel_downloads`, `clear_duplicate_archive` |
 | **Podgląd i Waveform** | `load_audio_preview`, `fetch_waveform`, `compute_waveform_peaks`, `analyze_audio_quality` |
