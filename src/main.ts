@@ -185,7 +185,6 @@ const playlistTrackEdits = new Map<number, { trimStartSec?: number; trimEndSec?:
 let filenameManuallyEdited = false;
 let isDownloading = false;
 let ffmpegAvailable = false;
-let lastAutoPastedUrl = "";
 let lastResolvedRawInput = "";
 let lastSavedOutputPath: string | null = null;
 let currentTab: "home" | "library" | "settings" = "home";
@@ -1436,7 +1435,11 @@ function isTrimActive(): boolean {
   return trackDurationSec > 0 && (trimStartSec > 0.1 || trimEndSec < trackDurationSec - 0.1);
 }
 
+// Bumped on every load/reset, so a slow load of a previous track can never replace the current one.
+let previewLoadSeq = 0;
+
 function stopAndResetPreviewAudio() {
+  previewLoadSeq++;
   if (animFrameId !== null) { cancelAnimationFrame(animFrameId); animFrameId = null; }
   if (previewAudio) { disconnectAudioFromVisualizer(previewAudio); previewAudio.pause(); previewAudio.src = ""; previewAudio = null; }
   if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
@@ -1681,6 +1684,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
   }
   if (previewLoading) return null;
   stopAndResetPreviewAudio();
+  const mySeq = ++previewLoadSeq;
   previewLoading = true;
   previewLoadingTrackId = track.id;
   syncPlayButtonUI();
@@ -1691,6 +1695,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
   const run = async (): Promise<HTMLAudioElement | null> => {
     try {
       const buf = await invoke<ArrayBuffer>("load_audio_preview", { track });
+      if (mySeq !== previewLoadSeq) return null;
       const activeTrack = getActiveDeckTrack();
       if (!allowPlaylistInline && (!activeTrack || activeTrack.id !== track.id)) {
         return null;
@@ -1699,10 +1704,11 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
       const isWebm = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
       const isOgg = head[0] === 0x4f && head[1] === 0x67 && head[2] === 0x67 && head[3] === 0x53;
       const mime = isWebm ? "audio/webm" : isOgg ? "audio/ogg" : "audio/mp4";
-      previewObjectUrl = URL.createObjectURL(new Blob([buf], { type: mime }));
+      const objectUrl = URL.createObjectURL(new Blob([buf], { type: mime }));
+      previewObjectUrl = objectUrl;
 
       // Ready Audio element FIRST so Play starts with zero decode delay!
-      const audio = new Audio(previewObjectUrl);
+      const audio = new Audio(objectUrl);
       audio.volume = Math.pow(globalVolume, 2.2);
       audio.preload = "auto";
       attachAudioToVisualizer(audio);
@@ -1710,6 +1716,10 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
         audio.onloadedmetadata = () => res();
         audio.onerror = () => rej(new Error("Preview playback failed"));
       });
+      if (mySeq !== previewLoadSeq) {
+        disconnectAudioFromVisualizer(audio);
+        return null;
+      }
       if (!allowPlaylistInline && audio.duration && Number.isFinite(audio.duration)) {
         const wasFull = !isTrimActive();
         trackDurationSec = audio.duration;
@@ -1741,7 +1751,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
               path: localPath,
               trackId: localPath ? null : targetId,
             });
-            if (getActiveDeckTrack()?.id === targetId && rustPeaks.length > 0) {
+            if (mySeq === previewLoadSeq && getActiveDeckTrack()?.id === targetId && rustPeaks.length > 0) {
               waveformBars = rustPeaks;
               syncWaveformSkeleton(false);
               triggerWaveformReveal();
@@ -1780,17 +1790,20 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
 
       return audio;
     } catch (err) {
+      if (mySeq !== previewLoadSeq) return null;
       if (!allowPlaylistInline) syncWaveformSkeleton(false);
       showToast(`Preview: ${formatFriendlyError(String(err)).text}`);
       return null;
     } finally {
-      previewLoading = false;
-      previewLoadingTrackId = null;
-      previewInflightPromise = null;
-      syncPlayButtonUI();
-      if (!allowPlaylistInline) {
-        if (!previewAudio) syncWaveformSkeleton(false);
-        drawWaveform();
+      if (mySeq === previewLoadSeq) {
+        previewLoading = false;
+        previewLoadingTrackId = null;
+        previewInflightPromise = null;
+        syncPlayButtonUI();
+        if (!allowPlaylistInline) {
+          if (!previewAudio) syncWaveformSkeleton(false);
+          drawWaveform();
+        }
       }
       if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist();
     }
@@ -2313,6 +2326,8 @@ function renderPreview() {
     previewArt.src = resolved.artworkUrl || resolved.tracks[0]?.artworkUrl || "";
     previewTitle.textContent = resolved.title;
     previewArtist.textContent = resolved.artist;
+    const watchUrl = urlInput.value.trim() || resolved.permalinkUrl;
+    btnWatchPlaylist.textContent = config?.watchedPlaylists?.some((w) => w.url === watchUrl) ? "Watching ✓" : "Watch";
     const totalMs = resolved.tracks.reduce((a, b) => a + b.durationMs, 0);
     previewStats.textContent = `${resolved.tracks.length} tracks · ${formatDuration(totalMs)}`;
     deckRangeReadout.textContent = `${resolved.tracks.length} TRACKS`;
@@ -2345,18 +2360,22 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
     await loadLocalFileToDeck(valid[0]);
     return;
   }
-  const mySeq = ++resolveSeq;
+  const mySeq = supersedeResolve();
   urlError.classList.add("hidden");
   exportErrorEl.classList.add("hidden");
   clearRevealState();
   showToast(`Loading ${valid.length} local files…`);
   try {
     const resolvedTracks: TrackInfo[] = [];
+    let lastLoadedPath = valid[0];
     for (const fp of valid) {
       if (mySeq !== resolveSeq) return;
       try {
         const one = await invoke<ResolveResult>("resolve_local_file", { path: fp });
-        if (one.tracks.length > 0) resolvedTracks.push(one.tracks[0]);
+        if (one.tracks.length > 0) {
+          resolvedTracks.push(one.tracks[0]);
+          lastLoadedPath = fp;
+        }
       } catch {}
     }
     if (mySeq !== resolveSeq) return;
@@ -2366,7 +2385,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
       return;
     }
     if (resolvedTracks.length === 1) {
-      await loadLocalFileToDeck(valid[0]);
+      await loadLocalFileToDeck(lastLoadedPath);
       return;
     }
     if (activeBgItemId !== null) {
@@ -2399,11 +2418,13 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
 }
 
 async function loadLocalFileToDeck(filePath: string) {
+  const mySeq = supersedeResolve();
   urlError.classList.add("hidden");
   exportErrorEl.classList.add("hidden");
   clearRevealState();
   try {
     const res = await invoke<ResolveResult>("resolve_local_file", { path: filePath });
+    if (mySeq !== resolveSeq) return;
     if (activeBgItemId !== null) {
       isDownloading = false;
       exportButtonState = "idle";
@@ -2467,6 +2488,14 @@ function extractUrlsFromText(raw: string): string[] {
 }
 
 let resolveSeq = 0;
+
+/** Invalidate a pending URL resolve (its own cleanup is skipped once superseded). */
+function supersedeResolve(): number {
+  btnResolve.disabled = false;
+  resolveArrow.classList.remove("hidden");
+  resolveSpinner.classList.add("hidden");
+  return ++resolveSeq;
+}
 
 async function handleResolve() {
   const raw = urlInput.value.trim();
@@ -5008,7 +5037,7 @@ function formatElapsedShort(ms: number): string {
     let firstErr: string | null = ev.payload;
     let hadCancelled = false;
     queueJobs.forEach((j) => {
-      if (j.stage === "error" && !firstErr) firstErr = j.error || "Błąd pobierania utworu";
+      if (j.stage === "error" && !firstErr) firstErr = j.error || "Track download failed";
       if (j.stage === "cancelled") hadCancelled = true;
     });
     if (activeBgBatchIds.length > 0) {
@@ -5075,10 +5104,10 @@ function formatElapsedShort(ms: number): string {
   });
 
   btnInstallFfmpeg.addEventListener("click", async () => {
-    btnInstallFfmpeg.disabled = true; btnInstallFfmpeg.textContent = "Pobieram...";
+    btnInstallFfmpeg.disabled = true; btnInstallFfmpeg.textContent = "Downloading…";
     ffmpegProgressTrack.classList.remove("hidden");
     try { await invoke("install_ffmpeg"); await refreshFfmpegStatus(); }
-    catch (e) { ffmpegBannerMsg.textContent = `Błąd FFmpeg: ${e}`; btnInstallFfmpeg.disabled = false; btnInstallFfmpeg.textContent = "Ponów"; }
+    catch (e) { ffmpegBannerMsg.textContent = `FFmpeg error: ${e}`; btnInstallFfmpeg.disabled = false; btnInstallFfmpeg.textContent = "Retry"; }
   });
 
   btnResolve.addEventListener("click", handleResolve);
@@ -5089,7 +5118,6 @@ function formatElapsedShort(ms: number): string {
   btnUrlClear.addEventListener("click", (e) => {
     e.stopPropagation();
     urlInput.value = "";
-    lastAutoPastedUrl = "";
     btnUrlClear.classList.add("hidden");
     urlError.classList.add("hidden");
     syncAnalyzeButtonState();
@@ -5102,7 +5130,6 @@ function formatElapsedShort(ms: number): string {
     if (urls.length >= 1) {
       e.preventDefault();
       const joined = urls.join(" ");
-      lastAutoPastedUrl = joined;
       urlInput.value = joined;
       btnUrlClear.classList.remove("hidden");
       handleResolve();
@@ -5256,9 +5283,17 @@ function formatElapsedShort(ms: number): string {
         (btn.querySelector(".source-thumb") as HTMLImageElement).src = cand.thumbnail;
         (btn.querySelector(".source-title") as HTMLElement).textContent = cand.title;
         (btn.querySelector(".source-sub") as HTMLElement).textContent = `${cand.channel} · ${formatDuration(cand.durationSec * 1000)}`;
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", async () => {
           const active = getActiveDeckTrack();
-          if (active) {
+          sourceModal.classList.add("hidden");
+          if (active && active.id === t.id) {
+            stopAndResetPreviewAudio();
+            try {
+              await invoke("discard_preview_cache", { trackId: active.id });
+            } catch (err) {
+              showToast(`Switch source failed: ${err}`, { type: "error" });
+              return;
+            }
             const newStream: StreamCandidate = {
               kind: "transcoding",
               protocol: "progressive",
@@ -5272,19 +5307,19 @@ function formatElapsedShort(ms: number): string {
             active.streams = [newStream];
             if (cand.durationSec > 0) {
               active.durationMs = cand.durationSec * 1000;
-              trackDurationSec = cand.durationSec;
             }
-            stopAndResetPreviewAudio();
-            renderPreview();
+            active.bpm = undefined;
+            active.initialKey = undefined;
+            if (getActiveDeckTrack() === active) renderPreview();
+            showToast(`Source switched: ${cand.channel}`);
           }
-          sourceModal.classList.add("hidden");
-          showToast(`Source switched: ${cand.channel}`);
         });
         sourceList.appendChild(btn);
       }
     } catch (err) {
       sourceModalSub.textContent = "Search failed";
-      sourceList.innerHTML = `<div class="bt-prev-row"><span>${String(err)}</span></div>`;
+      sourceList.innerHTML = `<div class="bt-prev-row"><span></span></div>`;
+      (sourceList.querySelector("span") as HTMLElement).textContent = String(err);
     }
   });
 
@@ -5384,7 +5419,8 @@ function formatElapsedShort(ms: number): string {
       });
     } catch (err) {
       chaptersSub.textContent = "Chapter scan failed";
-      chaptersList.innerHTML = `<div class="bt-prev-row"><span>${String(err)}</span></div>`;
+      chaptersList.innerHTML = `<div class="bt-prev-row"><span></span></div>`;
+      (chaptersList.querySelector("span") as HTMLElement).textContent = String(err);
     }
   });
 
@@ -5451,10 +5487,21 @@ function formatElapsedShort(ms: number): string {
     btnGhostSyncNow.disabled = true;
     btnGhostSyncNow.textContent = "Syncing…";
     let added = 0;
+    let failed = 0;
     try {
       for (const wp of list) {
-        const res = await invoke<ResolveResult>("resolve_url", { url: wp.url });
-        const fresh = res.tracks.filter((tr) => tr.duplicateStatus === "none");
+        let res: ResolveResult;
+        try {
+          res = await invoke<ResolveResult>("resolve_url", { url: wp.url });
+        } catch (err) {
+          failed++;
+          console.warn(`Ghost Sync: ${wp.title}`, err);
+          continue;
+        }
+        const pendingIds = new Set(
+          bgQueue.filter((it) => it.status === "queued" || it.status === "running").map((it) => it.track.id)
+        );
+        const fresh = res.tracks.filter((tr) => tr.duplicateStatus === "none" && !pendingIds.has(tr.id));
         if (fresh.length > 0) {
           fresh.forEach((tr) => {
             bgQueue.push({
@@ -5493,9 +5540,10 @@ function formatElapsedShort(ms: number): string {
         renderQueueDrawer();
         if (activeBgItemId === null && !bgQueuePaused) pumpBackgroundQueue();
         showToast(`Ghost Sync: queued ${added} new ${added === 1 ? "track" : "tracks"}!`);
-      } else {
+      } else if (failed === 0) {
         showToast("Ghost Sync: all watched playlists are up to date");
       }
+      if (failed > 0) showToast(`Ghost Sync: ${failed} ${failed === 1 ? "playlist" : "playlists"} could not be checked`, { type: "warn" });
     } catch (err) {
       showToast(`Ghost Sync error: ${err}`);
     } finally {
@@ -5537,7 +5585,7 @@ function formatElapsedShort(ms: number): string {
       { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => { selectFormat.value = "flac"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
       { label: "Switch Format → OPUS Original", sub: "Format", run: () => { selectFormat.value = "opus"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
       { label: "Switch Format → WAV 24-bit (DAW)", sub: "Format", run: () => { selectFormat.value = "wav"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`); } },
+      { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`); } },
       { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
       { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
       { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
@@ -6102,7 +6150,6 @@ function formatElapsedShort(ms: number): string {
       try {
         const clip = (await invoke<string>("read_clipboard")).trim();
         if (isSupportedStreamingUrl(clip)) {
-          lastAutoPastedUrl = clip;
           urlInput.value = clip;
           btnUrlClear.classList.remove("hidden");
           await handleResolve();
@@ -6433,13 +6480,15 @@ function formatElapsedShort(ms: number): string {
   const btnTagsAutoId = $<HTMLButtonElement>("btn-tags-autoid");
   btnTagsAutoId.addEventListener("click", async () => {
     if (!editingTagsPath) return;
+    const targetPath = editingTagsPath;
     btnTagsAutoId.disabled = true;
     btnTagsAutoId.textContent = "Identifying…";
     try {
       const id = await invoke<{ title: string; artist: string; album?: string; year?: number; artworkUrl?: string; source: string }>(
         "identify_audio_track",
-        { path: editingTagsPath }
+        { path: targetPath }
       );
+      if (editingTagsPath !== targetPath) return;
       tagsTitle.value = id.title;
       tagsArtist.value = id.artist;
       if (id.album) tagsAlbum.value = id.album;
@@ -6559,13 +6608,20 @@ function formatElapsedShort(ms: number): string {
   const btnQueueResumeDismiss = $<HTMLButtonElement>("btn-queue-resume-dismiss");
   let queueFilterFailedOnly = false;
 
+  let unresumedItems: BgQueueItem[] = [];
   const savePendingQueueSnapshot = () => {
     try {
-      const pending = bgQueue
+      const pending = [...unresumedItems, ...bgQueue]
         .filter((it) => it.status === "queued" || it.status === "running" || it.status === "error")
-        .slice(0, 100)
         .map((it) => ({ ...it, status: it.status === "running" ? "queued" : it.status, progress: 0, speedMbps: 0 }));
-      if (pending.length > 0) localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pending));
+      if (pending.length > 0) {
+        try {
+          localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pending));
+        } catch {
+          // Storage quota exceeded: keep at least the first 100 items
+          localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pending.slice(0, 100)));
+        }
+      }
       else localStorage.removeItem(QUEUE_STORAGE_KEY);
     } catch {}
   };
@@ -6614,12 +6670,14 @@ function formatElapsedShort(ms: number): string {
     if (rawSaved) {
       const savedItems = JSON.parse(rawSaved) as BgQueueItem[];
       if (Array.isArray(savedItems) && savedItems.length > 0) {
+        unresumedItems = savedItems;
         queueResumeText.textContent = `${savedItems.length} interrupted ${savedItems.length === 1 ? "download" : "downloads"} saved`;
         queueResumeBanner.classList.remove("hidden");
         queueBadge.textContent = String(savedItems.length);
         queueBadge.classList.remove("hidden");
         btnQueueResumeGo.addEventListener("click", () => {
           localStorage.removeItem(QUEUE_STORAGE_KEY);
+          unresumedItems = [];
           queueResumeBanner.classList.add("hidden");
           savedItems.forEach((it) => { it.id = `bg-${bgSeq++}`; it.status = "queued"; bgQueue.push(it); });
           renderQueueDrawer();
@@ -6628,6 +6686,7 @@ function formatElapsedShort(ms: number): string {
         });
         btnQueueResumeDismiss.addEventListener("click", () => {
           localStorage.removeItem(QUEUE_STORAGE_KEY);
+          unresumedItems = [];
           queueResumeBanner.classList.add("hidden");
           renderQueueDrawer();
         });
