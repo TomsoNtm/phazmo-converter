@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadService
@@ -72,6 +73,16 @@ class ShareSheetActivity : ComponentActivity() {
         }
         val extractedUrl = UrlResolver.extractUrl(sharedText) ?: sharedText.trim()
         if (extractedUrl.isEmpty()) {
+            finish()
+            return
+        }
+
+        BeamClient.parseAddress(sharedText)?.let { address ->
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(MainActivity.EXTRA_BEAM_ADDRESS, address.url),
+            )
             finish()
             return
         }

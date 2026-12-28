@@ -46,8 +46,6 @@ class AppPrefs(context: Context) {
             .apply()
     }
 
-    fun getFolderDisplayName(): String = getCustomFolderLabel() ?: "Music/Phazmo"
-
     fun getFilenameTemplate(): String =
         prefs.getString(KEY_FILENAME_TEMPLATE, DEFAULT_FILENAME_TEMPLATE)
             ?.trim()
@@ -151,18 +149,15 @@ class AppPrefs(context: Context) {
         }
     }
 
-    private fun isAudioName(name: String): Boolean {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in setOf("mp3", "m4a", "flac", "opus", "ogg", "wav")
+    /** False when the chosen folder is gone or lost its permission, e.g. after the SD card was removed. */
+    fun isCustomFolderReadable(): Boolean {
+        val uri = getCustomFolderUri() ?: return false
+        return runCatching { DocumentFile.fromTreeUri(appContext, uri)?.canRead() == true }.getOrDefault(false)
     }
 
-    private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "mp3" -> "audio/mpeg"
-        "m4a" -> "audio/mp4"
-        "flac" -> "audio/flac"
-        "opus", "ogg" -> "audio/ogg"
-        else -> "audio/*"
-    }
+    private fun isAudioName(name: String): Boolean = audioMime(name) != null
+
+    private fun guessMime(name: String): String = audioMime(name) ?: "audio/*"
 
     companion object {
         private const val KEY_FORMAT = "default_format"
@@ -170,6 +165,19 @@ class AppPrefs(context: Context) {
         private const val KEY_FOLDER_LABEL = "custom_folder_label"
         private const val KEY_FILENAME_TEMPLATE = "filename_template"
         const val DEFAULT_FILENAME_TEMPLATE = "{artist} - {title}"
+        const val DEFAULT_FOLDER = "Music/Phazmo"
+
+        fun audioMime(name: String): String? = when (name.substringAfterLast('.', "").lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "flac" -> "audio/flac"
+            "opus", "ogg" -> "audio/ogg"
+            "wav" -> "audio/x-wav"
+            "aac" -> "audio/aac"
+            "aif", "aiff" -> "audio/x-aiff"
+            "wma" -> "audio/x-ms-wma"
+            else -> null
+        }
 
         fun buildYtDlpOutputTemplate(template: String): String {
             val sanitized = template.trim()

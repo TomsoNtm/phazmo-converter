@@ -33,15 +33,81 @@ class UrlResolverTest {
             <meta property="og:description" content="M83 · Hurry Up, We're Dreaming · Song · 2011" />
             </head></html>
         """.trimIndent()
-        val meta = UrlResolver.extractQueryFromHtml(html)
-        assertEquals("M83 - Midnight City", meta?.displayTitle)
-        assertEquals("M83 - Midnight City", meta?.searchTerms)
+        val track = UrlResolver.parseCatalogHtml(html.replace("</head>", """<meta name="music:duration" content="241"/></head>"""))
+        assertEquals(CatalogTrack("M83 - Midnight City", "M83", "Midnight City", 241.0), track)
+        assertNull(UrlResolver.parseCatalogHtml(html)?.durationSec)
+    }
+
+    @Test
+    fun readsOtherCatalogPages() {
+        val deezer = """<meta property="og:title" content="One More Time"><meta property="og:description" content="Daft Punk - song - 2001">
+            <meta name="twitter:audio:artist_name" content="Daft Punk"><meta property="music:duration" content="320">"""
+        assertEquals(CatalogTrack("Daft Punk - One More Time", "Daft Punk", "One More Time", 320.0), UrlResolver.parseCatalogHtml(deezer))
+
+        val tidal = """<meta property="og:description" content="Listen to One More Time on TIDAL"><meta property="og:title" content="Daft Punk - One More Time">"""
+        assertEquals(CatalogTrack("Daft Punk - One More Time", "Daft Punk", "One More Time", null), UrlResolver.parseCatalogHtml(tidal))
+
+        val apple = """<meta property="og:title" content="„Midnight City“ von M83 bei Apple Music">
+            <script id=schema:song type="application/ld+json">
+            {"@type":"MusicComposition","audio":{"name":"Midnight City","duration":"PT4M3S","byArtist":[{"name":"M83"}]}}
+            </script>"""
+        assertEquals(CatalogTrack("M83 - Midnight City", "M83", "Midnight City", 243.0), UrlResolver.parseCatalogHtml(apple))
+    }
+
+    @Test
+    fun keepsApostrophesInTitles() {
+        val value = "Don't Stop Me Now"
+        assertEquals(value, UrlResolver.extractMetaTag("""<meta property="og:title" content="$value">""", "og:title"))
+        assertEquals(value, UrlResolver.extractMetaTag("""<meta content="$value" property="og:title">""", "og:title"))
+        assertEquals("""Say "Hi"""", UrlResolver.extractMetaTag("""<meta property='og:title' content='Say "Hi"'>""", "og:title"))
+        assertEquals(
+            "Second",
+            UrlResolver.extractMetaTag("""<meta content="First" name="a"><meta content="Second" name="og:title">""", "og:title"),
+        )
+    }
+
+    @Test
+    fun readsIsoDurations() {
+        assertEquals(243.0, UrlResolver.parseIsoDuration("PT4M3S"))
+        assertEquals(3723.0, UrlResolver.parseIsoDuration("PT1H2M3S"))
+        assertNull(UrlResolver.parseIsoDuration(""))
+        assertNull(UrlResolver.parseIsoDuration("PT"))
     }
 
     @Test
     fun fallsBackToOembedTitleWhenHtmlHasNoOgTags() {
-        val meta = UrlResolver.extractQueryFromHtml("<html></html>", fallbackTitle = "Daft Punk - One More Time")
-        assertEquals("Daft Punk - One More Time", meta?.displayTitle)
+        val track = UrlResolver.parseCatalogHtml("<html></html>", fallbackTitle = "Levels - Radio Edit")
+        assertEquals(CatalogTrack("Levels - Radio Edit", "", "Levels - Radio Edit", null), track)
+        assertNull(UrlResolver.parseCatalogHtml("<html></html>"))
+    }
+
+    @Test
+    fun readsYouTubeMusicSongs() {
+        fun column(vararg runs: String) =
+            """{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[${runs.joinToString(",") { """{"text":"$it"}""" }}]}}}"""
+        val body = """{"contents":[{"musicResponsiveListItemRenderer":{"playlistItemData":{"videoId":"abc"},
+            "flexColumns":[${column("Midnight ", "City")},${column("Utwór", " • ", "M83", " • ", "Album", " • ", "4:04")}]}},
+            {"musicResponsiveListItemRenderer":{"flexColumns":[${column("An artist, not a song")}]}}]}"""
+        assertEquals(
+            listOf(MatchCandidate("https://music.youtube.com/watch?v=abc", "Midnight City", "M83", 244.0, isYtmSong = true)),
+            UrlResolver.parseYouTubeMusicSongs(body),
+        )
+    }
+
+    @Test
+    fun readsYtDlpSearchLines() {
+        val output = """
+            some log line
+            {"title":"Lucky","uploader":null,"channel":"Radiohead","duration":259.0,"view_count":10,"url":"https://y/1","webpage_url":null}
+            {"title":"Live stream","uploader":"Somebody","duration":null,"url":"https://y/2"}
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                MatchCandidate("https://y/1", "Lucky", "Radiohead", 259.0, viewCount = 10),
+                MatchCandidate("https://y/2", "Live stream", "Somebody", null),
+            ),
+            UrlResolver.parseYtDlpSearch(output),
+        )
     }
 
     @Test
