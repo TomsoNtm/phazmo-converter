@@ -32,11 +32,15 @@ pub fn save_atomic<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result
         serde_json::to_string(value)
     }
     .map_err(|e| e.to_string())?;
+    write_atomic(path, &json)
+}
+
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, json)
+    std::fs::write(&tmp, text)
         .and_then(|_| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);

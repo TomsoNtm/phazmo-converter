@@ -394,6 +394,50 @@ struct SpaceEstimate {
 }
 
 /// Disk space a download will take, learned from the files saved so far, and what the drive has left.
+fn queue_file_paths() -> (PathBuf, PathBuf) {
+    let dir = storage::config::app_config_dir();
+    (dir.join("queue.json"), dir.join("queue_state.json"))
+}
+
+/// The unfinished queue is kept in two files: the full list, written once, and the small list of
+/// what changed since then.
+#[tauri::command]
+async fn save_queue(base: Option<String>, state: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let (base_path, state_path) = queue_file_paths();
+        if let Some(base) = base {
+            storage::json_file::write_atomic(&base_path, &base)?;
+        }
+        storage::json_file::write_atomic(&state_path, &state)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn load_queue() -> (Option<String>, Option<String>) {
+    let (base, state) = queue_file_paths();
+    (storage::json_file::load(&base), storage::json_file::load(&state))
+}
+
+#[tauri::command]
+async fn clear_saved_queue() {
+    let (base, state) = queue_file_paths();
+    let _ = tokio::fs::remove_file(base).await;
+    let _ = tokio::fs::remove_file(state).await;
+}
+
+#[tauri::command]
+async fn write_playlist_file(
+    output_dir: String,
+    title: String,
+    entries: Vec<storage::playlist_file::PlaylistEntry>,
+) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || storage::playlist_file::write(&PathBuf::from(output_dir), &title, &entries))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn estimate_download_size(
     state: State<'_, AppState>,
@@ -3227,6 +3271,10 @@ pub fn run() {
             cancel_track,
             set_queue_paused,
             estimate_download_size,
+            save_queue,
+            load_queue,
+            clear_saved_queue,
+            write_playlist_file,
             get_library_cover,
             clear_duplicate_archive,
             fetch_waveform,

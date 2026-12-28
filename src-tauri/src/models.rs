@@ -232,6 +232,12 @@ pub struct AppConfig {
     pub auto_bpm_key: bool,
     #[serde(default)]
     pub watched_playlists: Vec<WatchedPlaylist>,
+    /// Look for new tracks in watched playlists when the app starts.
+    #[serde(default)]
+    pub sync_on_start: bool,
+    /// Keep an .m3u8 in the source order inside each playlist folder.
+    #[serde(default = "default_true")]
+    pub playlist_file: bool,
 }
 
 impl Default for AppConfig {
@@ -266,6 +272,8 @@ impl Default for AppConfig {
             embed_wav_markers: false,
             auto_bpm_key: true,
             watched_playlists: Vec::new(),
+            sync_on_start: false,
+            playlist_file: true,
         }
     }
 }

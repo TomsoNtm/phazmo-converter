@@ -257,16 +257,36 @@ pub fn read_existing_tags(path: &Path) -> ExistingTags {
 /// Page link saved by `build_track_comment`. The comment may come from another program,
 /// so the caller decides whether the address is one it wants to open.
 pub fn read_source_link(path: &Path) -> Option<String> {
-    let file = Probe::open(path)
-        .ok()?
-        .options(ParseOptions::new().read_properties(false).read_cover_art(false))
-        .read()
-        .ok()?;
-    let tag = file.primary_tag().or_else(|| file.first_tag())?;
-    let comment = tag.comment()?;
-    let link = comment.split(" | ").next()?.trim();
-    let is_link = link.starts_with("https://") || link.starts_with("http://");
-    (is_link && !link.contains(char::is_whitespace)).then(|| link.to_string())
+    read_source_info(path).link
+}
+
+#[derive(Debug, Default)]
+pub struct SourceInfo {
+    pub link: Option<String>,
+    pub artist: String,
+    pub title: String,
+}
+
+pub fn read_source_info(path: &Path) -> SourceInfo {
+    let Some(file) = Probe::open(path)
+        .ok()
+        .and_then(|p| p.options(ParseOptions::new().read_properties(false).read_cover_art(false)).read().ok())
+    else {
+        return SourceInfo::default();
+    };
+    let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else {
+        return SourceInfo::default();
+    };
+    let link = tag.comment().and_then(|comment| {
+        let link = comment.split(" | ").next()?.trim();
+        let is_link = link.starts_with("https://") || link.starts_with("http://");
+        (is_link && !link.contains(char::is_whitespace)).then(|| link.to_string())
+    });
+    SourceInfo {
+        link,
+        artist: tag.artist().unwrap_or_default().into_owned(),
+        title: tag.title().unwrap_or_default().into_owned(),
+    }
 }
 
 /// Small square-ish JPEG preview of a file's embedded cover.

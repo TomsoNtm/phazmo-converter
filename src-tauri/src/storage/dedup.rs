@@ -105,7 +105,7 @@ impl DuplicateArchive {
 
 /// The default filename is only the title, so a different artist's song with the same title must
 /// not count as already downloaded. Files without an artist tag still match by name.
-fn file_artist_matches(path: &Path, artist: &str) -> bool {
+pub(crate) fn file_artist_matches(path: &Path, artist: &str) -> bool {
     use lofty::prelude::*;
     let wanted = normalize_text(artist);
     let tagged = normalize_text(
@@ -122,21 +122,27 @@ fn file_artist_matches(path: &Path, artist: &str) -> bool {
     wanted.is_empty() || tagged.is_empty() || tagged.contains(&wanted) || wanted.contains(&tagged)
 }
 
-fn scan_folder_stems(dir: &Path, stems: &mut HashMap<String, Vec<PathBuf>>) {
+/// Audio files directly in `dir`, without the unfinished ones Phazmo is still working on.
+pub(crate) fn audio_files(dir: &Path) -> Vec<PathBuf> {
     let audio_exts = ["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-        if !audio_exts.contains(&ext.as_str()) || !entry.file_type().is_ok_and(|t| !t.is_dir()) {
-            continue;
-        }
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+            audio_exts.contains(&ext)
+                && !name.starts_with(crate::downloader::workfiles::WORK_PREFIX)
+                && entry.file_type().is_ok_and(|t| !t.is_dir())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn scan_folder_stems(dir: &Path, stems: &mut HashMap<String, Vec<PathBuf>>) {
+    for path in audio_files(dir) {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let norm = normalize_text(stem);
             if !norm.is_empty() {

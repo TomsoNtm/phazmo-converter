@@ -88,6 +88,8 @@ interface AppConfig {
   embedWavMarkers?: boolean;
   autoBpmKey?: boolean;
   watchedPlaylists?: WatchedPlaylist[];
+  syncOnStart?: boolean;
+  playlistFile?: boolean;
 }
 
 interface FfmpegStatus {
@@ -200,8 +202,30 @@ const queueJobs = new Map<string, DownloadProgressEvent>();
 const trackJobMap = new Map<number, DownloadProgressEvent>();
 
 // Background Queue Drawer state
+interface PlaylistEntry {
+  title: string;
+  artist: string;
+  permalinkUrl: string;
+  fileName: string;
+  durationMs: number;
+  path?: string;
+}
+
+/** One playlist export: its result stays on top of the queue until closed. */
+interface QueueBatch {
+  id: string;
+  title: string;
+  saved: number;
+  elapsedMs: number;
+  closed: boolean;
+  outputDir: string;
+  /** Whole source playlist in order; only when the export has its own folder. */
+  order?: PlaylistEntry[];
+}
+
 interface BgQueueItem {
   id: string;
+  batchId?: string;
   track: TrackInfo;
   customFilename: string;
   trimStartSec: number | null;
@@ -233,6 +257,7 @@ interface BgQueueItem {
   elapsedMs?: number;
 }
 let bgQueue: BgQueueItem[] = [];
+let queueBatches: QueueBatch[] = [];
 let bgQueuePaused = false;
 /** Why the engine waits on its own; it goes on by itself when the reason is gone. */
 type QueueHold = { kind: "offline" } | { kind: "diskFull"; path: string; freeBytes: number; neededBytes: number };
@@ -498,6 +523,7 @@ const btnDragSlice = $<HTMLButtonElement>("btn-drag-slice");
 const btnChapters = $<HTMLButtonElement>("btn-chapters");
 const waveformHud = $<HTMLSpanElement>("waveform-hud");
 const btnWatchPlaylist = $<HTMLButtonElement>("btn-watch-playlist");
+const btnSelectNew = $<HTMLButtonElement>("btn-select-new");
 const wavMarkersRow = $<HTMLDivElement>("wav-markers-row");
 const chkWavMarkers = $<HTMLInputElement>("chk-wav-markers");
 const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
@@ -674,6 +700,8 @@ const chkAutoBpmKey = $<HTMLInputElement>("chk-auto-bpm-key");
 const chkSponsorblock = $<HTMLInputElement>("chk-sponsorblock");
 const chkSkipDups = $<HTMLInputElement>("chk-skip-dups");
 const chkSubfolder = $<HTMLInputElement>("chk-subfolder");
+const chkPlaylistFile = $<HTMLInputElement>("chk-playlist-file");
+const chkSyncOnStart = $<HTMLInputElement>("chk-sync-on-start");
 const rangeConcurrency = $<HTMLInputElement>("range-concurrency");
 const concurrencyVal = $<HTMLSpanElement>("concurrency-val");
 const selectEncodingSpeed = $<HTMLSelectElement>("select-encoding-speed");
@@ -705,6 +733,7 @@ const btnBulkDelete = $<HTMLButtonElement>("btn-bulk-delete");
 const btnBulkClear = $<HTMLButtonElement>("btn-bulk-clear");
 const btnQueueDrawer = $<HTMLButtonElement>("btn-queue-drawer");
 const queueBadge = $<HTMLSpanElement>("queue-badge");
+const queueErrorBadge = $<HTMLSpanElement>("queue-error-badge");
 const queueBackdrop = $<HTMLDivElement>("queue-backdrop");
 const queueDrawer = $<HTMLElement>("queue-drawer");
 const queueSub = $<HTMLDivElement>("queue-sub");
@@ -856,15 +885,17 @@ function toggleGlobalMute() {
   }
 }
 
+/** Files from this computer, one or a whole batch. */
+function isLocalDeck(): boolean {
+  return Boolean(resolved?.tracks.length) && resolved!.tracks.every((t) => t.bestStream?.url.startsWith("local::"));
+}
+
 function syncAnalyzeButtonState() {
   const inputVal = urlInput.value.trim();
   const matchesLoaded =
     Boolean(resolved) &&
     (inputVal === resolved!.permalinkUrl || (lastResolvedRawInput !== "" && inputVal === lastResolvedRawInput));
-  const loadedLocal =
-    resolved?.kind === "track" &&
-    resolved.tracks[0]?.bestStream?.url.startsWith("local::") &&
-    inputVal === resolved.permalinkUrl;
+  const loadedLocal = matchesLoaded && isLocalDeck();
   btnResolve.classList.toggle("is-loaded", Boolean(loadedLocal));
   btnResolve.classList.toggle("is-secondary", matchesLoaded);
   resolveArrow.textContent = loadedLocal ? "LOADED" : "ANALYZE";
@@ -973,6 +1004,17 @@ function showToast(
   let timer = window.setTimeout(() => el.remove(), ttl);
   el.addEventListener("mouseenter", () => window.clearTimeout(timer));
   el.addEventListener("mouseleave", () => { timer = window.setTimeout(() => el.remove(), 1400); });
+}
+
+/** Plain reason for a failed download; anything unknown stays "Other". */
+function errorReason(error = ""): string {
+  const e = error.toLowerCase();
+  if (/no match for|safe match/.test(e)) return "No match";
+  if (/age-restricted|confirm your age/.test(e)) return "Age-restricted";
+  if (/drm-protected|video unavailable|private video|not available|no audio stream/.test(e)) return "Unavailable";
+  if (/output folder|finished file|ffmpeg|os error|disk|access is denied|not found on disk|audio file not found/.test(e)) return "File problem";
+  if (/network|timed out|timeout|connection|sending request|error decoding|not a bot|did not answer|stalled|incomplete|too many requests|forbidden|http(?: error)? (?:403|429|5\d\d)/.test(e)) return "Network";
+  return "Other";
 }
 
 function isSupportedStreamingUrl(text: string): boolean {
@@ -1942,6 +1984,8 @@ async function persistConfig() {
     embedWavMarkers: chkWavMarkers.checked,
     autoBpmKey: chkAutoBpmKey.checked,
     watchedPlaylists: config.watchedPlaylists || [],
+    syncOnStart: chkSyncOnStart.checked,
+    playlistFile: chkPlaylistFile.checked,
   };
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
   showLibraryPath(config.outputDir);
@@ -2127,12 +2171,16 @@ function syncSingleTrackHeader() {
       : t.artist;
 }
 
-interface TrackRowRefs { track: TrackInfo; isDup: boolean; wrap: HTMLElement; right: HTMLElement; status?: HTMLElement; bar?: HTMLElement; sig?: string }
+const NOTE_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
+
+interface TrackRowRefs { idx: number; track: TrackInfo; isDup: boolean; wrap: HTMLElement; right: HTMLElement; status?: HTMLElement; bar?: HTMLElement; sig?: string }
 let trackRowRefs: TrackRowRefs[] = [];
 
 /** Show a track's download state on its row; skips rows whose state did not change. */
 function syncTrackRowJob(r: TrackRowRefs) {
   const job = trackJobMap.get(r.track.id);
+  // Only a duplicate that will be skipped is dimmed
+  r.wrap.classList.toggle("is-dup", r.isDup && !job && !selectedTrackIndices.has(r.idx));
   const sig = job ? `${job.stage}|${Math.round(job.progress)}` : "";
   if (r.sig === sig) return;
   r.sig = sig;
@@ -2173,9 +2221,15 @@ let plHideLong = false;
 let lastClickedPlIdx: number | null = null;
 let visiblePlIndices: number[] = [];
 
+function syncPlaylistCount() {
+  if (!resolved) return;
+  const total = resolved.tracks.length;
+  const shown = visiblePlIndices.length;
+  playlistSelectedCount.textContent = `${selectedTrackIndices.size} / ${total} selected${shown < total ? ` · ${shown} shown` : ""}`;
+}
+
 function renderTracklist() {
   if (!resolved) return;
-  playlistSelectedCount.textContent = `${selectedTrackIndices.size} / ${resolved.tracks.length} selected`;
   if (resolved.duplicateCount > 0) {
     playlistDupBadge.textContent = `${resolved.duplicateCount} dup`;
     playlistDupBadge.classList.remove("hidden");
@@ -2198,7 +2252,7 @@ function renderTracklist() {
     const isDup = track.duplicateStatus !== "none";
     const isPlayingRow = previewTrackId === track.id && previewAudio !== null && !previewAudio.paused;
     const wrap = document.createElement("div");
-    wrap.className = `track-item-wrap${isDup ? " is-dup" : ""}`;
+    wrap.className = "track-item-wrap";
     const row = document.createElement("div");
     row.className = "track-row";
 
@@ -2225,7 +2279,9 @@ function renderTracklist() {
       }
       if (cb.checked) selectedTrackIndices.add(idx); else selectedTrackIndices.delete(idx);
       lastClickedPlIdx = idx;
-      playlistSelectedCount.textContent = `${selectedTrackIndices.size} / ${resolved!.tracks.length} selected`;
+      const ref = trackRowRefs.find((r) => r.idx === idx);
+      if (ref) syncTrackRowJob(ref);
+      syncPlaylistCount();
       updateDownloadButton();
       updateEstimatedFileSize();
     });
@@ -2271,8 +2327,16 @@ function renderTracklist() {
       renderTracklist();
     });
 
-    const img = document.createElement("img");
-    img.className = "track-thumb"; img.src = track.artworkUrl || ""; img.alt = "";
+    let thumb: HTMLElement;
+    if (track.artworkUrl) {
+      const img = document.createElement("img");
+      img.className = "track-thumb"; img.src = track.artworkUrl; img.alt = "";
+      thumb = img;
+    } else {
+      thumb = document.createElement("div");
+      thumb.className = "track-thumb is-empty";
+      thumb.innerHTML = NOTE_ICON;
+    }
 
     const info = document.createElement("div");
     info.className = "track-info";
@@ -2300,14 +2364,15 @@ function renderTracklist() {
     });
     right.appendChild(ed);
 
-    row.append(cbLbl, num, playBtn, img, info, right);
+    row.append(cbLbl, num, playBtn, thumb, info, right);
     wrap.appendChild(row);
 
-    const refs: TrackRowRefs = { track, isDup, wrap, right };
+    const refs: TrackRowRefs = { idx, track, isDup, wrap, right };
     syncTrackRowJob(refs);
     trackRowRefs.push(refs);
     tracklistEl.appendChild(wrap);
   });
+  syncPlaylistCount();
 }
 
 function renderPreview() {
@@ -2404,6 +2469,9 @@ function renderPreview() {
     previewArtist.textContent = resolved.artist;
     const watchUrl = urlInput.value.trim() || resolved.permalinkUrl;
     btnWatchPlaylist.textContent = config?.watchedPlaylists?.some((w) => w.url === watchUrl) ? "Watching ✓" : "Watch";
+    // Only a single link can be checked again later
+    btnWatchPlaylist.classList.toggle("hidden", !/^https?:\/\/\S+$/.test(watchUrl));
+    btnSelectNew.classList.toggle("hidden", isLocalDeck());
     const totalMs = resolved.tracks.reduce((a, b) => a + b.durationMs, 0);
     previewStats.textContent = `${resolved.tracks.length} tracks · ${formatDuration(totalMs)}`;
     deckRangeReadout.textContent = `${resolved.tracks.length} TRACKS`;
@@ -2483,6 +2551,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
     selectedTrackIndices.clear();
     resolvedTracks.forEach((_, idx) => selectedTrackIndices.add(idx));
     urlInput.value = `${resolvedTracks.length} local files loaded`;
+    lastResolvedRawInput = urlInput.value;
     btnUrlClear.classList.remove("hidden");
     switchTab("home");
     renderPreview();
@@ -2609,6 +2678,8 @@ function supersedeResolve(): number {
 async function handleResolve() {
   const raw = urlInput.value.trim();
   if (!raw) return;
+  // "4 local files loaded" is a label, not a link
+  if (resolved && resolved.kind !== "track" && raw === lastResolvedRawInput && isLocalDeck()) return;
   const mySeq = ++resolveSeq;
   urlError.classList.add("hidden");
   exportErrorEl.classList.add("hidden");
@@ -3762,7 +3833,7 @@ function renderLibraryList() {
     } else {
       const ph = document.createElement("div");
       ph.className = "lib-art-placeholder";
-      ph.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
+      ph.innerHTML = NOTE_ICON;
       artWrap.appendChild(ph);
       libCoverTargets.set(ph, item);
       libRowObserver.observe(ph);
@@ -4365,6 +4436,8 @@ async function init() {
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
   chkSkipDups.checked = config.skipDuplicates;
   chkSubfolder.checked = config.createPlaylistSubfolder;
+  chkPlaylistFile.checked = config.playlistFile !== false;
+  chkSyncOnStart.checked = config.syncOnStart === true;
   rangeConcurrency.value = String(config.concurrency);
   concurrencyVal.textContent = String(config.concurrency);
   selectEncodingSpeed.value = config.encodingSpeed || "balanced";
@@ -5370,6 +5443,21 @@ function openBatchTagsModal() {
   });
 
   // 2.1 Background Queue Drawer
+  let queueLoaded = false; // nothing is saved before the previous queue was read
+  let quitting = false;
+  let queueBase: { stamp: string; ids: Set<string>; batches: Set<string> } | null = null;
+  let lastQueueState = "";
+  let queueSaveTimer: number | null = null;
+  let queueSaveChain: Promise<void> = Promise.resolve();
+  const btnQueueRetryFailed = $<HTMLButtonElement>("btn-queue-retry-failed");
+  const btnQueueFilterFailed = $<HTMLButtonElement>("btn-queue-filter-failed");
+  const btnQueueClearFailed = $<HTMLButtonElement>("btn-queue-clear-failed");
+  const queueResumeBanner = $<HTMLDivElement>("queue-resume-banner");
+  const queueResumeText = $<HTMLSpanElement>("queue-resume-text");
+  const queueCanceledBanner = $<HTMLDivElement>("queue-canceled-banner");
+  const queueCanceledText = $<HTMLSpanElement>("queue-canceled-text");
+  const queueFailedBar = $<HTMLDivElement>("queue-failed-bar");
+  const queueSummaries = $<HTMLDivElement>("queue-summaries");
   const openQueueDrawer = () => {
     queueBackdrop.classList.remove("hidden");
     queueDrawer.classList.remove("hidden");
@@ -5399,7 +5487,8 @@ function formatElapsedShort(ms: number): string {
   const s = Math.max(0.1, ms / 1000);
   if (s < 60) return `${s.toFixed(1)}s`;
   const m = Math.floor(s / 60);
-  const rem = Math.round(s % 60);
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  const rem = Math.floor(s % 60);
   return `${m}m ${rem}s`;
 }
 
@@ -5413,9 +5502,23 @@ function formatElapsedShort(ms: number): string {
     lastOutputPath?: string;
   };
   const queueCardMap = new Map<string, QueueCardRefs>();
+  /** Items of the previous session that wait for Resume. */
+  let unresumedItems: BgQueueItem[] = [];
+  /** Shows only failed items; a reason and a batch narrow it further. */
+  let queueFilter: { batchId?: string; reason?: string } | null = null;
+
+  const matchesQueueFilter = (it: BgQueueItem, f = queueFilter) =>
+    !f || (it.status === "error" && (!f.batchId || it.batchId === f.batchId) && (!f.reason || errorReason(it.error) === f.reason));
+
+  function resumeQueue() {
+    renderQueueDrawer();
+    if (activeBgItemId === null && !bgQueuePaused) pumpBackgroundQueue();
+  }
 
   /** Put a finished item back in the queue; a new id keeps late events of the old run away from it. */
   function requeueItem(item: BgQueueItem) {
+    const batch = queueBatches.find((b) => b.id === item.batchId);
+    if (batch) batch.closed = false;
     activeBgBatchByJobId.delete(item.id);
     item.id = `bg-${bgSeq++}`;
     item.status = "queued";
@@ -5468,13 +5571,29 @@ function formatElapsedShort(ms: number): string {
 
   function renderQueueDrawer() {
     const activeCount = bgQueue.filter((it) => it.status === "queued" || it.status === "running").length;
-    queueBadge.textContent = String(activeCount);
-    queueBadge.classList.toggle("hidden", activeCount === 0);
+    const pendingCount = activeCount + unresumedItems.length;
+    queueBadge.textContent = String(pendingCount);
+    queueBadge.classList.toggle("hidden", pendingCount === 0);
+    const failedCount = bgQueue.filter((it) => it.status === "error").length;
+    queueErrorBadge.textContent = String(failedCount);
+    queueErrorBadge.classList.toggle("hidden", failedCount === 0);
+    scheduleQueueSave();
     btnQueueDrawer.classList.toggle("has-active", activeCount > 0);
     btnQueuePause.textContent = bgQueuePaused ? "Resume" : "Pause";
 
     // Skip expensive DOM updates when the Queue Drawer is closed!
     if (queueDrawer.classList.contains("hidden")) return;
+
+    const canceledCount = bgQueue.filter((it) => it.status === "canceled").length;
+    queueCanceledBanner.classList.toggle("hidden", canceledCount < 2);
+    queueCanceledText.textContent = `${canceledCount} canceled`;
+    queueResumeBanner.classList.toggle("hidden", unresumedItems.length === 0);
+    queueResumeText.textContent = `${unresumedItems.length} interrupted ${unresumedItems.length === 1 ? "download" : "downloads"} saved`;
+    renderBatchSummaries();
+    if (queueFilter && !bgQueue.some((it) => matchesQueueFilter(it))) queueFilter = null;
+    queueFailedBar.classList.toggle("hidden", failedCount === 0);
+    btnQueueFilterFailed.classList.toggle("active", queueFilter !== null);
+    btnQueueClearFailed.classList.toggle("hidden", queueFilter === null);
 
     if (bgQueue.length === 0) {
       queueCardMap.clear();
@@ -5529,25 +5648,27 @@ function formatElapsedShort(ms: number): string {
         queueCardMap.set(item.id, refs);
       }
 
-      refs.card.className = `queue-item${item.status === "done" ? " is-done" : ""}${item.status === "error" ? " is-error" : ""}`;
-      refs.titleEl.textContent = item.customFilename || item.track.title;
+      refs.card.className = `queue-item${item.status === "done" ? " is-done" : ""}${item.status === "error" ? " is-error" : ""}${matchesQueueFilter(item) ? "" : " hidden"}`;
+      const title = item.customFilename || item.track.title;
+      refs.titleEl.textContent = title;
+      const artist = item.track.artist && !foldText(title).includes(foldText(item.track.artist)) ? `${item.track.artist} · ` : "";
 
       if (item.status === "running") {
         const spd = item.speedMbps > 0 ? ` · ${item.speedMbps.toFixed(1)} MB/s` : "";
-        refs.subEl.textContent = `${item.format.toUpperCase()} · ${Math.round(item.progress)}%${spd}`;
+        refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · ${Math.round(item.progress)}%${spd}`;
         refs.subEl.title = "";
       } else if (item.status === "queued") {
-        refs.subEl.textContent = `${item.format.toUpperCase()} · ${item.willRetry ? "Will retry at the end" : "Queued"}`;
+        refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · ${item.willRetry ? "Will retry at the end" : "Queued"}`;
         refs.subEl.title = item.error || "";
       } else if (item.status === "done") {
         const dt = item.elapsedMs ? ` · ${formatElapsedShort(item.elapsedMs)}` : "";
-        refs.subEl.textContent = `${item.format.toUpperCase()} · Saved ✓${dt}`;
+        refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · Saved ✓${dt}`;
         refs.subEl.title = "";
       } else if (item.status === "canceled") {
-        refs.subEl.textContent = `${item.format.toUpperCase()} · Canceled`;
+        refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · Canceled`;
         refs.subEl.title = "";
       } else {
-        refs.subEl.textContent = item.error || "Download failed";
+        refs.subEl.textContent = `${artist}${item.error || "Download failed"}`;
         refs.subEl.title = item.error || "";
       }
 
@@ -5564,6 +5685,107 @@ function formatElapsedShort(ms: number): string {
         queueCardMap.delete(id);
       }
     }
+  }
+
+  const batchItems = (batch: QueueBatch) => [...unresumedItems, ...bgQueue].filter((it) => it.batchId === batch.id);
+
+  /** Forget batches whose result was closed and which have nothing left to finish. */
+  function pruneBatches() {
+    queueBatches = queueBatches.filter((b) => (!b.closed && b.saved > 0) || batchItems(b).some((it) => it.status !== "done"));
+  }
+
+  function renderBatchSummaries() {
+    queueSummaries.innerHTML = "";
+    const finished = queueBatches.filter(
+      (b) => !b.closed && !batchItems(b).some((it) => it.status === "queued" || it.status === "running")
+    );
+    finished.reverse().forEach((batch) => {
+      const items = batchItems(batch);
+      const failed = items.filter((it) => it.status === "error");
+      const canceled = items.filter((it) => it.status === "canceled").length;
+      const row = document.createElement("div");
+      row.className = "queue-summary";
+      const top = document.createElement("div");
+      top.className = "queue-item-top";
+      const text = document.createElement("div");
+      text.className = "queue-item-meta";
+      const title = document.createElement("div");
+      title.className = "queue-item-title";
+      title.textContent = title.title = batch.title;
+      const sub = document.createElement("div");
+      sub.className = "queue-item-sub";
+      sub.textContent = [
+        `${batch.saved} saved`,
+        failed.length > 0 ? `${failed.length} failed` : "",
+        canceled > 0 ? `${canceled} canceled` : "",
+        batch.elapsedMs > 0 ? formatElapsedShort(batch.elapsedMs) : "",
+      ].filter(Boolean).join(" · ");
+      text.append(title, sub);
+      const close = document.createElement("button");
+      close.type = "button"; close.className = "win-btn"; close.title = "Close"; close.textContent = "×";
+      close.addEventListener("click", () => {
+        batch.closed = true;
+        if (queueFilter?.batchId === batch.id) queueFilter = null;
+        pruneBatches();
+        renderQueueDrawer();
+      });
+      top.append(text, close);
+      row.appendChild(top);
+
+      if (failed.length > 0) {
+        const reasons = new Map<string, BgQueueItem[]>();
+        failed.forEach((it) => {
+          const reason = errorReason(it.error);
+          reasons.set(reason, [...(reasons.get(reason) ?? []), it]);
+        });
+        const chips = document.createElement("div");
+        chips.className = "queue-summary-reasons";
+        reasons.forEach((list, reason) => {
+          const active = queueFilter?.batchId === batch.id && queueFilter.reason === reason;
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = `btn-sec btn-xs${active ? " active" : ""}`;
+          chip.textContent = `${reason} ${list.length}`;
+          chip.title = reason === "Other" ? [...new Set(list.map((it) => it.error || "Download failed"))].slice(0, 8).join("\n") : `Show: ${reason}`;
+          chip.addEventListener("click", () => {
+            queueFilter = active ? null : { batchId: batch.id, reason };
+            renderQueueDrawer();
+          });
+          chips.appendChild(chip);
+        });
+        row.appendChild(chips);
+      }
+      queueSummaries.appendChild(row);
+    });
+  }
+
+  function createQueueBatch(title: string, outputDir: string, order?: PlaylistEntry[]): QueueBatch {
+    pruneBatches();
+    const batch: QueueBatch = {
+      id: `batch-${Date.now()}-${bgSeq++}`, title, outputDir, order, saved: 0, elapsedMs: 0, closed: false,
+    };
+    queueBatches.push(batch);
+    return batch;
+  }
+
+  const playlistOrder = (tracks: TrackInfo[]): PlaylistEntry[] =>
+    tracks.map((t) => ({
+      title: t.title, artist: t.artist, permalinkUrl: t.permalinkUrl, fileName: applyFilenameTemplate(t), durationMs: Math.round(t.durationMs),
+    }));
+
+  async function writePlaylistFile(outputDir: string, title: string, entries: PlaylistEntry[]) {
+    if (!chkPlaylistFile.checked) return;
+    try {
+      await invoke("write_playlist_file", { outputDir, title, entries });
+    } catch (err) {
+      showToast(`Could not save the playlist file: ${err}`, { type: "warn" });
+    }
+  }
+
+  function writeBatchPlaylist(batch: QueueBatch) {
+    if (!batch.order) return;
+    const saved = new Map(batchItems(batch).filter((it) => it.outputPath).map((it) => [it.track.permalinkUrl, it.outputPath]));
+    writePlaylistFile(batch.outputDir, batch.title, batch.order.map((e) => ({ ...e, path: e.permalinkUrl ? saved.get(e.permalinkUrl) : undefined })));
   }
 
   let activeBgBatchIds: string[] = [];
@@ -5676,6 +5898,8 @@ function formatElapsedShort(ms: number): string {
           cur.status = "running";
         } else if (ev.payload.stage === "done") {
           if (cur.startedAtMs && !cur.elapsedMs) cur.elapsedMs = performance.now() - cur.startedAtMs;
+          const batch = cur.status !== "done" ? queueBatches.find((b) => b.id === cur.batchId) : undefined;
+          if (batch) batch.saved++;
           cur.status = "done";
           cur.progress = 100;
         } else if (ev.payload.stage === "queued" || ev.payload.stage === "retry") {
@@ -5743,6 +5967,12 @@ function formatElapsedShort(ms: number): string {
               : `Saved track in ${lastBatchElapsedSummary}`;
         showToast(msg);
       }
+      queueBatches
+        .filter((b) => bgQueue.some((it) => it.batchId === b.id && batchIdSet.has(it.id)))
+        .forEach((b) => {
+          b.elapsedMs += elapsedBatch;
+          if (!batchItems(b).some((it) => it.status === "queued")) writeBatchPlaylist(b);
+        });
       activeBgItemId = null;
       activeBgBatchIds = [];
       activeBgBatchByJobId.clear();
@@ -6139,19 +6369,27 @@ function formatElapsedShort(ms: number): string {
         lastSyncedMs: Date.now(),
       });
       btnWatchPlaylist.textContent = "Watching ✓";
-      showToast(`Pinned "${resolved.title}" to Ghost Sync`);
+      showToast(`Watching "${resolved.title}"`, { type: "ok", actionLabel: "Sync Now", onAction: () => btnGhostSyncNow.click() });
     }
     config.watchedPlaylists = list;
     syncGhostSyncLabel();
     await persistConfig();
   });
 
-  btnGhostSyncNow.addEventListener("click", async () => {
+  btnGhostSyncNow.addEventListener("click", () => {
     const list = config?.watchedPlaylists || [];
     if (!list.length) {
       showToast("No watched playlists yet — click 'Watch' on any playlist first");
       return;
     }
+    syncWatchedPlaylists(list);
+  });
+
+  let ghostSyncRunning = false;
+  /** `quiet` is the check at startup: it speaks only when there is something to say. */
+  async function syncWatchedPlaylists(list: WatchedPlaylist[], quiet = false) {
+    if (ghostSyncRunning) return;
+    ghostSyncRunning = true;
     btnGhostSyncNow.disabled = true;
     btnGhostSyncNow.textContent = "Syncing…";
     let added = 0;
@@ -6167,13 +6405,18 @@ function formatElapsedShort(ms: number): string {
           continue;
         }
         const pendingIds = new Set(
-          bgQueue.filter((it) => it.status === "queued" || it.status === "running").map((it) => it.track.id)
+          [...unresumedItems, ...bgQueue].filter((it) => it.status === "queued" || it.status === "running").map((it) => it.track.id)
         );
+        const order = chkSubfolder.checked && res.kind !== "track" ? playlistOrder(res.tracks) : undefined;
         const fresh = res.tracks.filter((tr) => tr.duplicateStatus === "none" && !pendingIds.has(tr.id));
-        if (fresh.length > 0) {
+        if (fresh.length === 0) {
+          if (order) await writePlaylistFile(folderInput.value, res.title, order);
+        } else {
+          const batch = createQueueBatch(res.title, folderInput.value, order);
           fresh.forEach((tr) => {
             bgQueue.push({
               id: `bg-${bgSeq++}`,
+              batchId: batch.id,
               track: tr,
               customFilename: applyFilenameTemplate(tr),
               trimStartSec: null,
@@ -6208,17 +6451,18 @@ function formatElapsedShort(ms: number): string {
         renderQueueDrawer();
         if (activeBgItemId === null && !bgQueuePaused) pumpBackgroundQueue();
         showToast(`Ghost Sync: queued ${added} new ${added === 1 ? "track" : "tracks"}!`);
-      } else if (failed === 0) {
+      } else if (failed === 0 && !quiet) {
         showToast("Ghost Sync: all watched playlists are up to date");
       }
       if (failed > 0) showToast(`Ghost Sync: ${failed} ${failed === 1 ? "playlist" : "playlists"} could not be checked`, { type: "warn" });
     } catch (err) {
       showToast(`Ghost Sync error: ${err}`);
     } finally {
+      ghostSyncRunning = false;
       btnGhostSyncNow.disabled = false;
       btnGhostSyncNow.textContent = "Sync Now";
     }
-  });
+  }
 
   // Command Palette (Ctrl+K) with full Arrow/Enter navigation & contextual deck commands
   let cmdActiveIdx = 0;
@@ -6613,7 +6857,7 @@ function formatElapsedShort(ms: number): string {
   });
 
   // Settings & Playlist buttons
-  [chkArtwork, chkMetadata, chkSmartSplit, chkPreloadPreview, chkMinimizeTray, chkDownloadLyrics, chkAutoBpmKey, chkSponsorblock, chkSkipDups, chkSubfolder].forEach((el) => {
+  [chkArtwork, chkMetadata, chkSmartSplit, chkPreloadPreview, chkMinimizeTray, chkDownloadLyrics, chkAutoBpmKey, chkSponsorblock, chkSkipDups, chkSubfolder, chkPlaylistFile, chkSyncOnStart].forEach((el) => {
     el.addEventListener("change", async () => {
       await persistConfig();
       if (el === chkSubfolder && resolved && resolved.kind !== "track") renderPreview();
@@ -6970,7 +7214,7 @@ function formatElapsedShort(ms: number): string {
     showToast("Duplicate history cleared");
   });
 
-  $<HTMLButtonElement>("btn-select-new").addEventListener("click", () => {
+  btnSelectNew.addEventListener("click", () => {
     if (!resolved) return; selectedTrackIndices.clear();
     resolved.tracks.forEach((t, i) => { if (t.duplicateStatus === "none") selectedTrackIndices.add(i); });
     renderTracklist(); updateDownloadButton(); updateEstimatedFileSize();
@@ -7056,7 +7300,13 @@ function formatElapsedShort(ms: number): string {
         };
       });
 
+    const folder = playlistTitle && chkSubfolder.checked && !isLocalDeck();
+    const order = folder ? playlistOrder(resolved.tracks) : undefined;
     if (!(await confirmDiskSpace(newItems))) return;
+    if (playlistTitle && newItems.length > 1) {
+      const batch = createQueueBatch(playlistTitle, folderInput.value, order);
+      newItems.forEach((it) => { it.batchId = batch.id; });
+    }
     bgQueue.push(...newItems);
     exportErrorEl.classList.add("hidden");
     renderQueueDrawer();
@@ -7266,119 +7516,184 @@ function formatElapsedShort(ms: number): string {
   btnGsClose.addEventListener("click", () => ghostSyncModal.classList.add("hidden"));
   ghostSyncModal.addEventListener("click", (e) => { if (e.target === ghostSyncModal) ghostSyncModal.classList.add("hidden"); });
 
-  // C4: Persistent Queue (localStorage) + Retry Failed + Failed Filter
-  const QUEUE_STORAGE_KEY = "phazmo_saved_queue_v1";
-  const btnQueueRetryFailed = $<HTMLButtonElement>("btn-queue-retry-failed");
-  const btnQueueFilterFailed = $<HTMLButtonElement>("btn-queue-filter-failed");
-  const queueResumeBanner = $<HTMLDivElement>("queue-resume-banner");
-  const queueResumeText = $<HTMLSpanElement>("queue-resume-text");
-  const btnQueueResumeGo = $<HTMLButtonElement>("btn-queue-resume-go");
-  const btnQueueResumeDismiss = $<HTMLButtonElement>("btn-queue-resume-dismiss");
-  const btnQueueClearFailed = $<HTMLButtonElement>("btn-queue-clear-failed");
-  let queueFilterFailedOnly = false;
+  // Unfinished queue on disk: the full list is written when tracks are added, later only what changed
+  const LEGACY_QUEUE_KEY = "phazmo_saved_queue_v1";
+  interface QueueState {
+    stamp: string;
+    /** Tracks of the full list that are saved or removed. */
+    gone: string[];
+    status: Record<string, { status: BgQueueItem["status"]; error?: string }>;
+    batches: Omit<QueueBatch, "order">[];
+  }
 
-  let unresumedItems: BgQueueItem[] = [];
-  let queueSnapshotSig = "";
-  let quitting = false;
-  const savePendingQueueSnapshot = () => {
-    if (quitting) return; // already saved; quitting cancels the running tracks
+  function scheduleQueueSave() {
+    if (queueSaveTimer === null) queueSaveTimer = window.setTimeout(saveQueue, 1000);
+  }
+
+  function saveQueue() {
+    if (queueSaveTimer !== null) { clearTimeout(queueSaveTimer); queueSaveTimer = null; }
+    if (quitting || !queueLoaded) return; // already saved; quitting cancels the running tracks
+    const items = [...unresumedItems, ...bgQueue].filter((it) => it.status !== "done");
+    if (items.length === 0 && queueBatches.length === 0) {
+      if (queueBase) queueSaveChain = queueSaveChain.then(() => invoke<void>("clear_saved_queue")).catch(() => {});
+      queueBase = null;
+      lastQueueState = "";
+      return;
+    }
+
+    let base: string | null = null;
+    const old = queueBase;
+    if (!old || items.some((it) => !old.ids.has(it.id)) || queueBatches.some((b) => !old.batches.has(b.id))) {
+      const stamp = `${Date.now()}-${bgSeq}`;
+      base = packQueue(stamp, items, queueBatches);
+      queueBase = { stamp, ids: new Set(items.map((it) => it.id)), batches: new Set(queueBatches.map((b) => b.id)) };
+    }
+    const alive = new Set(items.map((it) => it.id));
+    const state: QueueState = {
+      stamp: queueBase!.stamp,
+      gone: [...queueBase!.ids].filter((id) => !alive.has(id)),
+      status: Object.fromEntries(
+        items.filter((it) => it.status === "error" || it.status === "canceled").map((it) => [it.id, { status: it.status, error: it.error }])
+      ),
+      batches: queueBatches.map(({ order, ...rest }) => rest),
+    };
+    const text = JSON.stringify(state);
+    if (base === null && text === lastQueueState) return;
+    lastQueueState = text;
+    queueSaveChain = queueSaveChain
+      .then(() => invoke<void>("save_queue", { base, state: text }))
+      .catch((err) => {
+        // Start over with the full list next time
+        console.warn("Queue was not saved", err);
+        queueBase = null;
+        lastQueueState = "";
+      });
+  }
+
+  /** Covers of local files are large data URLs and repeat, so each is stored once. */
+  function packQueue(stamp: string, items: BgQueueItem[], batches: QueueBatch[]): string {
+    const covers = new Map<string, number>();
+    const pack = (url?: string) => {
+      if (!url?.startsWith("data:")) return url;
+      if (!covers.has(url)) covers.set(url, covers.size);
+      return `cover:${covers.get(url)}`;
+    };
+    const packed = items.map((it) => ({
+      ...it, progress: 0, speedMbps: 0,
+      track: { ...it.track, artworkUrl: pack(it.track.artworkUrl), artworkUrlHiRes: pack(it.track.artworkUrlHiRes) },
+    }));
+    return JSON.stringify({ stamp, items: packed, batches, covers: [...covers.keys()] });
+  }
+
+  async function loadSavedQueue(): Promise<{ items: BgQueueItem[]; batches: QueueBatch[] }> {
+    const legacy = localStorage.getItem(LEGACY_QUEUE_KEY);
+    if (legacy) return { items: JSON.parse(legacy) as BgQueueItem[], batches: [] };
+    const [baseText, stateText] = await invoke<[string | null, string | null]>("load_queue");
+    if (!baseText) return { items: [], batches: [] };
+    const base = JSON.parse(baseText) as { stamp: string; items: BgQueueItem[]; batches: QueueBatch[]; covers: string[] };
+    const unpack = (url?: string) => (url?.startsWith("cover:") ? base.covers[Number(url.slice(6))] : url);
+    let state: QueueState | null = null;
     try {
-      const pending = [...unresumedItems, ...bgQueue]
-        .filter((it) => it.status === "queued" || it.status === "running" || it.status === "error")
-        .map((it) => ({ ...it, status: it.status === "running" ? "queued" : it.status, progress: 0, speedMbps: 0 }));
-      if (pending.length > 0) {
-        try {
-          localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pending));
-        } catch {
-          // Storage quota exceeded: keep at least the first 100 items
-          localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(pending.slice(0, 100)));
-        }
-      }
-      else localStorage.removeItem(QUEUE_STORAGE_KEY);
+      state = stateText ? (JSON.parse(stateText) as QueueState) : null;
     } catch {}
-  };
-  window.addEventListener("beforeunload", savePendingQueueSnapshot);
+    if (state?.stamp !== base.stamp) state = null; // belongs to an older list
+    const gone = new Set(state?.gone);
+    const items = base.items.filter((it) => !gone.has(it.id));
+    items.forEach((it) => {
+      it.track.artworkUrl = unpack(it.track.artworkUrl);
+      it.track.artworkUrlHiRes = unpack(it.track.artworkUrlHiRes);
+      if (state) {
+        const changed = state.status[it.id];
+        it.status = changed?.status ?? "queued";
+        it.error = changed?.error;
+      }
+    });
+    const batches = base.batches
+      .map((b) => ({ ...b, ...state?.batches.find((s) => s.id === b.id) }))
+      .filter((b) => !state || state.batches.some((s) => s.id === b.id));
+    return { items, batches };
+  }
+
+  window.addEventListener("beforeunload", saveQueue);
   await listen("app-quitting", () => {
-    savePendingQueueSnapshot();
+    saveQueue();
     quitting = true;
   });
-  window.setInterval(() => {
-    // Also save on every queue change, so a crash or forced shutdown loses nothing
-    const sig = bgQueue.map((it) => it.id + it.status[0]).join();
-    if (sig !== queueSnapshotSig) {
-      queueSnapshotSig = sig;
-      savePendingQueueSnapshot();
-    }
-    const failedCount = bgQueue.filter((it) => it.status === "error").length;
-    btnQueueRetryFailed.classList.toggle("hidden", failedCount === 0);
-    btnQueueFilterFailed.classList.toggle("hidden", failedCount === 0);
-    if (failedCount === 0 && queueFilterFailedOnly) {
-      queueFilterFailedOnly = false;
-      btnQueueFilterFailed.classList.remove("active");
-      btnQueueClearFailed.classList.add("hidden");
-    }
-    if (queueFilterFailedOnly) {
-      queueCardMap.forEach((refs, id) => {
-        const it = bgQueue.find((x) => x.id === id);
-        refs.card.classList.toggle("hidden", !it || it.status !== "error");
-      });
-    } else {
-      queueCardMap.forEach((refs) => refs.card.classList.remove("hidden"));
-    }
-  }, 600);
 
   btnQueueClearFailed.addEventListener("click", () => {
-    bgQueue = bgQueue.filter((it) => it.status !== "error");
+    bgQueue = bgQueue.filter((it) => it.status !== "error" || !matchesQueueFilter(it));
+    queueFilter = null;
+    pruneBatches();
     renderQueueDrawer();
   });
   btnQueueFilterFailed.addEventListener("click", () => {
-    queueFilterFailedOnly = !queueFilterFailedOnly;
-    btnQueueClearFailed.classList.toggle("hidden", !queueFilterFailedOnly);
-    btnQueueFilterFailed.classList.toggle("active", queueFilterFailedOnly);
+    queueFilter = queueFilter ? null : {};
+    renderQueueDrawer();
   });
   btnQueueRetryFailed.addEventListener("click", () => {
-    let n = 0;
-    bgQueue.forEach((it) => {
-      if (it.status === "error") {
-        requeueItem(it);
-        n++;
-      }
-    });
-    if (n > 0) {
-      renderQueueDrawer();
-      if (activeBgItemId === null && !bgQueuePaused) pumpBackgroundQueue();
-      showToast(`Retrying ${n} failed ${n === 1 ? "download" : "downloads"}`, { type: "ok" });
-    }
+    const failed = bgQueue.filter((it) => it.status === "error" && matchesQueueFilter(it));
+    if (failed.length === 0) return;
+    failed.forEach(requeueItem);
+    resumeQueue();
+    showToast(`Retrying ${failed.length} failed ${failed.length === 1 ? "download" : "downloads"}`, { type: "ok" });
+  });
+  $<HTMLButtonElement>("btn-queue-canceled-go").addEventListener("click", () => {
+    const canceled = bgQueue.filter((it) => it.status === "canceled");
+    canceled.forEach(requeueItem);
+    resumeQueue();
+    showToast(`Resumed ${canceled.length} downloads`, { type: "ok" });
+  });
+  $<HTMLButtonElement>("btn-queue-canceled-dismiss").addEventListener("click", () => {
+    bgQueue = bgQueue.filter((it) => it.status !== "canceled");
+    pruneBatches();
+    renderQueueDrawer();
+  });
+  $<HTMLButtonElement>("btn-queue-resume-go").addEventListener("click", () => {
+    const n = unresumedItems.length;
+    bgQueue.push(...unresumedItems);
+    unresumedItems = [];
+    resumeQueue();
+    showToast(`Resumed ${n} ${n === 1 ? "download" : "downloads"}`, { type: "ok" });
+  });
+  $<HTMLButtonElement>("btn-queue-resume-dismiss").addEventListener("click", () => {
+    unresumedItems = [];
+    renderQueueDrawer();
   });
 
   try {
-    const rawSaved = localStorage.getItem(QUEUE_STORAGE_KEY);
-    if (rawSaved) {
-      const savedItems = JSON.parse(rawSaved) as BgQueueItem[];
-      if (Array.isArray(savedItems) && savedItems.length > 0) {
-        unresumedItems = savedItems;
-        queueResumeText.textContent = `${savedItems.length} interrupted ${savedItems.length === 1 ? "download" : "downloads"} saved`;
-        queueResumeBanner.classList.remove("hidden");
-        queueBadge.textContent = String(savedItems.length);
-        queueBadge.classList.remove("hidden");
-        btnQueueResumeGo.addEventListener("click", () => {
-          localStorage.removeItem(QUEUE_STORAGE_KEY);
-          unresumedItems = [];
-          queueResumeBanner.classList.add("hidden");
-          savedItems.forEach((it) => { it.id = `bg-${bgSeq++}`; it.status = "queued"; bgQueue.push(it); });
-          renderQueueDrawer();
-          if (activeBgItemId === null && !bgQueuePaused) pumpBackgroundQueue();
-          showToast(`Resumed ${savedItems.length} downloads`, { type: "ok" });
-        });
-        btnQueueResumeDismiss.addEventListener("click", () => {
-          localStorage.removeItem(QUEUE_STORAGE_KEY);
-          unresumedItems = [];
-          queueResumeBanner.classList.add("hidden");
-          renderQueueDrawer();
-        });
-      }
+    const saved = await loadSavedQueue();
+    const canceledCount = saved.items.filter((it) => it.status === "canceled").length;
+    const items = saved.items.filter((it) => it.status !== "canceled" || canceledCount > 1);
+    items.forEach((it) => {
+      it.id = `bg-${bgSeq++}`;
+      it.startedAtMs = undefined;
+    });
+    queueBatches = saved.batches;
+    // Failed and canceled tracks come back as they were; the rest waits for Resume
+    const finished = (it: BgQueueItem) => it.status === "error" || it.status === "canceled";
+    bgQueue.unshift(...items.filter(finished));
+    unresumedItems = items.filter((it) => !finished(it));
+    unresumedItems.forEach((it) => { it.status = "queued"; });
+    queueLoaded = true;
+    saveQueue();
+    if (localStorage.getItem(LEGACY_QUEUE_KEY)) {
+      await queueSaveChain;
+      if (queueBase || items.length === 0) localStorage.removeItem(LEGACY_QUEUE_KEY);
     }
-  } catch {}
+  } catch (err) {
+    console.warn("Saved queue could not be read", err);
+  }
+  queueLoaded = true;
+  renderQueueDrawer();
+
+  if (chkSyncOnStart.checked) {
+    const SYNC_START_DELAY_MS = 8000;
+    const SYNC_MIN_AGE_MS = 60 * 60 * 1000;
+    window.setTimeout(() => {
+      const due = (config.watchedPlaylists || []).filter((w) => Date.now() - (w.lastSyncedMs || 0) > SYNC_MIN_AGE_MS);
+      if (due.length > 0) syncWatchedPlaylists(due, true);
+    }, SYNC_START_DELAY_MS);
+  }
 
   startSemi3dAsciiCd();
   await refreshFfmpegStatus();

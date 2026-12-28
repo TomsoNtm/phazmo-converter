@@ -45,6 +45,7 @@
             </svg>
             <span>Queue</span>
             <span id="queue-badge" class="queue-badge hidden">0</span>
+            <span id="queue-error-badge" class="queue-badge is-error hidden" title="Failed downloads">0</span>
           </button>
           <div class="win-controls">
             <button id="btn-win-min" type="button" class="win-btn" title="Minimize" aria-label="Minimize">
@@ -279,7 +280,7 @@
                     <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
                     <div class="playlist-actions">
                       <button id="btn-pl-hide-long" type="button" class="text-btn" title="Hide tracks longer than 10 minutes">Hide &gt;10m</button>
-                      <button id="btn-watch-playlist" type="button" class="text-btn" title="Ghost Sync: pin playlist to auto-download newly added tracks">Watch</button>
+                      <button id="btn-watch-playlist" type="button" class="text-btn" title="Watch this playlist. Use Sync Now to get new tracks">Watch</button>
                       <button id="btn-select-new" class="text-btn">New Only</button>
                       <button id="btn-select-all" class="text-btn">Select All</button>
                       <button id="btn-select-none" class="text-btn">None</button>
@@ -577,6 +578,7 @@
               </div>
               <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
               <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
+              <label class="check-row"><input id="chk-playlist-file" type="checkbox" checked /><span class="check-box"></span><span>Save Playlist Order in Its Subfolder (.m3u8)</span></label>
               <div class="inline-setting-row">
                 <span>Ghost Sync <span id="ghost-sync-count" class="mono-dim">(0 watched)</span></span>
                 <div class="update-row-right">
@@ -584,6 +586,7 @@
                   <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
                 </div>
               </div>
+              <label class="check-row"><input id="chk-sync-on-start" type="checkbox" /><span class="check-box"></span><span>Check Watched Playlists When Phazmo Starts</span></label>
               <div class="inline-setting-row">
                 <span>Download History Archive</span>
                 <button id="btn-clear-archive" type="button" class="btn-sec">Clear History</button>
@@ -1122,13 +1125,15 @@
           <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
         </div>
         <div class="queue-head-actions">
-          <button id="btn-queue-filter-failed" type="button" class="btn-sec btn-xs hidden" title="Show failed items only">Failed</button>
-          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs hidden" title="Retry all failed downloads">Retry Failed</button>
-          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs hidden" title="Remove failed items from the list">Clear Failed</button>
           <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
           <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
           <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
         </div>
+      </div>
+      <div id="queue-failed-bar" class="queue-failed-bar hidden">
+        <button id="btn-queue-filter-failed" type="button" class="btn-sec btn-xs" title="Show failed items only">Failed</button>
+        <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs" title="Retry all failed downloads">Retry Failed</button>
+        <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs hidden" title="Remove failed items from the list">Clear Failed</button>
       </div>
       <div id="queue-resume-banner" class="queue-resume-banner hidden">
         <span id="queue-resume-text" class="mono-dim">Interrupted queue saved</span>
@@ -1137,6 +1142,14 @@
           <button id="btn-queue-resume-dismiss" type="button" class="text-btn">Dismiss</button>
         </div>
       </div>
+      <div id="queue-canceled-banner" class="queue-resume-banner hidden">
+        <span id="queue-canceled-text" class="mono-dim"></span>
+        <div class="update-row-right">
+          <button id="btn-queue-canceled-go" type="button" class="btn-accent btn-xs">Resume</button>
+          <button id="btn-queue-canceled-dismiss" type="button" class="text-btn">Dismiss</button>
+        </div>
+      </div>
+      <div id="queue-summaries" class="queue-summaries"></div>
       <div id="queue-list" class="queue-list"></div>
     </aside>
 
