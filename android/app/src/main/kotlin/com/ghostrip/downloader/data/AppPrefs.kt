@@ -46,8 +46,6 @@ class AppPrefs(context: Context) {
             .apply()
     }
 
-    fun getFolderDisplayName(): String = getCustomFolderLabel() ?: DEFAULT_FOLDER
-
     fun getFilenameTemplate(): String =
         prefs.getString(KEY_FILENAME_TEMPLATE, DEFAULT_FILENAME_TEMPLATE)
             ?.trim()
