@@ -1,15 +1,45 @@
 use crate::models::{AudioFormat, AudioQuality, FfmpegDownloadEvent, FfmpegStatus, StreamCodec};
+use crate::downloader::workfiles::TempFile;
 use crate::universal::checksum;
 use futures::StreamExt;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
+
+/// FFmpeg without a window, behind the programs the user works with, stopped when it is dropped.
+pub fn background_ffmpeg(ffmpeg_path: &str) -> Command {
+    let mut cmd = Command::new(ffmpeg_path);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    cmd.kill_on_drop(true);
+    cmd.args(["-nostdin", "-hide_banner"]);
+    cmd
+}
+
+/// Up to `seconds` of a file as mono samples. Empty when FFmpeg cannot read the file.
+pub async fn decode_mono(ffmpeg_path: &str, path: &Path, start: Option<f64>, seconds: u32, rate: u32) -> std::io::Result<Vec<f32>> {
+    let mut cmd = background_ffmpeg(ffmpeg_path);
+    cmd.args(["-loglevel", "error", "-threads", "2"]);
+    if let Some(start) = start {
+        cmd.args(["-ss", &format!("{:.1}", start)]);
+    }
+    cmd.args(["-t", &seconds.to_string(), "-i"]).arg(path);
+    cmd.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"]);
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(out.stdout.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
 
 #[derive(Debug, Error)]
 pub enum FfmpegError {
@@ -146,160 +176,87 @@ where
     let bin_dir = target_exe.parent().map(Path::to_path_buf).unwrap_or_default();
     tokio::fs::create_dir_all(&bin_dir).await?;
 
-    let mut last_err: Option<FfmpegError> = None;
+    let mut last_err = FfmpegError::NotFound;
     for &(url, sums_url) in sources {
-        on_progress(FfmpegDownloadEvent {
-            stage: "downloading".into(),
-            progress: 0.0,
-            message: "Downloading FFmpeg...".into(),
-        });
-
-        let file_name = url.rsplit('/').next().unwrap_or_default();
-        let wanted_sum = match checksum::published_sum(http, sums_url, file_name).await {
-            Ok(sum) => sum,
-            Err(e) => {
-                last_err = Some(FfmpegError::Checksum(e));
-                continue;
-            }
-        };
-
-        let resp = match http.get(url).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                last_err = Some(FfmpegError::ProcessFailed(format!("HTTP {}", r.status())));
-                continue;
-            }
-            Err(e) => {
-                last_err = Some(FfmpegError::Http(e));
-                continue;
-            }
-        };
-
-        let total = resp.content_length().unwrap_or(0);
-        let zip_path = bin_dir.join(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4()));
-        let mut file = match tokio::fs::File::create(&zip_path).await {
-            Ok(f) => f,
-            Err(e) => {
-                last_err = Some(FfmpegError::Io(e));
-                continue;
-            }
-        };
-        let mut stream = resp.bytes_stream();
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut stream_failed = false;
-
-        while let Some(chunk) = stream.next().await {
-            let bytes = match chunk {
-                Ok(b) => b,
-                Err(e) => {
-                    last_err = Some(FfmpegError::Http(e));
-                    stream_failed = true;
-                    break;
-                }
-            };
-            if let Err(e) = file.write_all(&bytes).await {
-                last_err = Some(FfmpegError::Io(e));
-                stream_failed = true;
-                break;
-            }
-            hasher.update(&bytes);
-            downloaded += bytes.len() as u64;
-            if total > 0 {
-                let pct = (downloaded as f32 / total as f32) * 90.0;
-                on_progress(FfmpegDownloadEvent {
-                    stage: "downloading".into(),
-                    progress: pct,
-                    message: format!(
-                        "Downloading FFmpeg... {:.1} / {:.1} MB",
-                        downloaded as f64 / 1_048_576.0,
-                        total as f64 / 1_048_576.0
-                    ),
-                });
-            }
-        }
-        let flush_res = file.flush().await;
-        drop(file);
-        if stream_failed {
-            let _ = tokio::fs::remove_file(&zip_path).await;
-            continue;
-        }
-        if let Err(e) = flush_res {
-            let _ = tokio::fs::remove_file(&zip_path).await;
-            last_err = Some(FfmpegError::Io(e));
-            continue;
-        }
-        if checksum::hex(&hasher.finalize()) != wanted_sum {
-            let _ = tokio::fs::remove_file(&zip_path).await;
-            last_err = Some(FfmpegError::Checksum("the file does not match its published checksum".into()));
-            continue;
-        }
-
-        on_progress(FfmpegDownloadEvent {
-            stage: "extracting".into(),
-            progress: 92.0,
-            message: "Unpacking ffmpeg.exe...".into(),
-        });
-
-        let zip_path_clone = zip_path.clone();
-        let target_clone = target_exe.clone();
-        let extract_res = tokio::task::spawn_blocking(move || -> Result<(), FfmpegError> {
-            let f = std::fs::File::open(&zip_path_clone)?;
-            let mut archive = zip::ZipArchive::new(f)?;
-            for i in 0..archive.len() {
-                let mut entry = archive.by_index(i)?;
-                let name = entry.name().replace('\\', "/");
-                if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
-                    let tmp_exe = target_clone.with_file_name(format!(
-                        "ffmpeg.{}.tmp",
-                        uuid::Uuid::new_v4()
-                    ));
-                    let copy_res = (|| -> Result<(), std::io::Error> {
-                        let mut out = std::fs::File::create(&tmp_exe)?;
-                        std::io::copy(&mut entry, &mut out)?;
-                        out.sync_all()?;
-                        Ok(())
-                    })();
-                    if let Err(e) = copy_res {
-                        let _ = std::fs::remove_file(&tmp_exe);
-                        return Err(FfmpegError::Io(e));
-                    }
-                    if let Err(e) = std::fs::rename(&tmp_exe, &target_clone) {
-                        let _ = std::fs::remove_file(&tmp_exe);
-                        return Err(FfmpegError::Io(e));
-                    }
-                    return Ok(());
-                }
-            }
-            Err(FfmpegError::ProcessFailed(
-                "ffmpeg.exe was not found in the archive".into(),
-            ))
-        })
-        .await
-        .map_err(|e| FfmpegError::ProcessFailed(e.to_string()));
-
-        let _ = tokio::fs::remove_file(&zip_path).await;
-
-        match extract_res {
-            Ok(Ok(())) => {
-                invalidate_ffmpeg_cache().await;
-                on_progress(FfmpegDownloadEvent {
-                    stage: "ready".into(),
-                    progress: 100.0,
-                    message: "FFmpeg is ready!".into(),
-                });
-                return Ok(target_exe);
-            }
-            Ok(Err(e)) => {
-                last_err = Some(e);
-            }
-            Err(e) => {
-                last_err = Some(e);
-            }
+        match install_from_archive(http, url, sums_url, &target_exe, &mut on_progress).await {
+            Ok(()) => return Ok(target_exe),
+            Err(e) => last_err = e,
         }
     }
+    Err(last_err)
+}
 
-    Err(last_err.unwrap_or(FfmpegError::NotFound))
+async fn install_from_archive(
+    http: &Client,
+    url: &str,
+    sums_url: &str,
+    target_exe: &Path,
+    on_progress: &mut impl FnMut(FfmpegDownloadEvent),
+) -> Result<(), FfmpegError> {
+    let mut report = |stage: &str, progress: f32, message: String| {
+        on_progress(FfmpegDownloadEvent { stage: stage.into(), progress, message });
+    };
+    report("downloading", 0.0, "Downloading FFmpeg...".into());
+    let file_name = url.rsplit('/').next().unwrap_or_default();
+    let wanted_sum = checksum::published_sum(http, sums_url, file_name).await.map_err(FfmpegError::Checksum)?;
+    let resp = http.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(FfmpegError::ProcessFailed(format!("HTTP {}", resp.status())));
+    }
+
+    let zip = TempFile::new(&target_exe.with_file_name(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4())));
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(zip.path()).await?;
+    let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+    while let Some(bytes) = stream.next().await {
+        let bytes = bytes?;
+        file.write_all(&bytes).await?;
+        hasher.update(&bytes);
+        downloaded += bytes.len() as u64;
+        // The archive comes in thousands of small parts
+        if total > 0 && (last_report.elapsed().as_millis() >= 100 || downloaded == total) {
+            last_report = Instant::now();
+            let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+            let message = format!("Downloading FFmpeg... {:.1} / {:.1} MB", mb(downloaded), mb(total));
+            report("downloading", downloaded as f32 / total as f32 * 90.0, message);
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    if checksum::hex(&hasher.finalize()) != wanted_sum {
+        return Err(FfmpegError::Checksum("the file does not match its published checksum".into()));
+    }
+
+    report("extracting", 92.0, "Unpacking ffmpeg.exe...".into());
+    let target = target_exe.to_path_buf();
+    tokio::task::spawn_blocking(move || unpack_ffmpeg(zip.path(), &target))
+        .await
+        .map_err(|e| FfmpegError::ProcessFailed(e.to_string()))??;
+    invalidate_ffmpeg_cache().await;
+    report("ready", 100.0, "FFmpeg is ready!".into());
+    Ok(())
+}
+
+/// The old ffmpeg.exe stays until the new one is completely on the disk.
+fn unpack_ffmpeg(zip: &Path, target_exe: &Path) -> Result<(), FfmpegError> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(zip)?)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().replace('\\', "/");
+        if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
+            let unpacked = TempFile::new(&target_exe.with_file_name(format!("ffmpeg.{}.tmp", uuid::Uuid::new_v4())));
+            let mut out = std::fs::File::create(unpacked.path())?;
+            std::io::copy(&mut entry, &mut out)?;
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(unpacked.path(), target_exe)?;
+            return Ok(());
+        }
+    }
+    Err(FfmpegError::ProcessFailed("ffmpeg.exe was not found in the archive".into()))
 }
 
 /// Decide whether we can losslessly remux (-c:a copy) or need to transcode.
@@ -394,18 +351,8 @@ pub async fn process_audio(
     flac_compression: u8,
     ff_threads: u8,
 ) -> Result<(), FfmpegError> {
-    let mut cmd = Command::new(ffmpeg_path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW | 0x00004000); // BELOW_NORMAL_PRIORITY_CLASS
-    cmd.kill_on_drop(true);
-
-    cmd.arg("-y")
-        .arg("-nostdin")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-threads")
-        .arg(ff_threads.clamp(1, 4).to_string());
+    let mut cmd = background_ffmpeg(ffmpeg_path);
+    cmd.args(["-y", "-loglevel", "error", "-threads", &ff_threads.clamp(1, 4).to_string()]);
 
     let (start_val, end_val) = effective_trim(trim_start_sec, trim_end_sec);
     let is_trimmed = start_val.is_some() || end_val.is_some();

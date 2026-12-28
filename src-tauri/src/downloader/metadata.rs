@@ -17,6 +17,7 @@ use lofty::TextEncoding;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use thiserror::Error;
 
@@ -492,7 +493,6 @@ fn save_id3v23(tag: &mut Id3v2Tag, path: &Path) -> Result<(), MetadataError> {
 }
 
 fn restore_frame_names(path: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
     let mut head = [0u8; 10];
     file.read_exact(&mut head)?;
@@ -533,37 +533,53 @@ fn make_dates_writable(tag: &mut Id3v2Tag) {
 /// Lofty 0.22 overwrites the first audio frame of FLAC files whose last metadata block is not
 /// PADDING, so append a padding block to such files before it touches them.
 fn ensure_flac_padding(path: &Path) -> std::io::Result<()> {
-    let mut data = std::fs::read(path)?;
-    let mut pos = match data.get(..10) {
-        // Skip a prepended ID3v2 tag (syncsafe size)
-        Some(h) if h.starts_with(b"ID3") => h[6..10].iter().fold(0, |n, b| (n << 7) | *b as usize) + 10,
-        _ => 0,
-    };
-    if data.get(pos..pos + 4) != Some(b"fLaC".as_slice()) {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let Some((last, end)) = last_flac_block(&mut file)? else { return Ok(()) };
+    let mut head = [0u8; 1];
+    file.seek(SeekFrom::Start(last))?;
+    file.read_exact(&mut head)?;
+    if head[0] & 0x7F == 1 || end > len {
         return Ok(());
     }
-    pos += 4;
-    while let Some(&[head, a, b, c]) = data.get(pos..pos + 4) {
-        let end = pos + 4 + u32::from_be_bytes([0, a, b, c]) as usize;
-        if head & 0x80 == 0 {
-            pos = end;
-            continue;
+    drop(file);
+    let mut data = std::fs::read(path)?;
+    data[last as usize] &= 0x7F;
+    let mut padding = vec![0u8; 4 + 1024];
+    padding[..4].copy_from_slice(&[0x81, 0, 4, 0]);
+    data.splice(end as usize..end as usize, padding);
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Start and end of the last metadata block, read from the headers only. `None` when it is not FLAC.
+fn last_flac_block(file: &mut std::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+    let mut read_at = |pos: u64, buf: &mut [u8]| {
+        file.seek(SeekFrom::Start(pos))?;
+        match file.read_exact(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            res => res.map(|_| true),
         }
-        if head & 0x7F != 1 && end <= data.len() {
-            data[pos] = head & 0x7F;
-            let mut padding = vec![0u8; 4 + 1024];
-            padding[..4].copy_from_slice(&[0x81, 0, 4, 0]);
-            data.splice(end..end, padding);
-            let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-            return std::fs::write(&tmp, &data)
-                .and_then(|_| std::fs::rename(&tmp, path))
-                .inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp);
-                });
-        }
-        break;
+    };
+    let (mut id3, mut head, mut pos) = ([0u8; 10], [0u8; 4], 0);
+    if read_at(0, &mut id3)? && id3.starts_with(b"ID3") {
+        // Skip a prepended ID3v2 tag (syncsafe size)
+        pos = id3[6..10].iter().fold(0, |n, b| (n << 7) | *b as u64) + 10;
     }
-    Ok(())
+    if !read_at(pos, &mut head)? || &head != b"fLaC" {
+        return Ok(None);
+    }
+    pos += 4;
+    while read_at(pos, &mut head)? {
+        let end = pos + 4 + u32::from_be_bytes([0, head[1], head[2], head[3]]) as u64;
+        if head[0] & 0x80 != 0 {
+            return Ok(Some((pos, end)));
+        }
+        pos = end;
+    }
+    Ok(None)
 }
 
 fn apply_edit(path: &Path, edit: &TagEdit, keep_existing: bool) -> Result<(), MetadataError> {
