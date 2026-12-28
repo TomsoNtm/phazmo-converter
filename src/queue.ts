@@ -6,6 +6,7 @@ import { errorReason, foldText, formatBytes, formatDuration, formatElapsedShort 
 import type {
   BgQueueItem, DownloadProgressEvent, LibraryTrack, PlaylistEntry, QueueBatch, QueueHold, SourceCandidate, SourceMatch, TrackInfo,
 } from "./types";
+import { startUsage, stopUsage } from "./usage";
 
 /** The download queue: its state, the drawer, the engine events and the copy on disk. */
 export const queue = {
@@ -85,10 +86,12 @@ export const openQueueDrawer = () => {
   queueBackdrop.classList.remove("hidden");
   queueDrawer.classList.remove("hidden");
   renderQueueDrawer();
+  startUsage();
 };
 export const closeQueueDrawer = () => {
   queueBackdrop.classList.add("hidden");
   queueDrawer.classList.add("hidden");
+  stopUsage();
 };
 
 type QueueCardRefs = {

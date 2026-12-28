@@ -271,3 +271,12 @@ export interface BgQueueItem {
 
 /** Why the engine waits on its own; it goes on by itself when the reason is gone. */
 export type QueueHold = { kind: "offline" } | { kind: "diskFull"; path: string; freeBytes: number; neededBytes: number };
+
+/** Phazmo itself or one kind of program it started. */
+export interface UsagePart {
+  name: string;
+  count: number;
+  /** Percent of the whole computer; null in the first measurement. */
+  cpu: number | null;
+  memory: number;
+}

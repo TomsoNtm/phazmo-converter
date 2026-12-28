@@ -16,6 +16,7 @@ pub mod tempo_key;
 pub mod trace;
 pub mod tracklist;
 pub mod universal;
+pub mod usage;
 pub mod usb_export;
 
 use crate::downloader::control::QueueControl;
@@ -3058,6 +3059,7 @@ pub fn run() {
             usb_export::estimate_usb_copy,
             usb_export::copy_to_usb,
             usb_export::cancel_usb_copy,
+            usage::resource_usage,
             search_yt_sources,
             analyze_bpm_key,
             library_export::export_library_playlist,
