@@ -1,33 +1,23 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EncodingSpeed {
     Eco,
+    #[default]
     Balanced,
     Turbo,
 }
 
-impl Default for EncodingSpeed {
-    fn default() -> Self {
-        Self::Balanced
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioFormat {
+    #[default]
     M4a,
     Mp3,
     Flac,
     Opus,
     Wav,
-}
-
-impl Default for AudioFormat {
-    fn default() -> Self {
-        Self::M4a
-    }
 }
 
 impl AudioFormat {
@@ -42,9 +32,10 @@ impl AudioFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioQuality {
+    #[default]
     Best,
     #[serde(rename = "320")]
     Kbps320,
@@ -54,12 +45,6 @@ pub enum AudioQuality {
     Kbps192,
     #[serde(rename = "128")]
     Kbps128,
-}
-
-impl Default for AudioQuality {
-    fn default() -> Self {
-        Self::Best
-    }
 }
 
 impl AudioQuality {
@@ -74,19 +59,14 @@ impl AudioQuality {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DuplicateStatus {
+    #[default]
     None,
     InPlaylist,
     InFolder,
     InArchive,
-}
-
-impl Default for DuplicateStatus {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
