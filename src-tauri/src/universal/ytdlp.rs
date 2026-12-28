@@ -641,12 +641,42 @@ fn collect_yt_html_videos(val: &Value, out: &mut Vec<Value>) {
     }
 }
 
+/// YouTube limits searches per IP: after a quick series the requests hang and end in 403, and about a minute
+/// later they work again (measured 2026-12-28).
+const SEARCH_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Pauses one search address after a refusal, so a big playlist does not wait for it with every track.
+struct SearchGate(std::sync::Mutex<Option<Instant>>);
+
+impl SearchGate {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// After a pause only one request tries again. The others would hang together with it (3-4 s each), so
+    /// they keep using the next source until it got its answer.
+    fn may_ask(&self) -> bool {
+        let mut paused_until = self.0.lock().unwrap();
+        let now = Instant::now();
+        if paused_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if paused_until.is_some() {
+            *paused_until = Some(now + SEARCH_PAUSE);
+        }
+        true
+    }
+
+    fn answered(&self, ok: bool) {
+        *self.0.lock().unwrap() = (!ok).then(|| Instant::now() + SEARCH_PAUSE);
+    }
+}
+
 /// YouTube's own search API (~0.4s), the one yt-dlp uses for `ytsearch`, without starting a process.
 /// `None` = refused or timed out, `Some(vec![])` = nothing found.
 async fn search_youtube_api(http: &Client, query: &str) -> Option<Vec<Value>> {
-    // Once refused, the next requests hang as well, so the results page takes over for a minute
-    static PAUSED_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    if PAUSED_UNTIL.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+    static GATE: SearchGate = SearchGate::new();
+    if !GATE.may_ask() {
         return None;
     }
     let sent = Instant::now();
@@ -668,9 +698,7 @@ async fn search_youtube_api(http: &Client, query: &str) -> Option<Vec<Value>> {
             .await
     }
     .await;
-    if res.is_err() {
-        *PAUSED_UNTIL.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(SEARCH_PAUSE_SECS));
-    }
+    GATE.answered(res.is_ok());
     let found = res.as_ref().ok().map(|json| {
         let mut vids = Vec::new();
         collect_yt_html_videos(json, &mut vids);
@@ -685,23 +713,19 @@ async fn search_youtube_api(http: &Client, query: &str) -> Option<Vec<Value>> {
 /// Search API first, the 4x heavier results page only when the API refuses.
 /// `None` = both refused, so asking again right away is pointless.
 async fn search_youtube(http: &Client, query: &str) -> Option<Vec<Value>> {
-    match search_youtube_api(http, query).await {
-        Some(found) => Some(found),
-        None => {
-            // The page is refused separately; then yt-dlp (~2s) is quicker than waiting ~3s for nothing
-            static PAUSED_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-            if PAUSED_UNTIL.lock().unwrap().is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
-            let sent = Instant::now();
-            let found = search_youtube_html(http, query).await;
-            if found.is_empty() {
-                *PAUSED_UNTIL.lock().unwrap() = Some(Instant::now() + std::time::Duration::from_secs(SEARCH_PAUSE_SECS));
-            }
-            trace::event("search_page", json!({ "ms": trace::ms(sent), "found": found.len() }));
-            (!found.is_empty()).then_some(found)
-        }
+    if let Some(found) = search_youtube_api(http, query).await {
+        return Some(found);
     }
+    // The page is refused separately; then yt-dlp (~2s) is quicker than waiting ~3s for nothing
+    static GATE: SearchGate = SearchGate::new();
+    if !GATE.may_ask() {
+        return None;
+    }
+    let sent = Instant::now();
+    let found = search_youtube_html(http, query).await;
+    GATE.answered(!found.is_empty());
+    trace::event("search_page", json!({ "ms": trace::ms(sent), "found": found.len() }));
+    (!found.is_empty()).then_some(found)
 }
 
 /// Pure-Rust (~0.45s) YouTube HTML `/results?search_query=` scraper that parses `ytInitialData`
@@ -789,23 +813,12 @@ pub async fn search_ytmatch_candidates(http: &Client, query: &str) -> Vec<YtMatc
         .collect()
 }
 
-/// YouTube limits searches per IP: after a quick series the requests hang and end in 403, and about a minute
-/// later they work again (measured 2026-12-28).
-const SEARCH_PAUSE_SECS: u64 = 60;
-
 /// Fast (~0.35s) direct YouTube Music InnerTube official Songs search (no English auto-translation,
 /// no yt-dlp spawn overhead, hits official Art Tracks directly!).
-/// A refusal (HTTP 403/429 or a request that hangs) pauses it for `SEARCH_PAUSE_SECS`, so bulk
-/// playlists never wait 7.5s per track on a rate-limited endpoint.
+/// A refusal (HTTP 403/429 or a request that hangs) pauses it for `SEARCH_PAUSE`.
 async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static YTM_BLOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if now_secs < YTM_BLOCKED_UNTIL.load(Ordering::Relaxed) {
+    static GATE: SearchGate = SearchGate::new();
+    if !GATE.may_ask() {
         return vec![];
     }
 
@@ -834,19 +847,14 @@ async fn search_ytmusic_songs(http: &Client, query: &str) -> Vec<Value> {
         Ok(r) => r,
         Err(e) => {
             trace::event("ytm_breaker", json!({ "ms": trace::ms(sent), "error": e.to_string() }));
-            YTM_BLOCKED_UNTIL.store(now_secs + SEARCH_PAUSE_SECS, Ordering::Relaxed);
+            GATE.answered(false);
             return vec![];
         }
     };
     let code = resp.status().as_u16();
+    GATE.answered(code != 403 && code != 429);
     if !resp.status().is_success() {
         trace::event("ytm_http", json!({ "ms": trace::ms(sent), "http": code }));
-    }
-    if code == 403 || code == 429 {
-        YTM_BLOCKED_UNTIL.store(now_secs + SEARCH_PAUSE_SECS, Ordering::Relaxed);
-        return vec![];
-    }
-    if !resp.status().is_success() {
         return vec![];
     }
     let Ok(json) = resp.json::<Value>().await else {
@@ -882,78 +890,50 @@ async fn find_best_audio_source(
     let excluded = |e: &Value| {
         ["id", "webpage_url", "url"].iter().filter_map(|k| e[*k].as_str()).any(|v| exclude.iter().any(|x| x == v))
     };
-    let primary = extract_primary_artist(artist);
-    let clean_all = artist.replace(',', " ");
-    let clean_all_norm = clean_all.split_whitespace().collect::<Vec<_>>().join(" ");
+    type Found = (Value, i32, &'static str);
+    let mut best: Option<Found> = None;
+    let consider = |best: &mut Option<Found>, entries: Vec<Value>, source: &'static str| {
+        for entry in entries.into_iter().filter(|e| !excluded(e)) {
+            let score = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
+            if best.as_ref().is_none_or(|b| score > b.1) {
+                *best = Some((entry, score, source));
+            }
+        }
+    };
+    let is_sure = |(entry, score, _): &Found, needed: i32| *score >= needed && is_right_length(entry, expected_dur_sec);
 
-    let mut best: Option<(Value, i32, &'static str)> = None;
+    let primary = extract_primary_artist(artist);
+    let all_artists = artist.replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let is_artist_known = !primary.is_empty() && primary.to_lowercase() != "unknown artist";
+    let main_query = if is_artist_known { format!("{} {}", primary, title) } else { title.to_string() };
 
     // Tier 0: Direct YouTube Music official Songs search (~0.35s, zero yt-dlp startup!)
-    let ytm_query = if !primary.is_empty() && primary.to_lowercase() != "unknown artist" {
-        format!("{} {}", primary, title)
-    } else {
-        title.to_string()
-    };
-    for entry in search_ytmusic_songs(http, &ytm_query).await.into_iter().filter(|e| !excluded(e)) {
-        let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-        let replace = match &best {
-            None => true,
-            Some((_, b_sc, _)) => sc > *b_sc,
-        };
-        if replace {
-            best = Some((entry, sc, "YouTube"));
-        }
-    }
-    if let Some((b_entry, b_sc, _)) = &best {
-        if *b_sc >= 200 && is_right_length(b_entry, expected_dur_sec) {
-            let (e, s, src) = best.unwrap();
-            return Ok((e, s, src));
-        }
+    consider(&mut best, search_ytmusic_songs(http, &main_query).await, "YouTube");
+    if let Some(found) = best.take_if(|b| is_sure(b, 200)) {
+        return Ok(found);
     }
 
     trace::event("search_html", json!({ "best_so_far": best.as_ref().map(|b| b.1) }));
     // Tier 0.5: YouTube search without yt-dlp. "topic" favours the official art tracks but can hide small artists.
-    for query in [format!("{} topic", ytm_query), ytm_query.clone()] {
-        let found = search_youtube(http, &query).await;
-        let refused = found.is_none();
-        for entry in found.unwrap_or_default().into_iter().filter(|e| !excluded(e)) {
-            let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-            let replace = match &best {
-                None => true,
-                Some((_, b_sc, _)) => sc > *b_sc,
-            };
-            if replace {
-                best = Some((entry, sc, "YouTube"));
-            }
-        }
-        if let Some((b_entry, b_sc, _)) = &best {
-            // A copy on a stranger's channel only wins when the second query finds no official upload
-            if *b_sc >= 160 && is_right_length(b_entry, expected_dur_sec) && is_artist_channel(b_entry, artist) {
-                let (e, s, src) = best.unwrap();
-                return Ok((e, s, src));
-            }
-        }
-        if refused {
-            break;
+    for query in [format!("{} topic", main_query), main_query.clone()] {
+        let Some(entries) = search_youtube(http, &query).await else { break };
+        consider(&mut best, entries, "YouTube");
+        // A copy on a stranger's channel only wins when the second query finds no official upload
+        if let Some(found) = best.take_if(|b| is_sure(b, 160) && is_artist_channel(&b.0, artist)) {
+            return Ok(found);
         }
     }
-    if let Some((b_entry, b_sc, _)) = &best {
-        if *b_sc >= 160 && is_right_length(b_entry, expected_dur_sec) {
-            let (e, s, src) = best.unwrap();
-            return Ok((e, s, src));
-        }
+    if let Some(found) = best.take_if(|b| is_sure(b, 160)) {
+        return Ok(found);
     }
 
-    let mut tiers: Vec<(String, &'static str)> = Vec::new();
-    if !primary.is_empty() && primary.to_lowercase() != "unknown artist" {
-        tiers.push((format!("ytsearch8:{} {}", primary, title), "YouTube"));
-        if clean_all_norm.to_lowercase() != primary.to_lowercase() {
-            tiers.push((format!("ytsearch8:{} {}", clean_all_norm, title), "YouTube"));
+    let mut tiers = vec![(format!("ytsearch8:{}", main_query), "YouTube")];
+    if is_artist_known {
+        if all_artists.to_lowercase() != primary.to_lowercase() {
+            tiers.push((format!("ytsearch8:{} {}", all_artists, title), "YouTube"));
         }
-    }
-    tiers.push((format!("ytsearch8:{}", title), "YouTube"));
-    if !primary.is_empty() && primary.to_lowercase() != "unknown artist" {
-        tiers.push((format!("scsearch8:{} {}", primary, title), "SoundCloud"));
+        tiers.push((format!("ytsearch8:{}", title), "YouTube"));
+        tiers.push((format!("scsearch8:{}", main_query), "SoundCloud"));
     }
     tiers.push((format!("scsearch8:{}", title), "SoundCloud"));
 
@@ -961,26 +941,15 @@ async fn find_best_audio_source(
     for (query, source) in tiers {
         let entries = search_with_ytdlp(http, daemon, &query).await;
         unanswered |= entries.is_none() && source == "YouTube";
-        for entry in entries.unwrap_or_default().into_iter().filter(|e| !excluded(e)) {
-            let sc = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
-            let replace = match &best {
-                None => true,
-                Some((_, b_sc, _)) => sc > *b_sc,
-            };
-            if replace {
-                best = Some((entry, sc, source));
-            }
-        }
+        consider(&mut best, entries.unwrap_or_default(), source);
         // Early exit on a high-confidence match (exact title + artist + duration)
-        if let Some((_, b_sc, _)) = &best {
-            if *b_sc >= 160 {
-                break;
-            }
+        if best.as_ref().is_some_and(|b| b.1 >= 160) {
+            break;
         }
     }
 
     match best {
-        Some((entry, sc, src)) if sc >= 40 => Ok((entry, sc, src)),
+        Some(found) if found.1 >= 40 => Ok(found),
         _ if unanswered => Err("YouTube search did not answer.".into()),
         _ => Err(format!(
             "No match for \"{} — {}\" on YouTube Music or SoundCloud.",
@@ -2408,6 +2377,26 @@ mod tests {
         let base = checksum::serve_for_test(files(b"new")).await;
         install_ytdlp(&http, &base, &local).await.unwrap();
         assert_eq!(std::fs::read(&local).unwrap(), b"new");
+    }
+
+    #[test]
+    fn test_only_one_search_tries_again_after_a_pause() {
+        let gate = SearchGate::new();
+        assert!(gate.may_ask() && gate.may_ask(), "open until the first refusal");
+        gate.answered(false);
+        assert!(!gate.may_ask());
+
+        let pause_is_over = || *gate.0.lock().unwrap() = Some(Instant::now());
+        pause_is_over();
+        assert!(gate.may_ask());
+        assert!(!gate.may_ask(), "the others must not wait for a refused address too");
+        gate.answered(false);
+        assert!(!gate.may_ask());
+
+        pause_is_over();
+        assert!(gate.may_ask());
+        gate.answered(true);
+        assert!(gate.may_ask() && gate.may_ask());
     }
 
     #[test]
