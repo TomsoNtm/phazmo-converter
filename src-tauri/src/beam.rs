@@ -142,16 +142,22 @@ async fn handle_beam_conn(
 ) -> Result<(), std::io::Error> {
     let mut reader = BufReader::new(&mut stream);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    // Drain headers
-    loop {
-        let mut h = String::new();
-        let n = reader.read_line(&mut h).await?;
-        if n == 0 || h == "\r\n" || h == "\n" {
-            break;
+    let head_ok = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        if reader.read_line(&mut req_line).await? == 0 {
+            return Ok::<bool, std::io::Error>(false);
         }
+        for _ in 0..64 {
+            let mut h = String::new();
+            let n = reader.read_line(&mut h).await?;
+            if n == 0 || h == "\r\n" || h == "\n" {
+                break;
+            }
+        }
+        Ok(true)
+    })
+    .await;
+    if !matches!(head_ok, Ok(Ok(true))) {
+        return Ok(());
     }
     let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
@@ -202,10 +208,16 @@ async fn handle_beam_conn(
         if let Ok(idx) = id_str.parse::<usize>() {
             if let Some(f) = files.get(idx) {
                 if let Ok(mut file) = tokio::fs::File::open(&f.path).await {
-                    let safe_name = f.filename.replace('"', "'");
+                    let live_size = file.metadata().await.map(|m| m.len()).unwrap_or(f.size_bytes);
+                    let safe_name: String = f
+                        .filename
+                        .chars()
+                        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                        .map(|c| if c == '"' { '\'' } else { c })
+                        .collect();
                     let header = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        safe_name, f.size_bytes
+                        safe_name, live_size
                     );
                     stream.write_all(header.as_bytes()).await?;
                     let _ = tokio::io::copy(&mut file, &mut stream).await;

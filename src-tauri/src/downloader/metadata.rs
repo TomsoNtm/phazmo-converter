@@ -229,10 +229,9 @@ pub fn write_metadata(
         TagType::VorbisComments
     } else {
         match format {
-            AudioFormat::Mp3 => TagType::Id3v2,
             AudioFormat::M4a => TagType::Mp4Ilst,
             AudioFormat::Flac | AudioFormat::Opus => TagType::VorbisComments,
-            AudioFormat::Wav => return Ok(()),
+            AudioFormat::Mp3 | AudioFormat::Wav => return Ok(()),
         }
     };
 

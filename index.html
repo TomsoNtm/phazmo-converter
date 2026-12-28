@@ -30,6 +30,10 @@
           <button id="btn-update-pill" type="button" class="update-pill hidden" title="New Phazmo update available">
             <span id="update-pill-text">Update</span>
           </button>
+          <button id="btn-cmd-open" type="button" class="cmd-trigger-btn" title="Command Palette (Ctrl+K)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <kbd>Ctrl K</kbd>
+          </button>
           <button id="btn-queue-drawer" type="button" class="queue-toggle-btn" title="Download Queue">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="8" y1="6" x2="21" y2="6"></line>
@@ -224,6 +228,7 @@
                     <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O)">
                       <span class="trim-grip"></span>
                     </div>
+                    <div id="wave-zoom-track" class="wave-zoom-track hidden"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
                   </div>
 
                   <div class="trim-foot">
@@ -273,6 +278,7 @@
                     </div>
                     <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
                     <div class="playlist-actions">
+                      <button id="btn-pl-hide-long" type="button" class="text-btn" title="Hide tracks longer than 10 minutes">Hide &gt;10m</button>
                       <button id="btn-watch-playlist" type="button" class="text-btn" title="Ghost Sync: pin playlist to auto-download newly added tracks">Watch</button>
                       <button id="btn-select-new" class="text-btn">New Only</button>
                       <button id="btn-select-all" class="text-btn">Select All</button>
@@ -452,6 +458,7 @@
             <div class="view-header-actions">
               <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
               <button id="btn-beam-lib" type="button" class="btn-sec" title="Phazmo Beam: send tracks to phone over local Wi-Fi (QR)">Beam</button>
+              <button id="btn-export-playlist" type="button" class="btn-sec" title="Export visible or selected tracks to .m3u8 or Rekordbox XML">Export…</button>
               <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
               <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
             </div>
@@ -467,6 +474,7 @@
               <button type="button" class="filter-pill" data-ext="opus">OPUS</button>
               <button type="button" class="filter-pill" data-ext="wav">WAV</button>
               <button type="button" id="pill-dups" class="filter-pill filter-pill-dup hidden" data-ext="dups">DUPS <span id="lib-dup-count">0</span></button>
+              <button type="button" id="pill-harmonic" class="filter-pill filter-pill-harmonic hidden" title="Clear harmonic Camelot filter"></button>
             </div>
             <div class="lib-sort-group">
               <span class="mono-label">SORT</span>
@@ -483,6 +491,7 @@
             <span id="lib-bulk-count" class="mono-dim">0 selected</span>
             <div class="lib-bulk-actions">
               <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best Quality</button>
+              <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze BPM/Key</button>
               <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
               <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize -14 LUFS</button>
               <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete Selected</button>
@@ -566,7 +575,10 @@
               <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
               <div class="inline-setting-row">
                 <span>Ghost Sync <span id="ghost-sync-count" class="mono-dim">(0 watched)</span></span>
-                <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
+                <div class="update-row-right">
+                  <button id="btn-ghost-sync-manage" type="button" class="btn-sec">Manage</button>
+                  <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
+                </div>
               </div>
               <div class="inline-setting-row">
                 <span>Download History Archive</span>
@@ -648,7 +660,7 @@
 
       <!-- Global Full-Width Docked Bottom Player Bar (visible across all tabs) -->
       <div id="mini-player" class="docked-player hidden">
-        <div class="dock-left">
+        <div id="dock-left-locate" class="dock-left dock-left-clickable" title="Click to locate playing track in Library">
           <img id="mini-art" class="mini-art hidden" alt="" />
           <div class="mini-meta">
             <div id="mini-title" class="mini-title"></div>
@@ -691,12 +703,20 @@
             <span id="mini-time-cur" class="mini-time">0:00</span>
             <div id="mini-seek-track" class="mini-progress-track" title="Click or drag to seek">
               <div id="mini-progress-fill" class="mini-progress-fill"></div>
+              <div id="mini-seek-thumb" class="mini-seek-thumb"></div>
+              <span id="mini-seek-tip" class="mini-seek-tip hidden">0:00</span>
             </div>
             <span id="mini-time-dur" class="mini-time">0:00</span>
           </div>
         </div>
 
         <div class="dock-right">
+          <button id="btn-mini-spek" type="button" class="mini-icon-btn" title="Mini-Spek spectrum of playing track">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="14"></line><line x1="9" y1="20" x2="9" y2="8"></line><line x1="14" y1="20" x2="14" y2="4"></line><line x1="19" y1="20" x2="19" y2="11"></line></svg>
+          </button>
+          <button id="btn-mini-trim" type="button" class="mini-icon-btn" title="Quick trim playing track">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>
+          </button>
           <div class="vol-control" id="mini-vol-wrap" title="Volume (scroll to adjust)">
             <button id="btn-mini-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
               <svg class="vol-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -778,15 +798,18 @@
               <span class="preview-art-edit">EDIT</span>
             </div>
             <div class="tags-cover-info">
-              <div class="mono-label">COVER ART</div>
-              <button id="btn-tags-cover" type="button" class="btn-sec btn-sm">Change Cover…</button>
+              <div class="mono-label">COVER ART &amp; AUTO-ID</div>
+              <div class="update-row-right">
+                <button id="btn-tags-cover" type="button" class="btn-sec btn-sm">Change Cover…</button>
+                <button id="btn-tags-autoid" type="button" class="btn-sec btn-sm" title="Acoustic fingerprint &amp; smart catalog lookup to auto-fill Title, Artist, Album, Year">Auto-ID</button>
+              </div>
             </div>
           </div>
           <div class="meta-field tags-filename-field">
             <label for="tags-filename">FILE NAME</label>
             <div class="tags-filename-row">
               <input id="tags-filename" class="studio-in" type="text" spellcheck="false" />
-              <span id="tags-filename-ext" class="ext-pill">.mp3</span>
+              <span id="tags-filename-ext" class="ext-tag">.mp3</span>
             </div>
           </div>
           <div class="meta-grid">
@@ -1095,15 +1118,59 @@
           <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
         </div>
         <div class="queue-head-actions">
+          <button id="btn-queue-filter-failed" type="button" class="btn-sec btn-xs hidden" title="Show failed items only">Failed</button>
+          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs hidden" title="Retry all failed downloads">Retry Failed</button>
           <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
           <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
           <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
         </div>
       </div>
+      <div id="queue-resume-banner" class="queue-resume-banner hidden">
+        <span id="queue-resume-text" class="mono-dim">Interrupted queue saved</span>
+        <div class="update-row-right">
+          <button id="btn-queue-resume-go" type="button" class="btn-accent btn-xs">Resume</button>
+          <button id="btn-queue-resume-dismiss" type="button" class="text-btn">Dismiss</button>
+        </div>
+      </div>
       <div id="queue-list" class="queue-list"></div>
     </aside>
 
-    <div id="toast" class="toast hidden"></div>
+    <!-- Darkmatter Confirm Modal (replaces native window.confirm) -->
+    <div id="confirm-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card confirm-card">
+        <div class="spek-head">
+          <div>
+            <div id="confirm-title" class="spek-title">Confirm Action</div>
+            <div id="confirm-detail" class="spek-meta"></div>
+          </div>
+          <button id="btn-confirm-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div class="tags-actions">
+          <button id="btn-confirm-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-confirm-ok" type="button" class="btn-analyze">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Ghost Sync Manager Modal -->
+    <div id="ghost-sync-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card update-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Ghost Sync Manager</div>
+            <div id="gs-sub" class="spek-meta">Watched playlists &amp; sync status</div>
+          </div>
+          <button id="btn-gs-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="gs-list" class="source-list"></div>
+      </div>
+    </div>
+
+    <!-- Darkmatter Library Right-Click Context Menu -->
+    <div id="lib-ctx-menu" class="dm-select-menu lib-ctx-menu hidden" role="menu"></div>
+
+    <!-- Semantic Toast Stack (max 3, supports Undo action) -->
+    <div id="toast-stack" class="toast-stack"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
