@@ -54,6 +54,12 @@ class DownloaderEngine(private val appContext: Context) {
     @Volatile
     private var initialized = false
 
+    init {
+        // There is one engine per process, so what lies here now was left by a process that Android has ended
+        appContext.cacheDir.listFiles { file -> file.name.startsWith(STAGING_PREFIX) || file.name.startsWith(BEAM_PREFIX) }
+            ?.forEach { it.deleteRecursively() }
+    }
+
     suspend fun ensureInitialized() = withContext(Dispatchers.IO) {
         if (initialized) return@withContext
         initMutex.withLock {
@@ -161,11 +167,7 @@ class DownloaderEngine(private val appContext: Context) {
 
         val target = if (UrlResolver.isDrmCatalogUrl(cleanUrl)) {
             onStage(appContext.getString(R.string.stage_matching))
-            val track = try {
-                UrlResolver.readCatalogTrack(cleanUrl)
-            } catch (_: CollectionLinkException) {
-                throw IOException(appContext.getString(R.string.error_collection_link))
-            } ?: throw IOException(appContext.getString(R.string.error_read_link))
+            val track = readCatalogTrack(cleanUrl)
             onTitle(track.displayTitle)
             stopIfCancelled()
             findOnYouTube(track, processId).url
@@ -174,14 +176,13 @@ class DownloaderEngine(private val appContext: Context) {
         }
         stopIfCancelled()
 
-        val stagingDir = File(appContext.cacheDir, "phazmo_$processId").apply {
+        val stagingDir = File(appContext.cacheDir, STAGING_PREFIX + processId).apply {
             if (exists()) deleteRecursively()
             mkdirs()
         }
 
         try {
             onStage(appContext.getString(R.string.stage_downloading))
-            val outputPattern = AppPrefs.buildYtDlpOutputTemplate(prefs.getFilenameTemplate())
             val finishedList = File(stagingDir, "finished.txt")
             val archive = File(stagingDir, "archive.txt").apply { writeText(alreadySaved.joinToString("") { "$it\n" }) }
             val finished = FinishedFiles(finishedList)
@@ -205,23 +206,7 @@ class DownloaderEngine(private val appContext: Context) {
             }
 
             fun runYtDlp(): Throwable? {
-                val request = YoutubeDLRequest(target).apply {
-                    // Own folder per track: two tracks of a playlist may have the same name
-                    addOption("-o", File(stagingDir, "%(autonumber)s/$outputPattern").absolutePath)
-                    addOption("-f", format.formatSelector)
-                    addOption("-x")
-                    addOption("--audio-format", format.extension)
-                    addOption("--audio-quality", format.audioQuality)
-                    addOption("--embed-metadata")
-                    addOption("--embed-thumbnail")
-                    addOption("--convert-thumbnails", "jpg")
-                    addOption("--no-mtime")
-                    addOption("--windows-filenames")
-                    addOption("--no-playlist")
-                    addOption("--ignore-errors")
-                    addOption("--download-archive", archive.absolutePath)
-                    addCommands(listOf("--print-to-file", FinishedFiles.PRINT_TEMPLATE, finishedList.absolutePath))
-                }
+                val request = audioRequest(target, format, stagingDir, archive, finishedList)
                 return try {
                     YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
                         // A cancel that came before the process had started
@@ -250,17 +235,14 @@ class DownloaderEngine(private val appContext: Context) {
             ) {
                 onStage(appContext.getString(R.string.stage_retrying))
                 delay(REJECTED_SESSION_PAUSE_MS)
-                stopIfCancelledUnlessSaved(isCancelled, saved)
                 if (!isCancelled()) {
                     failure = runYtDlp()
                     saveFinished()
                 }
             }
 
-            if (isCancelled()) {
-                stopIfCancelledUnlessSaved(isCancelled, saved)
-                return DownloadOutcome(savedTracks = saved)
-            }
+            if (saved.isEmpty()) stopIfCancelled()
+            if (isCancelled()) return DownloadOutcome(savedTracks = saved)
             val error = saveError ?: failure
             if (saved.isEmpty()) {
                 if (error != null) throw error
@@ -276,9 +258,31 @@ class DownloaderEngine(private val appContext: Context) {
         }
     }
 
-    private fun stopIfCancelledUnlessSaved(isCancelled: () -> Boolean, saved: List<SavedTrack>) {
-        if (isCancelled() && saved.isEmpty()) throw CancellationException("Cancelled")
-    }
+    private fun readCatalogTrack(url: String): CatalogTrack = try {
+        UrlResolver.readCatalogTrack(url)
+    } catch (_: CollectionLinkException) {
+        throw IOException(appContext.getString(R.string.error_collection_link))
+    } ?: throw IOException(appContext.getString(R.string.error_read_link))
+
+    private fun audioRequest(target: String, format: AudioFormat, stagingDir: File, archive: File, finishedList: File) =
+        YoutubeDLRequest(target).apply {
+            // Own folder per track: two tracks of a playlist may have the same name
+            val name = AppPrefs.buildYtDlpOutputTemplate(prefs.getFilenameTemplate())
+            addOption("-o", File(stagingDir, "%(autonumber)s/$name").absolutePath)
+            addOption("-f", format.formatSelector)
+            addOption("-x")
+            addOption("--audio-format", format.extension)
+            addOption("--audio-quality", format.audioQuality)
+            addOption("--embed-metadata")
+            addOption("--embed-thumbnail")
+            addOption("--convert-thumbnails", "jpg")
+            addOption("--no-mtime")
+            addOption("--windows-filenames")
+            addOption("--no-playlist")
+            addOption("--ignore-errors")
+            addOption("--download-archive", archive.absolutePath)
+            addCommands(listOf("--print-to-file", FinishedFiles.PRINT_TEMPLATE, finishedList.absolutePath))
+        }
 
     private fun findOnYouTube(track: CatalogTrack, processId: String): MatchCandidate {
         val query = "${TrackMatcher.primaryArtist(track.artist)} ${track.title}".trim()
@@ -321,7 +325,7 @@ class DownloaderEngine(private val appContext: Context) {
             .mapValues { it.value.toMutableList() }
             .toMutableMap()
         val totalBytes = files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
-        val tempFile = File(appContext.cacheDir, "beam_$jobId")
+        val tempFile = File(appContext.cacheDir, BEAM_PREFIX + jobId)
         val saved = mutableListOf<SavedTrack>()
         var skipped = 0
         var failed = 0
@@ -459,5 +463,7 @@ class DownloaderEngine(private val appContext: Context) {
 
     private companion object {
         const val REJECTED_SESSION_PAUSE_MS = 3_000L
+        const val STAGING_PREFIX = "phazmo_"
+        const val BEAM_PREFIX = "beam_"
     }
 }

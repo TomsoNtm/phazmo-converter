@@ -134,11 +134,12 @@ object BeamClient {
     ) {
         dest.delete()
         var knownTotal = -1L
+        var etag: String? = null
         var tries = 0
         while (true) {
             try {
                 val have = dest.length()
-                request(address, file.downloadPath, have).use { response ->
+                request(address, file.downloadPath, have, etag).use { response ->
                     val total: Long
                     when (response.code) {
                         200 -> total = response.contentLength.takeIf { it >= 0 } ?: file.sizeBytes
@@ -156,6 +157,7 @@ object BeamClient {
                         else -> throw BeamHttpException(response.code)
                     }
                     knownTotal = total
+                    etag = response.etag
                     copy(response, dest, append = response.code == 206, total = total, isCancelled = isCancelled, onBytes = onBytes)
                 }
                 return
@@ -207,12 +209,13 @@ object BeamClient {
         val code: Int,
         val contentLength: Long,
         val contentRange: String?,
+        val etag: String?,
         val body: InputStream,
     ) : Closeable {
         override fun close() = socket.close()
     }
 
-    private fun request(address: BeamAddress, path: String, offset: Long = 0L): Response {
+    private fun request(address: BeamAddress, path: String, offset: Long = 0L, etag: String? = null): Response {
         val socket = Socket()
         try {
             socket.connect(InetSocketAddress(address.host, address.port), CONNECT_TIMEOUT_MS)
@@ -220,6 +223,8 @@ object BeamClient {
             val head = buildString {
                 append("GET $path HTTP/1.1\r\nHost: ${address.host}:${address.port}\r\nConnection: close\r\n")
                 if (offset > 0) append("Range: bytes=$offset-\r\n")
+                // A file that was changed on the PC in the meantime comes whole, even when its size is the same
+                if (offset > 0 && etag != null) append("If-Range: $etag\r\n")
                 append("\r\n")
             }
             socket.getOutputStream().apply {
@@ -233,7 +238,14 @@ object BeamClient {
             if (code == 403) throw BeamPinException()
             val headers = lines.drop(1).associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
             if ("transfer-encoding" in headers) throw NotBeamException()
-            return Response(socket, code, headers["content-length"]?.toLongOrNull() ?: -1L, headers["content-range"], body)
+            return Response(
+                socket = socket,
+                code = code,
+                contentLength = headers["content-length"]?.toLongOrNull() ?: -1L,
+                contentRange = headers["content-range"],
+                etag = headers["etag"],
+                body = body,
+            )
         } catch (e: Throwable) {
             socket.close()
             throw e

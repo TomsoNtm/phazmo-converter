@@ -3,10 +3,6 @@
     <string name="brand_upper">PHAZMO</string>
 
     <!-- Status & Top Bar -->
-    <string name="status_ready">READY</string>
-    <string name="status_init">INIT</string>
-    <string name="status_updating">UPDATING</string>
-    <string name="status_error">ERROR</string>
     <string name="engine_dialog_title">Download Engine</string>
     <string name="engine_dialog_ready">yt-dlp &amp; FFmpeg are ready.</string>
     <string name="engine_dialog_loading">Initializing embedded yt-dlp &amp; FFmpeg…</string>
@@ -75,14 +71,12 @@
     <string name="notif_done_single_title">Download complete</string>
     <string name="notif_done_batch_title">Queue complete</string>
     <string name="notif_done_batch_text">Saved %1$d tracks to %2$s</string>
-    <string name="notif_error_title">Download failed</string>
 
     <!-- Stages -->
     <string name="stage_queued">Queued…</string>
     <string name="stage_matching">Matching track metadata…</string>
     <string name="stage_downloading">Downloading stream…</string>
     <string name="stage_converting">Converting &amp; tagging…</string>
-    <string name="stage_saving">Saving audio…</string>
     <string name="stage_done">Done</string>
     <string name="stage_cancelled">Cancelled</string>
     <string name="stage_error">Error</string>

@@ -18,9 +18,11 @@ import com.ghostrip.downloader.MainActivity
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.BeamPinException
 import com.ghostrip.downloader.engine.DownloadOutcome
+import com.ghostrip.downloader.engine.DownloaderEngine
 import com.ghostrip.downloader.engine.ErrorKind
 import com.ghostrip.downloader.engine.NoSafeMatchException
 import com.ghostrip.downloader.engine.NotBeamException
@@ -48,6 +50,7 @@ class DownloadService : Service() {
     private val queue = Channel<QueuedRequest>(Channel.UNLIMITED)
 
     private lateinit var notifManager: NotificationManager
+    private lateinit var engine: DownloaderEngine
     private val activeJobId = AtomicReference<String?>(null)
     private val batchLock = Any()
     private var batchTotalJobs = 0
@@ -70,6 +73,8 @@ class DownloadService : Service() {
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phazmo:download")
             .apply { setReferenceCounted(false) }
+        engine = DownloadCoordinator.getEngine(this)
+        DownloadCoordinator.restoreUnfinishedJobs(this)
         ensureNotificationChannels()
         startWorkerLoop()
     }
@@ -77,14 +82,20 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
-                synchronized(batchLock) { lastStartId = startId }
                 val targetId = intent.getStringExtra(EXTRA_JOB_ID) ?: activeJobId.get()
                 if (targetId != null) {
-                    DownloadCoordinator.updateJob(targetId) {
+                    // A job that has just finished stays finished
+                    DownloadCoordinator.updateActiveJob(targetId) {
                         it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED)
                     }
-                    DownloadCoordinator.getEngine(this).cancel(targetId)
+                    cancelProcess(targetId)
                 }
+                val isIdle = synchronized(batchLock) {
+                    lastStartId = startId
+                    pendingCount == 0
+                }
+                // The tap came after the last job, so nothing else would stop the service
+                if (isIdle) stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_ENQUEUE -> {
@@ -94,8 +105,8 @@ class DownloadService : Service() {
                     ?: AppPrefs(this).getDefaultFormat()
 
                 val retried = intent.getStringExtra(EXTRA_JOB_ID)?.let(DownloadCoordinator::findJob)
-                // A second tap on Retry
-                if (retried?.isActive == true) {
+                // A second tap on Retry, or a link that is shared while it is already in the queue
+                if (retried?.isActive == true || (retried == null && DownloadCoordinator.jobs.value.hasActive(url, format))) {
                     synchronized(batchLock) { lastStartId = startId }
                     return START_NOT_STICKY
                 }
@@ -156,143 +167,10 @@ class DownloadService : Service() {
 
     private fun startWorkerLoop() {
         serviceScope.launch {
-            val engine = DownloadCoordinator.getEngine(this@DownloadService)
             for (req in queue) {
                 activeJobId.set(req.jobId)
-                if (DownloadCoordinator.isCancelled(req.jobId)) {
-                    activeJobId.set(null)
-                    finishOneFromBatch()
-                    continue
-                }
-
-                DownloadCoordinator.updateActiveJob(req.jobId) {
-                    it.copy(status = JobStatus.RUNNING, stage = getString(R.string.stage_downloading))
-                }
-
-                val beamAddress = BeamClient.parseAddress(req.url)
-                var currentTitle = if (beamAddress != null) getString(R.string.beam_title) else req.url
-                var currentStage = getString(R.string.stage_downloading)
-                var lastNotifMs = 0L
-
-                fun pushProgress(pct: Int, force: Boolean = false) {
-                    if (stoppedByTimeLimit) return
-                    val now = System.currentTimeMillis()
-                    if (!force && now - lastNotifMs < 400L) return
-                    lastNotifMs = now
-                    // Every sign of progress starts the time limit again
-                    wakeLock.acquire(WAKE_LOCK_LIMIT_MS)
-                    notifManager.notify(
-                        NOTIF_ID_PROGRESS,
-                        buildProgressNotification(currentTitle, currentStage, pct, req.jobId),
-                    )
-                }
-
-                pushProgress(-1, force = true)
-
-                fun showStage(stage: String) {
-                    currentStage = stage
-                    DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(stage = stage) }
-                }
-
-                val isCancelled = { stoppedByTimeLimit || DownloadCoordinator.isCancelled(req.jobId) }
-
                 try {
-                    val outcome = if (beamAddress != null) {
-                        engine.receiveFromPc(
-                            jobId = req.jobId,
-                            address = beamAddress,
-                            onProgress = { number, count, frac ->
-                                showStage(getString(R.string.stage_receiving, number, count))
-                                DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(progress = frac) }
-                                pushProgress((frac * 100).toInt())
-                            },
-                            isCancelled = isCancelled,
-                        )
-                    } else {
-                        if (req.updateEngineFirst) {
-                            showStage(getString(R.string.settings_updating))
-                            pushProgress(-1, force = true)
-                            // Without a new version the retry still makes sense
-                            runCatching { engine.updateYtDlp() }
-                            DownloadCoordinator.refreshEngineVersion(this@DownloadService)
-                        }
-                        engine.download(
-                            processId = req.jobId,
-                            rawUrl = req.url,
-                            format = req.format,
-                            alreadySaved = DownloadCoordinator.findJob(req.jobId)?.savedIds.orEmpty(),
-                            onStage = { stage ->
-                                showStage(stage)
-                                pushProgress(-1, force = true)
-                            },
-                            onProgress = { frac ->
-                                DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(progress = frac) }
-                                pushProgress((frac * 100).toInt())
-                            },
-                            onTitle = { title ->
-                                currentTitle = title
-                                DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(title = title) }
-                            },
-                            onSaved = { archiveId ->
-                                DownloadCoordinator.updateJob(req.jobId) { it.copy(savedIds = it.savedIds + archiveId) }
-                            },
-                            isCancelled = isCancelled,
-                        )
-                    }
-
-                    val first = outcome.savedTracks.firstOrNull()
-                    val summary = summarize(outcome, isBeam = beamAddress != null)
-                    DownloadCoordinator.updateActiveJob(req.jobId) {
-                        it.copy(
-                            stage = getString(R.string.stage_done),
-                            progress = 1f,
-                            status = JobStatus.DONE,
-                            detail = summary,
-                            savedUri = first?.uri,
-                            savedMime = first?.mimeType,
-                            canRetry = outcome.failedCount > 0,
-                        )
-                    }
-                    // Cancelled halfway: the finished tracks are kept
-                    DownloadCoordinator.updateJob(req.jobId) {
-                        if (it.status == JobStatus.CANCELLED) {
-                            it.copy(
-                                detail = getString(R.string.cancelled_saved, outcome.savedTracks.size),
-                                savedUri = first?.uri,
-                                savedMime = first?.mimeType,
-                            )
-                        } else {
-                            it
-                        }
-                    }
-
-                    synchronized(batchLock) {
-                        batchCompletedFiles += outcome.savedTracks.size
-                        outcome.savedTracks.lastOrNull()?.let { lastFolderName = it.folderName }
-                        if (outcome.savedTracks.any { it.folderUnavailable }) folderUnavailable = true
-                        if (outcome.savedTracks.size == 1 && first != null) {
-                            lastSingleTitle = if (beamAddress != null) first.displayName else currentTitle
-                            lastSingleUri = first.uri
-                            lastSingleMime = first.mimeType
-                        }
-                    }
-                    DownloadCoordinator.refreshLibrary(this@DownloadService)
-                } catch (_: CancellationException) {
-                    DownloadCoordinator.updateActiveJob(req.jobId) {
-                        it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED)
-                    }
-                } catch (e: Throwable) {
-                    DownloadCoordinator.updateActiveJob(req.jobId) {
-                        it.copy(
-                            stage = getString(R.string.stage_error),
-                            status = JobStatus.ERROR,
-                            detail = describeError(e, isBeam = beamAddress != null),
-                            canRetry = e !is NoSafeMatchException,
-                            // Offered once: after an update the same button would change nothing
-                            offersEngineUpdate = !req.updateEngineFirst && YtDlpErrors.mayNeedUpdate(e.message.orEmpty()),
-                            searchQuery = (e as? NoSafeMatchException)?.query,
-                        )
-                    }
+                    if (!DownloadCoordinator.isCancelled(req.jobId)) runJob(req)
                 } finally {
                     if (wakeLock.isHeld) wakeLock.release()
                     activeJobId.set(null)
@@ -300,6 +178,141 @@ class DownloadService : Service() {
                 }
             }
         }
+    }
+
+    private suspend fun runJob(req: QueuedRequest) {
+        val beamAddress = BeamClient.parseAddress(req.url)
+        val isBeam = beamAddress != null
+        val progress = JobProgress(req.jobId, title = if (isBeam) getString(R.string.beam_title) else req.url)
+        updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage) }
+        progress.notify(-1, force = true)
+        try {
+            val outcome = if (beamAddress != null) receive(req, beamAddress, progress) else download(req, progress)
+            showOutcome(req.jobId, outcome, isBeam, progress.title)
+        } catch (_: CancellationException) {
+            updateActive(req.jobId) { it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED) }
+        } catch (e: Throwable) {
+            updateActive(req.jobId) {
+                it.copy(
+                    stage = getString(R.string.stage_error),
+                    status = JobStatus.ERROR,
+                    detail = describeError(e, isBeam),
+                    canRetry = e !is NoSafeMatchException,
+                    // Offered once: after an update the same button would change nothing
+                    offersEngineUpdate = !req.updateEngineFirst && YtDlpErrors.mayNeedUpdate(e.message.orEmpty()),
+                    searchQuery = (e as? NoSafeMatchException)?.query,
+                )
+            }
+        }
+    }
+
+    private suspend fun receive(req: QueuedRequest, address: BeamAddress, progress: JobProgress): DownloadOutcome =
+        engine.receiveFromPc(
+            jobId = req.jobId,
+            address = address,
+            onProgress = { number, count, fraction ->
+                progress.stage = getString(R.string.stage_receiving, number, count)
+                progress.showFraction(fraction)
+            },
+            isCancelled = { isStopped(req.jobId) },
+        )
+
+    private suspend fun download(req: QueuedRequest, progress: JobProgress): DownloadOutcome {
+        if (req.updateEngineFirst) {
+            progress.showStage(getString(R.string.settings_updating))
+            // Without a new version the retry still makes sense
+            runCatching { engine.updateYtDlp() }
+            DownloadCoordinator.refreshEngineVersion(this)
+        }
+        return engine.download(
+            processId = req.jobId,
+            rawUrl = req.url,
+            format = req.format,
+            alreadySaved = DownloadCoordinator.findJob(req.jobId)?.savedIds.orEmpty(),
+            onStage = progress::showStage,
+            onProgress = progress::showFraction,
+            onTitle = progress::showTitle,
+            onSaved = { archiveId ->
+                DownloadCoordinator.updateJob(req.jobId) { it.copy(savedIds = it.savedIds + archiveId) }
+            },
+            isCancelled = { isStopped(req.jobId) },
+        )
+    }
+
+    private fun isStopped(jobId: String) = stoppedByTimeLimit || DownloadCoordinator.isCancelled(jobId)
+
+    /** After the time limit the job may already run again in a new service, so this one leaves it alone. */
+    private fun updateActive(jobId: String, transform: (DownloadJobUi) -> DownloadJobUi) {
+        if (!stoppedByTimeLimit) DownloadCoordinator.updateActiveJob(jobId, transform)
+    }
+
+    /** Shows how far one job is, on the screen and in the notification. */
+    private inner class JobProgress(private val jobId: String, var title: String) {
+        var stage = getString(R.string.stage_downloading)
+        private var lastNotifMs = 0L
+
+        fun showStage(text: String) {
+            stage = text
+            updateActive(jobId) { it.copy(stage = text) }
+            notify(-1, force = true)
+        }
+
+        fun showTitle(text: String) {
+            title = text
+            updateActive(jobId) { it.copy(title = text) }
+        }
+
+        fun showFraction(fraction: Float) {
+            updateActive(jobId) { it.copy(stage = stage, progress = fraction) }
+            notify((fraction * 100).toInt())
+        }
+
+        fun notify(percent: Int, force: Boolean = false) {
+            if (stoppedByTimeLimit) return
+            val now = System.currentTimeMillis()
+            if (!force && now - lastNotifMs < 400L) return
+            lastNotifMs = now
+            // Every sign of progress starts the time limit again
+            wakeLock.acquire(WAKE_LOCK_LIMIT_MS)
+            notifManager.notify(NOTIF_ID_PROGRESS, buildProgressNotification(title, stage, percent, jobId))
+        }
+    }
+
+    private fun showOutcome(jobId: String, outcome: DownloadOutcome, isBeam: Boolean, title: String) {
+        val saved = outcome.savedTracks
+        val first = saved.firstOrNull()
+        val summary = summarize(outcome, isBeam)
+        DownloadCoordinator.updateJob(jobId) {
+            when {
+                // Cancelled halfway: the finished tracks are kept
+                it.status == JobStatus.CANCELLED -> it.copy(
+                    detail = getString(R.string.cancelled_saved, saved.size),
+                    savedUri = first?.uri,
+                    savedMime = first?.mimeType,
+                )
+                it.isActive && !stoppedByTimeLimit -> it.copy(
+                    stage = getString(R.string.stage_done),
+                    progress = 1f,
+                    status = JobStatus.DONE,
+                    detail = summary,
+                    savedUri = first?.uri,
+                    savedMime = first?.mimeType,
+                    canRetry = outcome.failedCount > 0,
+                )
+                else -> it
+            }
+        }
+        synchronized(batchLock) {
+            batchCompletedFiles += saved.size
+            saved.lastOrNull()?.let { lastFolderName = it.folderName }
+            if (saved.any { it.folderUnavailable }) folderUnavailable = true
+            if (saved.size == 1 && first != null) {
+                lastSingleTitle = if (isBeam) first.displayName else title
+                lastSingleUri = first.uri
+                lastSingleMime = first.mimeType
+            }
+        }
+        DownloadCoordinator.refreshLibrary(this)
     }
 
     private fun summarize(outcome: DownloadOutcome, isBeam: Boolean): String {
@@ -343,10 +356,14 @@ class DownloadService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         stoppedByTimeLimit = true
         DownloadCoordinator.failActiveJobs(getString(R.string.stage_error), getString(R.string.error_time_limit))
-        val engine = DownloadCoordinator.getEngine(this)
-        activeJobId.get()?.let { jobId -> thread { engine.cancel(jobId) } }
+        activeJobId.get()?.let(::cancelProcess)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /** Ending yt-dlp runs a shell command and waits for it, which must not hold up the main thread. */
+    private fun cancelProcess(jobId: String) {
+        thread { engine.cancel(jobId) }
     }
 
     private fun finishOneFromBatch() {

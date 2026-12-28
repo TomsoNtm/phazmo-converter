@@ -69,25 +69,14 @@ data class MainUiState(
     val libraryTracks: List<LibraryTrackItem> = emptyList(),
 )
 
-private data class LocalScreenState(
-    val activeTab: AppTab = AppTab.DOWNLOADER,
-    val urlInput: String = "",
-    val selectedFormat: AudioFormat = AudioFormat.MP3,
-    val defaultFormat: AudioFormat = AudioFormat.MP3,
-    val filenameTemplate: String = AppPrefs.DEFAULT_FILENAME_TEMPLATE,
-    val customFolderLabel: String? = null,
-    val clipboardSuggestion: ClipboardSuggestion? = null,
-    val showEngineDialog: Boolean = false,
-    val beam: BeamUiState? = null,
-)
-
 class MainScreenViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val prefs = AppPrefs(appContext)
     private var lastDismissedClipboardUrl: String? = null
 
+    /** What the screen itself decides; the rest of the state comes from [DownloadCoordinator]. */
     private val localState = MutableStateFlow(
-        LocalScreenState(
+        MainUiState(
             selectedFormat = prefs.getDefaultFormat(),
             defaultFormat = prefs.getDefaultFormat(),
             filenameTemplate = prefs.getFilenameTemplate(),
@@ -106,36 +95,18 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         DownloadCoordinator.engineVersion,
         DownloadCoordinator.customFolderAvailable,
     ) { values ->
-        val local = values[0] as LocalScreenState
-        val ready = values[1] as Boolean
-        val err = values[2] as String?
-        val updating = values[3] as Boolean
-        val banner = values[4] as String?
         @Suppress("UNCHECKED_CAST")
-        val jobs = values[5] as List<DownloadJobUi>
-        @Suppress("UNCHECKED_CAST")
-        val library = values[6] as List<LibraryTrackItem>
-
-        MainUiState(
-            activeTab = local.activeTab,
-            urlInput = local.urlInput,
-            selectedFormat = local.selectedFormat,
-            defaultFormat = local.defaultFormat,
-            filenameTemplate = local.filenameTemplate,
-            customFolderLabel = local.customFolderLabel,
-            clipboardSuggestion = local.clipboardSuggestion,
-            showEngineDialog = local.showEngineDialog,
-            beam = local.beam,
+        (values[0] as MainUiState).copy(
+            engineReady = values[1] as Boolean,
+            engineInitError = values[2] as String?,
+            updatingYtDlp = values[3] as Boolean,
+            statusBanner = values[4] as String?,
+            jobs = values[5] as List<DownloadJobUi>,
+            libraryTracks = values[6] as List<LibraryTrackItem>,
             engineVersion = values[7] as EngineVersion?,
             customFolderAvailable = values[8] as Boolean,
-            engineReady = ready,
-            engineInitError = err,
-            updatingYtDlp = updating,
-            statusBanner = banner,
-            jobs = jobs,
-            libraryTracks = library,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MainUiState())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), localState.value)
 
     init {
         DownloadCoordinator.warmUp(appContext)
