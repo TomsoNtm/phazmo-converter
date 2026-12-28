@@ -1,6 +1,7 @@
 //! Keeps a playlist folder's `.m3u8` in the order of the source playlist.
 
 use crate::downloader::metadata::read_source_info;
+use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::dedup::{audio_files, file_artist_matches, normalize_key, normalize_text};
 use serde::Deserialize;
@@ -34,8 +35,9 @@ pub fn write(output_dir: &Path, title: &str, entries: &[PlaylistEntry]) -> Resul
     let mut by_link = HashMap::<String, PathBuf>::new();
     let mut by_key = HashMap::<String, PathBuf>::new();
     let mut by_stem = HashMap::<String, Vec<PathBuf>>::new();
-    for path in audio_files(&dir) {
-        let info = read_source_info(&path);
+    let files = audio_files(&dir);
+    let infos = parallel::map(&files, |path| read_source_info(path));
+    for (path, info) in files.into_iter().zip(infos) {
         if let Some(link) = info.link {
             by_link.insert(link, path.clone());
         }

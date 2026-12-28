@@ -24,7 +24,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures = "0.3"
 regex = "1"
 url = "2"
-dirs = "5"
+dirs = "7"
 thiserror = "2"
 lofty = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -57,5 +57,6 @@ windows = { version = "0.62", features = [
 tempfile = "3"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true

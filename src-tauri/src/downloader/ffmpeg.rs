@@ -1,5 +1,5 @@
 use crate::models::{AudioFormat, AudioQuality, FfmpegDownloadEvent, FfmpegStatus, StreamCodec};
-use crate::downloader::workfiles::TempFile;
+use crate::temp_files::TempFile;
 use crate::universal::checksum;
 use futures::StreamExt;
 use reqwest::Client;
@@ -204,7 +204,7 @@ async fn install_from_archive(
         return Err(FfmpegError::ProcessFailed(format!("HTTP {}", resp.status())));
     }
 
-    let zip = TempFile::new(&target_exe.with_file_name(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4())));
+    let zip = TempFile::new(target_exe.with_file_name(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4())));
     let total = resp.content_length().unwrap_or(0);
     let mut file = tokio::fs::File::create(zip.path()).await?;
     let mut stream = resp.bytes_stream();
@@ -247,7 +247,7 @@ fn unpack_ffmpeg(zip: &Path, target_exe: &Path) -> Result<(), FfmpegError> {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().replace('\\', "/");
         if name.ends_with("/bin/ffmpeg.exe") || name == "ffmpeg.exe" {
-            let unpacked = TempFile::new(&target_exe.with_file_name(format!("ffmpeg.{}.tmp", uuid::Uuid::new_v4())));
+            let unpacked = TempFile::new(target_exe.with_file_name(format!("ffmpeg.{}.tmp", uuid::Uuid::new_v4())));
             let mut out = std::fs::File::create(unpacked.path())?;
             std::io::copy(&mut entry, &mut out)?;
             out.sync_all()?;

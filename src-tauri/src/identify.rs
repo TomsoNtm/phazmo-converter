@@ -1,0 +1,169 @@
+//! Auto-ID: which song is in a file? First by its sound (AcoustID), then by its tags or name (iTunes).
+
+use crate::downloader::ffmpeg::{background_ffmpeg, detect_ffmpeg};
+use crate::{encode_base64, AppState};
+use reqwest::Client;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tauri::State;
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentifiedTrack {
+    title: String,
+    artist: String,
+    album: Option<String>,
+    year: Option<u32>,
+    artwork_url: Option<String>,
+    source: String,
+}
+
+#[tauri::command]
+pub async fn identify_audio_track(state: State<'_, AppState>, path: String) -> Result<IdentifiedTrack, String> {
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return Err("Audio file not found.".into());
+    }
+    let file = path.clone();
+    let (seconds, query) = tokio::task::spawn_blocking(move || length_and_query(&file)).await.map_err(|e| e.to_string())?;
+    if let Some(print) = fingerprint(&path).await {
+        if let Some(found) = ask_acoustid(&state.sc.http, &print, seconds).await {
+            return Ok(found);
+        }
+    }
+    ask_itunes(&state.sc.http, &query, seconds).await
+}
+
+/// Length in seconds, and `artist title` from the tags or else the file name.
+fn length_and_query(path: &Path) -> (u64, String) {
+    use lofty::prelude::*;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let Ok(file) = lofty::probe::Probe::open(path).and_then(|p| p.read()) else { return (0, stem) };
+    let tag = file.primary_tag().or_else(|| file.first_tag());
+    let title = tag.and_then(|t| t.title()).unwrap_or_default();
+    let artist = tag.and_then(|t| t.artist()).unwrap_or_default();
+    let query = if title.trim().is_empty() { stem } else { format!("{} {}", artist.trim(), title.trim()) };
+    (file.properties().duration().as_secs(), query)
+}
+
+/// Chromaprint of the first minute, in the form AcoustID takes.
+async fn fingerprint(path: &Path) -> Option<String> {
+    let mut cmd = background_ffmpeg(&detect_ffmpeg().await.path?);
+    cmd.args(["-loglevel", "error", "-t", "60", "-i"]).arg(path);
+    let out = cmd.args(["-ac", "1", "-ar", "11025", "-f", "s16le", "pipe:1"]).output().await.ok()?;
+    if !out.status.success() || out.stdout.len() < 4096 {
+        return None;
+    }
+    let print = move || {
+        let samples: Vec<i16> = out.stdout.as_chunks().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        let config = rusty_chromaprint::Configuration::preset_test2();
+        let mut printer = rusty_chromaprint::Fingerprinter::new(&config);
+        printer.start(11025, 1).ok()?;
+        printer.consume(&samples);
+        printer.finish();
+        let raw = Some(printer.fingerprint()).filter(|raw| !raw.is_empty())?;
+        let packed = rusty_chromaprint::FingerprintCompressor::from(&config).compress(raw);
+        Some(encode_base64(&packed).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string())
+    };
+    tokio::task::spawn_blocking(print).await.ok().flatten()
+}
+
+async fn ask_acoustid(http: &Client, fingerprint: &str, seconds: u64) -> Option<IdentifiedTrack> {
+    let form = [
+        ("client", "cSpUJKpD"),
+        ("duration", &seconds.max(30).to_string()),
+        ("fingerprint", fingerprint),
+        ("meta", "recordings releasegroups"),
+    ];
+    let request = http.post("https://api.acoustid.org/v2/lookup").form(&form).timeout(Duration::from_secs(6));
+    acoustid_track(&request.send().await.ok()?.json().await.ok()?)
+}
+
+/// The best sure result that names a recording.
+fn acoustid_track(answer: &Value) -> Option<IdentifiedTrack> {
+    let score = |r: &Value| r["score"].as_f64().unwrap_or(0.0);
+    let results = answer["results"].as_array()?.iter();
+    let best = results
+        .filter(|r| score(r) >= 0.5 && r["recordings"].get(0).is_some())
+        .max_by(|a, b| score(a).total_cmp(&score(b)))?;
+    let recording = &best["recordings"][0];
+    let artists = recording["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str());
+    let release = &recording["releasegroups"][0];
+    let track = IdentifiedTrack {
+        title: recording["title"].as_str().unwrap_or("").trim().to_string(),
+        artist: artists.collect::<Vec<_>>().join(", "),
+        album: release["title"].as_str().map(str::to_string),
+        year: None,
+        artwork_url: release["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-500")),
+        source: "AcoustID Fingerprint".into(),
+    };
+    Some(track).filter(|t| !t.title.is_empty() && !t.artist.is_empty())
+}
+
+async fn ask_itunes(http: &Client, query: &str, seconds: u64) -> Result<IdentifiedTrack, String> {
+    let words = query.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.len() < 2 {
+        return Err("Could not identify track acoustically or from filename.".into());
+    }
+    let answer = http
+        .get("https://itunes.apple.com/search")
+        .query(&[("term", words.as_str()), ("media", "music"), ("entity", "song"), ("limit", "6")])
+        .timeout(Duration::from_secs(7))
+        .send()
+        .await
+        .map_err(|e| format!("Auto-ID lookup failed: {}", e))?;
+    itunes_track(&answer.json().await.map_err(|e| e.to_string())?, seconds)
+}
+
+/// A text search always returns something, so songs whose length clearly differs are left out.
+fn itunes_track(answer: &Value, seconds: u64) -> Result<IdentifiedTrack, String> {
+    let results = answer["results"].as_array().ok_or("No matches found.")?;
+    let difference = |r: &Value| match r["trackTimeMillis"].as_u64().unwrap_or(0) / 1000 {
+        0 => 0,
+        _ if seconds == 0 => 0,
+        length => length.abs_diff(seconds),
+    };
+    let best = results.iter().filter(|r| difference(r) <= 10).min_by_key(|r| difference(r)).ok_or("No matching track found.")?;
+    let text = |name: &str| best[name].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    Ok(IdentifiedTrack {
+        title: text("trackName").ok_or("No matching track found.")?,
+        artist: text("artistName").unwrap_or_default(),
+        album: text("collectionName"),
+        year: text("releaseDate").and_then(|d| d.get(..4)?.parse().ok()),
+        artwork_url: text("artworkUrl100").map(|u| u.replace("100x100bb", "600x600bb")),
+        source: "Smart Catalog Match".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_acoustid_answer_needs_a_sure_named_recording() {
+        let recording = json!({ "title": " Song ", "artists": [{ "name": "A" }, { "name": "B" }], "releasegroups": [{ "id": "x1", "title": "LP" }] });
+        let found = acoustid_track(&json!({ "results": [
+            { "score": 0.99 }, // no recording behind it
+            { "score": 0.6, "recordings": [{ "title": "Other", "artists": [{ "name": "C" }] }] },
+            { "score": 0.9, "recordings": [recording] },
+        ]}))
+        .unwrap();
+        assert_eq!((found.title.as_str(), found.artist.as_str(), found.album.as_deref()), ("Song", "A, B", Some("LP")));
+        assert_eq!(found.artwork_url.as_deref(), Some("https://coverartarchive.org/release-group/x1/front-500"));
+        assert!(acoustid_track(&json!({ "results": [{ "score": 0.4, "recordings": [recording] }] })).is_none());
+        assert!(acoustid_track(&json!({ "status": "error" })).is_none());
+    }
+
+    #[test]
+    fn test_itunes_answer_must_have_a_similar_length() {
+        let song = |name: &str, seconds: u64| json!({ "trackName": name, "artistName": "A", "trackTimeMillis": seconds * 1000, "releaseDate": "2020-05-01T00:00:00Z", "artworkUrl100": "https://x/100x100bb.jpg" });
+        let answer = json!({ "results": [song("Long", 300), song("Near", 205), song("Same", 200)] });
+        let found = itunes_track(&answer, 200).unwrap();
+        assert_eq!((found.title.as_str(), found.year, found.artwork_url.as_deref()), ("Same", Some(2020), Some("https://x/600x600bb.jpg")));
+        assert_eq!(itunes_track(&answer, 0).unwrap().title, "Long", "the first one when the length is not known");
+        assert_eq!(itunes_track(&answer, 100).unwrap_err(), "No matching track found.");
+        assert_eq!(itunes_track(&json!({}), 100).unwrap_err(), "No matches found.");
+    }
+}

@@ -37,39 +37,6 @@ impl Drop for InUse {
     }
 }
 
-/// A temp or work file that is deleted when this is dropped, unless `publish` gave it a final name.
-pub struct TempFile(InUse);
-
-impl TempFile {
-    pub fn new(path: &Path) -> Self {
-        Self(InUse::new(path))
-    }
-
-    pub fn path(&self) -> &Path {
-        self.0.path()
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        if is_gone(self.path()) {
-            return;
-        }
-        // An FFmpeg that was just stopped holds its files for a moment longer
-        let path = self.path().to_path_buf();
-        std::thread::spawn(move || {
-            (0..20).any(|_| {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                is_gone(&path)
-            })
-        });
-    }
-}
-
-fn is_gone(path: &Path) -> bool {
-    std::fs::remove_file(path).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true)
-}
-
 pub fn is_in_use(path: &Path) -> bool {
     IN_USE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|files| files.contains_key(path))
 }
@@ -122,23 +89,6 @@ mod tests {
         drop(guard);
         remove_leftovers(dir.path());
         assert!(!active.exists() && song.exists());
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn a_temp_file_is_deleted_even_when_it_is_still_open() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (free, held) = (work_path(dir.path(), "mp3"), work_path(dir.path(), "mp3"));
-        std::fs::write(&free, b"x").unwrap();
-        drop(TempFile::new(&free));
-        assert!(!free.exists());
-        let open = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&held).unwrap();
-        drop(TempFile::new(&held));
-        assert!(held.exists());
-        drop(open);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(!held.exists());
     }
 
     #[tokio::test]

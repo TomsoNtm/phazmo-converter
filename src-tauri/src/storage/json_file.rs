@@ -1,7 +1,7 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -139,7 +139,9 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, text)
+    // On the disk before it gets its name, or a power cut could leave an empty file under that name
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|_| file.sync_all()))
         .and_then(|_| {
             let mut waits = WRITE_WAITS_MS.iter();
             loop {

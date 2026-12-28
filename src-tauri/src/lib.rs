@@ -3,15 +3,21 @@ pub mod batch_tags;
 pub mod beam;
 pub mod clips;
 pub mod downloader;
+pub mod file_edit;
+pub mod identify;
 pub mod lan;
+pub mod library;
 pub mod library_export;
 pub mod local_media;
 pub mod models;
+pub(crate) mod parallel;
+pub mod preview;
 pub mod recycle;
 pub mod report;
 pub mod soundcloud;
 pub mod storage;
 pub mod tag_journal;
+pub mod temp_files;
 pub mod tempo_key;
 pub mod trace;
 pub mod tracklist;
@@ -21,27 +27,20 @@ pub mod usb_export;
 
 use crate::downloader::control::QueueControl;
 use crate::downloader::engine::run_download_batch;
-use crate::downloader::ffmpeg::{detect_ffmpeg, download_ffmpeg, effective_trim, process_audio};
-use crate::downloader::hls::{download_hls, download_progressive};
-use crate::downloader::metadata::{
-    carry_over_id3v2, edit_tags, format_for_ext, musical_tags, open_tagged, read_existing_tags, update_metadata,
-    ExistingTags, TagEdit,
-};
+use crate::downloader::ffmpeg::{background_ffmpeg, detect_ffmpeg, download_ffmpeg};
+use crate::downloader::metadata::{musical_tags, open_tagged};
 use crate::downloader::musical_key;
 use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
-use crate::downloader::workfiles::{is_in_use, InUse, WORK_PREFIX};
+use crate::downloader::workfiles::InUse;
 use crate::models::{
-    AppConfig, AudioFormat, AudioQuality, DownloadBatchRequest, FfmpegStatus, LibraryTrack,
-    ResolveResult, StreamCodec, StreamProtocol, TrackInfo,
+    AppConfig, AudioFormat, AudioQuality, DownloadBatchRequest, FfmpegStatus, ResolveResult, StreamProtocol, TrackInfo,
 };
 use crate::soundcloud::api::SoundCloudClient;
 use crate::storage::config::{load_config, save_config};
 use crate::storage::dedup::DuplicateArchive;
 use crate::universal::daemon::WarmYtDlpDaemon;
-use crate::universal::ytdlp::{
-    download_with_ytdlp, is_soundcloud_url, resolve_universal, resolve_ytmatch_url,
-};
+use crate::universal::ytdlp::{is_soundcloud_url, resolve_universal};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,9 +48,10 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::RwLock;
 
-const MAX_AUDIO_CACHE_BYTES: u64 = 150 * 1024 * 1024; // 150 MB hard LRU cap (~50-60 Opus tracks)
-const MAX_LIBRARY_CACHE_ENTRIES: usize = 20_000;
-const LIBRARY_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
+// Used by other modules under these names
+pub(crate) use library::get_library_track;
+pub(crate) use preview::{preview_cache_path, prune_audio_cache_lru};
+
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 fn path_ext_lower(p: &std::path::Path) -> String {
@@ -59,22 +59,6 @@ fn path_ext_lower(p: &std::path::Path) -> String {
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
         .unwrap_or_default()
-}
-
-fn is_path_within_dir(file: &std::path::Path, dir: &std::path::Path) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let f = file.to_string_lossy().to_lowercase();
-        let mut d = dir.to_string_lossy().to_lowercase();
-        if !d.ends_with('\\') {
-            d.push('\\');
-        }
-        f.starts_with(&d)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        file.starts_with(dir)
-    }
 }
 
 /// Cancel tokens of one running batch: (queue job id, flag shared with the engine).
@@ -87,11 +71,11 @@ pub struct AppState {
     pub archive: Arc<RwLock<DuplicateArchive>>,
     active_batches: Arc<std::sync::Mutex<Vec<BatchCancelTokens>>>,
     pub tray_notified: Arc<AtomicBool>,
-    pub library_cache: Arc<RwLock<HashMap<String, (u64, u64, Arc<LibraryTrack>)>>>,
+    pub library_cache: library::LibraryCache,
     /// Folder shown in the Library tab (path, with subfolders); None while the tab is not visible.
     pub library_watch: std::sync::Mutex<Option<(String, bool)>>,
     pub beam: Arc<beam::BeamServerState>,
-    pub in_flight_cache: InFlightMap,
+    pub in_flight_cache: preview::InFlightMap,
     pub queue: Arc<QueueControl>,
     /// Keeps the downloaded audio of the deck track in the temp folder while it is open.
     deck_audio: std::sync::Mutex<Option<InUse>>,
@@ -129,7 +113,13 @@ fn quit_app(app: AppHandle) {
         let _ = app.emit("app-quitting", ());
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let st = app.state::<AppState>();
+        let is_downloading = !st.active_batches.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         st.cancel_jobs(|_| true);
+        if is_downloading {
+            // A running batch saves the history only now and then
+            let archive = st.archive.read().await.clone();
+            let _ = tokio::task::spawn_blocking(move || archive.save()).await;
+        }
         st.daemon.shutdown().await;
         app.exit(0);
     });
@@ -180,53 +170,6 @@ try {{
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     });
-}
-
-/// Keep %TEMP%/sounddrop_tmp strictly under 150 MB via LRU eviction (oldest files deleted first),
-/// and sweep orphaned `<uuid>.raw` / `preview_*.m4a` temp files older than 30 min left by killed batches.
-/// Dropped files (`drop_*`) are the only copy a loaded or queued track has, so they stay for a day.
-pub fn prune_audio_cache_lru(temp_dir: &std::path::Path) {
-    let Ok(rd) = std::fs::read_dir(temp_dir) else { return; };
-    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total: u64 = 0;
-    for e in rd.flatten() {
-        let p = e.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(meta) = e.metadata() else { continue; };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        if is_in_use(&p) {
-            continue;
-        }
-        if !name.starts_with("cache_v2_") {
-            let max_age = if name.starts_with("drop_") { 24 * 3600 } else { 1800 };
-            if mtime.elapsed().map(|age| age.as_secs() > max_age).unwrap_or(true) {
-                let _ = std::fs::remove_file(&p);
-            }
-            continue;
-        }
-        let sz = meta.len();
-        total += sz;
-        entries.push((p, sz, mtime));
-    }
-    if total <= MAX_AUDIO_CACHE_BYTES {
-        return;
-    }
-    // Sort oldest first and evict until under 80% of cap
-    entries.sort_by_key(|(_, _, m)| *m);
-    let target = (MAX_AUDIO_CACHE_BYTES * 80) / 100;
-    for (p, sz, _) in entries {
-        if total <= target {
-            break;
-        }
-        if std::fs::remove_file(&p).is_ok() {
-            total = total.saturating_sub(sz);
-        }
-    }
 }
 
 #[tauri::command]
@@ -319,16 +262,18 @@ async fn resolve_url(
 
     // Run 3-layer duplicate detection
     let pl_sub = if result.kind != "track" && use_sub {
-        Some(result.title.as_str())
+        Some(result.title.clone())
     } else {
         None
     };
-    state.archive.write().await.reload_if_unread();
-    let archive_r = state.archive.read().await;
-    let dup_count = archive_r.annotate_tracks(&mut result.tracks, &PathBuf::from(&out_dir), pl_sub);
-    result.duplicate_count = dup_count;
-
-    Ok(result)
+    let archive = state.archive.clone();
+    tokio::task::spawn_blocking(move || {
+        archive.blocking_write().reload_if_unread();
+        result.duplicate_count = archive.blocking_read().annotate_tracks(&mut result.tracks, &PathBuf::from(out_dir), pl_sub.as_deref());
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -415,6 +360,7 @@ fn set_queue_paused(state: State<'_, AppState>, paused: bool) {
     state.queue.set_paused(paused);
 }
 
+/// Disk space a download will take, learned from the files saved so far, and what the drive has left.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SpaceEstimate {
@@ -423,7 +369,6 @@ struct SpaceEstimate {
     free_bytes: Option<u64>,
 }
 
-/// Disk space a download will take, learned from the files saved so far, and what the drive has left.
 fn queue_file_paths() -> (PathBuf, PathBuf) {
     let dir = storage::config::app_config_dir();
     (dir.join("queue.json"), dir.join("queue_state.json"))
@@ -518,8 +463,8 @@ async fn cancel_track(state: State<'_, AppState>, job_id: String) -> Result<(), 
 
 #[tauri::command]
 async fn clear_duplicate_archive(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.archive.write().await;
-    guard.clear()
+    let archive = state.archive.clone();
+    tokio::task::spawn_blocking(move || archive.blocking_write().clear()).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -527,15 +472,7 @@ async fn compute_waveform_peaks(
     path: Option<String>,
     track_id: Option<u64>,
 ) -> Result<Vec<u8>, String> {
-    let target = if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
-        PathBuf::from(p)
-    } else if let Some(tid) = track_id {
-        std::env::temp_dir()
-            .join("sounddrop_tmp")
-            .join(format!("cache_v2_{}.raw", tid))
-    } else {
-        return Err("Missing path or track_id".into());
-    };
+    let target = preview::audio_path(path, track_id).ok_or("Missing path or track_id")?;
     if !target.exists() {
         return Err("Audio file not found for waveform".into());
     }
@@ -596,342 +533,8 @@ async fn fetch_waveform(state: State<'_, AppState>, url: String) -> Result<Vec<u
     Ok(bars)
 }
 
-type InFlightMap = Arc<std::sync::Mutex<HashMap<u64, tokio::sync::watch::Receiver<()>>>>;
-
-/// Marks a preview download as running. Dropping it (success, error or panic) removes the entry
-/// and wakes every waiter, so a failed download can never leave later previews hanging.
-struct InFlightGuard {
-    map: InFlightMap,
-    id: u64,
-    _done: tokio::sync::watch::Sender<()>,
-}
-
-impl InFlightGuard {
-    /// Returns a guard if nobody is downloading `id`; otherwise waits for that download and returns None.
-    async fn claim_or_wait(map: &InFlightMap, id: u64) -> Option<Self> {
-        let mut running = {
-            let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
-            match m.get(&id) {
-                Some(rx) => rx.clone(),
-                None => {
-                    let (tx, rx) = tokio::sync::watch::channel(());
-                    m.insert(id, rx);
-                    return Some(Self { map: map.clone(), id, _done: tx });
-                }
-            }
-        };
-        // Resolves with Err once the sender is dropped, even if that happened before this call.
-        let _ = running.changed().await;
-        None
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
-    }
-}
-
-/// Drop the cached raw audio of a track whose source changed, so preview and export use the new one.
-#[tauri::command]
-async fn discard_preview_cache(state: State<'_, AppState>, track_id: u64) -> Result<(), String> {
-    let cached_raw = std::env::temp_dir()
-        .join("sounddrop_tmp")
-        .join(format!("cache_v2_{}.raw", track_id));
-    // Hold the slot while deleting, so a download of the old source cannot recreate the file.
-    let _slot = loop {
-        if let Some(guard) = InFlightGuard::claim_or_wait(&state.in_flight_cache, track_id).await {
-            break guard;
-        }
-    };
-    // FFmpeg may still read it for the waveform or BPM; a long recording takes some seconds
-    const WAIT_MS: u64 = 200;
-    for _ in 0..(15_000 / WAIT_MS) {
-        match tokio::fs::remove_file(&cached_raw).await {
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
-                tokio::time::sleep(std::time::Duration::from_millis(WAIT_MS)).await;
-            }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-            _ => return Ok(()),
-        }
-    }
-    Err("The old audio is still being analyzed. Try again in a moment.".into())
-}
-const ERROR_SHARING_VIOLATION: i32 = 32;
-
-/// Downloaded audio of a track, shared by the preview, slices and exports for two hours.
-pub(crate) fn preview_cache_path(track_id: u64) -> PathBuf {
-    std::env::temp_dir().join("sounddrop_tmp").join(format!("cache_v2_{}.raw", track_id))
-}
-
-#[tauri::command]
-async fn load_audio_preview(
-    state: State<'_, AppState>,
-    track: TrackInfo,
-) -> Result<tauri::ipc::Response, String> {
-    let file = preview_file(&state, &track).await?;
-    let bytes = tokio::fs::read(&file.path).await.map_err(|e| e.to_string());
-    if file.is_temporary {
-        let _ = tokio::fs::remove_file(&file.path).await;
-    }
-    Ok(tauri::ipc::Response::new(bytes?))
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PreviewSource {
-    path: String,
-    size_bytes: u64,
-    modified_ms: u64,
-}
-
-/// File to stream for the preview, downloaded first when needed. `None` when it is smaller than
-/// `min_bytes` or has to be converted: `load_audio_preview` then returns the audio itself.
-#[tauri::command]
-async fn prepare_audio_preview(
-    state: State<'_, AppState>,
-    track: TrackInfo,
-    min_bytes: u64,
-) -> Result<Option<PreviewSource>, String> {
-    let Some(best) = track.best_stream.as_ref() else { return Ok(None) };
-    let is_streamable = match best.url.strip_prefix("local::") {
-        Some(path) => is_native_audio(std::path::Path::new(path)),
-        None => best.protocol == StreamProtocol::Progressive,
-    };
-    if !is_streamable {
-        return Ok(None);
-    }
-    let file = preview_file(&state, &track).await?;
-    if file.is_temporary {
-        let _ = tokio::fs::remove_file(&file.path).await;
-        return Ok(None);
-    }
-    let meta = tokio::fs::metadata(&file.path).await.map_err(|e| e.to_string())?;
-    Ok((meta.len() >= min_bytes).then(|| PreviewSource {
-        path: file.path.to_string_lossy().to_string(),
-        size_bytes: meta.len(),
-        modified_ms: local_media::modified_ms(&meta),
-    }))
-}
-
-/// Formats the WebView plays without converting.
-fn is_native_audio(path: &std::path::Path) -> bool {
-    matches!(path_ext_lower(path).as_str(), "mp3" | "m4a" | "wav" | "ogg" | "opus" | "webm" | "flac")
-}
-
-struct PreviewFile {
-    path: PathBuf,
-    /// Converted for this call only; the caller deletes it.
-    is_temporary: bool,
-}
-
-async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile, String> {
-    let mut candidates = Vec::new();
-    if let Some(ref best) = track.best_stream {
-        candidates.push(best);
-    }
-    for s in &track.streams {
-        if !candidates.iter().any(|c| c.url == s.url) {
-            candidates.push(s);
-        }
-    }
-
-    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
-    tokio::fs::create_dir_all(&temp_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-    // Cache raw downloaded audio per track_id (v2, 2h TTL) so Download after Preview is instant!
-    let cached_raw = preview_cache_path(track.id);
-    let keep = InUse::new(&cached_raw);
-    *state.deck_audio.lock().unwrap_or_else(|e| e.into_inner()) = Some(keep);
-    if let Ok(meta) = tokio::fs::metadata(&cached_raw).await {
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() >= 7200)
-            .unwrap_or(true);
-        if stale {
-            let _ = tokio::fs::remove_file(&cached_raw).await;
-        }
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    if let Some(first) = candidates.first() {
-        if let Some(local_path) = first.url.strip_prefix("local::") {
-            let p = PathBuf::from(local_path);
-            // Browser-native audio formats can be streamed directly without transcoding
-            if is_native_audio(&p) {
-                return Ok(PreviewFile { path: p, is_temporary: false });
-            }
-            // Video containers (.mp4/.mkv): extract audio track into temporary M4A preview
-            let ffmpeg_path = detect_ffmpeg()
-                .await
-                .path
-                .ok_or_else(|| "FFmpeg is required to preview video containers.".to_string())?;
-            let m4a_path = temp_dir.join(format!(
-                "local_preview_{}_{}.m4a",
-                track.id,
-                uuid::Uuid::new_v4()
-            ));
-            let ff_res = process_audio(
-                &ffmpeg_path,
-                &p,
-                &m4a_path,
-                &StreamCodec::Original,
-                &AudioFormat::M4a,
-                &AudioQuality::Best,
-                None,
-                None,
-                track.duration_ms as f64 / 1000.0,
-                None,
-                None,
-                false,
-                5,
-                2,
-            )
-            .await;
-            if let Err(e) = ff_res {
-                let _ = tokio::fs::remove_file(&m4a_path).await;
-                return Err(e.to_string());
-            }
-            return Ok(PreviewFile { path: m4a_path, is_temporary: true });
-        } else if first.url.starts_with("ytdlp::") || first.url.starts_with("ytmatch::") {
-            // Coalesce concurrent preview downloads for the same track_id
-            loop {
-                if tokio::fs::metadata(&cached_raw).await.is_ok() {
-                    break;
-                }
-                let Some(_in_flight) = InFlightGuard::claim_or_wait(&state.in_flight_cache, track.id).await else {
-                    continue;
-                };
-                let dl_res: Result<(), String> = async {
-                    let page_url = if let Some(spec) = first.url.strip_prefix("ytmatch::") {
-                        resolve_ytmatch_url(&state.sc.http, Some(&state.daemon), spec, &[]).await?.url
-                    } else {
-                        first.url.strip_prefix("ytdlp::").unwrap_or(&track.permalink_url).to_string()
-                    };
-                    let part_path = temp_dir.join(format!(
-                        "part_v2_{}_{}.part",
-                        track.id,
-                        uuid::Uuid::new_v4()
-                    ));
-                    if state
-                        .daemon
-                        .fast_download_audio(&state.sc.http, &page_url, &part_path, cancel.clone(), |_, _| {})
-                        .await
-                        .is_err()
-                    {
-                        let yt_cookies = state.config.read().await.yt_cookies_browser.clone();
-                        let cookies_opt = if yt_cookies.trim().is_empty() {
-                            None
-                        } else {
-                            Some(yt_cookies.as_str())
-                        };
-                        if let Err(e) = download_with_ytdlp(&state.sc.http, &page_url, &part_path, true, cookies_opt, cancel.clone(), |_, _| {}).await {
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                            return Err(e);
-                        }
-                    }
-                    if tokio::fs::rename(&part_path, &cached_raw).await.is_err() {
-                        if tokio::fs::metadata(&cached_raw).await.is_ok() {
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                        } else {
-                            let _ = tokio::fs::copy(&part_path, &cached_raw).await;
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                        }
-                    }
-                    Ok(())
-                }.await;
-                dl_res?;
-                break;
-            }
-            // WebView2 Chromium natively plays M4A (AAC) and WebM (Opus) with ZERO FFmpeg transcoding!
-            let td_prune = temp_dir.clone();
-            tokio::task::spawn_blocking(move || prune_audio_cache_lru(&td_prune));
-            return Ok(PreviewFile { path: cached_raw, is_temporary: false });
-        } else {
-            let mut resolved_stream = None;
-            let mut last_err = String::from("No stream available for preview");
-            for cand in candidates {
-                match state.sc.resolve_media_url(&cand.url).await {
-                    Ok(url) => {
-                        resolved_stream = Some((cand, url));
-                        break;
-                    }
-                    Err(e) => last_err = e.to_string(),
-                }
-            }
-            let (stream, media_url) = resolved_stream.ok_or(last_err)?;
-
-            if tokio::fs::metadata(&cached_raw).await.is_err() {
-                let part_path = temp_dir.join(format!(
-                    "part_v2_{}_{}.part",
-                    track.id,
-                    uuid::Uuid::new_v4()
-                ));
-                let dl_res = match stream.protocol {
-                    StreamProtocol::Progressive => {
-                        download_progressive(&state.sc.http, &media_url, &part_path, cancel, |_, _| {}).await
-                    }
-                    StreamProtocol::Hls => {
-                        download_hls(&state.sc.http, &media_url, &part_path, cancel, |_, _| {}).await
-                    }
-                };
-                if let Err(e) = dl_res {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    return Err(e.to_string());
-                }
-                if tokio::fs::rename(&part_path, &cached_raw).await.is_err() {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                }
-            }
-
-            // SoundCloud Progressive streams (MP3/Opus/M4A) play natively in WebView2 with zero FFmpeg latency!
-            if matches!(stream.protocol, StreamProtocol::Progressive) {
-                let td_prune = temp_dir.clone();
-                tokio::task::spawn_blocking(move || prune_audio_cache_lru(&td_prune));
-                return Ok(PreviewFile { path: cached_raw, is_temporary: false });
-            }
-
-            let ffmpeg_path = detect_ffmpeg()
-                .await
-                .path
-                .ok_or_else(|| "FFmpeg is required to preview HLS audio.".to_string())?;
-            let m4a_path = temp_dir.join(format!(
-                "preview_{}_{}.m4a",
-                track.id,
-                uuid::Uuid::new_v4()
-            ));
-            let ff_res = process_audio(
-                &ffmpeg_path,
-                &cached_raw,
-                &m4a_path,
-                &stream.codec,
-                &AudioFormat::M4a,
-                &AudioQuality::Best,
-                None,
-                None,
-                track.duration_ms as f64 / 1000.0,
-                None,
-                None,
-                false,
-                5,
-                2,
-            )
-            .await;
-            if let Err(e) = ff_res {
-                let _ = tokio::fs::remove_file(&m4a_path).await;
-                return Err(e.to_string());
-            }
-            return Ok(PreviewFile { path: m4a_path, is_temporary: true });
-        }
-    }
-
-    Err("No stream available for preview".into())
+fn data_url(mime: &str, data: &[u8]) -> String {
+    format!("data:{};base64,{}", mime, encode_base64(data))
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -950,297 +553,11 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-#[derive(serde::Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct LibraryFolder {
-    path: String,
-    name: String,
-    track_count: usize,
-    modified_ms: u64,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LibraryBrowseResult {
-    current_dir: String,
-    parent_dir: Option<String>,
-    folders: Vec<LibraryFolder>,
-    tracks: Vec<Arc<LibraryTrack>>,
-}
-
-#[tauri::command]
-async fn list_library(
-    state: State<'_, AppState>,
-    dir: String,
-    recursive: Option<bool>,
-) -> Result<LibraryBrowseResult, String> {
-    let recursive = recursive.unwrap_or(false);
-    let root = PathBuf::from(&dir);
-    let parent_dir = root
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty());
-
-    // The default folder does not exist before the first download
-    if dir == state.config.read().await.output_dir && tokio::fs::metadata(&root).await.is_err() {
-        return Ok(LibraryBrowseResult {
-            current_dir: dir,
-            parent_dir,
-            folders: vec![],
-            tracks: vec![],
-        });
-    }
-
-    // Snapshot lightweight Arc<LibraryTrack> cache references
-    let prev_cache = state.library_cache.read().await.clone();
-    let (folders, items, new_entries) = tokio::task::spawn_blocking(move || {
-        let mut files = Vec::new();
-        let mut folders = Vec::new();
-        let rd = std::fs::read_dir(&root).map_err(|e| e.to_string())?;
-        if recursive {
-            collect_audio_files(&root, MAX_LIBRARY_DEPTH, &mut files);
-        }
-        for entry in rd.flatten().take_while(|_| !recursive) {
-            let p = entry.path();
-            let Some(meta) = entry_file_meta(&entry) else { continue };
-            if meta.is_file() {
-                if is_library_file(&p) {
-                    files.push((p, meta));
-                }
-            } else if meta.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let mut track_count = 0usize;
-                if let Ok(sub) = std::fs::read_dir(&p) {
-                    for se in sub.flatten() {
-                        if is_library_file(&se.path())
-                            && se.file_type().is_ok_and(|t| !t.is_dir())
-                        {
-                            track_count += 1;
-                        }
-                    }
-                }
-                let modified_ms = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                folders.push(LibraryFolder {
-                    path: p.to_string_lossy().to_string(),
-                    name,
-                    track_count,
-                    modified_ms,
-                });
-            }
-        }
-
-        folders.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-
-        // Unchanged files (same mtime + size) come from the cache; the rest are read in parallel
-        let mut items: Vec<Arc<LibraryTrack>> = Vec::with_capacity(files.len());
-        let mut to_read: Vec<(PathBuf, u64, u64)> = Vec::new();
-        for (p, meta) in files {
-            let size_bytes = meta.len();
-            let modified_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            match prev_cache.get(p.to_string_lossy().as_ref()) {
-                Some((c_mod, c_sz, track)) if *c_mod == modified_ms && *c_sz == size_bytes => {
-                    items.push(Arc::clone(track));
-                }
-                _ => to_read.push((p, size_bytes, modified_ms)),
-            }
-        }
-        let fresh = read_library_tracks(&to_read);
-        let new_entries: HashMap<String, (u64, u64, Arc<LibraryTrack>)> = fresh
-            .iter()
-            .map(|t| (t.path.clone(), (t.modified_ms, t.size_bytes, Arc::clone(t))))
-            .collect();
-        items.extend(fresh);
-        items.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
-        Ok::<_, String>((folders, items, new_entries))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    if !new_entries.is_empty() {
-        let mut cache = state.library_cache.write().await;
-        cache.extend(new_entries);
-        // Enforce LRU cap so library_cache never grows unbounded across large collections
-        let max_entries = MAX_LIBRARY_CACHE_ENTRIES.max(items.len() + 1000);
-        if cache.len() > max_entries {
-            let mut by_age: Vec<(String, u64)> = cache
-                .iter()
-                .map(|(k, (mtime, _, _))| (k.clone(), *mtime))
-                .collect();
-            by_age.sort_by_key(|(_, m)| *m);
-            let to_remove = cache.len().saturating_sub(max_entries - 100);
-            for (k, _) in by_age.into_iter().take(to_remove) {
-                cache.remove(&k);
-            }
-        }
-    }
-    Ok(LibraryBrowseResult {
-        current_dir: dir,
-        parent_dir,
-        folders,
-        tracks: items,
-    })
-}
-
-/// Audio files shown in the Library; Phazmo's own unfinished work files are left out.
-fn is_library_file(p: &std::path::Path) -> bool {
-    matches!(path_ext_lower(p).as_str(), "m4a" | "mp3" | "flac" | "opus" | "wav" | "ogg")
-        && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORK_PREFIX))
-}
-
-const MAX_LIBRARY_DEPTH: u32 = 8;
-
-/// All library files below `dir`. Links to other folders are not followed, so there are no loops.
-fn collect_audio_files(dir: &std::path::Path, depth: u32, out: &mut Vec<(PathBuf, std::fs::Metadata)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if depth > 0 && !entry.file_name().to_string_lossy().starts_with('.') {
-                collect_audio_files(&p, depth - 1, out);
-            }
-        } else if is_library_file(&p) {
-            if let Some(meta) = entry_file_meta(&entry).filter(|m| m.is_file()) {
-                out.push((p, meta));
-            }
-        }
-    }
-}
-
-/// Cheap fingerprint of a library folder: names, sizes and times of its files and subfolders.
-fn library_folder_signature(dir: &std::path::Path, recursive: bool) -> Vec<(String, u64, u64)> {
-    let entry_sig = |name: String, meta: &std::fs::Metadata| {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        (name, if meta.is_dir() { 0 } else { meta.len() }, mtime)
-    };
-    let mut sig = Vec::new();
-    if recursive {
-        let mut files = Vec::new();
-        collect_audio_files(dir, MAX_LIBRARY_DEPTH, &mut files);
-        sig.extend(files.iter().map(|(p, m)| entry_sig(p.to_string_lossy().to_string(), m)));
-    } else if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() || is_library_file(&entry.path()) {
-                sig.push(entry_sig(entry.file_name().to_string_lossy().to_string(), &meta));
-            }
-        }
-    }
-    sig.sort();
-    sig
-}
-
-/// The Library tab tells the watcher which folder is on screen (None: nothing to watch).
-#[tauri::command]
-fn watch_library(state: State<'_, AppState>, dir: Option<String>, recursive: bool) {
-    if let Ok(mut watch) = state.library_watch.lock() {
-        *watch = dir.map(|d| (d, recursive));
-    }
-}
-
 /// Link to the page a downloaded file came from, as saved in its comment tag.
 #[tauri::command]
 async fn read_source_link(path: String) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || {
         crate::downloader::metadata::read_source_link(std::path::Path::new(&path))
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-fn read_library_track(p: &std::path::Path, size_bytes: u64, modified_ms: u64) -> LibraryTrack {
-    use lofty::config::ParseOptions;
-    use lofty::prelude::*;
-    let name = |s: Option<&std::ffi::OsStr>| s.and_then(|n| n.to_str()).unwrap_or("").to_string();
-    let mut track = LibraryTrack {
-        path: p.to_string_lossy().to_string(),
-        filename: name(p.file_name()),
-        title: name(p.file_stem()),
-        artist: String::new(),
-        duration_sec: 0,
-        ext: path_ext_lower(p),
-        size_bytes,
-        modified_ms,
-        album: None,
-        year: None,
-        track_number: None,
-        bpm: None,
-        initial_key: None,
-    };
-    // Covers are loaded separately (`get_library_cover`), only for rows that are on screen
-    if let Ok((tagged, mp4_tempo)) = open_tagged(p, ParseOptions::new().read_cover_art(false)) {
-        track.duration_sec = tagged.properties().duration().as_secs();
-        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            if let Some(t) = tag.title().filter(|t| !t.trim().is_empty()) {
-                track.title = t.into_owned();
-            }
-            track.artist = tag.artist().map(|a| a.into_owned()).unwrap_or_default();
-            track.album = tag.album().map(|a| a.into_owned());
-            track.year = tag.year();
-            track.track_number = tag.track();
-            let (bpm, key) = musical_tags(tag, mp4_tempo);
-            (track.bpm, track.initial_key) = (bpm, key.map(|k| musical_key::label(&k)));
-        }
-    }
-    track
-}
-
-fn read_library_tracks(files: &[(PathBuf, u64, u64)]) -> Vec<Arc<LibraryTrack>> {
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-    let chunk = files.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|(p, size, modified)| Arc::new(read_library_track(p, *size, *modified)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    })
-}
-
-/// Size and mtime from the directory listing itself (no extra disk access per file on Windows);
-/// symlinks are followed.
-fn entry_file_meta(entry: &std::fs::DirEntry) -> Option<std::fs::Metadata> {
-    let meta = entry.metadata().ok()?;
-    if meta.is_symlink() {
-        std::fs::metadata(entry.path()).ok()
-    } else {
-        Some(meta)
-    }
-}
-
-/// Thumbnail of an embedded cover for library rows and the mini player.
-#[tauri::command]
-async fn get_library_cover(path: String) -> Result<Option<String>, String> {
-    // Scrolling fast asks for many covers at once; decode only a few at a time
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || {
-        crate::downloader::metadata::read_cover_thumbnail(std::path::Path::new(&path), 160)
-            .map(|jpeg| format!("data:image/jpeg;base64,{}", encode_base64(&jpeg)))
     })
     .await
     .map_err(|e| e.to_string())
@@ -1259,173 +576,67 @@ async fn read_local_audio(path: String) -> Result<tauri::ipc::Response, String> 
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-pub fn format_explorer_select_arg(path: &str) -> String {
-    let win_path = path.trim().replace('/', "\\");
-    format!("/select,\"{}\"", win_path)
+#[derive(Default)]
+struct LocalTags {
+    title: String,
+    artist: String,
+    album: Option<String>,
+    year: Option<u32>,
+    duration_ms: u64,
+    artwork_url: Option<String>,
+    bpm: Option<f64>,
+    initial_key: Option<String>,
 }
 
-#[tauri::command]
-async fn reveal_in_explorer(path: String) -> Result<(), String> {
-    if path.contains('"') || path.chars().any(|c| c.is_control()) {
-        return Err("Invalid characters in file path.".into());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
-            .raw_arg(format_explorer_select_arg(&path))
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+fn read_local_tags(path: &std::path::Path) -> LocalTags {
+    use lofty::prelude::*;
+    let mut found = LocalTags::default();
+    let Ok((file, mp4_tempo)) = open_tagged(path, lofty::config::ParseOptions::new()) else { return found };
+    found.duration_ms = file.properties().duration().as_millis() as u64;
+    let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else { return found };
+    let text = |v: Option<std::borrow::Cow<'_, str>>| v.unwrap_or_default().trim().to_string();
+    found.title = text(tag.title());
+    found.artist = text(tag.artist());
+    found.album = Some(text(tag.album())).filter(|a| !a.is_empty());
+    found.year = tag.year();
+    let (bpm, key) = musical_tags(tag, mp4_tempo);
+    (found.bpm, found.initial_key) = (bpm, key.map(|k| musical_key::label(&k)));
+    let cover = tag.pictures().first().filter(|pic| (1..=2_000_000).contains(&pic.data().len()));
+    found.artwork_url = cover.map(|pic| data_url(pic.mime_type().map_or("image/jpeg", |m| m.as_str()), pic.data()));
+    found
 }
 
-#[cfg(test)]
-mod lib_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_in_flight_guard_releases_waiters_on_panic() {
-        let map = InFlightMap::default();
-        let guard = InFlightGuard::claim_or_wait(&map, 1).await.expect("first caller claims");
-        let waiter = {
-            let map = map.clone();
-            tokio::spawn(async move { InFlightGuard::claim_or_wait(&map, 1).await.is_none() })
-        };
-        tokio::task::yield_now().await;
-        let crashed = tokio::spawn(async move {
-            let _guard = guard;
-            panic!("simulated download panic");
-        });
-        assert!(crashed.await.is_err());
-        let released = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await;
-        assert!(released.expect("waiter must not hang").unwrap());
-        assert!(InFlightGuard::claim_or_wait(&map, 1).await.is_some(), "slot is free again");
-    }
-
-    #[test]
-    fn test_library_subfolders_and_work_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("Playlist");
-        std::fs::create_dir_all(sub.join(".hidden")).unwrap();
-        for p in ["a.mp3", ".sounddrop_work.mp3", "note.txt", "Playlist/b.flac", "Playlist/.hidden/c.mp3"] {
-            std::fs::write(dir.path().join(p), b"x").unwrap();
-        }
-        let mut files = Vec::new();
-        collect_audio_files(dir.path(), MAX_LIBRARY_DEPTH, &mut files);
-        let mut names: Vec<_> = files.iter().map(|(p, _)| p.file_name().unwrap().to_str().unwrap()).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["a.mp3", "b.flac"]);
-
-        let before = library_folder_signature(dir.path(), true);
-        std::fs::write(sub.join("d.mp3"), b"xy").unwrap();
-        assert_ne!(before, library_folder_signature(dir.path(), true));
-    }
-
-    #[test]
-    fn test_explorer_select_keeps_flag_outside_quotes_for_spaces() {
-        let arg = format_explorer_select_arg("C:/Users/tom/Music/Nie Jestes Nim.m4a");
-        assert_eq!(arg, r#"/select,"C:\Users\tom\Music\Nie Jestes Nim.m4a""#);
-    }
-
-    #[test]
-    fn test_semver_update_comparison() {
-        assert!(is_newer_version("1.0.0", "v1.1.0"));
-        assert!(is_newer_version("1.0.1", "1.1.0"));
-        assert!(is_newer_version("1.1.0", "v1.2.0"));
-        assert!(is_newer_version("1.1.0", "2.0.0"));
-        assert!(!is_newer_version("1.1.0", "v1.1.0"));
-        assert!(!is_newer_version("1.1.0", "1.0.1"));
-    }
+/// Length from what FFmpeg prints about a file.
+async fn ffmpeg_duration_ms(path: &std::path::Path) -> Option<u64> {
+    let out = background_ffmpeg(&detect_ffmpeg().await.path?).arg("-i").arg(path).output().await.ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    let found = regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)").ok()?.captures(&text)?;
+    let number = |i: usize| found[i].parse::<u64>().unwrap_or(0);
+    Some((number(1) * 3600 + number(2) * 60 + number(3)) * 1000 + number(4) * 10)
 }
 
 #[tauri::command]
 async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
     use crate::models::{DuplicateStatus, StreamCandidate, StreamCodec, StreamKind};
     use crate::soundcloud::api::sanitize_filename;
-    use lofty::prelude::*;
-    use lofty::probe::Probe;
 
     let p = PathBuf::from(path.trim());
-    if !p.exists() || !p.is_file() {
+    if !p.is_file() {
         return Err("File not found on disk.".into());
     }
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_default();
+    let ext = path_ext_lower(&p);
     let allowed = ["mp4", "mkv", "webm", "wav", "flac", "mp3", "m4a", "ogg", "opus"];
     if !allowed.contains(&ext.as_str()) {
         return Err(format!("Unsupported file format (.{})", ext));
     }
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Local Audio").to_string();
 
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Local Audio")
-        .to_string();
-
-    let p_clone = p.clone();
-    let (mut title, mut artist, mut album, year, mut duration_ms, artwork_url) =
-        tokio::task::spawn_blocking(move || {
-            let mut title = String::new();
-            let mut artist = String::new();
-            let mut album: Option<String> = None;
-            let mut year: Option<u32> = None;
-            let mut duration_ms: u64 = 0;
-            let mut art: Option<String> = None;
-
-            if let Ok(tagged) = Probe::open(&p_clone).and_then(|pr| pr.read()) {
-                duration_ms = tagged.properties().duration().as_millis() as u64;
-                if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                    if let Some(t) = tag.title() {
-                        title = t.trim().to_string();
-                    }
-                    if let Some(a) = tag.artist() {
-                        artist = a.trim().to_string();
-                    }
-                    if let Some(al) = tag.album() {
-                        if !al.trim().is_empty() {
-                            album = Some(al.trim().to_string());
-                        }
-                    }
-                    year = tag.year();
-                    if let Some(pic) = tag.pictures().first() {
-                        let data = pic.data();
-                        if !data.is_empty() && data.len() <= 2_000_000 {
-                            let mime = pic.mime_type().map(|m| m.as_str()).unwrap_or("image/jpeg");
-                            art = Some(format!("data:{};base64,{}", mime, encode_base64(data)));
-                        }
-                    }
-                }
-            }
-            (title, artist, album, year, duration_ms, art)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Fallback duration probe via FFmpeg for video containers (.mp4/.mkv/.webm)
+    let file = p.clone();
+    let LocalTags { mut title, mut artist, mut album, year, mut duration_ms, artwork_url, bpm, initial_key } =
+        tokio::task::spawn_blocking(move || read_local_tags(&file)).await.map_err(|e| e.to_string())?;
+    // Video containers
     if duration_ms == 0 {
-        if let Some(ff) = detect_ffmpeg().await.path {
-            let mut cmd = tokio::process::Command::new(ff);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(0x08000000);
-            cmd.kill_on_drop(true);
-            cmd.args(["-i"]).arg(&p);
-            if let Ok(out) = cmd.output().await {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if let Ok(re) = regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)") {
-                    if let Some(c) = re.captures(&stderr) {
-                        let h: u64 = c[1].parse().unwrap_or(0);
-                        let m: u64 = c[2].parse().unwrap_or(0);
-                        let s: u64 = c[3].parse().unwrap_or(0);
-                        let cs: u64 = c[4].parse().unwrap_or(0);
-                        duration_ms = (h * 3600 + m * 60 + s) * 1000 + cs * 10;
-                    }
-                }
-            }
-        }
+        duration_ms = ffmpeg_duration_ms(&p).await.unwrap_or(0);
     }
 
     if title.is_empty() {
@@ -1461,15 +672,6 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         is_original_download: true,
     };
 
-    let (existing_bpm, existing_key) = tokio::task::spawn_blocking({
-        let pm = p.clone();
-        move || {
-            let t = crate::downloader::metadata::read_existing_tags(&pm).track;
-            (t.bpm, t.initial_key.map(|k| musical_key::label(&k)))
-        }
-    })
-    .await
-    .unwrap_or((None, None));
     let track = TrackInfo {
         id: id_hash,
         title: title.clone(),
@@ -1491,8 +693,8 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         streams: vec![stream],
         duplicate_status: DuplicateStatus::None,
         suggested_filename: sanitize_filename(&title),
-        bpm: existing_bpm,
-        initial_key: existing_key,
+        bpm,
+        initial_key,
         source_url: None,
     };
 
@@ -1506,46 +708,6 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         duplicate_count: 0,
         missing_count: 0,
     })
-}
-
-#[tauri::command]
-async fn delete_library_file(
-    state: State<'_, AppState>,
-    path: String,
-    permanent: Option<bool>,
-) -> Result<(), String> {
-    let raw = PathBuf::from(path.trim());
-    let canonical = tokio::fs::canonicalize(&raw)
-        .await
-        .map_err(|_| "File does not exist.".to_string())?;
-    let meta = tokio::fs::metadata(&canonical)
-        .await
-        .map_err(|_| "File does not exist.".to_string())?;
-    if !meta.is_file() {
-        return Err("Target path is not a regular file.".into());
-    }
-    let ext = path_ext_lower(&canonical);
-    if !LIBRARY_AUDIO_EXTS.contains(&ext.as_str()) {
-        return Err(format!("Refusing to delete non-audio file (.{}).", ext));
-    }
-    let output_dir = state.config.read().await.output_dir.clone();
-    let canonical_out = tokio::fs::canonicalize(&output_dir)
-        .await
-        .map_err(|_| "Configured output folder does not exist.".to_string())?;
-    if !is_path_within_dir(&canonical, &canonical_out) {
-        return Err("Refusing to delete file outside the configured output directory.".into());
-    }
-    if permanent.unwrap_or(false) {
-        tokio::fs::remove_file(&canonical)
-            .await
-            .map_err(|e| format!("Failed to delete file: {}", e))?;
-    } else {
-        tokio::task::spawn_blocking(move || recycle::move_to_recycle_bin(&canonical))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
-    state.library_cache.write().await.remove(&path);
-    Ok(())
 }
 
 #[tauri::command]
@@ -1589,7 +751,7 @@ async fn read_local_image_data_url(path: String) -> Result<String, String> {
     } else {
         "image/jpeg"
     };
-    Ok(format!("data:{};base64,{}", mime, encode_base64(&bytes)))
+    Ok(data_url(mime, &bytes))
 }
 
 #[derive(serde::Serialize)]
@@ -1631,520 +793,6 @@ async fn update_ytdlp_now(state: State<'_, AppState>) -> Result<String, String> 
     crate::universal::ytdlp::force_update_ytdlp(&state.sc.http).await
 }
 
-/// Keep 24-bit (and deeper) WAV sources at 24-bit when re-encoding; 16-bit files stay 16-bit.
-fn wav_pcm_codec(path: &std::path::Path) -> &'static str {
-    use lofty::prelude::*;
-    let depth = lofty::probe::Probe::open(path)
-        .and_then(|pr| pr.read())
-        .ok()
-        .and_then(|tf| tf.properties().bit_depth());
-    match depth {
-        Some(bits) if bits <= 16 => "pcm_s16le",
-        _ => "pcm_s24le",
-    }
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EditableFileTags {
-    title: String,
-    artist: String,
-    album: String,
-    year: Option<u32>,
-    bpm: Option<f64>,
-    /// Shown form, for example `8A (Am)`
-    initial_key: Option<String>,
-    artwork_data_url: Option<String>,
-}
-
-#[tauri::command]
-async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() || !p.is_file() {
-        return Err("Audio file not found.".into());
-    }
-    let stem = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Untitled")
-        .to_string();
-    tokio::task::spawn_blocking(move || {
-        use lofty::prelude::*;
-        let mut title = stem;
-        let mut artist = String::new();
-        let mut album = String::new();
-        let mut year = None;
-        let (mut bpm, mut initial_key) = (None, None);
-        let mut artwork_data_url = None;
-        if let Ok((tagged, mp4_tempo)) = open_tagged(&p, lofty::config::ParseOptions::new()) {
-            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                if let Some(t) = tag.title() {
-                    if !t.trim().is_empty() {
-                        title = t.into_owned();
-                    }
-                }
-                if let Some(a) = tag.artist() {
-                    artist = a.into_owned();
-                }
-                if let Some(al) = tag.album() {
-                    album = al.into_owned();
-                }
-                year = tag.year();
-                (bpm, initial_key) = musical_tags(tag, mp4_tempo);
-                if let Some(pic) = tag.pictures().first() {
-                    let data = pic.data();
-                    if !data.is_empty() && data.len() <= 8 * 1024 * 1024 {
-                        let mime = match pic.mime_type() {
-                            Some(lofty::picture::MimeType::Png) => "image/png",
-                            Some(lofty::picture::MimeType::Unknown(s)) if s.contains("webp") => "image/webp",
-                            _ => "image/jpeg",
-                        };
-                        artwork_data_url =
-                            Some(format!("data:{};base64,{}", mime, encode_base64(data)));
-                    }
-                }
-            }
-        }
-        Ok(EditableFileTags {
-            title,
-            artist,
-            album,
-            year,
-            bpm,
-            initial_key: initial_key.map(|k| musical_key::label(&k)),
-            artwork_data_url,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn save_file_tags(
-    state: State<'_, AppState>,
-    path: String,
-    title: String,
-    artist: String,
-    album: Option<String>,
-    year: Option<u32>,
-    custom_cover_path: Option<String>,
-    new_filename: Option<String>,
-) -> Result<String, String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() || !p.is_file() {
-        return Err("Audio file not found.".into());
-    }
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    format_for_ext(&ext)
-        .filter(|f| *f != AudioFormat::Wav)
-        .ok_or_else(|| format!("Lossless tag editing is not supported for .{} files.", ext))?;
-
-    let p_clone = p.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        // Keeps genre, track numbers, BPM/key and the current cover unless replaced below
-        let ExistingTags { mut track, mut artwork, .. } = read_existing_tags(&p_clone);
-        if let Some(ref cpath) = custom_cover_path {
-            let bytes = std::fs::read(cpath).map_err(|e| format!("Failed reading cover: {}", e))?;
-            if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-                return Err("Cover image must be under 8 MB.".into());
-            }
-            artwork = Some(bytes);
-        }
-        track.title = title.trim().to_string();
-        track.artist = artist.trim().to_string();
-        track.album = album.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
-        track.year = year;
-
-        update_metadata(&p_clone, &track, artwork.as_deref())
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    // Optional in-place file rename (handles Windows NTFS case-only renames without false collision!)
-    let mut final_path = p.clone();
-    if let Some(raw_name) = new_filename {
-        let trimmed = raw_name.trim();
-        let cleaned = crate::soundcloud::api::sanitize_filename(trimmed);
-        let cur_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if !cleaned.is_empty() && cleaned != cur_stem {
-            if let Some(parent) = p.parent() {
-                let mut candidate = if ext.is_empty() {
-                    parent.join(&cleaned)
-                } else {
-                    parent.join(format!("{}.{}", cleaned, ext))
-                };
-                let is_case_only_rename = candidate
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&p.to_string_lossy());
-                if !is_case_only_rename && candidate != p && candidate.exists() {
-                    let mut n = 2u32;
-                    while candidate.exists() {
-                        candidate = if ext.is_empty() {
-                            parent.join(format!("{} ({})", cleaned, n))
-                        } else {
-                            parent.join(format!("{} ({}).{}", cleaned, n, ext))
-                        };
-                        n += 1;
-                    }
-                }
-                if candidate != p {
-                    tokio::fs::rename(&p, &candidate)
-                        .await
-                        .map_err(|e| format!("Tags saved, but rename failed (stop playback first): {}", e))?;
-                    final_path = candidate;
-                }
-            }
-        }
-    }
-
-    if final_path != p {
-        let moved = [(p.clone(), final_path.clone())];
-        let _ = tokio::task::spawn_blocking(move || {
-            let _lock = tag_journal::lock();
-            tag_journal::files_moved(&tag_journal::app_dir(), "", &moved);
-        })
-        .await;
-    }
-    let final_str = final_path.to_string_lossy().to_string();
-    // Invalidate library cache entry so Library reloads updated tags/artwork/filename immediately
-    let mut cache = state.library_cache.write().await;
-    cache.remove(&path);
-    cache.remove(&final_str);
-    Ok(final_str)
-}
-
-#[tauri::command]
-async fn trim_local_file(
-    state: State<'_, AppState>,
-    path: String,
-    start_sec: f64,
-    end_sec: f64,
-    fade_in_sec: Option<f64>,
-    fade_out_sec: Option<f64>,
-    overwrite: bool,
-) -> Result<String, String> {
-    let src = PathBuf::from(&path);
-    if !src.exists() || !src.is_file() {
-        return Err("Audio file not found.".into());
-    }
-    let (start_cut, Some(end_cut)) = effective_trim(Some(start_sec), Some(end_sec)) else {
-        return Err("Trim range is too short.".into());
-    };
-    let ff = detect_ffmpeg()
-        .await
-        .path
-        .ok_or_else(|| "FFmpeg is required to trim audio.".to_string())?;
-
-    let ext = path_ext_lower(&src);
-    let is_wav = ext == "wav";
-    let is_ogg = ext == "ogg";
-    // WAV is re-encoded separately below; M4A here only selects the tag path (ID3 chunk by extension)
-    let format = format_for_ext(&ext)
-        .filter(|f| *f != AudioFormat::Wav)
-        .unwrap_or(AudioFormat::M4a);
-
-    // Snapshot existing tags, cover art, and duration before trimming
-    let src_probe = src.clone();
-    let existing = tokio::task::spawn_blocking(move || read_existing_tags(&src_probe))
-        .await
-        .map_err(|e| e.to_string())?;
-    let total_dur = if existing.duration_sec > 0.0 { existing.duration_sec } else { end_sec };
-
-    let parent = src.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("track");
-    let out_ext = if is_wav {
-        "wav"
-    } else if is_ogg {
-        "ogg"
-    } else {
-        format.extension()
-    };
-    let tmp_out = parent.join(format!(".sounddrop_trim_{}.{}", uuid::Uuid::new_v4(), out_ext));
-    let _in_use = InUse::new(&tmp_out);
-
-    let flac_lvl = {
-        let cfg = state.config.read().await;
-        cfg.flac_compression
-    };
-    let quality = if format == crate::models::AudioFormat::Mp3 {
-        crate::models::AudioQuality::Kbps320
-    } else {
-        crate::models::AudioQuality::Best
-    };
-
-    if is_wav || is_ogg {
-        let mut cmd = tokio::process::Command::new(&ff);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000 | 0x00004000);
-        cmd.kill_on_drop(true);
-        cmd.args([
-            "-y",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "2",
-        ]);
-        if let Some(start) = start_cut {
-            cmd.arg("-ss").arg(format!("{:.3}", start));
-        }
-        cmd.arg("-to").arg(format!("{:.3}", end_cut));
-        cmd.arg("-i")
-            .arg(&src)
-            .args(["-vn", "-sn", "-dn", "-map", "0:a:0"]);
-        if let Some(af) = crate::downloader::ffmpeg::build_audio_filters(
-            start_cut,
-            Some(end_cut),
-            total_dur,
-            fade_in_sec,
-            fade_out_sec,
-            false,
-        ) {
-            cmd.arg("-af").arg(af);
-        }
-        if is_wav {
-            cmd.args(["-c:a", wav_pcm_codec(&src)]);
-        } else {
-            cmd.args(["-c:a", "libopus", "-b:a", "192k"]);
-        }
-        cmd.arg(&tmp_out);
-        let out = cmd.output().await.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_out);
-            e.to_string()
-        })?;
-        if !out.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                format!("FFmpeg trim failed (exit {:?})", out.status.code())
-            } else {
-                stderr
-            });
-        }
-    } else if let Err(e) = crate::downloader::ffmpeg::process_audio(
-        &ff,
-        &src,
-        &tmp_out,
-        &crate::models::StreamCodec::Original,
-        &format,
-        &quality,
-        Some(start_sec),
-        Some(end_sec),
-        total_dur,
-        fade_in_sec,
-        fade_out_sec,
-        false,
-        flac_lvl,
-        2,
-    )
-    .await
-    {
-        let _ = tokio::fs::remove_file(&tmp_out).await;
-        return Err(e.to_string());
-    }
-
-    // Re-apply preserved metadata & cover art onto the trimmed output and propagate any tag error
-    let tmp_tag = tmp_out.clone();
-    let tag_res = tokio::task::spawn_blocking(move || {
-        if is_wav {
-            crate::downloader::ffmpeg::plain_wav_header(&tmp_tag)?;
-        }
-        update_metadata(&tmp_tag, &existing.track, existing.artwork.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string());
-
-    match tag_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(format!("Failed writing metadata to trimmed file: {}", e));
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(e);
-        }
-    }
-
-    let final_path = if overwrite {
-        overwrite_with_undo(&tmp_out, &src, "trim").await?;
-        src.clone()
-    } else {
-        let mut candidate = parent.join(format!("{} (trimmed).{}", stem, out_ext));
-        let mut n = 2u32;
-        while tokio::fs::metadata(&candidate).await.is_ok() {
-            candidate = parent.join(format!("{} (trimmed {}).{}", stem, n, out_ext));
-            n += 1;
-        }
-        if let Err(e) = tokio::fs::rename(&tmp_out, &candidate).await {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(format!("Failed saving trimmed copy: {}", e));
-        }
-        candidate
-    };
-
-    let final_str = final_path.to_string_lossy().to_string();
-    let mut cache = state.library_cache.write().await;
-    cache.remove(&path);
-    cache.remove(&final_str);
-    Ok(final_str)
-}
-
-/// Put a finished file in the place of the original, which can be brought back with Undo.
-async fn overwrite_with_undo(finished: &std::path::Path, original: &std::path::Path, action: &'static str) -> Result<(), String> {
-    let (new, old) = (finished.to_path_buf(), original.to_path_buf());
-    let res = tokio::task::spawn_blocking(move || audio_undo::replace_with_undo(&new, &old, action))
-        .await
-        .map_err(|e| e.to_string())?;
-    // If the original could not be put back the new file has to stay
-    if res.is_err() && original.exists() {
-        let _ = tokio::fs::remove_file(finished).await;
-    }
-    res
-}
-
-/// Post-download EBU R128 loudness normalization (-14 LUFS) on any existing Library audio file,
-/// preserving original format, metadata tags, and Hi-Res cover art.
-#[tauri::command]
-async fn normalize_local_file(
-    state: State<'_, AppState>,
-    path: String,
-    overwrite: bool,
-) -> Result<String, String> {
-    let src = PathBuf::from(path.trim());
-    let meta = tokio::fs::metadata(&src)
-        .await
-        .map_err(|_| "Audio file not found.".to_string())?;
-    if !meta.is_file() {
-        return Err("Audio file not found.".into());
-    }
-    let ff = detect_ffmpeg()
-        .await
-        .path
-        .ok_or_else(|| "FFmpeg is required to normalize audio.".to_string())?;
-
-    let ext = path_ext_lower(&src);
-    if !matches!(ext.as_str(), "mp3" | "m4a" | "flac" | "opus" | "ogg" | "wav") {
-        return Err(format!("Normalizing .{} files is not supported.", ext));
-    }
-
-    // WAV is re-encoded separately below; M4A here only selects the tag path (ID3 chunk by extension)
-    let format = format_for_ext(&ext)
-        .filter(|f| *f != AudioFormat::Wav)
-        .unwrap_or(AudioFormat::M4a);
-
-    // Preserve existing tags & cover art before re-encoding
-    let src_probe = src.clone();
-    let existing = tokio::task::spawn_blocking(move || read_existing_tags(&src_probe))
-        .await
-        .map_err(|e| e.to_string())?;
-    let total_dur = existing.duration_sec;
-
-    let parent = src.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-    let out_ext = if ext == "wav" || ext == "ogg" { ext.as_str() } else { format.extension() };
-    let tmp_out = parent.join(format!(".sounddrop_norm_{}.{}", uuid::Uuid::new_v4(), out_ext));
-    let _in_use = InUse::new(&tmp_out);
-
-    if ext == "wav" {
-        let wav_codec = wav_pcm_codec(&src);
-        let mut cmd = tokio::process::Command::new(&ff);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000 | 0x00004000);
-        cmd.kill_on_drop(true);
-        cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
-            .arg(&src)
-            .args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000", "-c:a", wav_codec])
-            .arg(&tmp_out);
-        let out = cmd.output().await.map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err("FFmpeg WAV normalization failed.".into());
-        }
-    } else {
-        let flac_lvl = state.config.read().await.flac_compression;
-        let quality = if format == crate::models::AudioFormat::Mp3 {
-            crate::models::AudioQuality::Kbps320
-        } else {
-            crate::models::AudioQuality::Best
-        };
-        if let Err(e) = crate::downloader::ffmpeg::process_audio(
-            &ff,
-            &src,
-            &tmp_out,
-            &crate::models::StreamCodec::Original,
-            &format,
-            &quality,
-            None,
-            None,
-            total_dur,
-            None,
-            None,
-            true,
-            flac_lvl,
-            2,
-        )
-        .await
-        {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(e.to_string());
-        }
-    }
-
-    // Re-apply preserved metadata & cover art
-    let is_wav = ext == "wav";
-    let src_tag = src.clone();
-    let tmp_tag = tmp_out.clone();
-    let fmt_tag = format.clone();
-    let tag_res = tokio::task::spawn_blocking(move || {
-        if fmt_tag == AudioFormat::Mp3 {
-            carry_over_id3v2(&src_tag, &tmp_tag)?;
-        }
-        if is_wav {
-            crate::downloader::ffmpeg::plain_wav_header(&tmp_tag)?;
-        }
-        update_metadata(&tmp_tag, &existing.track, existing.artwork.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string());
-    if let Err(e) = tag_res.and_then(|r| r.map_err(|e| e.to_string())) {
-        let _ = tokio::fs::remove_file(&tmp_out).await;
-        return Err(format!("Failed writing metadata to normalized file: {}", e));
-    }
-
-    let final_path = if overwrite {
-        overwrite_with_undo(&tmp_out, &src, "normalize").await?;
-        src.clone()
-    } else {
-        let mut candidate = parent.join(format!("{} (-14 LUFS).{}", stem, out_ext));
-        let mut n = 2u32;
-        while tokio::fs::metadata(&candidate).await.is_ok() {
-            candidate = parent.join(format!("{} (-14 LUFS {}).{}", stem, n, out_ext));
-            n += 1;
-        }
-        if let Err(e) = tokio::fs::rename(&tmp_out, &candidate).await {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            return Err(format!("Failed saving normalized copy: {}", e));
-        }
-        candidate
-    };
-
-    let final_str = final_path.to_string_lossy().to_string();
-    let mut cache = state.library_cache.write().await;
-    cache.remove(&path);
-    cache.remove(&final_str);
-    Ok(final_str)
-}
-
 #[tauri::command]
 async fn start_file_drag(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
@@ -2179,15 +827,7 @@ async fn analyze_bpm_key(
     track_id: Option<u64>,
     write_tags: bool,
 ) -> Result<crate::downloader::analysis::TrackMusicalAnalysis, String> {
-    let p = if let Some(raw) = path.filter(|s| !s.trim().is_empty()) {
-        PathBuf::from(raw)
-    } else if let Some(tid) = track_id {
-        std::env::temp_dir()
-            .join("sounddrop_tmp")
-            .join(format!("cache_v2_{}.raw", tid))
-    } else {
-        return Err("Missing path or trackId.".into());
-    };
+    let p = preview::audio_path(path, track_id).ok_or("Missing path or trackId.")?;
     if !p.exists() || !p.is_file() {
         return Err("Audio file not found.".into());
     }
@@ -2223,59 +863,10 @@ async fn get_beam_status(state: State<'_, AppState>) -> Result<Option<beam::Beam
 }
 
 #[tauri::command]
-async fn find_local_file_in_library(
-    state: State<'_, AppState>,
-    filename: String,
-    size_bytes: u64,
-) -> Result<Option<String>, String> {
-    let dir = state.config.read().await.output_dir.clone();
-    let target_name = filename.trim().to_lowercase();
-    if target_name.is_empty() {
-        return Ok(None);
-    }
-    tokio::task::spawn_blocking(move || {
-        let root = PathBuf::from(&dir);
-        let mut stack = vec![(root, 0usize)];
-        while let Some((cur, depth)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&cur) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_file() {
-                    let name = e.file_name().to_string_lossy().to_lowercase();
-                    if name == target_name {
-                        let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        if size_bytes == 0 || sz == size_bytes {
-                            return Some(p.to_string_lossy().to_string());
-                        }
-                    }
-                } else if p.is_dir() && depth < 3 {
-                    stack.push((p, depth + 1));
-                }
-            }
-        }
-        None
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn stage_dropped_local_file(request: tauri::ipc::Request<'_>) -> Result<String, String> {
-    let raw_name = request
-        .headers()
-        .get("x-filename")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("dropped_audio.mp3");
-    let decoded = url::form_urlencoded::parse(format!("n={}", raw_name.replace('+', "%2B")).as_bytes())
-        .find(|(k, _)| k == "n")
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| raw_name.to_string());
-    let path_obj = PathBuf::from(&decoded);
-    let ext = path_obj
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp3")
-        .to_ascii_lowercase();
+    let name = request.headers().get("x-filename").and_then(|v| v.to_str().ok()).unwrap_or("dropped_audio.mp3");
+    let path_obj = PathBuf::from(local_media::decode_component(name));
+    let ext = Some(path_ext_lower(&path_obj)).filter(|e| !e.is_empty()).unwrap_or_else(|| "mp3".into());
     if !local_media::is_playable_ext(&ext) {
         return Err(format!("Unsupported file type: .{}", ext));
     }
@@ -2294,7 +885,7 @@ async fn stage_dropped_local_file(request: tauri::ipc::Request<'_>) -> Result<St
     if bytes.len() > 300 * 1024 * 1024 {
         return Err("File is over 300 MB — use 'Browse Local File…' for huge videos.".into());
     }
-    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
+    let temp_dir = temp_files::temp_dir();
     tokio::fs::create_dir_all(&temp_dir)
         .await
         .map_err(|e| e.to_string())?;
@@ -2326,116 +917,6 @@ async fn read_audio_source(path: String) -> Option<String> {
     .await
     .ok()
     .flatten()
-}
-
-#[tauri::command]
-async fn get_library_track(path: String) -> Result<LibraryTrack, String> {
-    let p = PathBuf::from(path);
-    let meta = tokio::fs::metadata(&p).await.map_err(|_| "Audio file not found.".to_string())?;
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    tokio::task::spawn_blocking(move || read_library_track(&p, meta.len(), modified_ms))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// Put another recording into an existing file. Name, tags and cover stay; the old file goes to
-/// the Recycle Bin only when the new one is complete.
-#[tauri::command]
-async fn replace_library_audio(state: State<'_, AppState>, path: String, url: String, normalize: bool) -> Result<(), String> {
-    let src = PathBuf::from(&path);
-    if !tokio::fs::metadata(&src).await.is_ok_and(|m| m.is_file()) {
-        return Err("Audio file not found.".into());
-    }
-    let ext = path_ext_lower(&src);
-    let Some(format) = format_for_ext(&ext) else {
-        return Err(format!("Replacing audio in .{} files is not supported.", ext));
-    };
-    let ff = detect_ffmpeg().await.path.ok_or_else(|| "FFmpeg is required to replace audio.".to_string())?;
-
-    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
-    tokio::fs::create_dir_all(&temp_dir).await.map_err(|e| e.to_string())?;
-    let raw = temp_dir.join(format!("{}.raw", uuid::Uuid::new_v4()));
-    let new_file = downloader::workfiles::work_path(src.parent().unwrap_or(std::path::Path::new(".")), &ext);
-    let (_raw_in_use, _new_in_use) = (InUse::new(&raw), InUse::new(&new_file));
-
-    let made = async {
-        let cancel = Arc::new(AtomicBool::new(false));
-        if state.daemon.fast_download_audio(&state.sc.http, &url, &raw, cancel.clone(), |_, _| {}).await.is_err() {
-            let cookies = state.config.read().await.yt_cookies_browser.clone();
-            let cookies = Some(cookies.as_str()).filter(|c| !c.trim().is_empty());
-            download_with_ytdlp(&state.sc.http, &url, &raw, true, cookies, cancel, |_, _| {}).await?;
-        }
-
-        if ext == "wav" || ext == "ogg" {
-            let mut cmd = tokio::process::Command::new(&ff);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(0x08000000 | 0x00004000);
-            cmd.kill_on_drop(true);
-            cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i"])
-                .arg(&raw)
-                .args(["-vn", "-sn", "-dn", "-map", "0:a:0"]);
-            if normalize {
-                cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000"]);
-            }
-            if ext == "wav" {
-                cmd.args(["-ar", "48000", "-c:a", wav_pcm_codec(&src)]);
-            } else {
-                cmd.args(["-c:a", "libopus", "-b:a", "192k"]);
-            }
-            let out = cmd.arg(&new_file).output().await.map_err(|e| e.to_string())?;
-            if !out.status.success() {
-                return Err(format!("FFmpeg: {}", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-        } else {
-            let quality = if format == AudioFormat::Mp3 { AudioQuality::Kbps320 } else { AudioQuality::Best };
-            let codec = downloader::engine::detect_downloaded_codec(&raw, StreamCodec::Original);
-            let flac_level = state.config.read().await.flac_compression;
-            crate::downloader::ffmpeg::process_audio(
-                &ff, &raw, &new_file, &codec, &format, &quality, None, None, 0.0, None, None, normalize, flac_level, 2,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-
-        let (old, new, url) = (src.clone(), new_file.clone(), url.clone());
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let mut existing = read_existing_tags(&old);
-            // BPM and key belong to the old recording
-            (existing.track.bpm, existing.track.initial_key) = (None, None);
-            let info = crate::downloader::metadata::read_source_info(&old);
-            if let Some(link) = info.link {
-                existing.track.permalink_url = link;
-                existing.track.id = info.sc_id.unwrap_or(0);
-                existing.track.source_url = Some(url);
-            }
-            if format == AudioFormat::Mp3 {
-                carry_over_id3v2(&old, &new).map_err(|e| e.to_string())?;
-            }
-            if ext == "wav" {
-                crate::downloader::ffmpeg::plain_wav_header(&new).map_err(|e| e.to_string())?;
-            }
-            update_metadata(&new, &existing.track, existing.artwork.as_deref()).map_err(|e| e.to_string())?;
-            let no_values = TagEdit { bpm: Some(0.0), initial_key: Some(String::new()), ..Default::default() };
-            edit_tags(&new, &no_values).map_err(|e| e.to_string())?;
-            audio_undo::replace_with_undo(&new, &old, "replace")
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-    .await;
-
-    let _ = tokio::fs::remove_file(&raw).await;
-    // If only the last step failed the old file is gone already, so the new one must stay
-    if made.is_err() && src.exists() {
-        let _ = tokio::fs::remove_file(&new_file).await;
-    }
-    state.library_cache.write().await.remove(&path);
-    made
 }
 
 #[tauri::command]
@@ -2543,20 +1024,12 @@ async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Str
 async fn set_window_glass(window: tauri::WebviewWindow, enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
-        if enabled {
-            // Mica only works on Windows 11 (build >= 22000). On Windows 10, `apply_mica`
-            // returns Err -> we return Ok(false) so the frontend switches to crisp solid mode!
-            match window_vibrancy::apply_mica(&window, Some(true)) {
-                Ok(_) => return Ok(true),
-                Err(_) => {
-                    let _ = window_vibrancy::clear_mica(&window);
-                    return Ok(false);
-                }
-            }
-        } else {
+        // Mica needs Windows 11 (build >= 22000). When it does not work, `false` makes the page solid.
+        let applied = enabled && window_vibrancy::apply_mica(&window, Some(true)).is_ok();
+        if !applied {
             let _ = window_vibrancy::clear_mica(&window);
-            return Ok(false);
         }
+        Ok(applied)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -2615,213 +1088,37 @@ async fn open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct IdentifiedTrack {
-    title: String,
-    artist: String,
-    album: Option<String>,
-    year: Option<u32>,
-    artwork_url: Option<String>,
-    source: String,
-}
-
-#[tauri::command]
-async fn identify_audio_track(
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<IdentifiedTrack, String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() || !p.is_file() {
-        return Err("Audio file not found.".into());
-    }
-    let http = state.sc.http.clone();
-
-    let p_meta = p.clone();
-    let (dur_sec, raw_query) = tokio::task::spawn_blocking(move || {
-        use lofty::prelude::*;
-        use lofty::probe::Probe;
-        let stem = p_meta.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        let mut dur = 0u64;
-        let mut q = stem.clone();
-        if let Ok(tf) = Probe::open(&p_meta).and_then(|pr| pr.read()) {
-            dur = tf.properties().duration().as_secs();
-            if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
-                let t = tag.title().map(|s| s.to_string()).unwrap_or_default();
-                let a = tag.artist().map(|s| s.to_string()).unwrap_or_default();
-                if !t.trim().is_empty() && !a.trim().is_empty() {
-                    q = format!("{} {}", a.trim(), t.trim());
-                } else if !t.trim().is_empty() {
-                    q = t.trim().to_string();
-                }
-            }
-        }
-        (dur, q)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    // Stage 1: Pure-Rust Chromaprint acoustic fingerprint -> AcoustID lookup
-    if let Some(ff) = detect_ffmpeg().await.path {
-        let p_fp = p.clone();
-        let fp_res = tokio::task::spawn_blocking(move || -> Option<String> {
-            use std::process::Command;
-            #[cfg(target_os = "windows")]
-            use std::os::windows::process::CommandExt;
-            let mut cmd = Command::new(&ff);
-            cmd.args([
-                "-hide_banner", "-loglevel", "error", "-t", "60",
-                "-i", &p_fp.to_string_lossy(),
-                "-ac", "1", "-ar", "11025", "-f", "s16le", "pipe:1",
-            ]);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(0x08000000);
-            let out = cmd.output().ok()?;
-            if !out.status.success() || out.stdout.len() < 4096 {
-                return None;
-            }
-            let samples: Vec<i16> = out
-                .stdout
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let cfg = rusty_chromaprint::Configuration::preset_test2();
-            let mut printer = rusty_chromaprint::Fingerprinter::new(&cfg);
-            printer.start(11025, 1).ok()?;
-            printer.consume(&samples);
-            printer.finish();
-            let raw_fp = printer.fingerprint();
-            if raw_fp.is_empty() {
-                return None;
-            }
-            let compressed = rusty_chromaprint::FingerprintCompressor::from(&cfg).compress(raw_fp);
-            let b64 = encode_base64(&compressed)
-                .replace('+', "-")
-                .replace('/', "_")
-                .trim_end_matches('=')
-                .to_string();
-            Some(b64)
+/// Close (×) hides the window to the tray, so downloads keep running. A left click on the icon brings it
+/// back, the right-click menu offers Open and Quit.
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open_item = MenuItem::with_id(app, "tray_open", "Open Phazmo", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Phazmo", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let mut tray = TrayIconBuilder::with_id("phazmo-tray")
+        .tooltip("Phazmo")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_open" => show_main_window(app),
+            "tray_quit" => quit_app(app.clone()),
+            _ => {}
         })
-        .await
-        .ok()
-        .flatten();
-
-        if let Some(fp) = fp_res {
-            let api_dur = dur_sec.max(30);
-            let form = [
-                ("client", "cSpUJKpD"),
-                ("duration", &api_dur.to_string()),
-                ("fingerprint", fp.as_str()),
-                ("meta", "recordings releasegroups"),
-            ];
-            if let Ok(resp) = http
-                .post("https://api.acoustid.org/v2/lookup")
-                .form(&form)
-                .timeout(std::time::Duration::from_secs(6))
-                .send()
-                .await
-            {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    if let Some(rec) = v["results"]
-                        .as_array()
-                        .and_then(|arr| {
-                            arr.iter()
-                                .filter(|r| {
-                                    r["score"].as_f64().unwrap_or(0.0) >= 0.5
-                                        && r["recordings"].as_array().is_some_and(|a| !a.is_empty())
-                                })
-                                .max_by(|a, b| {
-                                    let score = |r: &serde_json::Value| r["score"].as_f64().unwrap_or(0.0);
-                                    score(a).total_cmp(&score(b))
-                                })
-                        })
-                        .and_then(|r| r["recordings"].as_array())
-                        .and_then(|recs| recs.first())
-                    {
-                        let title = rec["title"].as_str().unwrap_or("").trim().to_string();
-                        let artist = rec["artists"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|x| x["name"].as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
-                            .unwrap_or_default();
-                        let rg = rec["releasegroups"].as_array().and_then(|a| a.first());
-                        let album = rg.and_then(|g| g["title"].as_str()).map(|s| s.to_string());
-                        let rg_id = rg.and_then(|g| g["id"].as_str());
-                        let artwork_url = rg_id.map(|id| {
-                            format!("https://coverartarchive.org/release-group/{}/front-500", id)
-                        });
-                        if !title.is_empty() && !artist.is_empty() {
-                            return Ok(IdentifiedTrack {
-                                title,
-                                artist,
-                                album,
-                                year: None,
-                                artwork_url,
-                                source: "AcoustID Fingerprint".into(),
-                            });
-                        }
-                    }
-                }
+        .on_tray_icon_event(|tray, event| {
+            let left_click = matches!(
+                event,
+                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+            );
+            if left_click {
+                show_main_window(tray.app_handle());
             }
-        }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray = tray.icon(icon);
     }
-
-    // Stage 2: Clean metadata & duration-verified iTunes Search fallback (zero-key, Hi-Res 600px artwork)
-    let clean_q = raw_query
-        .replace('_', " ")
-        .replace('-', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if clean_q.len() < 2 {
-        return Err("Could not identify track acoustically or from filename.".into());
-    }
-    let resp = http
-        .get("https://itunes.apple.com/search")
-        .query(&[("term", clean_q.as_str()), ("media", "music"), ("entity", "song"), ("limit", "6")])
-        .timeout(std::time::Duration::from_secs(7))
-        .send()
-        .await
-        .map_err(|e| format!("Auto-ID lookup failed: {}", e))?;
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let results = json["results"].as_array().ok_or("No matches found.")?;
-    // A text search always returns something, so reject songs whose length clearly differs.
-    let duration_diff = |r: &serde_json::Value| {
-        let r_dur = r["trackTimeMillis"].as_u64().unwrap_or(0) / 1000;
-        if dur_sec > 0 && r_dur > 0 { r_dur.abs_diff(dur_sec) } else { 0 }
-    };
-    let best = results
-        .iter()
-        .filter(|r| duration_diff(r) <= 10)
-        .min_by_key(|r| duration_diff(r))
-        .ok_or("No matching track found.")?;
-
-    let title = best["trackName"].as_str().unwrap_or("").trim().to_string();
-    let artist = best["artistName"].as_str().unwrap_or("").trim().to_string();
-    if title.is_empty() {
-        return Err("No matching track found.".into());
-    }
-    let album = best["collectionName"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let year = best["releaseDate"]
-        .as_str()
-        .and_then(|d| d.get(0..4))
-        .and_then(|y| y.parse::<u32>().ok());
-    let artwork_url = best["artworkUrl100"]
-        .as_str()
-        .map(|u| u.replace("100x100bb", "600x600bb"));
-
-    Ok(IdentifiedTrack {
-        title,
-        artist,
-        album,
-        year,
-        artwork_url,
-        source: "Smart Catalog Match".into(),
-    })
+    tray.build(app)?;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2844,10 +1141,10 @@ pub fn run() {
         archive,
         active_batches: Arc::new(std::sync::Mutex::new(Vec::new())),
         tray_notified: Arc::new(AtomicBool::new(false)),
-        library_cache: Arc::new(RwLock::new(HashMap::new())),
+        library_cache: Default::default(),
         library_watch: std::sync::Mutex::new(None),
-        beam: Arc::new(beam::BeamServerState::new()),
-        in_flight_cache: InFlightMap::default(),
+        beam: Arc::new(beam::BeamServerState::default()),
+        in_flight_cache: Default::default(),
         queue: Arc::new(QueueControl::default()),
         deck_audio: std::sync::Mutex::new(None),
     };
@@ -2878,7 +1175,7 @@ pub fn run() {
         .setup(|app| {
             // Prune temp audio cache off the main thread so window startup is instant
             tauri::async_runtime::spawn_blocking(|| {
-                prune_audio_cache_lru(&std::env::temp_dir().join("sounddrop_tmp"));
+                prune_audio_cache_lru(&temp_files::temp_dir());
             });
             // Use native Windows 11 Mica backdrop only when enabled in config (auto-falls back
             // cleanly on Windows 10 where Mica is unsupported).
@@ -2895,39 +1192,7 @@ pub fn run() {
                 }
             }
 
-            // Native System Tray icon: Close (×) hides to tray so downloads keep running;
-            // left-click restores window, right-click menu offers Open / Quit Phazmo.
-            {
-                use tauri::menu::{Menu, MenuItem};
-                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-                let open_item = MenuItem::with_id(app, "tray_open", "Open Phazmo", true, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Phazmo", true, None::<&str>)?;
-                let tray_menu = Menu::with_items(app, &[&open_item, &quit_item])?;
-
-                let mut tray_builder = TrayIconBuilder::with_id("phazmo-tray")
-                    .tooltip("Phazmo")
-                    .menu(&tray_menu)
-                    .show_menu_on_left_click(false)
-                    .on_menu_event(|app, event| match event.id.as_ref() {
-                        "tray_open" => show_main_window(app),
-                        "tray_quit" => quit_app(app.clone()),
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            show_main_window(tray.app_handle());
-                        }
-                    });
-                if let Some(icon) = app.default_window_icon().cloned() {
-                    tray_builder = tray_builder.icon(icon);
-                }
-                let _ = tray_builder.build(app)?;
-            }
+            build_tray(app)?;
 
             // Tell the UI why the queue waits (no internet, full disk) and when it goes on
             let handle = app.handle().clone();
@@ -2944,39 +1209,7 @@ pub fn run() {
                 daemon_prewarm.ensure_ready_background(http_prewarm).await;
             });
 
-            // Lightweight background folder watcher: runs directory scan in spawn_blocking
-            // and pauses completely while the window is hidden in System Tray (0% CPU/I/O).
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut last: Option<((String, bool), Vec<(String, u64, u64)>)> = None;
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    let is_visible = handle
-                        .get_webview_window("main")
-                        .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
-                    if !is_visible {
-                        continue;
-                    }
-                    let watched = handle
-                        .state::<AppState>()
-                        .library_watch
-                        .lock()
-                        .ok()
-                        .and_then(|w| w.clone());
-                    let Some(watched) = watched else { continue };
-                    let (dir, recursive) = (PathBuf::from(&watched.0), watched.1);
-                    let started = std::time::Instant::now();
-                    let sig = tokio::task::spawn_blocking(move || library_folder_signature(&dir, recursive))
-                        .await
-                        .unwrap_or_default();
-                    if last.as_ref().is_some_and(|(w, s)| *w == watched && *s != sig) {
-                        let _ = handle.emit("library-changed", ());
-                    }
-                    last = Some((watched, sig));
-                    // Slow or huge folders are checked less often
-                    tokio::time::sleep(started.elapsed() * 10).await;
-                }
-            });
+            tauri::async_runtime::spawn(library::run_watcher(app.handle().clone()));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -3016,35 +1249,35 @@ pub fn run() {
             load_queue,
             clear_saved_queue,
             write_playlist_file,
-            get_library_cover,
+            library::get_library_cover,
             clear_duplicate_archive,
             get_storage_notices,
             fetch_waveform,
             compute_waveform_peaks,
-            load_audio_preview,
-            discard_preview_cache,
-            list_library,
+            preview::load_audio_preview,
+            preview::discard_preview_cache,
+            library::list_library,
             read_local_audio,
-            reveal_in_explorer,
+            library::reveal_in_explorer,
             resolve_local_file,
-            delete_library_file,
+            library::delete_library_file,
             analyze_audio_quality,
             read_local_image_data_url,
-            watch_library,
+            library::watch_library,
             read_source_link,
             read_audio_source,
-            get_library_track,
-            replace_library_audio,
+            library::get_library_track,
+            file_edit::replace_library_audio,
             confirm_match,
             clear_matches,
             get_core_dependencies,
             get_problem_report,
             update_ytdlp_now,
             set_window_glass,
-            read_file_tags,
-            save_file_tags,
-            trim_local_file,
-            normalize_local_file,
+            file_edit::read_file_tags,
+            file_edit::save_file_tags,
+            file_edit::trim_local_file,
+            file_edit::normalize_local_file,
             start_file_drag,
             batch_tags::preview_batch_tags,
             batch_tags::apply_batch_tags,
@@ -3063,22 +1296,37 @@ pub fn run() {
             search_yt_sources,
             analyze_bpm_key,
             library_export::export_library_playlist,
-            identify_audio_track,
+            identify::identify_audio_track,
             clips::export_drag_slice,
             clips::analyze_clip_musical,
             tracklist::detect_track_chapters,
             tracklist::parse_chapter_list,
             tracklist::parse_tracklist,
-            prepare_audio_preview,
+            preview::prepare_audio_preview,
             start_beam_server,
             stop_beam_server,
             get_beam_status,
             stage_dropped_local_file,
-            find_local_file_in_library,
+            library::find_local_file_in_library,
             check_app_update,
             open_external_url,
             open_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Phazmo");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_semver_update_comparison() {
+        assert!(is_newer_version("1.0.0", "v1.1.0"));
+        assert!(is_newer_version("1.0.1", "1.1.0"));
+        assert!(is_newer_version("1.1.0", "v1.2.0"));
+        assert!(is_newer_version("1.1.0", "2.0.0"));
+        assert!(!is_newer_version("1.1.0", "v1.1.0"));
+        assert!(!is_newer_version("1.1.0", "1.0.1"));
+    }
 }

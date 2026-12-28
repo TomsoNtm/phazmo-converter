@@ -3,13 +3,14 @@ use crate::downloader::analysis::{analyze_track_musical, append_wav_beat_markers
 use crate::downloader::ffmpeg::{can_lossless_remux, detect_ffmpeg, effective_trim, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::metadata::{fetch_artwork_bytes, read_existing_tags, write_metadata};
-use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse, TempFile};
+use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse};
 use crate::models::{
     AudioFormat, DownloadBatchRequest, DownloadProgressEvent, DownloadTrackRequest, EncodingSpeed,
     StreamCandidate, StreamCodec, StreamProtocol, TrackInfo,
 };
 use crate::soundcloud::api::{sanitize_filename, SoundCloudClient};
 use crate::storage::dedup::DuplicateArchive;
+use crate::temp_files::{temp_dir, TempFile};
 use crate::trace;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::arch6::{AGE_RESTRICTED, TRY_LATER};
@@ -526,10 +527,6 @@ async fn fetch_sponsorblock_trim(
     (trim_start, trim_end)
 }
 
-fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join("sounddrop_tmp")
-}
-
 /// The audio of a track as it came from the service.
 enum SourceFile {
     /// Downloaded for this track only, deleted after use.
@@ -611,7 +608,7 @@ where
         return Ok(Source { file: SourceFile::Kept(file), codec, artwork, music: (None, None) });
     }
 
-    let raw = TempFile::new(&temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
+    let raw = TempFile::new(temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
     let downloaded = if match_spec.is_some() || first.url.starts_with("ytdlp::") {
         download_page(batch, job, &first.url, raw).await
     } else {
@@ -797,7 +794,7 @@ where
     let ext = req.format.extension();
     let mut output = unique_path(&batch.target_dir, &base_name, ext, &batch.reserved_paths);
     // The file gets its final name only when it is complete, tags included
-    let work_file = TempFile::new(&work_path(&batch.target_dir, ext));
+    let work_file = TempFile::new(work_path(&batch.target_dir, ext));
 
     let trim_start = item.trim_start_sec.or(source.music.0);
     let trim_end = item.trim_end_sec.or(source.music.1);

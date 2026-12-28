@@ -1,13 +1,15 @@
 //! Copy to USB: numbered files and a playlist with relative paths in a new folder. The originals and
 //! all other files on the drive stay as they are.
 
-use crate::downloader::ffmpeg::detect_ffmpeg;
+use crate::downloader::ffmpeg::{background_ffmpeg, detect_ffmpeg};
 use crate::downloader::metadata::{read_existing_tags, update_metadata};
 use crate::downloader::sizes::free_space;
-use crate::downloader::workfiles::{work_path, InUse};
+use crate::downloader::workfiles::work_path;
 use crate::library_export::m3u8;
 use crate::models::LibraryTrack;
 use crate::soundcloud::api::sanitize_filename;
+use crate::temp_files::TempFile;
+use crate::universal::cancelled;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -136,49 +138,40 @@ const CANCELLED: &str = "Cancelled";
 /// Copy through a work name, check the size, then give the final name.
 fn copy_checked(from: &Path, to: &Path, cancel: &AtomicBool, mut copied: impl FnMut(u64)) -> Result<(), String> {
     let dir = to.parent().unwrap_or(Path::new("."));
-    let work = work_path(dir, "part");
-    let _in_use = InUse::new(&work);
-    let mut run = || -> Result<(), String> {
-        let text = |e: std::io::Error| e.to_string();
-        let mut source = std::fs::File::open(from).map_err(text)?;
-        let expected = source.metadata().map_err(text)?.len();
-        let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(text)?;
-        let mut buffer = vec![0u8; 1024 * 1024];
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CANCELLED.into());
-            }
-            let n = source.read(&mut buffer).map_err(text)?;
-            if n == 0 {
-                break;
-            }
-            target.write_all(&buffer[..n]).map_err(text)?;
-            copied(n as u64);
+    let work = TempFile::new(work_path(dir, "part"));
+    let text = |e: std::io::Error| e.to_string();
+    let mut source = std::fs::File::open(from).map_err(text)?;
+    let expected = source.metadata().map_err(text)?.len();
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(work.path()).map_err(text)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
         }
-        // Wait for the drive itself, not only for the cache of Windows
-        target.sync_all().map_err(text)?;
-        drop(target);
-        let size = std::fs::metadata(&work).map_err(text)?.len();
-        if size != expected {
-            return Err(format!("The copy has {size} bytes instead of {expected}."));
+        let n = source.read(&mut buffer).map_err(text)?;
+        if n == 0 {
+            break;
         }
-        if to.exists() {
-            return Err("A file with this name already exists.".into());
-        }
-        std::fs::rename(&work, to).map_err(text)
-    };
-    run().inspect_err(|_| {
-        let _ = std::fs::remove_file(&work);
-    })
+        target.write_all(&buffer[..n]).map_err(text)?;
+        copied(n as u64);
+    }
+    // Wait for the drive itself, not only for the cache of Windows
+    target.sync_all().map_err(text)?;
+    drop(target);
+    let size = std::fs::metadata(work.path()).map_err(text)?.len();
+    if size != expected {
+        return Err(format!("The copy has {size} bytes instead of {expected}."));
+    }
+    if to.exists() {
+        return Err("A file with this name already exists.".into());
+    }
+    std::fs::rename(work.path(), to).map_err(text)
 }
 
 /// Make a player-friendly copy of an OPUS file with its tags and cover in the temp folder.
 async fn convert(ffmpeg: &str, from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let mut cmd = tokio::process::Command::new(ffmpeg);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000 | 0x00004000);
-    cmd.kill_on_drop(true);
-    cmd.args(["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+    let mut cmd = background_ffmpeg(ffmpeg);
+    cmd.args(["-y", "-loglevel", "error", "-i"])
         .arg(from)
         .args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-map_metadata", "-1", "-ar", "48000"]);
     match to.extension().and_then(|e| e.to_str()) {
@@ -188,7 +181,7 @@ async fn convert(ffmpeg: &str, from: &Path, to: &Path, cancel: &AtomicBool) -> R
     };
     let out = tokio::select! {
         out = cmd.arg(to).output() => out.map_err(|e| e.to_string())?,
-        _ = async { while !cancel.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(150)).await } } => {
+        _ = cancelled(cancel) => {
             return Err(CANCELLED.into());
         }
     };
@@ -217,7 +210,12 @@ async fn run(
     if !dest.is_dir() {
         return Err("The chosen folder does not exist.".into());
     }
-    let plan = estimate(&req);
+    let (req, plan) = tokio::task::spawn_blocking(move || {
+        let plan = estimate(&req);
+        (req, plan)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     if !plan.fits {
         let mb = |b: u64| b.div_ceil(1024 * 1024);
         let free = plan.free_bytes.unwrap_or(0);
@@ -227,8 +225,6 @@ async fn run(
     if converts && ffmpeg.is_none() {
         return Err("FFmpeg is required to convert OPUS files.".into());
     }
-    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
-    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
     let folder = new_folder(&dest, &req.name)?;
 
     let total = req.tracks.len();
@@ -264,16 +260,15 @@ async fn run(
         let name = format!("{:0width$} {}.{}", index + 1, stem.trim_end(), ext);
         let target = folder.join(&name);
 
-        let temp = convert_to.map(|ext| temp_dir.join(format!("usb_{}.{}", uuid::Uuid::new_v4(), ext)));
-        let _temp_in_use = temp.as_deref().map(InUse::new);
+        let temp = convert_to.map(|ext| TempFile::in_temp_dir("usb", ext)).transpose().map_err(|e| e.to_string())?;
         let mut result = Ok(copied_bytes);
         if let (Some(temp), Some(ffmpeg)) = (&temp, &ffmpeg) {
             progress(UsbCopyProgress { stage: "converting", ..state.clone() });
-            result = convert(ffmpeg, &source, temp, cancel).await.map(|()| copied_bytes);
+            result = convert(ffmpeg, &source, temp.path(), cancel).await.map(|()| copied_bytes);
         }
         if result.is_ok() {
             progress(state.clone());
-            let (from, to, progress) = (temp.clone().unwrap_or(source), target, progress.clone());
+            let (from, to, progress) = (temp.as_ref().map_or(source, |t| t.path().to_path_buf()), target, progress.clone());
             result = tokio::task::spawn_blocking(move || {
                 let mut last = Instant::now();
                 let mut now = state;
@@ -290,9 +285,7 @@ async fn run(
             .map_err(|e| e.to_string())
             .and_then(|r| r);
         }
-        if let Some(temp) = temp {
-            let _ = std::fs::remove_file(temp);
-        }
+        drop(temp);
         match result {
             Ok(bytes) => {
                 copied_bytes = bytes;

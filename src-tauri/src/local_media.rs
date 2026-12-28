@@ -40,7 +40,7 @@ pub fn validate_playable(path: &Path, meta: &Metadata) -> Result<(), String> {
 /// Audio downloaded for the deck. Its name says nothing about the format.
 fn is_preview_cache(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    path.parent() == Some(std::env::temp_dir().join("sounddrop_tmp").as_path())
+    path.parent() == Some(crate::temp_files::temp_dir().as_path())
         && name.starts_with("cache_v2_")
         && name.ends_with(".raw")
 }
@@ -70,21 +70,22 @@ fn mime_for_ext(ext: &str) -> &'static str {
 }
 
 #[derive(Debug, PartialEq)]
-enum ByteRange {
+pub enum ByteRange {
     /// No usable single range: the header must be ignored (RFC 9110)
     Whole,
     Unsatisfiable,
-    /// Inclusive bounds, not capped yet
+    /// First and last byte
     Part(u64, u64),
 }
 
-fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
+pub fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
     let Some((unit, spec)) = value.and_then(|v| v.split_once('=')) else {
         return ByteRange::Whole;
     };
     let Some((start, end)) = spec.trim().split_once('-') else {
         return ByteRange::Whole;
     };
+    let (start, end) = (start.trim(), end.trim());
     let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     if !unit.trim().eq_ignore_ascii_case("bytes") || !is_number(start) || !is_number(end) {
         return ByteRange::Whole;
@@ -112,7 +113,7 @@ fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
 }
 
 /// Decodes one `encodeURIComponent` value. Form decoding differs only in `+` and `&`.
-fn decode_component(raw: &str) -> String {
+pub fn decode_component(raw: &str) -> String {
     let escaped = format!("n={}", raw.replace('+', "%2B").replace('&', "%26"));
     url::form_urlencoded::parse(escaped.as_bytes())
         .next()
