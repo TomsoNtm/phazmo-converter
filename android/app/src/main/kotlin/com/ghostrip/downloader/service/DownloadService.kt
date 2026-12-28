@@ -11,12 +11,20 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ghostrip.downloader.MainActivity
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.BeamClient
+import com.ghostrip.downloader.engine.BeamPinException
+import com.ghostrip.downloader.engine.DownloadOutcome
+import com.ghostrip.downloader.engine.ErrorKind
+import com.ghostrip.downloader.engine.NoSafeMatchException
+import com.ghostrip.downloader.engine.NotBeamException
+import com.ghostrip.downloader.engine.YtDlpErrors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,11 +34,13 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 private data class QueuedRequest(
     val jobId: String,
     val url: String,
     val format: AudioFormat,
+    val updateEngineFirst: Boolean,
 )
 
 class DownloadService : Service() {
@@ -45,12 +55,21 @@ class DownloadService : Service() {
     private var lastSingleTitle: String? = null
     private var lastSingleUri: Uri? = null
     private var lastSingleMime: String? = null
+    private var lastFolderName: String? = null
+    private var folderUnavailable = false
     private var pendingCount = 0
     private var lastStartId = -1
+    private lateinit var wakeLock: PowerManager.WakeLock
+
+    @Volatile
+    private var stoppedByTimeLimit = false
 
     override fun onCreate() {
         super.onCreate()
         notifManager = getSystemService(NotificationManager::class.java)
+        wakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phazmo:download")
+            .apply { setReferenceCounted(false) }
         ensureNotificationChannels()
         startWorkerLoop()
     }
@@ -58,6 +77,7 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
+                synchronized(batchLock) { lastStartId = startId }
                 val targetId = intent.getStringExtra(EXTRA_JOB_ID) ?: activeJobId.get()
                 if (targetId != null) {
                     DownloadCoordinator.updateJob(targetId) {
@@ -73,19 +93,27 @@ class DownloadService : Service() {
                 val format = AudioFormat.entries.firstOrNull { it.name == fmtName }
                     ?: AppPrefs(this).getDefaultFormat()
 
+                val retried = intent.getStringExtra(EXTRA_JOB_ID)?.let(DownloadCoordinator::findJob)
+                // A second tap on Retry
+                if (retried?.isActive == true) {
+                    synchronized(batchLock) { lastStartId = startId }
+                    return START_NOT_STICKY
+                }
                 if (url.isNotEmpty()) {
-                    val jobId = UUID.randomUUID().toString()
-                    DownloadCoordinator.addJob(
-                        DownloadJobUi(
-                            id = jobId,
-                            url = url,
-                            title = url,
-                            format = format,
-                            stage = getString(R.string.stage_queued),
-                            progress = 0f,
-                            status = JobStatus.QUEUED,
-                        ),
+                    val isBeam = BeamClient.parseAddress(url) != null
+                    val jobId = retried?.id ?: UUID.randomUUID().toString()
+                    val job = DownloadJobUi(
+                        id = jobId,
+                        url = url,
+                        title = retried?.title ?: if (isBeam) getString(R.string.beam_title) else url,
+                        format = format,
+                        stage = getString(R.string.stage_queued),
+                        progress = 0f,
+                        status = JobStatus.QUEUED,
+                        savedIds = retried?.savedIds.orEmpty(),
+                        isBeam = isBeam,
                     )
+                    if (retried != null) DownloadCoordinator.updateJob(jobId) { job } else DownloadCoordinator.addJob(job)
                     val wasIdle = synchronized(batchLock) {
                         lastStartId = startId
                         val idle = pendingCount == 0
@@ -95,6 +123,8 @@ class DownloadService : Service() {
                             lastSingleTitle = null
                             lastSingleUri = null
                             lastSingleMime = null
+                            lastFolderName = null
+                            folderUnavailable = false
                         }
                         batchTotalJobs++
                         pendingCount++
@@ -110,7 +140,14 @@ class DownloadService : Service() {
                             jobId = jobId,
                         )
                     }
-                    queue.trySend(QueuedRequest(jobId = jobId, url = url, format = format))
+                    queue.trySend(
+                        QueuedRequest(
+                            jobId = jobId,
+                            url = url,
+                            format = format,
+                            updateEngineFirst = intent.getBooleanExtra(EXTRA_UPDATE_ENGINE, false),
+                        ),
+                    )
                 }
             }
         }
@@ -132,14 +169,18 @@ class DownloadService : Service() {
                     it.copy(status = JobStatus.RUNNING, stage = getString(R.string.stage_downloading))
                 }
 
-                var currentTitle = req.url
+                val beamAddress = BeamClient.parseAddress(req.url)
+                var currentTitle = if (beamAddress != null) getString(R.string.beam_title) else req.url
                 var currentStage = getString(R.string.stage_downloading)
                 var lastNotifMs = 0L
 
                 fun pushProgress(pct: Int, force: Boolean = false) {
+                    if (stoppedByTimeLimit) return
                     val now = System.currentTimeMillis()
                     if (!force && now - lastNotifMs < 400L) return
                     lastNotifMs = now
+                    // Every sign of progress starts the time limit again
+                    wakeLock.acquire(WAKE_LOCK_LIMIT_MS)
                     notifManager.notify(
                         NOTIF_ID_PROGRESS,
                         buildProgressNotification(currentTitle, currentStage, pct, req.jobId),
@@ -148,33 +189,59 @@ class DownloadService : Service() {
 
                 pushProgress(-1, force = true)
 
+                fun showStage(stage: String) {
+                    currentStage = stage
+                    DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(stage = stage) }
+                }
+
+                val isCancelled = { stoppedByTimeLimit || DownloadCoordinator.isCancelled(req.jobId) }
+
                 try {
-                    val outcome = engine.download(
-                        processId = req.jobId,
-                        rawUrl = req.url,
-                        format = req.format,
-                        onStage = { stage ->
-                            currentStage = stage
-                            DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(stage = stage) }
+                    val outcome = if (beamAddress != null) {
+                        engine.receiveFromPc(
+                            jobId = req.jobId,
+                            address = beamAddress,
+                            onProgress = { number, count, frac ->
+                                showStage(getString(R.string.stage_receiving, number, count))
+                                DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(progress = frac) }
+                                pushProgress((frac * 100).toInt())
+                            },
+                            isCancelled = isCancelled,
+                        )
+                    } else {
+                        if (req.updateEngineFirst) {
+                            showStage(getString(R.string.settings_updating))
                             pushProgress(-1, force = true)
-                        },
-                        onProgress = { frac ->
-                            DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(progress = frac) }
-                            pushProgress((frac * 100).toInt())
-                        },
-                        onTitle = { title ->
-                            currentTitle = title
-                            DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(title = title) }
-                        },
-                        isCancelled = { DownloadCoordinator.isCancelled(req.jobId) },
-                    )
+                            // Without a new version the retry still makes sense
+                            runCatching { engine.updateYtDlp() }
+                            DownloadCoordinator.refreshEngineVersion(this@DownloadService)
+                        }
+                        engine.download(
+                            processId = req.jobId,
+                            rawUrl = req.url,
+                            format = req.format,
+                            alreadySaved = DownloadCoordinator.findJob(req.jobId)?.savedIds.orEmpty(),
+                            onStage = { stage ->
+                                showStage(stage)
+                                pushProgress(-1, force = true)
+                            },
+                            onProgress = { frac ->
+                                DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(progress = frac) }
+                                pushProgress((frac * 100).toInt())
+                            },
+                            onTitle = { title ->
+                                currentTitle = title
+                                DownloadCoordinator.updateActiveJob(req.jobId) { it.copy(title = title) }
+                            },
+                            onSaved = { archiveId ->
+                                DownloadCoordinator.updateJob(req.jobId) { it.copy(savedIds = it.savedIds + archiveId) }
+                            },
+                            isCancelled = isCancelled,
+                        )
+                    }
 
                     val first = outcome.savedTracks.firstOrNull()
-                    val summary = if (outcome.savedTracks.size == 1 && first != null) {
-                        getString(R.string.saved_single, first.displayName)
-                    } else {
-                        getString(R.string.saved_multiple, outcome.savedTracks.size)
-                    }
+                    val summary = summarize(outcome, isBeam = beamAddress != null)
                     DownloadCoordinator.updateActiveJob(req.jobId) {
                         it.copy(
                             stage = getString(R.string.stage_done),
@@ -183,38 +250,103 @@ class DownloadService : Service() {
                             detail = summary,
                             savedUri = first?.uri,
                             savedMime = first?.mimeType,
+                            canRetry = outcome.failedCount > 0,
                         )
+                    }
+                    // Cancelled halfway: the finished tracks are kept
+                    DownloadCoordinator.updateJob(req.jobId) {
+                        if (it.status == JobStatus.CANCELLED) {
+                            it.copy(
+                                detail = getString(R.string.cancelled_saved, outcome.savedTracks.size),
+                                savedUri = first?.uri,
+                                savedMime = first?.mimeType,
+                            )
+                        } else {
+                            it
+                        }
                     }
 
                     synchronized(batchLock) {
                         batchCompletedFiles += outcome.savedTracks.size
+                        outcome.savedTracks.lastOrNull()?.let { lastFolderName = it.folderName }
+                        if (outcome.savedTracks.any { it.folderUnavailable }) folderUnavailable = true
                         if (outcome.savedTracks.size == 1 && first != null) {
-                            lastSingleTitle = currentTitle
+                            lastSingleTitle = if (beamAddress != null) first.displayName else currentTitle
                             lastSingleUri = first.uri
                             lastSingleMime = first.mimeType
                         }
                     }
                     DownloadCoordinator.refreshLibrary(this@DownloadService)
                 } catch (_: CancellationException) {
-                    DownloadCoordinator.updateJob(req.jobId) {
+                    DownloadCoordinator.updateActiveJob(req.jobId) {
                         it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED)
                     }
                 } catch (e: Throwable) {
-                    if (!DownloadCoordinator.isCancelled(req.jobId)) {
-                        DownloadCoordinator.updateActiveJob(req.jobId) {
-                            it.copy(
-                                stage = getString(R.string.stage_error),
-                                status = JobStatus.ERROR,
-                                detail = e.message?.take(200) ?: getString(R.string.stage_error),
-                            )
-                        }
+                    DownloadCoordinator.updateActiveJob(req.jobId) {
+                        it.copy(
+                            stage = getString(R.string.stage_error),
+                            status = JobStatus.ERROR,
+                            detail = describeError(e, isBeam = beamAddress != null),
+                            canRetry = e !is NoSafeMatchException,
+                            // Offered once: after an update the same button would change nothing
+                            offersEngineUpdate = !req.updateEngineFirst && YtDlpErrors.mayNeedUpdate(e.message.orEmpty()),
+                            searchQuery = (e as? NoSafeMatchException)?.query,
+                        )
                     }
                 } finally {
+                    if (wakeLock.isHeld) wakeLock.release()
                     activeJobId.set(null)
                     finishOneFromBatch()
                 }
             }
         }
+    }
+
+    private fun summarize(outcome: DownloadOutcome, isBeam: Boolean): String {
+        val saved = outcome.savedTracks
+        val parts = mutableListOf<String>()
+        parts += when {
+            outcome.failedCount > 0 -> getString(R.string.saved_partly, saved.size, outcome.failedCount)
+            saved.isEmpty() -> getString(R.string.saved_nothing_new)
+            saved.size == 1 && outcome.skippedCount == 0 -> getString(R.string.saved_single, saved.first().displayName)
+            else -> getString(R.string.saved_multiple, saved.size)
+        }
+        if (outcome.skippedCount > 0) parts += getString(R.string.saved_skipped, outcome.skippedCount)
+        saved.firstOrNull { it.folderUnavailable }?.let { parts += getString(R.string.folder_unavailable, it.folderName) }
+        outcome.error?.let { parts += describeError(it, isBeam) }
+        return parts.joinToString(". ") { it.trimEnd('.') }
+    }
+
+    private fun describeError(error: Throwable, isBeam: Boolean): String {
+        if (error is NoSafeMatchException) return getString(R.string.error_no_safe_match)
+        if (error is BeamPinException) return getString(R.string.beam_error_pin)
+        if (error is NotBeamException) return getString(R.string.beam_error_address)
+        val message = error.message.orEmpty()
+        return when (YtDlpErrors.classify(message)) {
+            ErrorKind.NO_SPACE -> getString(R.string.error_no_space)
+            ErrorKind.NETWORK -> getString(if (isBeam) R.string.beam_error_unreachable else R.string.error_network)
+            ErrorKind.BOT_CHECK -> getString(R.string.error_bot_check)
+            ErrorKind.RATE_LIMIT -> getString(R.string.error_rate_limit)
+            ErrorKind.FORBIDDEN -> getString(R.string.error_forbidden)
+            ErrorKind.PRIVATE -> getString(R.string.error_private)
+            ErrorKind.AGE -> getString(R.string.error_age)
+            ErrorKind.GEO -> getString(R.string.error_geo)
+            ErrorKind.DRM -> getString(R.string.error_drm)
+            ErrorKind.UNAVAILABLE -> getString(R.string.error_unavailable)
+            ErrorKind.UNSUPPORTED -> getString(R.string.error_unsupported)
+            ErrorKind.OUTDATED -> getString(R.string.error_outdated)
+            ErrorKind.OTHER -> YtDlpErrors.readable(message).ifEmpty { getString(R.string.stage_error) }
+        }
+    }
+
+    /** Android 15 allows 6 hours of this work per day and crashes the app when the service does not stop. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stoppedByTimeLimit = true
+        DownloadCoordinator.failActiveJobs(getString(R.string.stage_error), getString(R.string.error_time_limit))
+        val engine = DownloadCoordinator.getEngine(this)
+        activeJobId.get()?.let { jobId -> thread { engine.cancel(jobId) } }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun finishOneFromBatch() {
@@ -227,7 +359,8 @@ class DownloadService : Service() {
                     singleTitle = lastSingleTitle,
                     singleUri = lastSingleUri,
                     singleMime = lastSingleMime,
-                    stopStartId = lastStartId,
+                    folderName = lastFolderName ?: AppPrefs.DEFAULT_FOLDER,
+                    folderUnavailable = folderUnavailable,
                 )
             } else {
                 null
@@ -254,12 +387,12 @@ class DownloadService : Service() {
         val singleTitle: String?,
         val singleUri: Uri?,
         val singleMime: String?,
-        val stopStartId: Int,
+        val folderName: String,
+        val folderUnavailable: Boolean,
     )
 
     private fun postBatchCompletionNotification(snapshot: BatchSnapshot) {
         if (snapshot.completedFiles <= 0) return
-        val folderName = AppPrefs(this).getFolderDisplayName()
         val isSingleTrack = snapshot.totalJobs == 1 && snapshot.completedFiles == 1
 
         val title = if (isSingleTrack) {
@@ -267,10 +400,10 @@ class DownloadService : Service() {
         } else {
             getString(R.string.notif_done_batch_title)
         }
-        val text = if (isSingleTrack) {
-            snapshot.singleTitle ?: folderName
-        } else {
-            getString(R.string.notif_done_batch_text, snapshot.completedFiles, folderName)
+        val text = when {
+            snapshot.folderUnavailable -> getString(R.string.folder_unavailable, snapshot.folderName)
+            isSingleTrack -> snapshot.singleTitle ?: snapshot.folderName
+            else -> getString(R.string.notif_done_batch_text, snapshot.completedFiles, snapshot.folderName)
         }
 
         // Before Android 10 the saved file has a file:// URI, which must not leave the app
@@ -368,6 +501,7 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         serviceScope.cancel()
+        if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
     }
 
@@ -384,12 +518,21 @@ class DownloadService : Service() {
         const val EXTRA_URL = "extra_url"
         const val EXTRA_FORMAT = "extra_format"
         const val EXTRA_JOB_ID = "extra_job_id"
+        const val EXTRA_UPDATE_ENGINE = "extra_update_engine"
+        private const val WAKE_LOCK_LIMIT_MS = 60 * 60 * 1_000L
 
-        fun enqueue(context: Context, url: String, format: AudioFormat) {
+        fun enqueue(context: Context, url: String, format: AudioFormat) = enqueue(context, url, format, null, false)
+
+        fun retry(context: Context, job: DownloadJobUi, updateEngine: Boolean) =
+            enqueue(context, job.url, job.format, job.id, updateEngine)
+
+        private fun enqueue(context: Context, url: String, format: AudioFormat, jobId: String?, updateEngine: Boolean) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE
                 putExtra(EXTRA_URL, url)
                 putExtra(EXTRA_FORMAT, format.name)
+                putExtra(EXTRA_JOB_ID, jobId)
+                putExtra(EXTRA_UPDATE_ENGINE, updateEngine)
             }
             ContextCompat.startForegroundService(context, intent)
         }

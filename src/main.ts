@@ -11,11 +11,13 @@ import {
   renderQueueDrawer, restoreQueue, writePlaylistFile,
   type QueueHost,
 } from "./queue";
+import { friendlyError, NOT_A_LINK } from "./errors";
+import { bindReport } from "./report";
 import {
-  cleanMusicTitleClient, dupLabel, extractUrlsFromText, foldText, formatBytes, formatDuration, formatMs, formatSec, isSupportedStreamingUrl,
-  parseFilenamePreviewClient, sanitizeFilenameClient,
+  cleanMusicTitleClient, dupLabel, foldText, formatBytes, formatDuration, formatMs, formatSec, isSupportedStreamingUrl,
+  linksInText, parseFilenamePreviewClient, sanitizeFilenameClient, toLink,
 } from "./text";
-import { resolveTracklist, takeTracklist } from "./tracklist";
+import { resolveTracklist, songTextOf, takeTracklist } from "./tracklist";
 import { MIN_CLIP_SEC, bindTimeEdit, clampEnd, clampStart, isTrimmed, nudgeSeconds, trimPoints, type TrimEdits } from "./trim";
 import type {
   AudioFormat, AudioQuality, EncodingSpeed, StreamCandidate, TrackInfo, SourceMatch, SourceCandidate, ResolveResult,
@@ -547,14 +549,10 @@ const onboardingModal = $<HTMLDivElement>("onboarding-modal");
 const obFolder = $<HTMLInputElement>("ob-folder");
 const btnObFolder = $<HTMLButtonElement>("btn-ob-folder");
 const obFfStatus = $<HTMLElement>("ob-ff-status");
-const btnObInstallFf = $<HTMLButtonElement>("btn-ob-install-ff");
+const btnObSkip = $<HTMLButtonElement>("btn-ob-skip");
 const btnObStart = $<HTMLButtonElement>("btn-ob-start");
 const obAutoBpmKey = $<HTMLInputElement>("ob-auto-bpm-key");
 const obNormalize = $<HTMLInputElement>("ob-normalize");
-const obCookiesRow = $<HTMLLabelElement>("ob-cookies-row");
-const obYtCookies = $<HTMLInputElement>("ob-yt-cookies");
-const obYtCookiesLabel = $<HTMLSpanElement>("ob-yt-cookies-label");
-let obDetectedBrowserId = "";
 let obSelectedFmt: AudioFormat = "m4a";
 let obSelectedQ: AudioQuality = "best";
 let obSelectedSpeed: EncodingSpeed = "balanced";
@@ -797,8 +795,8 @@ function newQueueItem(track: TrackInfo, customFilename: string, edits: TrimEdits
 }
 
 /** Adds items to the queue and starts it; more than one item with a title becomes a batch. */
-async function queueExport(newItems: BgQueueItem[], batchTitle: string | null, order?: PlaylistEntry[]) {
-  if (!(await confirmDiskSpace(newItems))) return;
+async function queueExport(newItems: BgQueueItem[], batchTitle: string | null, order?: PlaylistEntry[]): Promise<boolean> {
+  if (!(await confirmDiskSpace(newItems))) return false;
   if (batchTitle && newItems.length > 1) {
     const batch = createQueueBatch(batchTitle, folderInput.value, order);
     newItems.forEach((it) => { it.batchId = batch.id; });
@@ -813,7 +811,7 @@ async function queueExport(newItems: BgQueueItem[], batchTitle: string | null, o
         ? `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to paused Queue`
         : `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to Queue`
     );
-    return;
+    return true;
   }
 
   clearRevealState();
@@ -821,6 +819,7 @@ async function queueExport(newItems: BgQueueItem[], batchTitle: string | null, o
   isDownloading = true;
   updateDownloadButton(0);
   pumpBackgroundQueue();
+  return true;
 }
 
 const confirmModal = $<HTMLDivElement>("confirm-modal");
@@ -867,15 +866,24 @@ function confirmDialog(opts: { title: string; detail: string; confirmLabel?: str
   });
 }
 
+/** Toasts stand under the left panel of the Downloader, so they never cover Clear and Export. */
+function placeToasts() {
+  const panel = currentTab === "home" ? deckLeft.getBoundingClientRect() : null;
+  const inPanel = panel !== null && panel.width > 0;
+  toastStackEl.style.left = inPanel ? `${panel.left + panel.width / 2}px` : "";
+  toastStackEl.style.maxWidth = inPanel ? `${Math.min(620, panel.width - 24)}px` : "";
+}
+
 function showToast(
   msg: string,
-  opts?: { type?: "info" | "ok" | "warn" | "error"; actionLabel?: string; onAction?: () => void; durationMs?: number }
+  /** A newer toast with the same key replaces the older one. */
+  opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number }
 ) {
   const inferredType =
     opts?.type ||
     (/error|failed|unable|missing/i.test(msg)
       ? "error"
-      : /saved|ready|normalized|updated|identified|exported|synced|cleared|copied|trimmed/i.test(msg)
+      : /saved|ready|downloaded|normalized|updated|identified|exported|synced|cleared|copied|trimmed/i.test(msg)
         ? "ok"
         : "info");
   const el = document.createElement("div");
@@ -894,6 +902,12 @@ function showToast(
     });
     el.appendChild(actBtn);
   }
+  const key = opts?.key ?? msg;
+  el.dataset.key = key;
+  for (const old of Array.from(toastStackEl.children)) {
+    if ((old as HTMLElement).dataset.key === key) old.remove();
+  }
+  placeToasts();
   while (toastStackEl.childElementCount >= 3) {
     toastStackEl.firstElementChild?.remove();
   }
@@ -1782,6 +1796,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
     };
   };
 
+  let isRowOutdated = false;
   const run = async (): Promise<HTMLAudioElement | null> => {
     try {
       const file = await invoke<DiskAudio | null>("prepare_audio_preview", { track, minBytes: STREAM_MIN_BYTES });
@@ -1790,7 +1805,10 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
       if (isStale()) { closePreview(opened); return null; }
       const { audio } = opened;
       if (audio.duration && Number.isFinite(audio.duration)) {
-        if (!isLengthKnown(track)) track.durationMs = Math.round(audio.duration * 1000);
+        if (!isLengthKnown(track)) {
+          track.durationMs = Math.round(audio.duration * 1000);
+          isRowOutdated = true;
+        }
         if (!allowPlaylistInline) {
           const isEndFree = !isTrimmed(0, trimEndSec, trackDurationSec);
           trackDurationSec = audio.duration;
@@ -1859,7 +1877,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
     } catch (err) {
       if (mySeq !== previewLoadSeq) return null;
       if (!allowPlaylistInline) syncWaveformSkeleton(false);
-      showToast(`Preview: ${formatFriendlyError(String(err)).text}`);
+      showToast(`Preview: ${friendlyError(err).text}`, { type: "error" });
       return null;
     } finally {
       if (mySeq === previewLoadSeq) {
@@ -1872,7 +1890,7 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
           drawWaveform();
         }
       }
-      if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist();
+      if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist(isRowOutdated);
     }
   };
 
@@ -2050,29 +2068,6 @@ function triggerExportSuccessPop() {
   }, 3200);
 }
 
-function formatFriendlyError(raw: string): { text: string; isAgeGate: boolean } {
-  const s = (raw || "Download error").trim();
-  const lower = s.toLowerCase();
-  if (
-    lower.includes("sign in to confirm your age") ||
-    lower.includes("age-restricted") ||
-    lower.includes("login_required") ||
-    lower.includes("confirm your age")
-  ) {
-    return {
-      text: "Age-restricted on YouTube (18+). Enable browser cookies in Settings.",
-      isAgeGate: true,
-    };
-  }
-  const stripped = s
-    .replace(/\s*See https?:\/\/\S+.*$/i, "")
-    .replace(/\s*Use --cookies-from-browser.*$/i, "")
-    .replace(/^ERROR:\s*/i, "")
-    .trim();
-  const compact = stripped.length > 135 ? `${stripped.slice(0, 132)}…` : stripped;
-  return { text: compact || "Download error", isAgeGate: false };
-}
-
 function jumpToCookiesSetting() {
   switchTab("settings");
   const parentAcc = rowYtCookies.closest("details");
@@ -2083,7 +2078,7 @@ function jumpToCookiesSetting() {
 }
 
 function triggerExportErrorState(message: string) {
-  const friendly = formatFriendlyError(message);
+  const friendly = friendlyError(message);
   exportErrorEl.innerHTML = "";
   const txt = document.createElement("span");
   txt.className = "export-error-text";
@@ -2095,7 +2090,7 @@ function triggerExportErrorState(message: string) {
     btn.type = "button";
     btn.className = "export-error-link";
     btn.textContent = "Cookies →";
-    btn.title = "Open Settings → YouTube Cookies (18+ Tracks)";
+    btn.title = "Open Settings: YouTube Cookies (18+ Tracks)";
     btn.addEventListener("click", jumpToCookiesSetting);
     exportErrorEl.appendChild(btn);
   }
@@ -2153,7 +2148,7 @@ function syncSingleTrackHeader() {
 
 const NOTE_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
 
-interface TrackRowRefs { idx: number; track: TrackInfo; isDup: boolean; wrap: HTMLElement; right: HTMLElement; status?: HTMLElement; bar?: HTMLElement; sig?: string }
+interface TrackRowRefs { idx: number; track: TrackInfo; isDup: boolean; wrap: HTMLElement; right: HTMLElement; cb: HTMLInputElement; play: HTMLButtonElement; playSig?: string; status?: HTMLElement; bar?: HTMLElement; sig?: string }
 let trackRowRefs: TrackRowRefs[] = [];
 
 /** Show a track's download state on its row; skips rows whose state did not change. */
@@ -2172,7 +2167,7 @@ function syncTrackRowJob(r: TrackRowRefs) {
     status = document.createElement("span");
     status.className = `track-status-pill${job.stage === "done" ? " done" : job.stage === "error" ? " error" : " active"}`;
     if (job.stage === "done") status.textContent = "SAVED ✓";
-    else if (job.stage === "error") { status.textContent = "ERROR"; status.title = job.error || "Failed"; }
+    else if (job.stage === "error") { status.textContent = "ERROR"; status.title = job.error ? `${friendlyError(job.error).text}\n${job.error}` : "Failed"; }
     else if (job.stage === "queued") status.textContent = "QUEUED";
     else status.textContent = `${Math.round(job.progress)}%`;
   } else if (r.isDup) {
@@ -2201,6 +2196,18 @@ function syncTrackRowJob(r: TrackRowRefs) {
   r.bar.style.width = `${Math.max(4, Math.min(100, job.progress))}%`;
 }
 
+/** Play, pause or loading icon of a row's preview button. */
+function syncTrackRowPlay(r: TrackRowRefs) {
+  const isLoading = previewLoading && previewLoadingTrackId === r.track.id;
+  const isPlaying = previewTrackId === r.track.id && previewAudio !== null && !previewAudio.paused;
+  const sig = isLoading ? "loading" : isPlaying ? "playing" : "idle";
+  if (r.playSig === sig) return;
+  r.playSig = sig;
+  r.play.classList.toggle("playing", sig !== "idle");
+  if (isLoading) r.play.innerHTML = `<span class="spinner spinner-xs" style="border-color:rgba(231,138,83,0.25);border-top-color:var(--primary)"></span>`;
+  else r.play.textContent = isPlaying ? "❚❚" : "▶";
+}
+
 let plHideLong = false;
 let lastClickedPlIdx: number | null = null;
 let visiblePlIndices: number[] = [];
@@ -2212,7 +2219,8 @@ function syncPlaylistCount() {
   playlistSelectedCount.textContent = `${selectedTrackIndices.size} / ${total} selected${shown < total ? ` · ${shown} shown` : ""}`;
 }
 
-function renderTracklist() {
+/** Shows the current filter, selection and playback on the rows. `rebuild` is for changed tracks. */
+function renderTracklist(rebuild = false) {
   if (!resolved) return;
   if (resolved.duplicateCount > 0) {
     playlistDupBadge.textContent = `${resolved.duplicateCount} dup`;
@@ -2220,21 +2228,37 @@ function renderTracklist() {
   } else {
     playlistDupBadge.classList.add("hidden");
   }
+  if (rebuild || trackRowRefs[0]?.track !== resolved.tracks[0]) buildTrackRows();
+
+  const fq = playlistFilter.value.trim().toLowerCase();
+  visiblePlIndices = [];
+  trackRowRefs.forEach((r) => {
+    const { track, idx } = r;
+    const matches = !fq || track.title.toLowerCase().includes(fq) || track.artist.toLowerCase().includes(fq);
+    const visible = matches && !(plHideLong && track.durationMs > 600_000);
+    if (visible) visiblePlIndices.push(idx);
+    r.wrap.classList.toggle("hidden", !visible);
+    r.cb.checked = selectedTrackIndices.has(idx);
+    syncTrackRowPlay(r);
+    syncTrackRowJob(r);
+  });
+  tracklistEl.querySelector(".lib-empty")?.remove();
+  if (visiblePlIndices.length === 0) {
+    tracklistEl.appendChild(createEmptyState("No matching tracks.", "Clear Filter", () => {
+      playlistFilter.value = "";
+      if (plHideLong) $<HTMLButtonElement>("btn-pl-hide-long").click();
+      else renderTracklist();
+    }));
+  }
+  syncPlaylistCount();
+}
+
+function buildTrackRows() {
   tracklistEl.innerHTML = "";
   trackRowRefs = [];
-  visiblePlIndices = [];
-  const fq = playlistFilter.value.trim().toLowerCase();
-  resolved.tracks.forEach((track, idx) => {
-    if (fq && !track.title.toLowerCase().includes(fq) && !track.artist.toLowerCase().includes(fq)) {
-      return;
-    }
-    if (plHideLong && track.durationMs > 600_000) {
-      return;
-    }
-    visiblePlIndices.push(idx);
-    const isChecked = selectedTrackIndices.has(idx);
+  const rows = document.createDocumentFragment();
+  resolved!.tracks.forEach((track, idx) => {
     const isDup = track.duplicateStatus !== "none";
-    const isPlayingRow = previewTrackId === track.id && previewAudio !== null && !previewAudio.paused;
     const wrap = document.createElement("div");
     wrap.className = "track-item-wrap";
     const row = document.createElement("div");
@@ -2243,7 +2267,7 @@ function renderTracklist() {
     const cbLbl = document.createElement("label");
     cbLbl.className = "check-row";
     const cb = document.createElement("input");
-    cb.type = "checkbox"; cb.checked = isChecked;
+    cb.type = "checkbox";
     cb.disabled = !track.bestStream;
     cb.addEventListener("click", (ev) => {
       if (ev.shiftKey && lastClickedPlIdx !== null) {
@@ -2277,18 +2301,12 @@ function renderTracklist() {
     num.className = "track-num";
     num.textContent = String(idx + 1).padStart(2, "0");
 
-    // Inline Play/Pause button with crisp CSS spinner while loading!
-    const isLoadingRow = previewLoading && previewLoadingTrackId === track.id;
+    // Inline Play/Pause button, see syncTrackRowPlay
     const playBtn = document.createElement("button");
     playBtn.type = "button";
-    playBtn.className = `track-play-btn${isPlayingRow || isLoadingRow ? " playing" : ""}`;
+    playBtn.className = "track-play-btn";
+    playBtn.style.fontSize = "9px";
     playBtn.title = "Play / Pause preview to verify match";
-    if (isLoadingRow) {
-      playBtn.innerHTML = `<span class="spinner spinner-xs" style="border-color:rgba(231,138,83,0.25);border-top-color:var(--primary)"></span>`;
-    } else {
-      playBtn.textContent = isPlayingRow ? "❚❚" : "▶";
-      playBtn.style.fontSize = "9px";
-    }
     playBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (previewTrackId === track.id && previewAudio) {
@@ -2302,8 +2320,9 @@ function renderTracklist() {
         renderTracklist();
         return;
       }
-      playBtn.innerHTML = `<span class="spinner spinner-xs" style="border-color:rgba(231,138,83,0.25);border-top-color:var(--primary)"></span>`;
-      const audio = await ensurePreviewAudioLoaded(track, true);
+      const loading = ensurePreviewAudioLoaded(track, true);
+      renderTracklist();
+      const audio = await loading;
       if (audio) {
         pauseAllOtherPlayers("preview");
         if (vizAudioCtx?.state === "suspended") vizAudioCtx.resume().catch(() => {});
@@ -2315,7 +2334,7 @@ function renderTracklist() {
     let thumb: HTMLElement;
     if (track.artworkUrl) {
       const img = document.createElement("img");
-      img.className = "track-thumb"; img.src = track.artworkUrl; img.alt = "";
+      img.className = "track-thumb"; img.alt = ""; img.loading = "lazy"; img.src = track.artworkUrl;
       thumb = img;
     } else {
       thumb = document.createElement("div");
@@ -2346,12 +2365,10 @@ function renderTracklist() {
     row.append(cbLbl, num, playBtn, thumb, info, right);
     wrap.appendChild(row);
 
-    const refs: TrackRowRefs = { idx, track, isDup, wrap, right };
-    syncTrackRowJob(refs);
-    trackRowRefs.push(refs);
-    tracklistEl.appendChild(wrap);
+    trackRowRefs.push({ idx, track, isDup, wrap, right, cb, play: playBtn });
+    rows.appendChild(wrap);
   });
-  syncPlaylistCount();
+  tracklistEl.appendChild(rows);
 }
 
 function renderPreview() {
@@ -2474,12 +2491,24 @@ function renderPreview() {
       filenameInput.value = "Per-track title";
       filenameExt.classList.remove("hidden");
     }
-    renderTracklist();
+    renderTracklist(true);
   }
   updateDownloadButton();
   updateEstimatedFileSize();
   updateUpscaleWarning();
   syncAnalyzeButtonState();
+}
+
+function showUrlError(text: string, details = text) {
+  urlError.textContent = text;
+  urlError.title = details;
+  urlError.classList.remove("hidden");
+}
+
+/** The URL field holds plain text without any link: say so at once, without asking yt-dlp. */
+function rejectPlainText() {
+  supersedeResolve();
+  showUrlError(NOT_A_LINK);
 }
 
 async function loadLocalFilesToDeck(filePaths: string[]) {
@@ -2493,7 +2522,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
   urlError.classList.add("hidden");
   exportErrorEl.classList.add("hidden");
   clearRevealState();
-  showToast(`Loading ${valid.length} local files…`);
+  showToast(`Loading ${valid.length} local files…`, { key: "load-files" });
   try {
     const resolvedTracks: TrackInfo[] = [];
     let lastLoadedPath = valid[0];
@@ -2509,8 +2538,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
     }
     if (mySeq !== resolveSeq) return;
     if (resolvedTracks.length === 0) {
-      urlError.textContent = "None of the selected files could be loaded as audio/video.";
-      urlError.classList.remove("hidden");
+      showUrlError("None of the selected files could be loaded as audio/video.");
       return;
     }
     if (resolvedTracks.length === 1) {
@@ -2540,10 +2568,9 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
     btnUrlClear.classList.remove("hidden");
     switchTab("home");
     renderPreview();
-    showToast(`Loaded ${resolvedTracks.length} local files for batch conversion`);
+    showToast(`Loaded ${resolvedTracks.length} local files for batch conversion`, { type: "ok", key: "load-files" });
   } catch (err) {
-    urlError.textContent = String(err);
-    urlError.classList.remove("hidden");
+    showUrlError(friendlyError(err).text, String(err));
   }
 }
 
@@ -2570,8 +2597,7 @@ async function loadLocalFileToDeck(filePath: string) {
     switchTab("home");
     renderPreview();
   } catch (err) {
-    urlError.textContent = String(err);
-    urlError.classList.remove("hidden");
+    showUrlError(friendlyError(err).text, String(err));
   }
 }
 
@@ -2628,7 +2654,7 @@ function applySourceTags(t: TrackInfo, cand: SourceCandidate) {
 /** Put another recording into a finished file. BPM and key are measured again. */
 async function replaceFileAudio(path: string, cand: SourceCandidate, spec: string, replaced: string | null, normalize: boolean) {
   if (playingLibPath === path) stopLibraryAudio();
-  showToast("Replacing audio…");
+  showToast("Replacing audio…", { key: "replace-audio" });
   await invoke("replace_library_audio", { path, url: cand.url, normalize });
   await invoke("confirm_match", { spec, source: pickedMatch(cand), replaced });
   bpmKeyCache.delete(path);
@@ -2637,7 +2663,7 @@ async function replaceFileAudio(path: string, cand: SourceCandidate, spec: strin
   } catch (err) {
     showToast(`BPM & Key could not be measured: ${err}`, { type: "warn" });
   }
-  showToast(`Audio replaced: ${cand.channel}`, { type: "ok" });
+  showToast(`Audio replaced: ${cand.channel}`, { type: "ok", key: "replace-audio" });
   if (currentTab === "library") refreshLibrary();
 }
 
@@ -2755,6 +2781,36 @@ function updateExportProgressFromQueue() {
 }
 
 let resolveSeq = 0;
+/** Playlist trims that already went into an export, so replacing them needs no question. */
+let exportedEdits = "";
+const editedTracks = () => [...playlistTrackEdits].filter(([, e]) => Object.values(e).some((v) => v !== undefined)).map(([idx]) => idx);
+const playlistEditsState = () => JSON.stringify(editedTracks().map((idx) => [idx, playlistTrackEdits.get(idx)]));
+
+/** Every paste ends here, also Ctrl+V outside the URL field. False when there is nothing to open. */
+function takePaste(text: string): boolean {
+  const label = chkPasteTracklist.checked ? takeTracklist(text) : null;
+  const urls = label ? [] : linksInText(text);
+  if (!label && urls.length === 0) return false;
+  openPasted(label ?? urls.join(" "));
+  return true;
+}
+
+async function openPasted(input: string) {
+  saveActivePlaylistEdits();
+  const edits = playlistEditsState();
+  if (edits !== "[]" && edits !== exportedEdits) {
+    const ok = await confirmDialog({
+      title: "Replace This Playlist?",
+      detail: "You trimmed tracks of this playlist and did not export them. The new one removes these changes.",
+      confirmLabel: "Replace",
+    });
+    if (!ok) return;
+  }
+  if (currentTab !== "home") switchTab("home");
+  urlInput.value = input;
+  btnUrlClear.classList.remove("hidden");
+  await handleResolve();
+}
 
 /** Invalidate a pending URL resolve (its own cleanup is skipped once superseded). */
 function supersedeResolve(): number {
@@ -2765,10 +2821,16 @@ function supersedeResolve(): number {
 }
 
 async function handleResolve() {
-  const raw = urlInput.value.trim();
+  let raw = urlInput.value.trim();
   if (!raw) return;
   // "4 local files loaded" is a label, not a link
   if (resolved && resolved.kind !== "track" && raw === lastResolvedRawInput && isLocalDeck()) return;
+  if (/^[a-z]:\\/i.test(raw)) return loadLocalFileToDeck(raw);
+  const songText = chkPasteTracklist.checked ? songTextOf(raw) : null;
+  const multiUrls = songText ? [] : linksInText(raw);
+  if (!songText && multiUrls.length === 0) return rejectPlainText();
+  // Shows the https:// that was missing
+  if (!songText && toLink(raw)) urlInput.value = raw = multiUrls[0];
   const mySeq = ++resolveSeq;
   urlError.classList.add("hidden");
   exportErrorEl.classList.add("hidden");
@@ -2778,9 +2840,6 @@ async function handleResolve() {
   resolveSpinner.classList.remove("hidden");
 
   try {
-    const multiUrls = extractUrlsFromText(raw);
-    const songs = chkPasteTracklist.checked ? await resolveTracklist(raw, folderInput.value, chkSubfolder.checked) : null;
-    if (mySeq !== resolveSeq) return;
     let res: ResolveResult;
 
     if (multiUrls.length >= 2) {
@@ -2789,6 +2848,7 @@ async function handleResolve() {
       let totalDups = 0;
       let firstArt: string | undefined;
       let failedCount = 0;
+      let firstError = "";
       let missing = 0;
 
       const results = await Promise.allSettled(
@@ -2813,10 +2873,11 @@ async function handleResolve() {
           }
         } else {
           failedCount++;
+          firstError ||= String(r.reason);
         }
       }
       if (allTracks.length === 0) {
-        throw new Error(`Could not resolve any of the ${multiUrls.length} URLs.`);
+        throw firstError;
       }
       if (failedCount > 0) {
         showToast(`Resolved ${allTracks.length} tracks (${failedCount} link${failedCount > 1 ? "s" : ""} failed)`);
@@ -2831,11 +2892,12 @@ async function handleResolve() {
         duplicateCount: totalDups,
         missingCount: missing,
       };
-    } else if (songs) {
-      res = songs;
+    } else if (songText) {
+      res = await resolveTracklist(songText, folderInput.value, chkSubfolder.checked);
+      if (mySeq !== resolveSeq) return;
     } else {
       res = await invoke<ResolveResult>("resolve_url", {
-        url: multiUrls[0] || raw,
+        url: multiUrls[0],
         outputDir: folderInput.value,
         smartArtistSplit: chkSmartSplit.checked,
         createPlaylistSubfolder: chkSubfolder.checked,
@@ -2870,8 +2932,7 @@ async function handleResolve() {
     renderPreview();
   } catch (err) {
     if (mySeq !== resolveSeq) return;
-    urlError.textContent = String(err);
-    urlError.classList.remove("hidden");
+    showUrlError(friendlyError(err).text, String(err));
   } finally {
     if (mySeq === resolveSeq) {
       btnResolve.disabled = false;
@@ -3719,6 +3780,8 @@ function sortLibraryBy(tracks: LibraryTrack[], value: (t: LibraryTrack) => numbe
 }
 
 function renderLibraryList() {
+  const focusedRow = document.activeElement?.matches(".lib-select-cb input") ? document.activeElement.closest(".lib-item") : null;
+  const focusedPath = focusedRow && [...libRowEls].find(([, { row }]) => row === focusedRow)?.[0];
   libCountEl.textContent = String(libraryTracks.length);
   libRowObserver.disconnect();
   libListEl.innerHTML = "";
@@ -3812,11 +3875,22 @@ function renderLibraryList() {
 
   if (filtered.length === 0 && matchingFolders.length === 0) {
     if (libLoadError) {
-      libListEl.innerHTML = `<div class="lib-empty"></div>`;
-      (libListEl.firstElementChild as HTMLElement).textContent = `Can't read this folder: ${libLoadError}`;
-      return;
+      const failed = createEmptyState("Could not open this folder.", "Retry", refreshLibrary);
+      failed.title = libLoadError;
+      libListEl.appendChild(failed);
+    } else if (q) {
+      libListEl.appendChild(createEmptyState("No matching tracks or folders.", "Clear Search", () => {
+        libSearchInput.value = "";
+        renderLibraryList();
+      }));
+    } else if (libFilterExt !== "all" || harmonicFilterKey) {
+      libListEl.appendChild(createEmptyState("No matching tracks.", "Show All", () => {
+        clearLibraryFilters();
+        renderLibraryList();
+      }));
+    } else {
+      libListEl.innerHTML = `<div class="lib-empty">This folder is empty.</div>`;
     }
-    libListEl.innerHTML = `<div class="lib-empty">${q || libFilterExt !== "all" ? "No matching tracks or folders." : "This folder is empty."}</div>`;
     return;
   }
 
@@ -3916,6 +3990,8 @@ function renderLibraryList() {
       }
       lastClickedLibIdx = rowIdx;
       syncLibrarySelection();
+      // Space on the checkbox itself: the browser takes its change back after preventDefault
+      if (e.target === cb) setTimeout(() => { cb.checked = selectedLibPaths.has(item.path); });
     });
     cbWrap.append(cb, cbBox);
     row.appendChild(cbWrap);
@@ -4084,6 +4160,7 @@ function renderLibraryList() {
     appendUpTo(libRowsShown);
   };
   appendUpTo(libRowsShown);
+  if (focusedPath) libRowEls.get(focusedPath)?.row.querySelector<HTMLInputElement>(".lib-select-cb input")?.focus({ preventScroll: true });
 }
 
 function stopLibraryTrimAudio() {
@@ -4293,43 +4370,97 @@ async function openOnboardingModal() {
   });
   obAutoBpmKey.checked = chkAutoBpmKey.checked;
   obNormalize.checked = chkNormalize.checked;
-  obDetectedBrowserId = "";
-  obCookiesRow.classList.add("hidden");
-  invoke<{ id: string; label: string }[]>("detect_installed_browsers")
-    .then((browsers) => {
-      if (browsers && browsers.length > 0) {
-        const cur = selectYtCookies.value;
-        const match = browsers.find((b) => b.id === cur) || browsers[0];
-        obDetectedBrowserId = match.id;
-        obYtCookies.checked = Boolean(cur);
-        obYtCookiesLabel.innerHTML = `YouTube 18+ Cookies <span class="mono-dim">(${match.label})</span>`;
-        obCookiesRow.classList.remove("hidden");
-      }
-    })
-    .catch(() => {});
+  btnObStart.disabled = true;
+  btnObStart.textContent = "GET STARTED →";
+  btnObSkip.classList.add("hidden");
   obFfStatus.textContent = "Checking engines…";
-  btnObInstallFf.classList.add("hidden");
   onboardingModal.classList.remove("hidden");
+  if (enginesInstalling) return showObInstalling();
+  obMissing = [];
   try {
     const deps = await invoke<CoreDepsInfo>("get_core_dependencies");
-    const hasFf = Boolean(deps.ffmpegVersion);
-    const hasYt = Boolean(deps.ytdlpVersion);
-    if (hasFf && hasYt) {
-      obFfStatus.textContent = `FFmpeg + yt-dlp v${deps.ytdlpVersion} Ready`;
-      btnObInstallFf.classList.add("hidden");
-    } else {
-      const missing: string[] = [];
-      if (!hasFf) missing.push("FFmpeg");
-      if (!hasYt) missing.push("yt-dlp");
-      obFfStatus.textContent = `Missing: ${missing.join(" & ")}`;
-      btnObInstallFf.textContent = "Install Engines";
-      btnObInstallFf.disabled = false;
-      btnObInstallFf.classList.remove("hidden");
-    }
+    if (!deps.ffmpegVersion) obMissing.push("FFmpeg");
+    if (!deps.ytdlpVersion) obMissing.push("yt-dlp");
+    obFfStatus.textContent = obMissing.length > 0 ? `Missing: ${obMissing.join(" & ")}` : `FFmpeg + yt-dlp v${deps.ytdlpVersion} Ready`;
   } catch {
-    obFfStatus.textContent = "Install FFmpeg & yt-dlp";
-    btnObInstallFf.textContent = "Install Engines";
-    btnObInstallFf.classList.remove("hidden");
+    obMissing = ["FFmpeg", "yt-dlp"];
+    obFfStatus.textContent = "FFmpeg & yt-dlp could not be checked";
+  }
+  btnObStart.disabled = false;
+  if (obMissing.length > 0) {
+    btnObStart.textContent = "INSTALL & START";
+    btnObSkip.classList.remove("hidden");
+  }
+}
+
+/** Engines the wizard still has to install. */
+let obMissing: string[] = [];
+let enginesInstalling = false;
+
+function showObInstalling() {
+  btnObStart.disabled = true;
+  btnObStart.textContent = "INSTALLING…";
+  btnObSkip.classList.remove("hidden");
+}
+
+/** Save the choices and leave the wizard. "Ready" is said only when every engine is there. */
+async function closeOnboarding(ready: boolean) {
+  onboardingModal.classList.add("hidden");
+  folderInput.value = obFolder.value;
+  showLibraryPath(obFolder.value);
+  selectFormat.value = obSelectedFmt;
+  selectQuality.value = obSelectedQ;
+  selectEncodingSpeed.value = obSelectedSpeed;
+  chkAutoBpmKey.checked = obAutoBpmKey.checked;
+  chkNormalize.checked = obNormalize.checked;
+  chkNormalizeSettings.checked = obNormalize.checked;
+  syncFormatButtonsUI();
+  if (config) config.onboardingCompleted = true;
+  await persistConfig();
+  await refreshLibrary();
+  if (ready) showToast("Phazmo ready");
+}
+
+async function installAndStart() {
+  enginesInstalling = true;
+  showObInstalling();
+  try {
+    if (obMissing.includes("FFmpeg")) {
+      obFfStatus.textContent = "Downloading FFmpeg… 0%";
+      await installFfmpeg();
+      obMissing = obMissing.filter((name) => name !== "FFmpeg");
+    }
+    if (obMissing.includes("yt-dlp")) {
+      obFfStatus.textContent = "Downloading yt-dlp…";
+      await invoke<string>("update_ytdlp_now");
+    }
+    obMissing = [];
+    if (onboardingModal.classList.contains("hidden")) showToast("FFmpeg & yt-dlp installed", { type: "ok" });
+    else await closeOnboarding(true);
+  } catch (err) {
+    obFfStatus.textContent = friendlyError(err).text;
+    obFfStatus.title = String(err);
+    btnObStart.disabled = false;
+    btnObStart.textContent = "TRY AGAIN";
+  } finally {
+    enginesInstalling = false;
+  }
+}
+
+/** Used by the wizard and by the bar at the top, which shows the progress in both cases. */
+async function installFfmpeg() {
+  btnInstallFfmpeg.disabled = true;
+  btnInstallFfmpeg.textContent = "Downloading…";
+  ffmpegProgressTrack.classList.remove("hidden");
+  try {
+    await invoke("install_ffmpeg");
+    await refreshFfmpegStatus();
+  } catch (err) {
+    ffmpegBannerMsg.textContent = friendlyError(err).text;
+    ffmpegBannerMsg.title = String(err);
+    btnInstallFfmpeg.disabled = false;
+    btnInstallFfmpeg.textContent = "Retry";
+    throw err;
   }
 }
 
@@ -4393,6 +4524,7 @@ async function switchTab(tab: "home" | "library" | "settings") {
   navHome.classList.toggle("active", tab === "home");
   navLibrary.classList.toggle("active", tab === "library");
   navSettings.classList.toggle("active", tab === "settings");
+  placeToasts();
   if (tab === "library") await refreshLibrary();
   else {
     watchLibraryFolder();
@@ -4438,6 +4570,7 @@ function enhanceCustomSelects() {
       if (e.key === "Escape" && activeDmMenu) closeActiveDmMenu();
     });
     window.addEventListener("resize", closeActiveDmMenu);
+    window.addEventListener("resize", placeToasts);
   }
 
   document.querySelectorAll<HTMLSelectElement>("select.studio-select, select.fade-select").forEach((sel) => {
@@ -4494,6 +4627,7 @@ function enhanceCustomSelects() {
           sel.dispatchEvent(new Event("change", { bubbles: true }));
           refresh();
           closeActiveDmMenu();
+          if (ev.detail === 0) btn.focus();
         });
         menu.appendChild(item);
       });
@@ -4511,6 +4645,18 @@ function enhanceCustomSelects() {
 
       btn.classList.add("is-open");
       activeDmMenu = { el: menu, btn };
+
+      // Opened with the keyboard: arrows move, Enter picks, Escape or Tab goes back to the button
+      const opts = Array.from(menu.querySelectorAll<HTMLButtonElement>(".dm-select-opt"));
+      menu.addEventListener("keydown", (ev) => {
+        const step = ev.key === "ArrowDown" ? 1 : ev.key === "ArrowUp" ? -1 : 0;
+        if (!step && ev.key !== "Escape" && ev.key !== "Tab") return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (step) opts[(opts.indexOf(document.activeElement as HTMLButtonElement) + step + opts.length) % opts.length].focus();
+        else { closeActiveDmMenu(); btn.focus(); }
+      });
+      if (e.detail === 0) (opts.find((o) => o.classList.contains("is-selected")) ?? opts[0])?.focus();
     });
   });
 }
@@ -4547,6 +4693,23 @@ const queueHost: QueueHost = {
   },
   showToast, playLibraryTrack, canPickSource, matchSpecOf, matchLengthOf, pickedMatch, useSourceForTrack, replaceFileAudio, openSourcePicker,
 };
+
+const isTextField = (el: Element | null) =>
+  el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ||
+  (el instanceof HTMLInputElement && !["checkbox", "range", "button"].includes(el.type));
+
+const isModalOpen = () => document.querySelector(".spek-modal:not(.hidden)") !== null;
+
+/** Short text with one button that leads out of an empty list. */
+function createEmptyState(text: string, button: string, run: () => void): HTMLDivElement {
+  const el = document.createElement("div");
+  el.className = "lib-empty";
+  const btn = document.createElement("button");
+  btn.type = "button"; btn.className = "btn-sec btn-xs"; btn.textContent = button;
+  btn.addEventListener("click", run);
+  el.append(text, btn);
+  return el;
+}
 
 async function init() {
   config = await invoke<AppConfig>("get_config");
@@ -4594,7 +4757,9 @@ async function init() {
       for (const b of browsers) {
         const opt = document.createElement("option");
         opt.value = b.id;
-        opt.textContent = b.label;
+        // Newer Chrome, Edge and Brave encrypt cookies so that yt-dlp usually cannot read them
+        const note = b.id.startsWith("firefox") ? " · Recommended" : ["chrome", "edge", "brave"].includes(b.id) ? " · May not work" : "";
+        opt.textContent = b.label + note;
         selectYtCookies.appendChild(opt);
       }
       if (
@@ -5003,47 +5168,8 @@ async function init() {
       document.querySelectorAll<HTMLButtonElement>(".ob-speed").forEach((b) => b.classList.toggle("active", b === btn));
     });
   });
-  btnObInstallFf.addEventListener("click", async () => {
-    btnObInstallFf.disabled = true;
-    btnObInstallFf.textContent = "Installing…";
-    try {
-      const st = await invoke<FfmpegStatus>("check_ffmpeg");
-      if (!st.available) {
-        obFfStatus.textContent = "Downloading FFmpeg…";
-        await invoke("install_ffmpeg");
-        await refreshFfmpegStatus();
-      }
-      obFfStatus.textContent = "Downloading yt-dlp…";
-      const ytVer = await invoke<string>("update_ytdlp_now");
-      obFfStatus.textContent = `FFmpeg + yt-dlp v${ytVer} Ready`;
-      btnObInstallFf.classList.add("hidden");
-      showToast("FFmpeg & yt-dlp installed");
-    } catch (e) {
-      obFfStatus.textContent = `Install failed: ${e}`;
-      btnObInstallFf.disabled = false;
-      btnObInstallFf.textContent = "Retry";
-    }
-  });
-  btnObStart.addEventListener("click", async () => {
-    folderInput.value = obFolder.value;
-    showLibraryPath(obFolder.value);
-    selectFormat.value = obSelectedFmt;
-    selectQuality.value = obSelectedQ;
-    selectEncodingSpeed.value = obSelectedSpeed;
-    chkAutoBpmKey.checked = obAutoBpmKey.checked;
-    chkNormalize.checked = obNormalize.checked;
-    chkNormalizeSettings.checked = obNormalize.checked;
-    if (obDetectedBrowserId) {
-      selectYtCookies.value = obYtCookies.checked ? obDetectedBrowserId : "";
-    }
-    syncFormatButtonsUI();
-    enhanceCustomSelects();
-    config.onboardingCompleted = true;
-    await persistConfig();
-    onboardingModal.classList.add("hidden");
-    await refreshLibrary();
-    showToast("Phazmo ready");
-  });
+  btnObStart.addEventListener("click", () => (obMissing.length > 0 ? installAndStart() : closeOnboarding(true)));
+  btnObSkip.addEventListener("click", () => closeOnboarding(false));
 
   const renderInlineMarkdown = (parent: HTMLElement, text: string) => {
     // Safely render **bold** and `code` spans via textContent (zero innerHTML XSS)
@@ -5410,11 +5536,9 @@ function openBatchTagsModal() {
     localStorage.setItem("phazmo_shuffle", shuffleEnabled ? "1" : "0");
     if (shuffleEnabled) {
       rebuildShuffleQueue(playingLibPath);
-      showToast(`Shuffle ON (${shuffleQueue.length} tracks queued)`);
     } else {
       shuffleQueue = [];
       shufflePos = -1;
-      showToast("Shuffle OFF");
     }
     syncShuffleLoopUI();
   });
@@ -5422,7 +5546,6 @@ function openBatchTagsModal() {
     loopMode = loopMode === "off" ? "all" : loopMode === "all" ? "one" : "off";
     localStorage.setItem("phazmo_loop", loopMode);
     syncShuffleLoopUI();
-    showToast(loopMode === "one" ? "Loop: Single Track" : loopMode === "all" ? "Loop: All Tracks" : "Loop: Off");
   });
 
   btnMiniPrev.addEventListener("click", () => playAdjacentLibraryTrack(-1));
@@ -5539,24 +5662,21 @@ function openBatchTagsModal() {
   let plFilterTimer: number | undefined;
   playlistFilter.addEventListener("input", () => {
     window.clearTimeout(plFilterTimer);
-    plFilterTimer = window.setTimeout(renderTracklist, 100);
+    plFilterTimer = window.setTimeout(() => renderTracklist(), 100);
   });
 
   bindQueue(queueHost);
+  bindReport(showToast);
 
   await listen<FfmpegDownloadEvent>("ffmpeg-download", (ev) => {
     ffmpegBannerMsg.textContent = ev.payload.message;
     ffmpegProgressFill.style.width = `${ev.payload.progress}%`;
+    if (enginesInstalling) obFfStatus.textContent = `Downloading FFmpeg… ${Math.round(ev.payload.progress)}%`;
   });
 
   await listenToQueue();
 
-  btnInstallFfmpeg.addEventListener("click", async () => {
-    btnInstallFfmpeg.disabled = true; btnInstallFfmpeg.textContent = "Downloading…";
-    ffmpegProgressTrack.classList.remove("hidden");
-    try { await invoke("install_ffmpeg"); await refreshFfmpegStatus(); }
-    catch (e) { ffmpegBannerMsg.textContent = `FFmpeg error: ${e}`; btnInstallFfmpeg.disabled = false; btnInstallFfmpeg.textContent = "Retry"; }
-  });
+  btnInstallFfmpeg.addEventListener("click", () => { installFfmpeg().catch(() => {}); });
 
   btnResolve.addEventListener("click", handleResolve);
   urlInput.addEventListener("input", () => {
@@ -5573,31 +5693,15 @@ function openBatchTagsModal() {
   });
   urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") handleResolve(); });
   urlInput.addEventListener("paste", (e) => {
-    const pasted = e.clipboardData?.getData("text")?.trim() ?? "";
-    const label = chkPasteTracklist.checked ? takeTracklist(pasted) : null;
-    if (label) {
-      e.preventDefault();
-      urlInput.value = label;
-      btnUrlClear.classList.remove("hidden");
-      handleResolve();
-      return;
-    }
-    const urls = extractUrlsFromText(pasted);
-    if (urls.length >= 1) {
-      e.preventDefault();
-      const joined = urls.join(" ");
-      urlInput.value = joined;
-      btnUrlClear.classList.remove("hidden");
-      handleResolve();
-    }
+    if (takePaste(e.clipboardData?.getData("text") ?? "")) e.preventDefault();
   });
 
   // Drag & Drop of Spotify playlists / albums / tracks & web links directly from Spotify Desktop or any browser!
   const normalizeDraggedUrl = (raw: string): string | null => {
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const spUri = trimmed.match(/spotify:(track|playlist|album):([A-Za-z0-9]+)/i);
-    if (spUri) return `https://open.spotify.com/${spUri[1].toLowerCase()}/${spUri[2]}`;
+    const spUri = trimmed.match(/spotify:(track|playlist|album):[A-Za-z0-9]+/i);
+    if (spUri) return toLink(spUri[0]);
     const httpMatch = trimmed.match(/https?:\/\/[^\s"'<>]+/i);
     if (httpMatch && isSupportedStreamingUrl(httpMatch[0])) return httpMatch[0];
     return null;
@@ -5923,7 +6027,7 @@ function openBatchTagsModal() {
       { label: "Switch Format → FLAC Lossless", sub: "Format", run: () => { selectFormat.value = "flac"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
       { label: "Switch Format → OPUS Original", sub: "Format", run: () => { selectFormat.value = "opus"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
       { label: "Switch Format → WAV 24-bit (DAW)", sub: "Format", run: () => { selectFormat.value = "wav"; selectQuality.value = "best"; syncFormatButtonsUI(); persistConfig(); } },
-      { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`); } },
+      { label: "Toggle Normalize (-14 LUFS)", sub: "Audio", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; persistConfig(); showToast(`Normalize: ${chkNormalize.checked ? "ON" : "OFF"}`, { key: "normalize" }); } },
       { label: "Open Phazmo Beam (Wi-Fi Sync)", sub: "Library", run: () => { switchTab("library"); btnBeamLib.click(); } },
       { label: "Export Library Playlist (.m3u8 / Rekordbox XML)", sub: "Library", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
       { label: "Run Ghost Sync Now", sub: "Sync", run: () => { btnGhostSyncNow.click(); } },
@@ -6326,6 +6430,11 @@ function openBatchTagsModal() {
       }
       settingsEmptyEl?.classList.toggle("hidden", visibleAccs > 0 || !q);
     });
+    $<HTMLButtonElement>("btn-settings-clear").addEventListener("click", () => {
+      settingsSearchInput.value = "";
+      settingsSearchInput.dispatchEvent(new Event("input"));
+      settingsSearchInput.focus();
+    });
   }
   rangeConcurrency.addEventListener("input", () => { concurrencyVal.textContent = rangeConcurrency.value; });
   rangeConcurrency.addEventListener("change", persistConfig);
@@ -6341,7 +6450,18 @@ function openBatchTagsModal() {
   bindDeckTime(trimStartLabel, "start");
   bindDeckTime(trimEndLabel, "end");
 
-  // Global & Deck Keyboard Shortcuts (Escape, Space, Ctrl+V, I, O)
+  // Is the focus moved with Tab or with the mouse? Decides about the focus ring and the Space key
+  window.addEventListener("keydown", (e) => { if (e.key === "Tab") document.body.classList.add("keyboard-nav"); }, true);
+  window.addEventListener("pointerdown", () => document.body.classList.remove("keyboard-nav"), true);
+
+  // Ctrl+V anywhere outside a text field. The clipboard is read only by this paste event
+  document.addEventListener("paste", (e) => {
+    if (isTextField(document.activeElement) || isModalOpen() || !queueDrawer.classList.contains("hidden")) return;
+    e.preventDefault();
+    if (!takePaste(e.clipboardData?.getData("text") ?? "")) showToast("No link in clipboard", { type: "info" });
+  });
+
+  // Global & Deck Keyboard Shortcuts (Escape, Space, I, O)
   window.addEventListener("keydown", async (e) => {
     // 1. Escape closes any open modal or Queue Drawer first (even when typing inside a modal input)
     if (e.key === "Escape") {
@@ -6370,7 +6490,7 @@ function openBatchTagsModal() {
       }
       if (!onboardingModal.classList.contains("hidden")) {
         e.preventDefault();
-        onboardingModal.classList.add("hidden");
+        closeOnboarding(false);
         return;
       }
       if (!updateModal.classList.contains("hidden")) {
@@ -6398,6 +6518,12 @@ function openBatchTagsModal() {
         chaptersModal.classList.add("hidden");
         return;
       }
+      const reportModal = $<HTMLDivElement>("report-modal");
+      if (!reportModal.classList.contains("hidden")) {
+        e.preventDefault();
+        reportModal.classList.add("hidden");
+        return;
+      }
       const gsModal = document.getElementById("ghost-sync-modal");
       if (gsModal && !gsModal.classList.contains("hidden")) {
         e.preventDefault();
@@ -6412,22 +6538,12 @@ function openBatchTagsModal() {
     }
 
     const active = document.activeElement;
-    const typing = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement;
+    const typing = isTextField(active);
+    const anyModalOpen = isModalOpen();
 
-    const gsModalEl = document.getElementById("ghost-sync-modal");
-    const anyModalOpen =
-      !trimModal.classList.contains("hidden") ||
-      !tagsModal.classList.contains("hidden") ||
-      !spekModal.classList.contains("hidden") ||
-      !batchTagsModal.classList.contains("hidden") ||
-      !onboardingModal.classList.contains("hidden") ||
-      !updateModal.classList.contains("hidden") ||
-      !sourceModal.classList.contains("hidden") ||
-      isBeamOpen() ||
-      !cmdModal.classList.contains("hidden") ||
-      !chaptersModal.classList.contains("hidden") ||
-      !confirmModal.classList.contains("hidden") ||
-      Boolean(gsModalEl && !gsModalEl.classList.contains("hidden"));
+    // A control reached with Tab handles its own keys; after a mouse click Space still plays music
+    if ((e.key === " " || e.key === "Enter") && !typing && active !== document.body && document.body.classList.contains("keyboard-nav")) return;
+    if (e.key.startsWith("Arrow") && active instanceof HTMLInputElement && active.type === "range") return;
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
@@ -6448,19 +6564,6 @@ function openBatchTagsModal() {
         toggleTrimLoop();
         return;
       }
-    }
-
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && currentTab === "home" && !typing && !anyModalOpen) {
-      e.preventDefault();
-      try {
-        const clip = (await invoke<string>("read_clipboard")).trim();
-        if (isSupportedStreamingUrl(clip)) {
-          urlInput.value = clip;
-          btnUrlClear.classList.remove("hidden");
-          await handleResolve();
-        }
-      } catch {}
-      return;
     }
 
     if (typing) return;
@@ -6696,7 +6799,9 @@ function openBatchTagsModal() {
     });
     const isLocal = list.tracks.every((t) => localPathOf(t) !== null);
     const order = playlistTitle && chkSubfolder.checked && !isLocal ? playlistOrder(list.tracks) : undefined;
-    await queueExport(newItems, playlistTitle, order);
+    if ((await queueExport(newItems, playlistTitle, order)) && editedTracks().every((idx) => indices.includes(idx))) {
+      exportedEdits = playlistEditsState();
+    }
   });
 
   // --- v0.6.0 Wiring: Harmonic Filter, Bulk BPM, Export Playlist, Auto-ID, Docked Player, Ghost Sync Manager & Queue Persistence ---

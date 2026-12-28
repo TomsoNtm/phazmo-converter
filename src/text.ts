@@ -36,6 +36,25 @@ export function extractUrlsFromText(raw: string): string[] {
   return out;
 }
 
+/** The address in a text that is one link: opens spotify: links and adds a missing https://. */
+export function toLink(text: string): string | null {
+  const s = text.trim();
+  const spotify = /^spotify:(track|playlist|album):([A-Za-z0-9]+)$/i.exec(s);
+  if (spotify) return `https://open.spotify.com/${spotify[1].toLowerCase()}/${spotify[2]}`;
+  if (/^https?:\/\/\S+$/i.test(s)) return s;
+  if (!/^(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$/i.test(s)) return null;
+  // "mr.kitty" alone is a name, not an address
+  const link = `https://${s}`;
+  return /^www\.|\//i.test(s) || isSupportedStreamingUrl(`${link}/`) ? link : null;
+}
+
+/** Every link in a pasted text. */
+export function linksInText(text: string): string[] {
+  const urls = extractUrlsFromText(text);
+  if (urls.length > 0) return urls;
+  return text.split(/\s+/).map(toLink).filter((u) => u !== null);
+}
+
 export function sanitizeFilenameClient(name: string): string {
   return name.replace(/[<>:"/\\|?*]/g, "_").replace(/\s+/g, " ").trim().replace(/\.+$/, "").trim();
 }

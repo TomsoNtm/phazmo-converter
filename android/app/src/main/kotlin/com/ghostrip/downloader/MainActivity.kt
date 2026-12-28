@@ -5,6 +5,7 @@ import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -69,6 +70,7 @@ class MainActivity : ComponentActivity() {
         )
 
         requestRuntimePermissionsIfNeeded()
+        if (savedInstanceState == null) openSharedBeam(intent)
 
         setContent {
             GhostRipTheme {
@@ -78,6 +80,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openSharedBeam(intent)
+    }
+
+    /** A Beam address from Share -> Phazmo. */
+    private fun openSharedBeam(intent: Intent?) {
+        // The recent apps list starts the activity with the old intent again
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        intent.getStringExtra(EXTRA_BEAM_ADDRESS)?.let(viewModel::openBeam)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -189,5 +203,9 @@ class MainActivity : ComponentActivity() {
             doOnEnd { onComplete() }
             start()
         }
+    }
+
+    companion object {
+        const val EXTRA_BEAM_ADDRESS = "extra_beam_address"
     }
 }

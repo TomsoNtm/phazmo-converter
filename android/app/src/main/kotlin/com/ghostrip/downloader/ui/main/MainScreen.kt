@@ -11,6 +11,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import android.text.format.Formatter
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -30,6 +31,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +50,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -99,14 +103,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostrip.downloader.R
+import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.data.LibraryTrackItem
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.JobStatus
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
@@ -135,6 +142,7 @@ import kotlin.math.sin
 private val BG_ASCII_CHARS = charArrayOf('.', ':', '-', '+', '=')
 private val CD_RAMP = " .:-=+*#%@".toCharArray()
 private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} - {artist}")
+private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
 private val COVER_CACHE = LruCache<String, ImageBitmap>(48)
 
 @Composable
@@ -287,7 +295,7 @@ fun MainScreen(
                     )
                     AppTab.LIBRARY -> LibraryTab(
                         tracks = state.libraryTracks,
-                        folderLabel = state.customFolderLabel ?: "Music/Phazmo",
+                        folderLabel = state.customFolderLabel?.takeIf { state.customFolderAvailable } ?: AppPrefs.DEFAULT_FOLDER,
                         onRefresh = viewModel::refreshLibrary,
                         onOpenAudio = ::openAudio,
                     )
@@ -425,6 +433,36 @@ fun MainScreen(
                             color = if (state.engineInitError != null) DangerRed else FgNormal,
                             fontSize = 13.sp,
                         )
+                        state.engineVersion?.let { version ->
+                            val age = version.ageDays
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = if (age != null) {
+                                    stringResource(R.string.engine_version_age, version.name, age)
+                                } else {
+                                    stringResource(R.string.engine_version, version.name)
+                                },
+                                color = FgBright,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            if (age != null && age > OLD_ENGINE_DAYS) {
+                                Text(
+                                    text = stringResource(R.string.engine_version_old),
+                                    color = AccentOrange,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (version.isUpdated) {
+                                TextButton(
+                                    enabled = !state.updatingYtDlp,
+                                    onClick = viewModel::restoreBuiltInYtDlp,
+                                    contentPadding = PaddingValues(0.dp),
+                                ) {
+                                    Text(stringResource(R.string.engine_restore), color = FgMuted, fontSize = 12.sp)
+                                }
+                            }
+                        }
                         if (state.statusBanner != null) {
                             Spacer(Modifier.height(8.dp))
                             Text(
@@ -458,6 +496,115 @@ fun MainScreen(
                 },
             )
         }
+
+        state.beam?.let { beam ->
+            BeamDialog(
+                beam = beam,
+                onAddressChange = viewModel::onBeamAddressChange,
+                onPinChange = viewModel::onBeamPinChange,
+                onCheck = viewModel::checkBeam,
+                onSaveAll = viewModel::acceptBeam,
+                onClose = viewModel::closeBeam,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BeamDialog(
+    beam: BeamUiState,
+    onAddressChange: (String) -> Unit,
+    onPinChange: (String) -> Unit,
+    onCheck: () -> Unit,
+    onSaveAll: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val count = beam.trackCount
+    AlertDialog(
+        onDismissRequest = onClose,
+        containerColor = Color(0xFF18181D),
+        title = {
+            Text(text = stringResource(R.string.beam_title), color = FgBright, fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Column {
+                if (count != null) {
+                    Text(
+                        text = stringResource(
+                            R.string.beam_summary,
+                            count,
+                            Formatter.formatShortFileSize(LocalContext.current, beam.totalBytes),
+                        ),
+                        color = FgBright,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(R.string.beam_skip_hint), color = FgNormal, fontSize = 13.sp)
+                } else {
+                    Text(stringResource(R.string.beam_hint), color = FgNormal, fontSize = 13.sp)
+                    Spacer(Modifier.height(10.dp))
+                    BeamTextField(beam.address, onAddressChange, stringResource(R.string.beam_address), KeyboardType.Uri)
+                    if (beam.needsPin) {
+                        Spacer(Modifier.height(8.dp))
+                        BeamTextField(beam.pin, onPinChange, stringResource(R.string.beam_pin), KeyboardType.Number)
+                    }
+                }
+                if (beam.error != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(stringResource(beam.error), color = DangerRed, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !beam.loading && count != 0 && beam.address.isNotBlank(),
+                onClick = if (count != null) onSaveAll else onCheck,
+            ) {
+                Text(
+                    text = stringResource(
+                        when {
+                            beam.loading -> R.string.beam_connecting
+                            count != null -> R.string.beam_save_all
+                            else -> R.string.beam_connect
+                        },
+                    ),
+                    color = AccentOrange,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose) {
+                Text(stringResource(R.string.btn_cancel), color = FgMuted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun BeamTextField(value: String, onValueChange: (String) -> Unit, hint: String, keyboardType: KeyboardType) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(RecessedDark)
+            .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty()) {
+            Text(text = hint, color = FgMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = FgBright, fontSize = 12.sp, fontFamily = FontFamily.Monospace),
+            cursorBrush = SolidColor(AccentOrange),
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
@@ -754,6 +901,24 @@ private fun DownloaderTab(
 
         Spacer(Modifier.height(10.dp))
 
+        OutlinedButton(
+            onClick = { viewModel.openBeam() },
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, BorderSubtle),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.beam_title),
+                color = FgNormal,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
         // Bottom area: 1) Active queue -> 2) Recent downloads -> 3) 3D ASCII CD empty state
         when {
             state.jobs.isNotEmpty() -> {
@@ -789,6 +954,7 @@ private fun DownloaderTab(
                             job = job,
                             onCancel = { viewModel.cancelJob(job.id) },
                             onListen = { job.savedUri?.let { uri -> onOpenAudio(uri, job.savedMime) } },
+                            onRetry = { updateEngine -> viewModel.retryJob(job, updateEngine) },
                         )
                     }
                 }
@@ -1576,13 +1742,16 @@ private fun SubtleAsciiBackdrop(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadJobCard(
     job: DownloadJobUi,
     onCancel: () -> Unit,
     onListen: () -> Unit,
+    onRetry: (updateEngine: Boolean) -> Unit,
 ) {
-    val isActive = job.status == JobStatus.RUNNING || job.status == JobStatus.QUEUED
+    val context = LocalContext.current
+    val isActive = job.isActive
     val statusColor = when (job.status) {
         JobStatus.RUNNING, JobStatus.QUEUED -> AccentOrange
         JobStatus.DONE -> OkGreen
@@ -1613,7 +1782,7 @@ private fun DownloadJobCard(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = job.format.badge,
+                    text = if (job.isBeam) stringResource(R.string.beam_badge) else job.format.badge,
                     color = AccentOrange,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
@@ -1655,7 +1824,7 @@ private fun DownloadJobCard(
                     text = pctText,
                     color = statusColor,
                     fontSize = 12.sp,
-                    maxLines = 2,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -1664,7 +1833,7 @@ private fun DownloadJobCard(
                     TextButton(onClick = onCancel) {
                         Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 12.sp)
                     }
-                } else if (job.status == JobStatus.DONE && job.savedUri != null) {
+                } else if (job.savedUri != null) {
                     Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = onListen,
@@ -1691,6 +1860,30 @@ private fun DownloadJobCard(
                     }
                 }
             }
+
+            if (!isActive && (job.canRetry || job.searchQuery != null)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (job.canRetry) {
+                        JobTextButton(stringResource(R.string.btn_retry)) { onRetry(false) }
+                    }
+                    if (job.offersEngineUpdate) {
+                        JobTextButton(stringResource(R.string.btn_update_retry)) { onRetry(true) }
+                    }
+                    job.searchQuery?.let { query ->
+                        JobTextButton(stringResource(R.string.btn_search_youtube)) {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(UrlResolver.youtubeSearchUrl(query)))
+                            runCatching { context.startActivity(intent) }
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun JobTextButton(text: String, onClick: () -> Unit) {
+    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
+        Text(text, color = AccentOrange, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
