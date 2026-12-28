@@ -143,15 +143,16 @@ async fn probe_version(path: &Path) -> Option<String> {
     Some(first_line)
 }
 
-/// Builds of FFmpeg and the SHA-256 lists their authors publish.
+/// Builds of FFmpeg and the SHA-256 lists their authors publish. GitHub goes first: its archive is larger, but
+/// the other server sent 0.14 MB/s where GitHub sent 100 (2026-12-28).
 const FFMPEG_SOURCES: [(&str, &str); 2] = [
-    (
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
-    ),
     (
         "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
         "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+    ),
+    (
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
     ),
 ];
 
@@ -526,15 +527,24 @@ mod tests {
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
     }
 
-    /// Downloads both real builds (about 330 MB) into a temp folder and runs them.
+    async fn check_live_source(source: (&str, &str)) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = install_ffmpeg_from(&Client::new(), &[source], dir.path().join("ffmpeg.exe"), |_| {}).await.unwrap();
+        assert!(probe_version(&exe).await.is_some());
+    }
+
+    /// Downloads the real build (208 MB) into a temp folder and runs it.
     #[tokio::test]
     #[ignore]
-    async fn test_live_ffmpeg_sources_match_published_sums() {
-        for source in FFMPEG_SOURCES {
-            let dir = tempfile::tempdir().unwrap();
-            let exe = install_ffmpeg_from(&Client::new(), &[source], dir.path().join("ffmpeg.exe"), |_| {}).await.unwrap();
-            assert!(probe_version(&exe).await.is_some());
-        }
+    async fn test_live_first_ffmpeg_source() {
+        check_live_source(FFMPEG_SOURCES[0]).await;
+    }
+
+    /// 119 MB, but the server can need a quarter of an hour.
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_second_ffmpeg_source() {
+        check_live_source(FFMPEG_SOURCES[1]).await;
     }
 
     #[tokio::test]
