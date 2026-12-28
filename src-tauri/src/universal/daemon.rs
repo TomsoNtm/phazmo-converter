@@ -586,8 +586,9 @@ impl WarmYtDlpDaemon {
         qjs: Option<&Path>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), String> {
-        // Own file per attempt: a timed-out download may still write for a moment
-        let part = dest_path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+        // Own file per attempt: a timed-out download may still write for a moment.
+        // Never ".part": yt-dlp drops that ending from a finished file, which then counts as missing.
+        let part = dest_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let res = self
             .send_rpc(
                 serde_json::json!({
@@ -789,6 +790,20 @@ mod tests {
     #[ignore]
     async fn test_live_python_matches_pinned_sum() {
         assert!(checksum::download(&Client::new(), PYTHON_URL, PYTHON_SHA256).await.is_ok());
+    }
+
+    /// Needs Python with yt_dlp, but no internet.
+    #[tokio::test]
+    #[ignore]
+    async fn test_worker_download_arrives_under_its_name() {
+        let base = checksum::serve_for_test(vec![("a.mp3", vec![1; 50_000])]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let daemon = WarmYtDlpDaemon::new();
+        daemon.download_in_daemon(&format!("{base}/a.mp3"), &dest, true, None, None).await.unwrap();
+        daemon.shutdown().await;
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 50_000);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
