@@ -1,11 +1,12 @@
 use crate::downloader::control::{KeepAwake, QueueControl};
-use crate::downloader::ffmpeg::{detect_ffmpeg, effective_trim, process_audio};
+use crate::downloader::analysis::{analyze_track_musical, append_wav_beat_markers, extend_beat_grid};
+use crate::downloader::ffmpeg::{can_lossless_remux, detect_ffmpeg, effective_trim, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
-use crate::downloader::metadata::{fetch_artwork_bytes, write_metadata};
-use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse};
+use crate::downloader::metadata::{fetch_artwork_bytes, read_existing_tags, write_metadata};
+use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse, TempFile};
 use crate::models::{
     AudioFormat, DownloadBatchRequest, DownloadProgressEvent, DownloadTrackRequest, EncodingSpeed,
-    StreamCodec, StreamProtocol,
+    StreamCandidate, StreamCodec, StreamProtocol, TrackInfo,
 };
 use crate::soundcloud::api::{sanitize_filename, SoundCloudClient};
 use crate::storage::dedup::DuplicateArchive;
@@ -61,29 +62,24 @@ where
     let cpu_max_permits = compute_cpu_permits(req.encoding_speed, logical_cpus);
     let tracks = std::mem::take(&mut req.tracks);
     let track_count = tracks.len();
-    // Decoupled Producer-Consumer pools:
-    // - dl_sem controls concurrent network I/O (releases immediately after download so network never waits for FFmpeg!)
-    // - cpu_sem scales dynamically with the user's EncodingSpeed profile and physical core count
-    // - raw_sem limits downloaded files that wait for FFmpeg, so a slow PC does not fill the temp folder
-    let dl_sem = Arc::new(Semaphore::new(concurrency));
-    let raw_sem = Arc::new(Semaphore::new(MAX_WAITING_RAW + concurrency));
-    let shared = shared_sources(&tracks);
     let batch = Arc::new(Batch {
-        shared,
+        shared: shared_sources(&tracks),
         sc,
         daemon,
+        archive,
         control: control.clone(),
         ffmpeg_path,
         target_dir,
+        dl_sem: Arc::new(Semaphore::new(concurrency)),
+        raw_sem: Arc::new(Semaphore::new(MAX_WAITING_RAW + concurrency)),
         cpu_sem: Semaphore::new(cpu_max_permits),
         cpu_max_permits,
-        reserved_paths: std::sync::Mutex::new(std::collections::HashSet::new()),
-        reserved_bytes: AtomicU64::new(0),
+        reserved_paths: Default::default(),
+        reserved_bytes: Default::default(),
+        completed: AtomicUsize::new(0),
         req,
         emit,
     });
-    let archive_dirty = Arc::new(AtomicBool::new(false));
-    let completed_count = Arc::new(AtomicUsize::new(0));
     let _awake = KeepAwake::new(control.clone());
 
     let mut round: Vec<Arc<Job>> = tracks
@@ -102,91 +98,35 @@ where
 
     // Second round: tracks that failed for a passing reason get one more chance after a break
     for last_round in [track_count == 1, true] {
-        let mut handles = Vec::new();
+        let mut running = Vec::new();
         for job in round {
             batch.report(&job, "queued", None, None);
             // Wait for a free slot, then check again: Pause may have come in the meantime
-            let permits = loop {
+            let slots = loop {
                 control.wait_ready(&job.cancel).await;
                 if job.cancel.load(Ordering::Relaxed) {
                     break None;
                 }
-                let raw = raw_sem.clone().acquire_owned().await.unwrap();
-                let dl = dl_sem.clone().acquire_owned().await.unwrap();
+                let slots = batch.free_slots().await;
                 let cancelled = job.cancel.load(Ordering::Relaxed);
                 if cancelled || (control.is_ready() && !batch.hold_if_no_space(&job.item)) {
-                    break Some((raw, dl)).filter(|_| !cancelled);
+                    break (!cancelled).then_some(slots);
                 }
             };
-            let Some((raw_permit, dl_permit)) = permits else {
-                batch.report(&job, "cancelled", None, None);
-                continue;
-            };
-
-            let (batch, archive) = (batch.clone(), archive.clone());
-            let (archive_dirty, completed_count) = (archive_dirty.clone(), completed_count.clone());
-            let (raw_sem, dl_sem) = (raw_sem.clone(), dl_sem.clone());
-            handles.push(tokio::spawn(async move {
-                let mut permits = (raw_permit, dl_permit);
-                let res = loop {
-                    let started = Instant::now();
-                    let _space = SpaceReservation::new(&batch, &job.item);
-                    let res = trace::JOB
-                        .scope(job.id.clone(), process_single_track(&batch, &job, permits.0, permits.1))
-                        .await;
-                    drop(_space);
-                    trace::event("track", json!({
-                        "job": job.id, "n": job.idx, "artist": job.item.track.artist, "title": job.item.track.title,
-                        "total_ms": trace::ms(started), "error": res.as_ref().err(),
-                    }));
-                    let Err(err) = &res else { break res };
-                    if job.cancel.load(Ordering::Relaxed) || !batch.hold_after_error(err, &job.item).await {
-                        break res;
-                    }
-                    // Not the track's fault: wait for the connection or free space and repeat it
-                    batch.report(&job, "queued", None, None);
-                    batch.control.wait_ready(&job.cancel).await;
-                    permits = (raw_sem.clone().acquire_owned().await.unwrap(), dl_sem.clone().acquire_owned().await.unwrap());
-                };
-
-                match res {
-                    Ok(out_path) => {
-                        let snapshot_to_flush = {
-                            let mut guard = archive.write().await;
-                            guard.record_download(job.item.track.id, &job.item.track.artist, &job.item.track.title);
-                            guard.reload_if_unread();
-                            archive_dirty.store(true, Ordering::Relaxed);
-                            let done_n = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
-                            (done_n % 25 == 0).then(|| guard.clone())
-                        };
-                        if let Some(snap) = snapshot_to_flush {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = snap.save();
-                            })
-                            .await;
-                        }
-                        batch.report(&job, "done", Some(out_path.to_string_lossy().to_string()), None);
-                        None
-                    }
-                    Err(_) if job.cancel.load(Ordering::Relaxed) => {
-                        batch.report(&job, "cancelled", None, None);
-                        None
-                    }
-                    Err(err) if !last_round && is_transient(&err) => {
-                        batch.report(&job, "retry", None, Some(err));
-                        Some(job)
-                    }
-                    Err(err) => {
-                        batch.report(&job, "error", None, Some(err));
-                        None
-                    }
-                }
-            }));
+            match slots {
+                Some(slots) => running.push((job.clone(), tokio::spawn(run_job(batch.clone(), job, slots, last_round)))),
+                None => batch.report(&job, "cancelled", None, None),
+            }
         }
 
         round = Vec::new();
-        for h in handles {
-            round.extend(h.await.ok().flatten());
+        for (job, task) in running {
+            match task.await {
+                Ok(true) => round.push(job),
+                Ok(false) => {}
+                // The details are in crash.log; without a report the track would stay unfinished forever
+                Err(_) => batch.report(&job, "error", None, Some("Something went wrong inside Phazmo with this track.".into())),
+            }
         }
         if round.is_empty() {
             break;
@@ -197,23 +137,66 @@ where
         }
     }
 
-    if !batch.shared.is_empty() {
-        // A long set may be larger than the whole cache is allowed to be
-        drop(batch);
-        let _ = tokio::task::spawn_blocking(|| crate::prune_audio_cache_lru(&std::env::temp_dir().join("sounddrop_tmp"))).await;
-    }
-
-    let sizes = control.sizes.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let archive_snap = if archive_dirty.load(Ordering::Relaxed) { Some(archive.read().await.clone()) } else { None };
+    let archive = if batch.completed.load(Ordering::Relaxed) > 0 { Some(batch.archive.read().await.clone()) } else { None };
+    let has_shared = !batch.shared.is_empty();
+    drop(batch); // the shared files are free now
     let _ = tokio::task::spawn_blocking(move || {
+        if has_shared {
+            // A long set may be larger than the whole cache is allowed to be
+            crate::prune_audio_cache_lru(&temp_dir());
+        }
+        let sizes = control.sizes.lock().unwrap_or_else(|e| e.into_inner()).clone();
         sizes.save();
-        if let Some(snap) = archive_snap {
-            let _ = snap.save();
+        if let Some(archive) = archive {
+            let _ = archive.save();
         }
     })
     .await;
 
     Ok(())
+}
+
+/// Permits of one track: to be on disk before FFmpeg takes it, and to download.
+type Slots = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+/// Brings one track to its end and reports it. True when it should get another chance in the second round.
+async fn run_job<F>(batch: Arc<Batch<F>>, job: Arc<Job>, mut slots: Slots, last_round: bool) -> bool
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let is_cancelled = || job.cancel.load(Ordering::Relaxed);
+    let res = loop {
+        let started = Instant::now();
+        let space = SpaceReservation::new(&batch, &job.item);
+        let res = trace::JOB.scope(job.id.clone(), process_single_track(&batch, &job, slots)).await;
+        drop(space);
+        trace::event("track", json!({
+            "job": job.id, "n": job.idx, "artist": job.item.track.artist, "title": job.item.track.title,
+            "total_ms": trace::ms(started), "error": res.as_ref().err(),
+        }));
+        let Err(err) = &res else { break res };
+        if is_cancelled() || !batch.hold_after_error(err, &job.item).await {
+            break res;
+        }
+        // Not the track's fault: wait for the connection or free space and repeat it
+        batch.report(&job, "queued", None, None);
+        batch.control.wait_ready(&job.cancel).await;
+        slots = batch.free_slots().await;
+    };
+
+    match res {
+        Ok(path) => {
+            batch.remember(&job.item).await;
+            batch.report(&job, "done", Some(path.to_string_lossy().to_string()), None);
+        }
+        Err(_) if is_cancelled() => batch.report(&job, "cancelled", None, None),
+        Err(err) if !last_round && is_transient(&err) => {
+            batch.report(&job, "retry", None, Some(err));
+            return true;
+        }
+        Err(err) => batch.report(&job, "error", None, Some(err)),
+    }
+    false
 }
 
 /// Downloaded files that may wait for FFmpeg. A normal playlist stays below 140 (measured), so this
@@ -230,6 +213,31 @@ struct Job {
     /// Recording chosen for a track that had to be matched.
     source: std::sync::Mutex<Option<SourceMatch>>,
 }
+
+impl Job {
+    fn source(&self) -> std::sync::MutexGuard<'_, Option<SourceMatch>> {
+        self.source.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check_cancelled(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { Ok(()) }
+    }
+
+    /// The result of `work`, which is dropped as soon as the track is cancelled.
+    async fn unless_cancelled<T>(&self, work: impl std::future::Future<Output = T>) -> Result<T, String> {
+        let cancelled = async {
+            while !self.cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            res = work => Ok(res),
+            _ = cancelled => Err(CANCELLED.into()),
+        }
+    }
+}
+
+const CANCELLED: &str = "Cancelled";
 
 /// One recording that several items of a batch are cut from: a DJ set or an album in one video.
 /// The first item downloads it, the others wait and use the same file.
@@ -269,14 +277,21 @@ struct Batch<F> {
     shared: std::collections::HashMap<u64, SharedSource>,
     sc: Arc<SoundCloudClient>,
     daemon: Arc<WarmYtDlpDaemon>,
+    archive: Arc<RwLock<DuplicateArchive>>,
     control: Arc<QueueControl>,
     ffmpeg_path: String,
     target_dir: PathBuf,
+    /// Downloads at the same time. Free again right after the download, so the network never waits for FFmpeg.
+    dl_sem: Arc<Semaphore>,
+    /// Downloaded files that wait for FFmpeg, so that a slow PC does not fill the temp folder.
+    raw_sem: Arc<Semaphore>,
+    /// Conversions at the same time; depends on the encoding speed and the processor.
     cpu_sem: Semaphore,
     cpu_max_permits: usize,
-    reserved_paths: std::sync::Mutex<std::collections::HashSet<String>>,
+    reserved_paths: ReservedPaths,
     /// Expected size of the files being made right now.
-    reserved_bytes: AtomicU64,
+    reserved_bytes: Arc<AtomicU64>,
+    completed: AtomicUsize,
     /// Settings of the batch; its track list was moved out.
     req: DownloadBatchRequest,
     emit: F,
@@ -304,8 +319,27 @@ impl<F: Fn(DownloadProgressEvent)> Batch<F> {
             speed_mbps,
             output_path,
             error,
-            source: (stage == "done").then(|| job.source.lock().unwrap_or_else(|e| e.into_inner()).clone()).flatten(),
+            source: (stage == "done").then(|| job.source().clone()).flatten(),
         });
+    }
+
+    async fn free_slots(&self) -> Slots {
+        let raw = self.raw_sem.clone().acquire_owned().await.expect("never closed");
+        (raw, self.dl_sem.clone().acquire_owned().await.expect("never closed"))
+    }
+
+    /// Adds a finished track to the archive, which is saved now and then in case of a crash.
+    async fn remember(&self, item: &DownloadTrackRequest) {
+        let to_save = {
+            let mut archive = self.archive.write().await;
+            archive.record_download(item.track.id, &item.track.artist, &item.track.title);
+            archive.reload_if_unread();
+            let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
+            done.is_multiple_of(25).then(|| archive.clone())
+        };
+        if let Some(archive) = to_save {
+            let _ = tokio::task::spawn_blocking(move || archive.save()).await;
+        }
     }
 
     /// Size the finished file will probably have, with room for a track that is above the average.
@@ -322,8 +356,9 @@ impl<F: Fn(DownloadProgressEvent)> Batch<F> {
     }
 
     fn hold_if_no_space(&self, item: &DownloadTrackRequest) -> bool {
-        let needed = self.reserved_bytes.load(Ordering::Relaxed) + self.expected_bytes(item);
-        self.control.hold_if_disk_full(&self.target_dir, needed) || self.control.hold_if_disk_full(&std::env::temp_dir(), 0)
+        let (reserved, own) = (self.reserved_bytes.clone(), self.expected_bytes(item));
+        let needed = move || reserved.load(Ordering::Relaxed) + own;
+        self.control.hold_if_disk_full(&self.target_dir, needed) || self.control.hold_if_disk_full(&std::env::temp_dir(), || 0)
     }
 
     /// True when the queue now waits for the connection or free space and the track should be repeated.
@@ -495,451 +530,376 @@ async fn fetch_sponsorblock_trim(
     (trim_start, trim_end)
 }
 
-async fn process_single_track<F>(
-    batch: &Arc<Batch<F>>,
-    job: &Arc<Job>,
-    raw_permit: OwnedSemaphorePermit,
-    dl_permit: OwnedSemaphorePermit,
-) -> Result<PathBuf, String>
-where
-    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
-{
-    let Job { item, cancel, .. } = &**job;
-    let Batch { sc, daemon, req, .. } = &**batch;
-    let track = &item.track;
-    let mut candidates = Vec::new();
-    if let Some(ref best) = track.best_stream {
-        candidates.push(best);
+fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join("sounddrop_tmp")
+}
+
+/// The audio of a track as it came from the service.
+enum SourceFile {
+    /// Downloaded for this track only, deleted after use.
+    Own(TempFile),
+    /// A file of the user, or one in the cache that others may use too.
+    Kept(InUse),
+}
+
+impl SourceFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Own(file) => file.path(),
+            Self::Kept(file) => file.path(),
+        }
     }
+}
+
+struct Source {
+    file: SourceFile,
+    codec: StreamCodec,
+    artwork: Option<Vec<u8>>,
+    /// Start and end of the music according to SponsorBlock.
+    music: (Option<f64>, Option<f64>),
+}
+
+/// The streams of a track, best one first.
+fn stream_candidates(track: &TrackInfo) -> Vec<&StreamCandidate> {
+    let mut candidates: Vec<_> = track.best_stream.iter().collect();
     for s in &track.streams {
         if !candidates.iter().any(|c| c.url == s.url) {
             candidates.push(s);
         }
     }
-    if candidates.is_empty() {
-        return Err("No audio stream available for this track".to_string());
+    candidates
+}
+
+/// Files of the user are read in place, everything else is downloaded or taken from the cache.
+async fn get_source<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, candidates: &[&StreamCandidate]) -> Result<Source, String>
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let req = &batch.req;
+    let track = &job.item.track;
+    let first = candidates[0];
+    if let Some(path) = first.url.strip_prefix("local::").map(PathBuf::from) {
+        let artwork = if req.embed_artwork { embedded_cover(path.clone()).await } else { None };
+        return Ok(Source { file: SourceFile::Kept(InUse::new(&path)), codec: first.codec.clone(), artwork, music: (None, None) });
     }
 
-    // Start fetching cover artwork in parallel with audio download!
-    let art_future = async {
-        if req.embed_artwork {
-            fetch_artwork_bytes(&sc.http, track).await
-        } else {
-            None
-        }
-    };
-
-    let local_source_path = candidates
-        .first()
-        .and_then(|c| c.url.strip_prefix("local::"))
-        .map(PathBuf::from);
-    let is_local = local_source_path.is_some();
-
-    let temp_dir = std::env::temp_dir().join("sounddrop_tmp");
-    tokio::fs::create_dir_all(&temp_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-    let cached_raw = crate::preview_cache_path(track.id);
+    tokio::fs::create_dir_all(temp_dir()).await.map_err(|e| e.to_string())?;
+    let cached = crate::preview_cache_path(track.id);
     let mut shared = match batch.shared.get(&track.id) {
-        Some(source) => Some(source.state.lock().await),
+        Some(source) => Some(job.unless_cancelled(source.state.lock()).await?),
         None => None,
     };
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
-    }
+    job.check_cancelled()?;
     if let Some(err) = shared.as_ref().and_then(|s| s.recent_error()) {
         return Err(err);
     }
-    let cache_fresh = cached_raw.exists()
-        && (shared.as_ref().is_some_and(|s| s.is_ready) || std::fs::metadata(&cached_raw)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() < 7200)
-            .unwrap_or(false));
+    let is_recent = |path: &Path| {
+        let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        age.is_some_and(|age| age.as_secs() < 7200)
+    };
+    let match_spec = first.url.strip_prefix("ytmatch::");
     // A song without a known length has to be marked for checking, which needs its match
-    let is_match_forgotten = candidates[0]
-        .url
-        .strip_prefix("ytmatch::")
-        .is_some_and(|spec| spec.ends_with("|||") && matches::lookup(spec).is_none());
-    let mut using_cache = !is_local && cache_fresh && !is_match_forgotten;
-    if using_cache {
+    let is_match_forgotten = match_spec.is_some_and(|spec| spec.ends_with("|||") && matches::lookup(spec).is_none());
+    if !is_match_forgotten && cached.exists() && (shared.as_ref().is_some_and(|s| s.is_ready) || is_recent(&cached)) {
+        // The temp folder is cleaned after 30 minutes; a file waiting for FFmpeg must survive that
+        let file = InUse::new(&cached);
         // Nothing to download, so the parts can be cut side by side
         if let Some(mut s) = shared.take() {
             s.is_ready = true;
         }
+        if let Some(spec) = match_spec {
+            *job.source() = matches::lookup(spec);
+        }
+        let artwork = cover(batch, track).await;
+        let codec = detect_downloaded_codec(&cached, first.codec.clone());
+        return Ok(Source { file: SourceFile::Kept(file), codec, artwork, music: (None, None) });
     }
-    let mut temp_input = if let Some(ref lp) = local_source_path {
-        lp.clone()
-    } else if using_cache {
-        cached_raw.clone()
+
+    let raw = TempFile::new(&temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
+    let downloaded = if match_spec.is_some() || first.url.starts_with("ytdlp::") {
+        download_page(batch, job, &first.url, raw).await
     } else {
-        temp_dir.join(format!("{}.raw", uuid::Uuid::new_v4()))
+        download_stream(batch, job, candidates, raw).await
+    };
+    let Some(mut shared) = shared else { return downloaded };
+    let mut source = match downloaded {
+        Ok(source) => source,
+        Err(e) => {
+            if !job.cancel.load(Ordering::Relaxed) {
+                shared.failed = Some((Instant::now(), e.clone()));
+            }
+            return Err(e);
+        }
+    };
+    let kept = InUse::new(&cached);
+    publish(source.file.path(), &cached).await.map_err(|e| format!("Could not keep the downloaded set: {}", e))?;
+    source.file = SourceFile::Kept(kept);
+    shared.is_ready = true;
+    Ok(source)
+}
+
+/// Cover inside a file of the user.
+async fn embedded_cover(path: PathBuf) -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        use lofty::prelude::*;
+        let file = lofty::probe::Probe::open(&path).ok()?.read().ok()?;
+        let tag = file.primary_tag().or_else(|| file.first_tag())?;
+        tag.pictures().first().map(|pic| pic.data().to_vec())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn cover<F>(batch: &Batch<F>, track: &TrackInfo) -> Option<Vec<u8>> {
+    if batch.req.embed_artwork { fetch_artwork_bytes(&batch.sc.http, track).await } else { None }
+}
+
+/// Audio of a YouTube video or another page: the given one (`ytdlp::`), or one found for a song of a
+/// catalog (`ytmatch::`). The cover and SponsorBlock are asked at the same time.
+async fn download_page<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, stream_url: &str, raw: TempFile) -> Result<Source, String>
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let Batch { sc, daemon, req, .. } = &**batch;
+    let (cancel, track) = (&job.cancel, &job.item.track);
+    let match_spec = stream_url.strip_prefix("ytmatch::");
+    let page_url = if let Some(spec) = match_spec {
+        let t = Instant::now();
+        let found = resolve_ytmatch_url(&sc.http, Some(daemon), spec, &[]).await;
+        trace::event("match", json!({ "ms": trace::ms(t), "url": found.as_ref().ok().map(|m| &m.url), "error": found.as_ref().err() }));
+        let found = found?;
+        let url = found.url.clone();
+        *job.source() = Some(found);
+        url
+    } else {
+        stream_url.strip_prefix("ytdlp::").unwrap_or(&track.permalink_url).to_string()
     };
 
-    // The temp folder is cleaned after 30 minutes; a file waiting for FFmpeg must survive that
-    let mut _raw_in_use = InUse::new(&temp_input);
+    let started = Instant::now();
+    let switched_source = AtomicBool::new(false);
+    let progress = || {
+        let (batch, job) = (batch.clone(), job.clone());
+        move |pct: f32, mbps: f32| batch.report_progress(&job, "downloading", pct * 0.8, mbps, None, None)
+    };
+    let download = async {
+        let mut url = page_url.clone();
+        let mut refused: Vec<String> = Vec::new();
+        loop {
+            // Arch 6 / 5 / 4 Hyper-Engine (pure Rust, then the warm in-RAM daemon)
+            let fast = daemon.fast_download_audio(&sc.http, &url, raw.path(), cancel.clone(), progress()).await;
+            let Err(fast_err) = fast else { return Ok(()) };
+            job.check_cancelled()?;
+            // Final safety-net fallback to yt-dlp.exe CLI
+            let cookies = Some(req.yt_cookies_browser.as_str()).filter(|c| !c.trim().is_empty());
+            let res = if cookies.is_none() && fast_err.contains(AGE_RESTRICTED) {
+                Err("This video is age-restricted (Sign in to confirm your age).".to_string())
+            } else {
+                let fast_profile = fast_err != NEEDS_FULL_PROFILE;
+                download_with_ytdlp(&sc.http, &url, raw.path(), fast_profile, cookies, cancel.clone(), progress()).await
+            };
+            let Err(err) = res else { return Ok(()) };
 
-    let is_ytdlp = !is_local
-        && candidates
-            .first()
-            .map(|c| c.url.starts_with("ytdlp::") || c.url.starts_with("ytmatch::"))
-            .unwrap_or(false);
+            // An age-restricted or removed video: the same song usually has another upload
+            let Some(spec) = match_spec else { return Err(err) };
+            if refused.len() >= 5 || !is_video_unavailable(&err) || cancel.load(Ordering::Relaxed) {
+                return Err(err);
+            }
+            matches::forget(spec, &url);
+            refused.push(crate::universal::arch6::extract_youtube_video_id(&url).unwrap_or_else(|| url.clone()));
+            let other = resolve_ytmatch_url(&sc.http, Some(daemon), spec, &refused).await;
+            trace::event("other_source", json!({ "url": other.as_ref().ok().map(|m| &m.url), "error": other.as_ref().err() }));
+            let Ok(other) = other else { return Err(err) };
+            switched_source.store(true, Ordering::Relaxed);
+            url = other.url.clone();
+            *job.source() = Some(other);
+        }
+    };
+    let download = async {
+        let res: Result<(), String> = download.await;
+        trace::event("download", json!({ "ms": trace::ms(started), "error": res.as_ref().err() }));
+        res
+    };
+    let sponsorblock = async {
+        let has_manual_trim = effective_trim(job.item.trim_start_sec, job.item.trim_end_sec) != (None, None);
+        if req.sponsorblock_enabled && !has_manual_trim {
+            if let Some(vid) = crate::universal::arch6::extract_youtube_video_id(&page_url) {
+                return fetch_sponsorblock_trim(&sc.http, &vid, track.duration_ms as f64 / 1000.0).await;
+            }
+        }
+        (None, None)
+    };
+    let (downloaded, artwork, music) = tokio::join!(download, cover(batch, track), sponsorblock);
+    trace::event("slot", json!({ "ms": trace::ms(started) })); // download + cover + SponsorBlock
+    downloaded?;
+    Ok(Source {
+        codec: detect_downloaded_codec(raw.path(), StreamCodec::Original),
+        file: SourceFile::Own(raw),
+        artwork,
+        // SponsorBlock times belong to the first video only
+        music: if switched_source.load(Ordering::Relaxed) { (None, None) } else { music },
+    })
+}
+
+/// SoundCloud: the best stream that still has a working address.
+async fn download_stream<F>(batch: &Batch<F>, job: &Job, candidates: &[&StreamCandidate], raw: TempFile) -> Result<Source, String>
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let http = &batch.sc.http;
+    let mut resolved = Err(String::from("No audio stream available"));
+    for stream in candidates {
+        resolved = batch.sc.resolve_media_url(&stream.url).await.map(|url| (*stream, url)).map_err(|e| e.to_string());
+        if resolved.is_ok() {
+            break;
+        }
+    }
+    let (stream, media_url) = resolved?;
+
+    let cancel = job.cancel.clone();
+    let progress = |pct: f32, mbps: f32| batch.report_progress(job, "downloading", pct * 0.8, mbps, None, None);
+    let download = async {
+        match stream.protocol {
+            StreamProtocol::Progressive => download_progressive(http, &media_url, raw.path(), cancel, progress).await,
+            StreamProtocol::Hls => download_hls(http, &media_url, raw.path(), cancel, progress).await,
+        }
+    };
+    let (downloaded, artwork) = tokio::join!(download, cover(batch, &job.item.track));
+    downloaded.map_err(|e| e.to_string())?;
+    Ok(Source { file: SourceFile::Own(raw), codec: stream.codec.clone(), artwork, music: (None, None) })
+}
+
+/// Download, convert, tag and save one track. Unfinished files are deleted on every way out.
+async fn process_single_track<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, (raw_permit, dl_permit): Slots) -> Result<PathBuf, String>
+where
+    F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
+{
+    let req = &batch.req;
+    let item = &job.item;
+    let track = &item.track;
+    let total_sec = track.duration_ms as f64 / 1000.0;
+    let candidates = stream_candidates(track);
+    let Some(first) = candidates.first() else {
+        return Err("No audio stream available for this track".to_string());
+    };
 
     // Optional synced lyrics (.lrc via LRCLIB) fetched concurrently so it adds ~0 ms latency
-    let lyrics_handle = if req.download_lyrics && !is_local {
-        let http_lrc = sc.http.clone();
-        let lrc_artist = track.artist.clone();
-        let lrc_title = track.title.clone();
-        let lrc_dur = (track.duration_ms as f64 / 1000.0).round() as u64;
-        Some(tokio::spawn(async move {
-            fetch_lrclib_lyrics(&http_lrc, &lrc_artist, &lrc_title, lrc_dur).await
-        }))
-    } else {
-        None
-    };
+    let lyrics = (req.download_lyrics && !first.url.starts_with("local::")).then(|| {
+        let (http, artist, title) = (batch.sc.http.clone(), track.artist.clone(), track.title.clone());
+        tokio::spawn(async move { fetch_lrclib_lyrics(&http, &artist, &title, total_sec.round() as u64).await })
+    });
 
-    let mut sb_trim: (Option<f64>, Option<f64>) = (None, None);
-    let user_has_manual_trim = effective_trim(item.trim_start_sec, item.trim_end_sec) != (None, None);
-
-    let (dl_res, artwork_bytes, source_codec): (Result<(), String>, Option<Vec<u8>>, StreamCodec) =
-        if let Some(ref lp) = local_source_path {
-            let lp_clone = lp.clone();
-            let local_art = if req.embed_artwork {
-                tokio::task::spawn_blocking(move || {
-                    use lofty::prelude::*;
-                    use lofty::probe::Probe;
-                    Probe::open(&lp_clone)
-                        .ok()
-                        .and_then(|p| p.read().ok())
-                        .and_then(|t| {
-                            t.primary_tag()
-                                .or_else(|| t.first_tag())
-                                .and_then(|tag| tag.pictures().first())
-                                .map(|pic| pic.data().to_vec())
-                        })
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            };
-            let codec = candidates
-                .first()
-                .map(|c| c.codec.clone())
-                .unwrap_or(StreamCodec::Original);
-            (Ok(()), local_art, codec)
-        } else if using_cache {
-            if let Some(spec) = candidates.first().and_then(|c| c.url.strip_prefix("ytmatch::")) {
-                *job.source.lock().unwrap_or_else(|e| e.into_inner()) = matches::lookup(spec);
-            }
-            let art = art_future.await;
-            let fallback_codec = candidates
-                .first()
-                .map(|c| c.codec.clone())
-                .unwrap_or(StreamCodec::Original);
-            let detected = detect_downloaded_codec(&temp_input, fallback_codec);
-            (Ok(()), art, detected)
-        } else if is_ytdlp {
-            let page_url = if let Some(spec) = candidates[0].url.strip_prefix("ytmatch::") {
-                let t = Instant::now();
-                let found = resolve_ytmatch_url(&sc.http, Some(daemon), spec, &[]).await;
-                trace::event("match", json!({ "ms": trace::ms(t), "url": found.as_ref().ok().map(|m| &m.url), "error": found.as_ref().err() }));
-                let found = found?;
-                let url = found.url.clone();
-                *job.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-                url
-            } else {
-                candidates[0]
-                    .url
-                    .strip_prefix("ytdlp::")
-                    .unwrap_or(&track.permalink_url)
-                    .to_string()
-            };
-            let dl_start = Instant::now();
-            let switched_source = AtomicBool::new(false);
-            let progress = || {
-                let (batch, job) = (batch.clone(), job.clone());
-                move |pct: f32, mbps: f32| batch.report_progress(&job, "downloading", pct * 0.8, mbps, None, None)
-            };
-            let dl_fut = async {
-                let mut url = page_url.clone();
-                let mut refused: Vec<String> = Vec::new();
-                loop {
-                    // Arch 6 / 5 / 4 Hyper-Engine (pure Rust, then the warm in-RAM daemon)
-                    let fast = daemon.fast_download_audio(&sc.http, &url, &temp_input, cancel.clone(), progress()).await;
-                    let Err(fast_err) = fast else { return Ok(()) };
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err("Cancelled".into());
-                    }
-                    // Final safety-net fallback to yt-dlp.exe CLI
-                    let cookies_opt = Some(req.yt_cookies_browser.as_str()).filter(|c| !c.trim().is_empty());
-                    let res = if cookies_opt.is_none() && fast_err.contains(AGE_RESTRICTED) {
-                        Err("This video is age-restricted (Sign in to confirm your age).".to_string())
-                    } else {
-                        download_with_ytdlp(&sc.http, &url, &temp_input, fast_err != NEEDS_FULL_PROFILE, cookies_opt, cancel.clone(), progress())
-                            .await
-                    };
-                    let Err(err) = res else { return Ok(()) };
-
-                    // An age-restricted or removed video: the same song usually has another upload
-                    let Some(spec) = candidates[0].url.strip_prefix("ytmatch::") else { return Err(err) };
-                    if refused.len() >= 5 || !is_video_unavailable(&err) || cancel.load(Ordering::Relaxed) {
-                        return Err(err);
-                    }
-                    matches::forget(spec, &url);
-                    refused.push(crate::universal::arch6::extract_youtube_video_id(&url).unwrap_or_else(|| url.clone()));
-                    let other = resolve_ytmatch_url(&sc.http, Some(daemon), spec, &refused).await;
-                    trace::event("other_source", json!({ "url": other.as_ref().ok().map(|m| &m.url), "error": other.as_ref().err() }));
-                    let Ok(other) = other else { return Err(err) };
-                    switched_source.store(true, Ordering::Relaxed);
-                    url = other.url.clone();
-                    *job.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(other);
-                }
-            };
-            let sb_fut = async {
-                if req.sponsorblock_enabled && !user_has_manual_trim {
-                    if let Some(vid) = crate::universal::arch6::extract_youtube_video_id(&page_url) {
-                        return fetch_sponsorblock_trim(&sc.http, &vid, track.duration_ms as f64 / 1000.0).await;
-                    }
-                }
-                (None, None)
-            };
-            let dl_fut = async {
-                let res: Result<(), String> = dl_fut.await;
-                trace::event("download", json!({ "ms": trace::ms(dl_start), "error": res.as_ref().err() }));
-                res
-            };
-            let (dl, art, sb) = tokio::join!(dl_fut, art_future, sb_fut);
-            trace::event("slot", json!({ "ms": trace::ms(dl_start) })); // download + cover + SponsorBlock
-            // SponsorBlock times belong to the first video only
-            if !switched_source.load(Ordering::Relaxed) {
-                sb_trim = sb;
-            }
-            let detected = if dl.is_ok() {
-                detect_downloaded_codec(&temp_input, StreamCodec::Original)
-            } else {
-                StreamCodec::Original
-            };
-            (dl, art, detected)
-        } else {
-            // Resolve signed CDN media URL, falling back through ranked streams if one returns 404/403
-            let mut resolved_stream: Option<(&crate::models::StreamCandidate, String)> = None;
-            let mut last_resolve_err = String::from("No audio stream available");
-            for cand in &candidates {
-                match sc.resolve_media_url(&cand.url).await {
-                    Ok(url) => {
-                        resolved_stream = Some((cand, url));
-                        break;
-                    }
-                    Err(e) => {
-                        last_resolve_err = e.to_string();
-                    }
-                }
-            }
-            let (stream, media_url) = resolved_stream.ok_or(last_resolve_err)?;
-            let codec = stream.codec.clone();
-
-            let progress = |pct: f32, mbps: f32| batch.report_progress(job, "downloading", pct * 0.8, mbps, None, None);
-            let download_future = async {
-                match stream.protocol {
-                    StreamProtocol::Progressive => download_progressive(&sc.http, &media_url, &temp_input, cancel.clone(), progress).await,
-                    StreamProtocol::Hls => download_hls(&sc.http, &media_url, &temp_input, cancel.clone(), progress).await,
-                }
-                .map_err(|e| e.to_string())
-            };
-            let (dl, art) = tokio::join!(download_future, art_future);
-            (dl, art, codec)
-        };
-    // Release network download slot IMMEDIATELY so the next playlist track starts downloading
-    // while this track enters the weighted FFmpeg / CPU pool!
+    let source = get_source(batch, job, &candidates).await;
+    // The next track of the list starts downloading while this one waits for FFmpeg
     drop(dl_permit);
+    let source = source?;
+    job.check_cancelled()?;
 
-    if let Err(e) = dl_res {
-        if !using_cache && !is_local {
-            let _ = tokio::fs::remove_file(&temp_input).await;
-        }
-        if let Some(s) = shared.as_mut().filter(|_| !cancel.load(Ordering::Relaxed)) {
-            s.failed = Some((Instant::now(), e.clone()));
-        }
-        return Err(e);
-    }
-
-    if let Some(mut s) = shared.take() {
-        publish(&temp_input, &cached_raw).await.map_err(|e| format!("Could not keep the downloaded set: {}", e))?;
-        s.is_ready = true;
-        using_cache = true;
-        _raw_in_use = InUse::new(&cached_raw);
-        temp_input = cached_raw;
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        if !using_cache && !is_local {
-            let _ = tokio::fs::remove_file(&temp_input).await;
-        }
-        return Err("Cancelled".into());
-    }
-
-    // Build unique output filename atomically across concurrent tasks in the batch
-    let base_name = item
-        .custom_filename
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(sanitize_filename)
-        .unwrap_or_else(|| sanitize_filename(&track.suggested_filename));
-
+    let base_name = match item.custom_filename.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(name) => sanitize_filename(name),
+        None => sanitize_filename(&track.suggested_filename),
+    };
     let ext = req.format.extension();
-    let output_path = unique_path(&batch.target_dir, &base_name, ext, &batch.reserved_paths);
+    let mut output = unique_path(&batch.target_dir, &base_name, ext, &batch.reserved_paths);
     // The file gets its final name only when it is complete, tags included
-    let work_file = work_path(&batch.target_dir, ext);
-    let _work_in_use = InUse::new(&work_file);
+    let work_file = TempFile::new(&work_path(&batch.target_dir, ext));
 
-    // Stage 2: Remux / Convert via FFmpeg (weighted CPU permit: 1 for lossless remux, 2 for transcode)
-    let eff_trim_start = item.trim_start_sec.or(sb_trim.0);
-    let eff_trim_end = item.trim_end_sec.or(sb_trim.1);
-    let is_trimmed = effective_trim(eff_trim_start, eff_trim_end) != (None, None);
-    let has_filters = req.normalize_audio
-        || item.fade_in_sec.map(|f| f > 0.05).unwrap_or(false)
-        || item.fade_out_sec.map(|f| f > 0.05).unwrap_or(false);
-    let is_remux = !is_trimmed
-        && !has_filters
-        && crate::downloader::ffmpeg::can_lossless_remux(&source_codec, &req.format, &req.quality);
-    let (weight, ff_threads) =
-        compute_job_cpu_budget(req.encoding_speed, batch.cpu_max_permits, is_remux, &req.format, req.normalize_audio);
+    let trim_start = item.trim_start_sec.or(source.music.0);
+    let trim_end = item.trim_end_sec.or(source.music.1);
+    let is_trimmed = effective_trim(trim_start, trim_end) != (None, None);
+    let has_filters = req.normalize_audio || [item.fade_in_sec, item.fade_out_sec].iter().flatten().any(|f| *f > 0.05);
+    let is_remux = !is_trimmed && !has_filters && can_lossless_remux(&source.codec, &req.format, &req.quality);
+    let (weight, ff_threads) = compute_job_cpu_budget(req.encoding_speed, batch.cpu_max_permits, is_remux, &req.format);
     let cpu_wait = Instant::now();
-    let _cpu_permit = batch
-        .cpu_sem
-        .acquire_many(weight)
-        .await
-        .map_err(|_| "CPU pool closed".to_string())?;
+    let cpu_permit = job.unless_cancelled(batch.cpu_sem.acquire_many(weight)).await?.map_err(|_| "CPU pool closed".to_string())?;
     drop(raw_permit);
-
-    if cancel.load(Ordering::Relaxed) {
-        if !using_cache && !is_local {
-            let _ = tokio::fs::remove_file(&temp_input).await;
-        }
-        return Err("Cancelled".into());
-    }
+    job.check_cancelled()?;
+    let cpu_wait_ms = trace::ms(cpu_wait);
 
     batch.report(job, "converting", None, None);
-
-    let cpu_wait_ms = trace::ms(cpu_wait);
     let encode_start = Instant::now();
-    let ff_res = process_audio(
+    let conversion = process_audio(
         &batch.ffmpeg_path,
-        &temp_input,
-        &work_file,
-        &source_codec,
+        source.file.path(),
+        work_file.path(),
+        &source.codec,
         &req.format,
         &req.quality,
-        eff_trim_start,
-        eff_trim_end,
-        track.duration_ms as f64 / 1000.0,
+        trim_start,
+        trim_end,
+        total_sec,
         item.fade_in_sec,
         item.fade_out_sec,
         req.normalize_audio,
         req.flac_compression.unwrap_or(5),
         ff_threads,
-    )
-    .await;
-    if !using_cache && !is_local {
-        let _ = tokio::fs::remove_file(&temp_input).await;
-    }
-    if let Err(e) = ff_res {
-        let _ = tokio::fs::remove_file(&work_file).await;
-        return Err(e.to_string());
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        let _ = tokio::fs::remove_file(&work_file).await;
-        return Err("Cancelled".into());
-    }
-
+    );
+    job.unless_cancelled(conversion).await?.map_err(|e| e.to_string())?;
     let encode_ms = trace::ms(encode_start);
+    let Source { file, artwork, .. } = source;
+    drop(file);
+
+    // Spotify-compatible tags and cover
     let tag_start = Instant::now();
-
-    // Stage 3: Embed Spotify-compatible metadata + Hi-Res Cover Art
     batch.report(job, "tagging", None, None);
-
-    let out_clone = work_file.clone();
-    let fmt_clone = req.format.clone();
+    let mut tagged = track.clone();
+    let matched_url = job.source().as_ref().map(|m| m.url.clone());
+    tagged.source_url = matched_url.or_else(|| first.url.strip_prefix("ytdlp::").map(str::to_string));
+    let (path, format) = (work_file.path().to_path_buf(), req.format.clone());
     let (embed_metadata, embed_artwork) = (req.embed_metadata, req.embed_artwork);
-    let mut track_clone = track.clone();
-    track_clone.source_url = job
-        .source
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|m| m.url.clone())
-        .or_else(|| candidates.first().and_then(|c| c.url.strip_prefix("ytdlp::")).map(str::to_string));
-    let tag_res = tokio::task::spawn_blocking(move || {
-        write_metadata(
-            &out_clone,
-            &fmt_clone,
-            &track_clone,
-            embed_metadata,
-            embed_artwork,
-            artwork_bytes.as_deref(),
-        )
+    tokio::task::spawn_blocking(move || {
+        write_metadata(&path, &format, &tagged, embed_metadata, embed_artwork, artwork.as_deref())
     })
     .await
+    .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    if let Err(e) = tag_res {
-        let _ = tokio::fs::remove_file(&work_file).await;
-        return Err(e.to_string());
-    }
 
     trace::event("convert", json!({
         "cpu_wait_ms": cpu_wait_ms, "encode_ms": encode_ms, "tag_ms": trace::ms(tag_start),
         "audio_ms": track.duration_ms, "remux": is_remux,
     }));
 
-    // Optional 3.4: Embed Premiere Pro / Audition RIFF cue beat markers into WAV 24-bit exports
     if req.format == AudioFormat::Wav && req.embed_wav_markers {
-        if let Ok(analysis) = crate::downloader::analysis::analyze_track_musical(&batch.ffmpeg_path, &work_file).await {
-            let p_wav = work_file.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut beats = analysis.beat_times_sec;
-                let total_sec = crate::downloader::metadata::read_existing_tags(&p_wav).duration_sec;
-                crate::downloader::analysis::extend_beat_grid(&mut beats, analysis.bpm, total_sec);
-                let _ = crate::downloader::analysis::append_wav_beat_markers(&p_wav, &beats, 48000);
-            })
-            .await;
-        }
+        embed_beat_markers(&batch.ffmpeg_path, work_file.path()).await;
     }
+    drop(cpu_permit);
 
-    let size = tokio::fs::metadata(&work_file).await.map(|m| m.len()).unwrap_or(0);
     if !is_trimmed {
+        let size = tokio::fs::metadata(work_file.path()).await.map(|m| m.len()).unwrap_or(0);
         batch.control.sizes.lock().unwrap_or_else(|e| e.into_inner()).learn(
             &req.format,
             &req.quality,
             req.normalize_audio,
             req.flac_compression.unwrap_or(5),
-            track.duration_ms as f64 / 1000.0,
+            total_sec,
             size,
         );
     }
 
     // Something else may have taken the name while this track was being converted
-    let output_path = if output_path.exists() {
-        unique_path(&batch.target_dir, &base_name, ext, &batch.reserved_paths)
-    } else {
-        output_path
-    };
-    if let Err(e) = publish(&work_file, &output_path).await {
-        let _ = tokio::fs::remove_file(&work_file).await;
-        return Err(format!("Could not save the finished file: {}", e));
+    if output.path.exists() {
+        output = unique_path(&batch.target_dir, &base_name, ext, &batch.reserved_paths);
     }
+    publish(work_file.path(), &output.path).await.map_err(|e| format!("Could not save the finished file: {}", e))?;
 
-    if let Some(lh) = lyrics_handle {
-        if let Ok(Some(lrc_text)) = lh.await {
-            let lrc_path = output_path.with_extension("lrc");
-            let _ = tokio::fs::write(&lrc_path, lrc_text).await;
+    if let Some(lyrics) = lyrics {
+        if let Ok(Some(text)) = lyrics.await {
+            let _ = tokio::fs::write(output.path.with_extension("lrc"), text).await;
         }
     }
+    Ok(output.path.clone())
+}
 
-    Ok(output_path)
+/// Beat markers (RIFF cue points) for Premiere Pro, Audition and others. The file is fine without them.
+async fn embed_beat_markers(ffmpeg: &str, wav: &Path) {
+    let Ok(analysis) = analyze_track_musical(ffmpeg, wav).await else { return };
+    let wav = wav.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut beats = analysis.beat_times_sec;
+        extend_beat_grid(&mut beats, analysis.bpm, read_existing_tags(&wav).duration_sec);
+        append_wav_beat_markers(&wav, &beats, 48000)
+    })
+    .await;
 }
 
 fn compute_cpu_permits(speed: EncodingSpeed, logical_cpus: usize) -> usize {
@@ -957,7 +917,6 @@ fn compute_job_cpu_budget(
     cpu_max_permits: usize,
     is_remux: bool,
     format: &AudioFormat,
-    _normalize_audio: bool,
 ) -> (u32, u8) {
     if is_remux {
         return (1, 1);
@@ -978,30 +937,34 @@ fn compute_job_cpu_budget(
     }
 }
 
-fn unique_path(
-    dir: &Path,
-    stem: &str,
-    ext: &str,
-    reserved: &std::sync::Mutex<std::collections::HashSet<String>>,
-) -> PathBuf {
-    let mut guard = reserved.lock().unwrap_or_else(|e| e.into_inner());
-    let candidate = dir.join(format!("{}.{}", stem, ext));
-    let cand_key = candidate.to_string_lossy().to_lowercase();
-    if !candidate.exists() && !guard.contains(&cand_key) {
-        guard.insert(cand_key);
-        return candidate;
+type ReservedPaths = std::sync::Mutex<std::collections::HashSet<String>>;
+
+/// A name that no other track of the batch can take while this one is being made.
+struct ReservedPath<'a> {
+    path: PathBuf,
+    all: &'a ReservedPaths,
+}
+
+impl Drop for ReservedPath<'_> {
+    fn drop(&mut self) {
+        self.all.lock().unwrap_or_else(|e| e.into_inner()).remove(&path_key(&self.path));
     }
-    for i in 2..999 {
-        let next = dir.join(format!("{} ({}).{}", stem, i, ext));
-        let next_key = next.to_string_lossy().to_lowercase();
-        if !next.exists() && !guard.contains(&next_key) {
-            guard.insert(next_key);
-            return next;
-        }
-    }
-    let fallback = dir.join(format!("{}_{}.{}", stem, uuid::Uuid::new_v4(), ext));
-    guard.insert(fallback.to_string_lossy().to_lowercase());
-    fallback
+}
+
+/// Windows does not tell upper from lower case in file names.
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// First free name: `Song.mp3`, `Song (2).mp3`...
+fn unique_path<'a>(dir: &Path, stem: &str, ext: &str, all: &'a ReservedPaths) -> ReservedPath<'a> {
+    let mut reserved = all.lock().unwrap_or_else(|e| e.into_inner());
+    let path = (1..999)
+        .map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") }))
+        .find(|path| !path.exists() && !reserved.contains(&path_key(path)))
+        .unwrap_or_else(|| dir.join(format!("{}_{}.{}", stem, uuid::Uuid::new_v4(), ext)));
+    reserved.insert(path_key(&path));
+    ReservedPath { path, all }
 }
 
 /// yt-dlp errors that no retry or other client can fix, because the video itself is not served to guests.
@@ -1066,9 +1029,13 @@ mod tests {
         let p2 = unique_path(dir.path(), "intro", "m4a", &reserved);
         let p3 = unique_path(dir.path(), "INTRO", "m4a", &reserved);
 
-        assert_eq!(p1.file_name().unwrap().to_str().unwrap(), "Intro.m4a");
-        assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "intro (2).m4a");
-        assert_eq!(p3.file_name().unwrap().to_str().unwrap(), "INTRO (3).m4a");
+        for (reserved, name) in [(&p1, "Intro.m4a"), (&p2, "intro (2).m4a"), (&p3, "INTRO (3).m4a")] {
+            assert_eq!(reserved.path.file_name().unwrap(), name);
+        }
+
+        // A track that failed gives its name back, so its next try is not saved as a second copy
+        drop(p1);
+        assert_eq!(unique_path(dir.path(), "Intro", "m4a", &reserved).path.file_name().unwrap(), "Intro.m4a");
     }
 
     #[test]
@@ -1105,7 +1072,7 @@ mod tests {
         // 8-thread (4-core) laptop
         assert_eq!(compute_cpu_permits(EncodingSpeed::Balanced, 8), 3);
         for format in [AudioFormat::Mp3, AudioFormat::Flac] {
-            assert_eq!(compute_job_cpu_budget(EncodingSpeed::Balanced, 3, false, &format, false), (1, 1));
+            assert_eq!(compute_job_cpu_budget(EncodingSpeed::Balanced, 3, false, &format), (1, 1));
         }
         // Other PCs keep their old values
         for (threads, permits) in [(4, 2), (6, 2), (12, 4), (24, 6)] {
@@ -1114,17 +1081,17 @@ mod tests {
         assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 8), 4);
         // Single-threaded MP3 in Balanced/Turbo gets 1 permit & -threads 1
         assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Balanced, 6, false, &AudioFormat::Mp3, false),
+            compute_job_cpu_budget(EncodingSpeed::Balanced, 6, false, &AudioFormat::Mp3),
             (1, 1)
         );
         // FLAC in Turbo gets 2 permits & -threads 2 (4 concurrent FLAC workers on 8-core)
         assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Turbo, 8, false, &AudioFormat::Flac, false),
+            compute_job_cpu_budget(EncodingSpeed::Turbo, 8, false, &AudioFormat::Flac),
             (2, 2)
         );
         // Eco keeps v1.2.0 baseline (2 permits out of 4 = 2 heavy workers, -threads 2)
         assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Eco, 4, false, &AudioFormat::Mp3, false),
+            compute_job_cpu_budget(EncodingSpeed::Eco, 4, false, &AudioFormat::Mp3),
             (2, 2)
         );
     }
