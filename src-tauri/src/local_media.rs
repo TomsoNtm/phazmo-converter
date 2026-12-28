@@ -4,6 +4,8 @@
 //! URL on Windows: `http://phazmo-media.localhost/<encodeURIComponent(path)>?v=<mtimeMs>-<size>`.
 //! The optional `v` pins the file version: once the file changes on disk, requests for the old
 //! version fail with 409 instead of mixing bytes of two versions.
+//!
+//! Besides music files it serves the downloaded previews, `%TEMP%/sounddrop_tmp/cache_v2_*.raw`.
 
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
@@ -33,6 +35,25 @@ pub fn validate_playable(path: &Path, meta: &Metadata) -> Result<(), String> {
         return Err(format!("Unsupported audio format (.{})", ext));
     }
     Ok(())
+}
+
+/// Audio downloaded for the deck. Its name says nothing about the format.
+fn is_preview_cache(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    path.parent() == Some(std::env::temp_dir().join("sounddrop_tmp").as_path())
+        && name.starts_with("cache_v2_")
+        && name.ends_with(".raw")
+}
+
+fn mime_for_head(head: &[u8]) -> &'static str {
+    match head {
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "audio/webm",
+        [b'O', b'g', b'g', b'S', ..] => "audio/ogg",
+        [b'I', b'D', b'3', ..] => "audio/mpeg",
+        // The layer bits are empty in raw AAC
+        [0xff, b, ..] if b & 0xe0 == 0xe0 => if b & 0x06 == 0 { "audio/aac" } else { "audio/mpeg" },
+        _ => "audio/mp4",
+    }
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {
@@ -99,14 +120,16 @@ fn decode_component(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-fn file_version(meta: &Metadata) -> String {
-    let modified_ms = meta
-        .modified()
+pub fn modified_ms(meta: &Metadata) -> u64 {
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    format!("{}-{}", modified_ms, meta.len())
+        .unwrap_or(0)
+}
+
+fn file_version(meta: &Metadata) -> String {
+    format!("{}-{}", modified_ms(meta), meta.len())
 }
 
 /// The origin to send back in `Access-Control-Allow-Origin`, or `None` for a foreign origin.
@@ -142,10 +165,11 @@ pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
 
     let uri = request.uri();
     let path = PathBuf::from(decode_component(uri.path().trim_start_matches('/')));
+    let is_preview = is_preview_cache(&path);
     // Checked before opening: File::open fails with a misleading error on directories
     let checked = std::fs::metadata(&path)
         .map_err(|_| StatusCode::NOT_FOUND)
-        .and_then(|m| validate_playable(&path, &m).map_err(|_| StatusCode::FORBIDDEN))
+        .and_then(|m| if is_preview { Ok(()) } else { validate_playable(&path, &m).map_err(|_| StatusCode::FORBIDDEN) })
         .and_then(|_| File::open(&path).map_err(|_| StatusCode::NOT_FOUND))
         .and_then(|f| f.metadata().map(|m| (f, m)).map_err(|_| StatusCode::NOT_FOUND));
     let (mut file, meta) = match checked {
@@ -158,7 +182,14 @@ pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
     }
 
     let len = meta.len();
-    let base = base.header(header::CONTENT_TYPE, mime_for_ext(&crate::path_ext_lower(&path)));
+    let mime = if is_preview {
+        let mut head = [0u8; 4];
+        let _ = file.read(&mut head);
+        mime_for_head(&head)
+    } else {
+        mime_for_ext(&crate::path_ext_lower(&path))
+    };
+    let base = base.header(header::CONTENT_TYPE, mime);
     if is_head {
         return reply(base.header(header::CONTENT_LENGTH, len), Vec::new());
     }
@@ -200,6 +231,19 @@ fn reply(builder: tauri::http::response::Builder, body: Vec<u8>) -> Response<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_deck_cache_is_served_besides_music() {
+        let tmp = std::env::temp_dir().join("sounddrop_tmp");
+        assert!(is_preview_cache(&tmp.join("cache_v2_12.raw")));
+        assert!(!is_preview_cache(&tmp.join("part_v2_12.part")));
+        assert!(!is_preview_cache(&tmp.join("..").join("cache_v2_12.raw")));
+        assert!(!is_preview_cache(Path::new("C:/other/cache_v2_12.raw")));
+        assert_eq!(mime_for_head(&[0x1a, 0x45, 0xdf, 0xa3]), "audio/webm");
+        assert_eq!(mime_for_head(&[0, 0, 0, 0x20]), "audio/mp4");
+        assert_eq!(mime_for_head(&[0xff, 0xfb, 0x90, 0]), "audio/mpeg");
+        assert_eq!(mime_for_head(&[0xff, 0xf1, 0x50, 0]), "audio/aac");
+    }
 
     /// Same escaping as JavaScript's `encodeURIComponent`
     fn encode_component(s: &str) -> String {

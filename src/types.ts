@@ -38,6 +38,8 @@ export interface TrackInfo {
   initialKey?: string;
   /** `artist|||title|||seconds` the recording was matched for; kept after Switch Source. */
   matchSpec?: string;
+  /** Why a line of a pasted tracklist is not selected. */
+  skipReason?: string;
 }
 
 /** Recording used for a track that had to be matched, and what looks wrong about it. */
@@ -109,6 +111,7 @@ export interface AppConfig {
   syncOnStart?: boolean;
   playlistFile?: boolean;
   rememberMatches?: boolean;
+  pasteTracklist?: boolean;
 }
 
 export interface FfmpegStatus {

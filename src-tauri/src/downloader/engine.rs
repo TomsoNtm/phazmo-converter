@@ -1,5 +1,5 @@
 use crate::downloader::control::{KeepAwake, QueueControl};
-use crate::downloader::ffmpeg::{detect_ffmpeg, process_audio};
+use crate::downloader::ffmpeg::{detect_ffmpeg, effective_trim, process_audio};
 use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::metadata::{fetch_artwork_bytes, write_metadata};
 use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse};
@@ -67,7 +67,9 @@ where
     // - raw_sem limits downloaded files that wait for FFmpeg, so a slow PC does not fill the temp folder
     let dl_sem = Arc::new(Semaphore::new(concurrency));
     let raw_sem = Arc::new(Semaphore::new(MAX_WAITING_RAW + concurrency));
+    let shared = shared_sources(&tracks);
     let batch = Arc::new(Batch {
+        shared,
         sc,
         daemon,
         control: control.clone(),
@@ -195,6 +197,12 @@ where
         }
     }
 
+    if !batch.shared.is_empty() {
+        // A long set may be larger than the whole cache is allowed to be
+        drop(batch);
+        let _ = tokio::task::spawn_blocking(|| crate::prune_audio_cache_lru(&std::env::temp_dir().join("sounddrop_tmp"))).await;
+    }
+
     let sizes = control.sizes.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let archive_snap = if archive_dirty.load(Ordering::Relaxed) { Some(archive.read().await.clone()) } else { None };
     let _ = tokio::task::spawn_blocking(move || {
@@ -223,8 +231,42 @@ struct Job {
     source: std::sync::Mutex<Option<SourceMatch>>,
 }
 
+/// One recording that several items of a batch are cut from: a DJ set or an album in one video.
+/// The first item downloads it, the others wait and use the same file.
+struct SharedSource {
+    state: tokio::sync::Mutex<SharedState>,
+    /// Keeps the file through the whole batch, whatever its size and age.
+    _keep: InUse,
+}
+
+#[derive(Default)]
+struct SharedState {
+    is_ready: bool,
+    failed: Option<(Instant, String)>,
+}
+
+impl SharedState {
+    /// The others would only run into the same error again; the next round tries afresh.
+    fn recent_error(&self) -> Option<String> {
+        self.failed.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 10).map(|(_, err)| err.clone())
+    }
+}
+
+fn shared_sources(tracks: &[DownloadTrackRequest]) -> std::collections::HashMap<u64, SharedSource> {
+    let mut uses = std::collections::HashMap::<u64, usize>::new();
+    for t in tracks.iter().filter(|t| !t.track.best_stream.as_ref().is_some_and(|s| s.url.starts_with("local::"))) {
+        *uses.entry(t.track.id).or_default() += 1;
+    }
+    uses.into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(id, _)| (id, SharedSource { state: Default::default(), _keep: InUse::new(&crate::preview_cache_path(id)) }))
+        .collect()
+}
+
 /// Everything the tracks of one batch share.
 struct Batch<F> {
+    /// By track id.
+    shared: std::collections::HashMap<u64, SharedSource>,
     sc: Arc<SoundCloudClient>,
     daemon: Arc<WarmYtDlpDaemon>,
     control: Arc<QueueControl>,
@@ -497,16 +539,37 @@ where
     tokio::fs::create_dir_all(&temp_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let cached_raw = temp_dir.join(format!("cache_v2_{}.raw", track.id));
+    let cached_raw = crate::preview_cache_path(track.id);
+    let mut shared = match batch.shared.get(&track.id) {
+        Some(source) => Some(source.state.lock().await),
+        None => None,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    if let Some(err) = shared.as_ref().and_then(|s| s.recent_error()) {
+        return Err(err);
+    }
     let cache_fresh = cached_raw.exists()
-        && std::fs::metadata(&cached_raw)
+        && (shared.as_ref().is_some_and(|s| s.is_ready) || std::fs::metadata(&cached_raw)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .map(|age| age.as_secs() < 7200)
-            .unwrap_or(false);
-    let using_cache = !is_local && cache_fresh;
-    let temp_input = if let Some(ref lp) = local_source_path {
+            .unwrap_or(false));
+    // A song without a known length has to be marked for checking, which needs its match
+    let is_match_forgotten = candidates[0]
+        .url
+        .strip_prefix("ytmatch::")
+        .is_some_and(|spec| spec.ends_with("|||") && matches::lookup(spec).is_none());
+    let mut using_cache = !is_local && cache_fresh && !is_match_forgotten;
+    if using_cache {
+        // Nothing to download, so the parts can be cut side by side
+        if let Some(mut s) = shared.take() {
+            s.is_ready = true;
+        }
+    }
+    let mut temp_input = if let Some(ref lp) = local_source_path {
         lp.clone()
     } else if using_cache {
         cached_raw.clone()
@@ -515,7 +578,7 @@ where
     };
 
     // The temp folder is cleaned after 30 minutes; a file waiting for FFmpeg must survive that
-    let _raw_in_use = InUse::new(&temp_input);
+    let mut _raw_in_use = InUse::new(&temp_input);
 
     let is_ytdlp = !is_local
         && candidates
@@ -537,8 +600,7 @@ where
     };
 
     let mut sb_trim: (Option<f64>, Option<f64>) = (None, None);
-    let user_has_manual_trim = item.trim_start_sec.map(|s| s > 0.05).unwrap_or(false)
-        || item.trim_end_sec.map(|e| e > 0.05).unwrap_or(false);
+    let user_has_manual_trim = effective_trim(item.trim_start_sec, item.trim_end_sec) != (None, None);
 
     let (dl_res, artwork_bytes, source_codec): (Result<(), String>, Option<Vec<u8>>, StreamCodec) =
         if let Some(ref lp) = local_source_path {
@@ -698,7 +760,18 @@ where
         if !using_cache && !is_local {
             let _ = tokio::fs::remove_file(&temp_input).await;
         }
+        if let Some(s) = shared.as_mut().filter(|_| !cancel.load(Ordering::Relaxed)) {
+            s.failed = Some((Instant::now(), e.clone()));
+        }
         return Err(e);
+    }
+
+    if let Some(mut s) = shared.take() {
+        publish(&temp_input, &cached_raw).await.map_err(|e| format!("Could not keep the downloaded set: {}", e))?;
+        s.is_ready = true;
+        using_cache = true;
+        _raw_in_use = InUse::new(&cached_raw);
+        temp_input = cached_raw;
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -725,8 +798,7 @@ where
     // Stage 2: Remux / Convert via FFmpeg (weighted CPU permit: 1 for lossless remux, 2 for transcode)
     let eff_trim_start = item.trim_start_sec.or(sb_trim.0);
     let eff_trim_end = item.trim_end_sec.or(sb_trim.1);
-    let is_trimmed = eff_trim_start.map(|s| s > 0.05).unwrap_or(false)
-        || eff_trim_end.map(|e| e > 0.05).unwrap_or(false);
+    let is_trimmed = effective_trim(eff_trim_start, eff_trim_end) != (None, None);
     let has_filters = req.normalize_audio
         || item.fade_in_sec.map(|f| f > 0.05).unwrap_or(false)
         || item.fade_out_sec.map(|f| f > 0.05).unwrap_or(false);
