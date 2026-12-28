@@ -995,7 +995,10 @@ body.win-maximized .app-shell {
 .view-header-actions { display: flex; gap: 8px; }
 .lib-search { width: 220px; }
 #lib-search { flex: 0 1 220px; min-width: 160px; }
-.lib-list-full { display: flex; flex-direction: column; gap: 6px; padding-bottom: 16px; }
+/* Not a flex column: there a change in one row lays out thousands of rows again */
+.lib-list-full { padding-bottom: 16px; }
+.lib-list-full > * + * { margin-top: 6px; }
+.lib-list-full > * + .lib-dup-group-head { margin-top: 10px; }
 .lib-empty { padding: 40px; text-align: center; color: var(--muted); }
 .lib-empty .btn-sec { display: block; margin: 10px auto 0; }
 .lib-item {
