@@ -1,13 +1,13 @@
 use crate::trace;
-use futures::StreamExt;
-use reqwest::Client;
+use crate::universal::cancelled;
+use futures::stream::{self, StreamExt, TryStreamExt};
+use reqwest::{Client, Response};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
-use tokio::io::AsyncWriteExt;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 
 pub const UA_VISIONOS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -22,7 +22,6 @@ pub struct Arch6Stream {
     pub url: String,
     pub content_length: u64,
     pub itag: u64,
-    pub user_agent: String,
     pub visitor: String,
 }
 
@@ -48,7 +47,7 @@ impl Arch6Client {
         let resp = http
             .get("https://www.youtube.com/sw.js_data")
             .header("User-Agent", UA_VISIONOS)
-            .timeout(std::time::Duration::from_secs(6))
+            .timeout(Duration::from_secs(6))
             .send()
             .await
             .ok()?;
@@ -85,14 +84,14 @@ impl Arch6Client {
             if attempt > 0 {
                 // Back off politely on HTTP 429 rate-limiting; the refused visitorData is already gone
                 let delay_ms = if attempt == 1 { 2000 } else { 5000 };
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let visitor = self
                 .get_or_fetch_visitor_data(http)
                 .await
                 .ok_or_else(|| "Failed to obtain visitorData".to_string())?;
 
-            let payload = serde_json::json!({
+            let payload = json!({
                 "context": {
                     "client": {
                         "clientName": "VISIONOS",
@@ -120,7 +119,7 @@ impl Arch6Client {
                 .header("X-YouTube-Client-Version", "1.02")
                 .header("X-Goog-Visitor-Id", &visitor)
                 .json(&payload)
-                .timeout(std::time::Duration::from_secs(8))
+                .timeout(Duration::from_secs(8))
                 .send()
                 .await
                 .map_err(|e| {
@@ -165,37 +164,22 @@ impl Arch6Client {
                 .as_array()
                 .ok_or_else(|| "Arch6 missing adaptiveFormats".to_string())?;
 
-            let mut candidates: Vec<(&Value, u8, u64)> = Vec::new();
-            for f in formats {
-                let mime = f["mimeType"].as_str().unwrap_or("");
-                if !mime.starts_with("audio/") {
-                    continue;
-                }
-                // Must have explicit direct `url` (no signatureCipher)
-                let Some(url) = f["url"].as_str() else {
-                    continue;
+            // Audio with a direct `url` (no signatureCipher): itag 251 (Opus ~20 kHz), then 140 (M4A AAC), then by bitrate
+            let rank = |f: &Value| {
+                let tier = match f["itag"].as_u64() {
+                    Some(251) => 2,
+                    Some(140) => 1,
+                    _ => 0,
                 };
-                if url.is_empty() {
-                    continue;
-                }
-                let itag = f["itag"].as_u64().unwrap_or(0);
-                let bitrate = f["bitrate"].as_u64().unwrap_or(0);
-                // Prefer itag 251 (Opus ~20 kHz) and itag 140 (M4A AAC)
-                let tier = if itag == 251 {
-                    2
-                } else if itag == 140 {
-                    1
-                } else {
-                    0
-                };
-                candidates.push((f, tier, bitrate));
-            }
-
-            candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-            let best = candidates
-                .first()
-                .ok_or_else(|| "Arch6 no direct audio stream".to_string())?
-                .0;
+                (tier, f["bitrate"].as_u64().unwrap_or(0))
+            };
+            let best = formats
+                .iter()
+                .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")))
+                .filter(|f| f["url"].as_str().is_some_and(|u| !u.is_empty()))
+                .rev() // of equal ones the first wins
+                .max_by_key(|f| rank(f))
+                .ok_or_else(|| "Arch6 no direct audio stream".to_string())?;
 
             let url = best["url"].as_str().unwrap_or("").to_string();
             let itag = best["itag"].as_u64().unwrap_or(0);
@@ -209,7 +193,6 @@ impl Arch6Client {
                 url,
                 content_length,
                 itag,
-                user_agent: UA_VISIONOS.to_string(),
                 visitor,
             });
         }
@@ -279,301 +262,208 @@ pub fn compute_dynamic_query_ranges(content_length: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// What to fetch: a file address and the headers its server expects.
+pub struct RangeSource<'a> {
+    pub url: &'a str,
+    /// 0 when unknown.
+    pub content_length: u64,
+    pub user_agent: &'a str,
+    pub extra_headers: &'a HashMap<String, String>,
+}
+
 /// Stream audio directly to disk using `&range=start-end` query parameters (bypassing YouTube's
-/// 49s un-ranged throttling and Range-header 403s!) with zero full-file RAM buffering and
-/// direct offset writes (`FileExt::seek_write` on Windows) for 0ms assembly.
+/// 49s un-ranged throttling and Range-header 403s!) without ever holding the whole file in memory.
+/// Several ranges are written side by side to their places in one file.
 pub async fn download_query_range_streaming<F>(
     http: &Client,
-    url: &str,
-    content_length: u64,
-    user_agent: &str,
-    extra_headers: &HashMap<String, String>,
+    source: RangeSource<'_>,
     dest_path: &Path,
-    cancel: Arc<AtomicBool>,
+    cancel: &AtomicBool,
     on_progress: F,
 ) -> Result<(), String>
 where
-    F: Fn(f32, f32) + Send + Sync + 'static,
+    F: Fn(f32, f32) + Sync,
 {
-    let t0 = std::time::Instant::now();
-    let on_prog = Arc::new(on_progress);
+    // Dropping the transfer closes its connections
+    tokio::select! {
+        res = transfer(http, &source, dest_path, on_progress) => res,
+        _ = cancelled(cancel) => Err("Cancelled".into()),
+    }
+}
+
+async fn transfer<F>(http: &Client, source: &RangeSource<'_>, dest_path: &Path, on_progress: F) -> Result<(), String>
+where
+    F: Fn(f32, f32) + Sync,
+{
+    let started = Instant::now();
+    let RangeSource { url, content_length, .. } = *source;
     // Only use `&range=` multi-chunking on YouTube/GoogleVideo URLs (other CDNs ignore `?range=`
     // and return byte 0 on every worker, which would corrupt multi-range writes!).
-    let is_googlevideo = url.contains("googlevideo.com") && !url.contains("range=");
-    let ranges = if is_googlevideo {
+    let ranges = if url.contains("googlevideo.com") && !url.contains("range=") {
         compute_dynamic_query_ranges(content_length)
     } else {
         vec![]
     };
+    let done = AtomicU64::new(0);
+    let report = |bytes: usize, total: u64| {
+        let done = done.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+        if total > 0 {
+            let mbps = (done as f32 / 1_048_576.0) / started.elapsed().as_secs_f32().max(0.03);
+            on_progress(((done as f32 / total as f32) * 100.0).min(99.5), mbps);
+        }
+    };
 
     // Single-stream path (either < 2 MB or unknown content_length)
     if ranges.len() <= 1 {
-        let target_url = if let Some((s, e)) = ranges.first() {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            format!("{}{}range={}-{}", url, sep, s, e)
-        } else {
-            url.to_string()
-        };
-        let mut req = http
-            .get(&target_url)
-            .header("User-Agent", user_agent)
-            .header("Accept-Encoding", "identity");
-        for (k, v) in extra_headers {
-            if !k.eq_ignore_ascii_case("range")
-                && !k.eq_ignore_ascii_case("accept-encoding")
-                && !k.eq_ignore_ascii_case("user-agent")
-            {
-                req = req.header(k.as_str(), v.as_str());
-            }
-        }
-        // Only the connect/headers phase is capped at 6s; the body has its own stall timeouts below.
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(6), req.send())
-            .await
-            .map_err(|_| "Arch6 GET connect/send timed out".to_string())?
-            .map_err(|e| format!("Arch6 GET failed: {}", e))?;
-        if !resp.status().is_success() {
-            return Err(format!("Arch6 CDN HTTP {}", resp.status().as_u16()));
-        }
+        let resp = open_range(http, source, ranges.first().copied()).await?;
         let total = resp.content_length().unwrap_or(content_length);
-        let file = tokio::fs::File::create(dest_path)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
-        let mut stream = resp.bytes_stream();
-        let mut done: u64 = 0;
-        let mut got_first_chunk = false;
-        while let Some(chunk_res) = tokio::time::timeout(
-            std::time::Duration::from_secs(if got_first_chunk { 8 } else { 5 }),
-            stream.next(),
-        )
-        .await
-        .map_err(|_| "Arch6 single-stream chunk timed out".to_string())?
-        {
-            got_first_chunk = true;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-            let chunk = chunk_res.map_err(|e| format!("Stream read failed: {}", e))?;
-            writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            done += chunk.len() as u64;
-            if total > 0 {
-                let elapsed = t0.elapsed().as_secs_f32().max(0.03);
-                let mbps = (done as f32 / 1_048_576.0) / elapsed;
-                on_prog(((done as f32 / total as f32) * 100.0).min(99.5), mbps);
-            }
-        }
-        writer.flush().await.map_err(|e| e.to_string())?;
-        if done < 4096 {
+        let file = tokio::fs::File::create(dest_path).await.map_err(|e| e.to_string())?;
+        if save_body(resp, file, |n| report(n, total)).await? < 4096 {
             return Err("Downloaded stream was unexpectedly small".into());
         }
-        on_prog(100.0, 0.0);
+        on_progress(100.0, 0.0);
         return Ok(());
     }
 
-    // Multi-range parallel streaming directly to exact byte offsets in ONE output file
-    // (0ms assembly, zero .part concatenation, zero full-file RAM buffering!)
-    let std_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dest_path)
-        .map_err(|e| e.to_string())?;
-    let _ = std_file.set_len(content_length);
-    let shared_file = Arc::new(std_file);
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let range_abort = Arc::new(AtomicBool::new(false));
-    let sem = Arc::new(tokio::sync::Semaphore::new(4));
-    let mut handles = Vec::with_capacity(ranges.len());
-
-    for (start, end) in ranges {
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "Arch6 semaphore closed".to_string())?;
-        let http_c = http.clone();
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let chunk_url = format!("{}{}range={}-{}", url, sep, start, end);
-        let ua_c = user_agent.to_string();
-        let hdrs_c = extra_headers.clone();
-        let file_c = shared_file.clone();
-        let cancel_c = cancel.clone();
-        let abort_c = range_abort.clone();
-        let dl_c = downloaded.clone();
-        let prog_c = on_prog.clone();
-
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            if cancel_c.load(Ordering::Relaxed) || abort_c.load(Ordering::Relaxed) {
-                return Err("Cancelled".to_string());
+    let file = tokio::fs::File::create(dest_path).await.map_err(|e| e.to_string())?;
+    let _ = file.set_len(content_length).await;
+    drop(file);
+    let report = &report;
+    // The first failed range ends the whole transfer
+    stream::iter(ranges)
+        .map(|(start, end)| async move {
+            let resp = open_range(http, source, Some((start, end))).await?;
+            let mut file = tokio::fs::OpenOptions::new().write(true).open(dest_path).await.map_err(|e| e.to_string())?;
+            file.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| e.to_string())?;
+            let got = save_body(resp, file, |n| report(n, content_length)).await?;
+            if got != end - start + 1 {
+                return Err(format!("Truncated range {}-{}: got {} bytes", start, end, got));
             }
-            let mut req = http_c
-                .get(&chunk_url)
-                .header("User-Agent", &ua_c)
-                .header("Accept-Encoding", "identity");
-            for (k, v) in &hdrs_c {
-                if !k.eq_ignore_ascii_case("range")
-                    && !k.eq_ignore_ascii_case("accept-encoding")
-                    && !k.eq_ignore_ascii_case("user-agent")
-                {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-            }
-            let resp = tokio::time::timeout(
-                std::time::Duration::from_secs(6),
-                req.send(),
-            )
-            .await
-            .map_err(|_| format!("Arch6 range {}-{} connect/send timed out", start, end))?
-            .map_err(|e| format!("Arch6 range {}-{} failed: {}", start, end, e))?;
-            if !resp.status().is_success() {
-                return Err(format!("Arch6 CDN HTTP {}", resp.status().as_u16()));
-            }
-            let mut stream = resp.bytes_stream();
-            let mut offset = start;
-            const FLUSH_THRESHOLD: usize = 384 * 1024;
-            let mut write_buf: Vec<u8> = Vec::with_capacity(FLUSH_THRESHOLD + 64 * 1024);
-
-            async fn flush_range_buf(
-                file_c: &Arc<std::fs::File>,
-                buf: &mut Vec<u8>,
-                write_off: u64,
-            ) -> Result<(), String> {
-                if buf.is_empty() {
-                    return Ok(());
-                }
-                let data = std::mem::take(buf);
-                let f_write = file_c.clone();
-                tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    #[cfg(target_os = "windows")]
-                    {
-                        use std::os::windows::fs::FileExt;
-                        let mut written = 0usize;
-                        while written < data.len() {
-                            let n = f_write
-                                .seek_write(&data[written..], write_off + written as u64)
-                                .map_err(|e| e.to_string())?;
-                            if n == 0 {
-                                return Err("Zero-byte write".into());
-                            }
-                            written += n;
-                        }
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        use std::os::unix::fs::FileExt;
-                        f_write
-                            .write_all_at(&data, write_off)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-                Ok(())
-            }
-
-            let mut buf_start_offset = start;
-            let mut got_first_chunk = false;
-            while let Some(chunk_res) = tokio::time::timeout(
-                std::time::Duration::from_secs(if got_first_chunk { 8 } else { 5 }),
-                stream.next(),
-            )
-            .await
-            .map_err(|_| format!("Arch6 range {}-{} chunk timed out", start, end))?
-            {
-                got_first_chunk = true;
-                if cancel_c.load(Ordering::Relaxed) || abort_c.load(Ordering::Relaxed) {
-                    return Err("Cancelled".into());
-                }
-                let chunk = chunk_res.map_err(|e| format!("Range read failed: {}", e))?;
-                let len = chunk.len() as u64;
-                write_buf.extend_from_slice(&chunk);
-                offset += len;
-
-                if write_buf.len() >= FLUSH_THRESHOLD {
-                    let flush_len = write_buf.len() as u64;
-                    flush_range_buf(&file_c, &mut write_buf, buf_start_offset).await?;
-                    buf_start_offset += flush_len;
-                }
-
-                let done_now = dl_c.fetch_add(len, Ordering::Relaxed) + len;
-                let elapsed = t0.elapsed().as_secs_f32().max(0.03);
-                let mbps = (done_now as f32 / 1_048_576.0) / elapsed;
-                let pct = ((done_now as f32 / content_length as f32) * 100.0).min(99.5);
-                prog_c(pct, mbps);
-            }
-            if !write_buf.is_empty() {
-                flush_range_buf(&file_c, &mut write_buf, buf_start_offset).await?;
-            }
-            if offset != end + 1 {
-                return Err(format!(
-                    "Truncated range {}-{}: got {} bytes",
-                    start,
-                    end,
-                    offset.saturating_sub(start)
-                ));
-            }
-            Ok::<(), String>(())
-        }));
-    }
-
-    join_ranges(handles, &range_abort).await?;
-    if downloaded.load(Ordering::Relaxed) < content_length {
-        return Err("Incomplete multi-range download".into());
-    }
-    on_prog(100.0, 0.0);
+            Ok(())
+        })
+        .buffer_unordered(4)
+        .try_collect::<()>()
+        .await?;
+    on_progress(100.0, 0.0);
     Ok(())
 }
 
-/// Await every range task exactly once. On the first failure the remaining tasks are aborted and
-/// drained; a finished `JoinHandle` must never be polled again, because that panics.
-async fn join_ranges(
-    handles: Vec<tokio::task::JoinHandle<Result<(), String>>>,
-    range_abort: &AtomicBool,
-) -> Result<(), String> {
-    let mut first_err: Option<String> = None;
-    for h in handles {
-        if first_err.is_some() {
-            h.abort();
-            let _ = h.await;
-            continue;
+async fn open_range(http: &Client, source: &RangeSource<'_>, range: Option<(u64, u64)>) -> Result<Response, String> {
+    let url = match range {
+        Some((start, end)) => {
+            let sep = if source.url.contains('?') { '&' } else { '?' };
+            format!("{}{}range={}-{}", source.url, sep, start, end)
         }
-        let res = match h.await {
-            Ok(r) => r,
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(e) = res {
-            range_abort.store(true, Ordering::Relaxed);
-            first_err = Some(e);
+        None => source.url.to_string(),
+    };
+    let mut req = http.get(url).header("User-Agent", source.user_agent).header("Accept-Encoding", "identity");
+    for (k, v) in source.extra_headers {
+        if !["range", "accept-encoding", "user-agent"].iter().any(|own| k.eq_ignore_ascii_case(own)) {
+            req = req.header(k.as_str(), v.as_str());
         }
     }
-    first_err.map_or(Ok(()), Err)
+    // Only the connect/headers phase is capped at 6s; the body has its own stall timeouts
+    let resp = tokio::time::timeout(Duration::from_secs(6), req.send())
+        .await
+        .map_err(|_| "Arch6 GET connect/send timed out".to_string())?
+        .map_err(|e| format!("Arch6 GET failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Arch6 CDN HTTP {}", resp.status().as_u16()));
+    }
+    Ok(resp)
+}
+
+/// Writes a response from the current position of `file` on and returns its size.
+async fn save_body(resp: Response, file: tokio::fs::File, on_chunk: impl Fn(usize)) -> Result<u64, String> {
+    let mut writer = tokio::io::BufWriter::with_capacity(384 * 1024, file);
+    let mut body = resp.bytes_stream();
+    let mut done = 0;
+    loop {
+        let limit = Duration::from_secs(if done == 0 { 5 } else { 8 });
+        let next = tokio::time::timeout(limit, body.next()).await.map_err(|_| "Arch6 stream chunk timed out".to_string())?;
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| format!("Stream read failed: {}", e))?;
+        writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        done += chunk.len() as u64;
+        on_chunk(chunk.len());
+    }
+    writer.flush().await.map_err(|e| e.to_string())?;
+    Ok(done)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Answers `?range=a-b` with these bytes of `body`. A range that starts at `bad` gets 403, one at `stuck` never ends.
+    async fn serve_ranges(body: Vec<u8>, bad: Option<u64>, stuck: Option<u64>) -> String {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/?host=googlevideo.com", listener.local_addr().unwrap());
+        let body = std::sync::Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut request = String::new();
+                    stream.read_line(&mut request).await.unwrap();
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).await.unwrap() > 2 {
+                        line.clear();
+                    }
+                    let range = request.split("range=").nth(1).unwrap().split(' ').next().unwrap();
+                    let (start, end) = range.split_once('-').unwrap();
+                    let (start, end) = (start.parse::<u64>().unwrap(), end.parse::<u64>().unwrap());
+                    let part = &body[start as usize..=end as usize];
+                    let status = if bad == Some(start) { "403 Forbidden" } else { "200 OK" };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", part.len());
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    if stuck == Some(start) {
+                        let _ = stream.write_all(&part[..1000]).await;
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    let _ = stream.write_all(part).await;
+                });
+            }
+        });
+        base
+    }
+
+    async fn fetch(url: &str, content_length: u64, dest: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        let source = RangeSource { url, content_length, user_agent: "test", extra_headers: &HashMap::new() };
+        download_query_range_streaming(&Client::new(), source, dest, cancel, |_, _| {}).await
+    }
+
     #[tokio::test]
-    async fn test_join_ranges_failure_does_not_panic() {
-        let abort = AtomicBool::new(false);
-        let handles = vec![
-            tokio::spawn(async { Ok(()) }),
-            tokio::spawn(async { Err("HTTP 403".to_string()) }),
-            tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                Ok(())
-            }),
-        ];
-        let res = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            join_ranges(handles, &abort),
-        )
-        .await
-        .expect("must not wait for the aborted task");
-        assert_eq!(res, Err("HTTP 403".to_string()));
-        assert!(abort.load(Ordering::Relaxed));
+    async fn test_ranges_end_up_in_their_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        for len in [100_000, 5_000_001, 20_000_000] {
+            let body: Vec<u8> = (0..len as u64).map(|i| (i * 31 % 251) as u8).collect();
+            let url = serve_ranges(body.clone(), None, None).await;
+            fetch(&url, len as u64, &dest, &AtomicBool::new(false)).await.unwrap();
+            assert!(std::fs::read(&dest).unwrap() == body, "{len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_range_and_cancel_do_not_wait_for_a_stuck_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let url = serve_ranges(vec![7; 4_000_000], Some(2_000_000), Some(0)).await;
+        let started = Instant::now();
+        assert_eq!(fetch(&url, 4_000_000, &dest, &AtomicBool::new(false)).await, Err("Arch6 CDN HTTP 403".into()));
+
+        let url = serve_ranges(vec![7; 4_000_000], None, Some(0)).await;
+        let cancel = AtomicBool::new(false);
+        let (res, _) = tokio::join!(fetch(&url, 4_000_000, &dest, &cancel), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(res, Err("Cancelled".into()));
+        assert!(started.elapsed().as_secs() < 4, "both took {:?}", started.elapsed());
+        std::fs::remove_file(&dest).expect("nothing keeps the file open");
     }
 
     #[tokio::test]
