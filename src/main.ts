@@ -107,6 +107,8 @@ function attachAudioToVisualizer(el: HTMLAudioElement) {
   } catch {}
 }
 
+const isPlayerRunning = () => [previewAudio, libAudio].some((audio) => audio && !audio.paused);
+
 function disconnectAudioFromVisualizer(el: HTMLAudioElement | null) {
   if (!el) return;
   const src = connectedMediaSources.get(el);
@@ -981,12 +983,14 @@ async function openSpekModal(title: string, path: string) {
     }
     spekLoading.classList.add("hidden");
   } catch (err) {
+    if (spekCurrentPath !== path) return;
     spekLoading.classList.add("hidden");
     spekMeta.textContent = `Analysis failed: ${friendlyError(err).text}`;
   }
 }
 
 function updateEstimatedFileSize() {
+  const seq = ++estSizeSeq;
   if (!resolved) {
     estSizeEl.textContent = "";
     return;
@@ -1006,7 +1010,6 @@ function updateEstimatedFileSize() {
     estSizeEl.textContent = "";
     return;
   }
-  const seq = ++estSizeSeq;
   estimateDownloadSize(totalSec)
     .then((est) => { if (seq === estSizeSeq) estSizeEl.textContent = `~${formatBytes(est.neededBytes)}`; })
     .catch(() => {});
@@ -1478,7 +1481,6 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
   if (previewLoading && previewLoadingTrackId === track.id && previewInflightPromise) {
     return previewInflightPromise;
   }
-  if (previewLoading) return null;
   stopAndResetPreviewAudio();
   const mySeq = ++previewLoadSeq;
   previewLoading = true;
@@ -2105,6 +2107,18 @@ function buildTrackRows() {
   tracklistEl.appendChild(rows);
 }
 
+const watchUrlOf = (list: ResolveResult) => urlInput.value.trim() || list.permalinkUrl;
+
+/** Ghost Sync: the number of watched playlists, and whether the open one is among them. */
+function syncWatched() {
+  const watched = config?.watchedPlaylists || [];
+  ghostSyncCount.textContent = `(${watched.length} watched)`;
+  if (resolved) {
+    const url = watchUrlOf(resolved);
+    btnWatchPlaylist.textContent = watched.some((w) => w.url === url) ? "Watching ✓" : "Watch";
+  }
+}
+
 function renderPreview() {
   stopAndResetPreviewAudio();
   if (!resolved) {
@@ -2204,10 +2218,9 @@ function renderPreview() {
     previewArt.src = resolved.artworkUrl || resolved.tracks[0]?.artworkUrl || "";
     previewTitle.textContent = resolved.title;
     previewArtist.textContent = resolved.artist;
-    const watchUrl = urlInput.value.trim() || resolved.permalinkUrl;
-    btnWatchPlaylist.textContent = config?.watchedPlaylists?.some((w) => w.url === watchUrl) ? "Watching ✓" : "Watch";
+    syncWatched();
     // Only a single link can be checked again later
-    btnWatchPlaylist.classList.toggle("hidden", !/^https?:\/\/\S+$/.test(watchUrl));
+    btnWatchPlaylist.classList.toggle("hidden", !/^https?:\/\/\S+$/.test(watchUrlOf(resolved)));
     btnSelectNew.classList.toggle("hidden", isLocalDeck());
     const totalMs = resolved.tracks.reduce((a, b) => a + b.durationMs, 0);
     previewStats.textContent = `${resolved.tracks.length} tracks${totalMs > 0 ? ` · ${formatDuration(totalMs)}` : ""}`;
@@ -2305,7 +2318,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
     renderPreview();
     showToast(`Loaded ${resolvedTracks.length} local files for batch conversion`, { type: "ok", key: "load-files" });
   } catch (err) {
-    showUrlError(friendlyError(err).text, String(err));
+    if (mySeq === resolveSeq) showUrlError(friendlyError(err).text, String(err));
   }
 }
 
@@ -2332,7 +2345,7 @@ async function loadLocalFileToDeck(filePath: string) {
     switchTab("home");
     renderPreview();
   } catch (err) {
-    showUrlError(friendlyError(err).text, String(err));
+    if (mySeq === resolveSeq) showUrlError(friendlyError(err).text, String(err));
   }
 }
 
@@ -2885,6 +2898,8 @@ function syncMiniPlayerUI() {
   const playing = libAudio !== null && !libAudio.paused;
   miniIconPlay.classList.toggle("hidden", playing);
   miniIconPause.classList.toggle("hidden", !playing);
+  const row = playingLibPath ? libRowEls.get(playingLibPath)?.row : undefined;
+  row?.querySelector(".lib-eq-overlay")?.classList.toggle("is-paused", !playing);
 }
 
 function syncShuffleLoopUI() {
@@ -2937,15 +2952,11 @@ function playAdjacentLibraryTrack(delta: number, fromAutoEnd = false) {
   }
 
   if (shuffleEnabled) {
-    // Keep shuffle queue valid if folder changed
-    const validSet = new Set(libraryTracks.map((t) => t.path));
-    if (shuffleQueue.length === 0 || !shuffleQueue.some((p) => validSet.has(p))) {
-      rebuildShuffleQueue(playingLibPath);
-    } else if (shufflePos < 0 || shuffleQueue[shufflePos] !== playingLibPath) {
-      const found = shuffleQueue.indexOf(playingLibPath);
-      if (found >= 0) shufflePos = found;
-      else rebuildShuffleQueue(playingLibPath);
-    }
+    // Files may have been deleted, or another folder opened
+    const byPath = new Map(libraryTracks.map((t) => [t.path, t]));
+    shuffleQueue = shuffleQueue.filter((p) => byPath.has(p) || p === playingLibPath);
+    shufflePos = shuffleQueue.indexOf(playingLibPath);
+    if (shufflePos < 0 || !shuffleQueue.some((p) => byPath.has(p))) rebuildShuffleQueue(playingLibPath);
 
     let nextPos = shufflePos + delta;
     if (nextPos >= shuffleQueue.length) {
@@ -2961,8 +2972,7 @@ function playAdjacentLibraryTrack(delta: number, fromAutoEnd = false) {
     }
 
     shufflePos = nextPos;
-    const nextPath = shuffleQueue[shufflePos];
-    const nextItem = libraryTracks.find((t) => t.path === nextPath);
+    const nextItem = byPath.get(shuffleQueue[shufflePos]);
     if (nextItem) playLibraryTrack(nextItem, true);
     return;
   }
@@ -3278,6 +3288,7 @@ function syncTempoRange(byTempo: boolean) {
 }
 
 function closeLibCtxMenu() {
+  libCtxSeq++;
   libCtxMenu.classList.add("hidden");
   libCtxMenu.innerHTML = "";
 }
@@ -3323,7 +3334,7 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   e.preventDefault();
   e.stopPropagation();
   closeLibCtxMenu();
-  const seq = ++libCtxSeq;
+  const seq = libCtxSeq;
   // Reading the tag takes a few ms; a slow drive must not hold the menu back
   const inTime = <T,>(work: Promise<T>) => Promise.race([work.catch(() => null), new Promise<null>((r) => window.setTimeout(() => r(null), 250))]);
   const [link, undoable] = await Promise.all([
@@ -4585,11 +4596,7 @@ async function init() {
   selectKeyTag.value = config.keyTag || "Am";
   chkSponsorblock.checked = config.sponsorblockEnabled === true;
   chkWavMarkers.checked = config.embedWavMarkers === true;
-  const syncGhostSyncLabel = () => {
-    const n = (config?.watchedPlaylists || []).length;
-    ghostSyncCount.textContent = `(${n} watched)`;
-  };
-  syncGhostSyncLabel();
+  syncWatched();
   btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
   chkSkipDups.checked = config.skipDuplicates;
   chkSubfolder.checked = config.createPlaylistSubfolder;
@@ -5557,13 +5564,12 @@ function batchScopeLabel(count: number): string {
   // Ghost Sync (Watched Playlists)
   btnWatchPlaylist.addEventListener("click", async () => {
     if (!resolved || resolved.kind === "track" || !config) return;
-    const url = urlInput.value.trim() || resolved.permalinkUrl;
+    const url = watchUrlOf(resolved);
     if (!url) return;
     const list = config.watchedPlaylists || [];
     const idx = list.findIndex((w) => w.url === url);
     if (idx >= 0) {
       list.splice(idx, 1);
-      btnWatchPlaylist.textContent = "Watch";
       showToast(`Removed "${resolved.title}" from Ghost Sync`);
     } else {
       list.push({
@@ -5573,11 +5579,10 @@ function batchScopeLabel(count: number): string {
         quality: selectQuality.value as AudioQuality,
         lastSyncedMs: Date.now(),
       });
-      btnWatchPlaylist.textContent = "Watching ✓";
       showToast(`Watching "${resolved.title}"`, { type: "ok", actionLabel: "Sync Now", onAction: () => btnGhostSyncNow.click() });
     }
     config.watchedPlaylists = list;
-    syncGhostSyncLabel();
+    syncWatched();
     await persistConfig();
   });
 
@@ -5600,7 +5605,8 @@ function batchScopeLabel(count: number): string {
     let added = 0;
     let failed = 0;
     try {
-      for (const wp of list) {
+      // A copy: a playlist can be removed from the list meanwhile
+      for (const wp of [...list]) {
         let res: ResolveResult;
         try {
           res = await invoke<ResolveResult>("resolve_url", { url: wp.url });
@@ -6474,7 +6480,19 @@ function batchScopeLabel(count: number): string {
     }
   });
 
+  // Saving the settings and asking for the free space take a moment; a double click must not export twice
+  let isExportStarting = false;
   btnDownload.addEventListener("click", async () => {
+    if (isExportStarting) return;
+    isExportStarting = true;
+    try {
+      await exportDeck();
+    } finally {
+      isExportStarting = false;
+    }
+  });
+
+  async function exportDeck() {
     const list = resolved;
     const isSingle = list?.kind === "track";
     // The open track of a playlist is exported alone, whatever is selected in the list
@@ -6495,7 +6513,7 @@ function batchScopeLabel(count: number): string {
     if ((await queueExport(newItems, playlistTitle, order)) && editedTracks().every((idx) => indices.includes(idx))) {
       exportedEdits = playlistEditsState();
     }
-  });
+  }
 
   // --- v0.6.0 Wiring: Harmonic Filter, Bulk BPM, Export Playlist, Auto-ID, Docked Player, Ghost Sync Manager & Queue Persistence ---
   document.addEventListener("click", closeLibCtxMenu);
@@ -6629,9 +6647,7 @@ function batchScopeLabel(count: number): string {
         config.watchedPlaylists?.splice(idx, 1);
         await persistConfig();
         renderGhostSyncManager();
-        const cnt = config.watchedPlaylists?.length || 0;
-        const gsCount = document.getElementById("ghost-sync-count");
-        if (gsCount) gsCount.textContent = `(${cnt} watched)`;
+        syncWatched();
         showToast(`Removed "${wp.title}" from Ghost Sync`);
       });
       acts.appendChild(btnDel);
@@ -6663,7 +6679,7 @@ function batchScopeLabel(count: number): string {
   }
 
   startAsciiArt({
-    isPlaying: () => Boolean((previewAudio && !previewAudio.paused) || (libAudio && !libAudio.paused)),
+    isPlaying: isPlayerRunning,
     isDownloading: () => isDownloading,
     spectrum: () => {
       if (vizDataArray) vizAnalyser?.getByteFrequencyData(vizDataArray);
