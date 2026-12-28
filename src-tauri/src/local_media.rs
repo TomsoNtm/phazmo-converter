@@ -1,0 +1,357 @@
+//! `phazmo-media` URI scheme: streams local audio files to the WebView with HTTP Range support,
+//! so large files are never loaded whole into memory.
+//!
+//! URL on Windows: `http://phazmo-media.localhost/<encodeURIComponent(path)>?v=<mtimeMs>-<size>`.
+//! The optional `v` pins the file version: once the file changes on disk, requests for the old
+//! version fail with 409 instead of mixing bytes of two versions.
+
+use std::fs::{File, Metadata};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use tauri::http::{header, Method, Request, Response, StatusCode};
+
+pub const SCHEME: &str = "phazmo-media";
+
+const PLAYABLE_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac", "webm", "mp4", "mkv"];
+/// Tauri buffers every response in memory, so even `bytes=0-` gets at most this much;
+/// the media element then asks for the next part.
+const MAX_BODY_BYTES: u64 = 1024 * 1024;
+const APP_ORIGIN: &str = "http://tauri.localhost";
+const DEV_ORIGIN: &str = "http://localhost:1420";
+
+pub fn is_playable_ext(ext: &str) -> bool {
+    PLAYABLE_AUDIO_EXTS.contains(&ext)
+}
+
+/// Shared by the streaming scheme and `read_local_audio`.
+pub fn validate_playable(path: &Path, meta: &Metadata) -> Result<(), String> {
+    if !meta.is_file() {
+        return Err("The selected path is not a file.".into());
+    }
+    let ext = crate::path_ext_lower(path);
+    if !is_playable_ext(&ext) {
+        return Err(format!("Unsupported audio format (.{})", ext));
+    }
+    Ok(())
+}
+
+fn mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "opus" | "ogg" => "audio/ogg",
+        "aac" => "audio/aac",
+        "webm" => "audio/webm",
+        "mkv" => "video/x-matroska",
+        _ => "audio/mp4",
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ByteRange {
+    /// No usable single range: the header must be ignored (RFC 9110)
+    Whole,
+    Unsatisfiable,
+    /// Inclusive bounds, not capped yet
+    Part(u64, u64),
+}
+
+fn parse_range(value: Option<&str>, len: u64) -> ByteRange {
+    let Some((unit, spec)) = value.and_then(|v| v.split_once('=')) else {
+        return ByteRange::Whole;
+    };
+    let Some((start, end)) = spec.trim().split_once('-') else {
+        return ByteRange::Whole;
+    };
+    let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if !unit.trim().eq_ignore_ascii_case("bytes") || !is_number(start) || !is_number(end) {
+        return ByteRange::Whole;
+    }
+    // A number too big for u64 lies past the end of any file
+    let number = |s: &str| s.parse::<u64>().unwrap_or(u64::MAX);
+    match (start, end) {
+        ("", "") => ByteRange::Whole,
+        ("", suffix) => match number(suffix).min(len) {
+            0 => ByteRange::Unsatisfiable,
+            n => ByteRange::Part(len - n, len - 1),
+        },
+        (start, end) => {
+            let first = number(start);
+            let last = if end.is_empty() { u64::MAX } else { number(end) };
+            if last < first {
+                ByteRange::Whole
+            } else if first >= len {
+                ByteRange::Unsatisfiable
+            } else {
+                ByteRange::Part(first, last.min(len - 1))
+            }
+        }
+    }
+}
+
+/// Decodes one `encodeURIComponent` value. Form decoding differs only in `+` and `&`.
+fn decode_component(raw: &str) -> String {
+    let escaped = format!("n={}", raw.replace('+', "%2B").replace('&', "%26"));
+    url::form_urlencoded::parse(escaped.as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+fn file_version(meta: &Metadata) -> String {
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format!("{}-{}", modified_ms, meta.len())
+}
+
+/// The origin to send back in `Access-Control-Allow-Origin`, or `None` for a foreign origin.
+/// Without an Origin header the app's own origin is announced: the browser still blocks others.
+fn allowed_origin(origin: Option<&str>, is_dev: bool) -> Option<&'static str> {
+    match origin {
+        None => Some(if is_dev { DEV_ORIGIN } else { APP_ORIGIN }),
+        Some(APP_ORIGIN) => Some(APP_ORIGIN),
+        Some(DEV_ORIGIN) if is_dev => Some(DEV_ORIGIN),
+        Some(_) => None,
+    }
+}
+
+/// Blocking: call it off the main thread. The file is open only while this runs.
+pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
+    let header_str = |name| request.headers().get(name).map(|v| v.to_str().unwrap_or(""));
+    let Some(origin) = allowed_origin(header_str(header::ORIGIN), is_dev) else {
+        return reply(Response::builder().status(StatusCode::FORBIDDEN), Vec::new());
+    };
+    let base = Response::builder()
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Accept-Ranges, Content-Length, Content-Range",
+        )
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
+    let is_head = request.method() == Method::HEAD;
+    if !is_head && request.method() != Method::GET {
+        let resp = base.status(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW, "GET, HEAD");
+        return reply(resp, Vec::new());
+    }
+
+    let uri = request.uri();
+    let path = PathBuf::from(decode_component(uri.path().trim_start_matches('/')));
+    // Checked before opening: File::open fails with a misleading error on directories
+    let checked = std::fs::metadata(&path)
+        .map_err(|_| StatusCode::NOT_FOUND)
+        .and_then(|m| validate_playable(&path, &m).map_err(|_| StatusCode::FORBIDDEN))
+        .and_then(|_| File::open(&path).map_err(|_| StatusCode::NOT_FOUND))
+        .and_then(|f| f.metadata().map(|m| (f, m)).map_err(|_| StatusCode::NOT_FOUND));
+    let (mut file, meta) = match checked {
+        Ok(opened) => opened,
+        Err(status) => return reply(base.status(status), Vec::new()),
+    };
+    let wanted_version = uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("v=")));
+    if wanted_version.is_some_and(|v| v != file_version(&meta)) {
+        return reply(base.status(StatusCode::CONFLICT), Vec::new());
+    }
+
+    let len = meta.len();
+    let base = base.header(header::CONTENT_TYPE, mime_for_ext(&crate::path_ext_lower(&path)));
+    if is_head {
+        return reply(base.header(header::CONTENT_LENGTH, len), Vec::new());
+    }
+    let (resp, start, count) = match parse_range(header_str(header::RANGE), len) {
+        ByteRange::Unsatisfiable => {
+            let resp = base
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{}", len));
+            return reply(resp, Vec::new());
+        }
+        // A 200 must carry the whole file, so a large one is only served in ranges
+        ByteRange::Whole if len > MAX_BODY_BYTES => {
+            return reply(base.status(StatusCode::BAD_REQUEST), Vec::new());
+        }
+        ByteRange::Whole => (base, 0, len),
+        ByteRange::Part(first, last) => {
+            let last = last.min(first + (MAX_BODY_BYTES - 1));
+            let resp = base
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", first, last, len));
+            (resp, first, last - first + 1)
+        }
+    };
+    let mut body = Vec::with_capacity(count as usize);
+    let read = file
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| file.take(count).read_to_end(&mut body));
+    if read.is_err() || body.len() as u64 != count {
+        // Truncated or replaced while it was being read
+        return reply(Response::builder().status(StatusCode::CONFLICT), Vec::new());
+    }
+    reply(resp.header(header::CONTENT_LENGTH, count), body)
+}
+
+fn reply(builder: tauri::http::response::Builder, body: Vec<u8>) -> Response<Vec<u8>> {
+    builder.body(body).expect("static or numeric headers are always valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Same escaping as JavaScript's `encodeURIComponent`
+    fn encode_component(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => (b as char).to_string(),
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => (b as char).to_string(),
+                _ => format!("%{:02X}", b),
+            })
+            .collect()
+    }
+
+    fn get(path: &Path, query: &str, headers: &[(&str, &str)]) -> Response<Vec<u8>> {
+        send("GET", path, query, headers)
+    }
+
+    fn send(method: &str, path: &Path, query: &str, headers: &[(&str, &str)]) -> Response<Vec<u8>> {
+        let url = format!("{}://localhost/{}{}", SCHEME, encode_component(&path.to_string_lossy()), query);
+        let mut req = Request::builder().method(method).uri(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        respond(&req.body(Vec::new()).unwrap(), false)
+    }
+
+    fn head_str<'a>(r: &'a Response<Vec<u8>>, name: &str) -> &'a str {
+        r.headers().get(name).map(|v| v.to_str().unwrap()).unwrap_or("")
+    }
+
+    #[test]
+    fn test_parse_range() {
+        use ByteRange::*;
+        let cases = [
+            (None, Whole),
+            (Some("bytes=0-"), Part(0, 999)),
+            (Some("bytes=10-19"), Part(10, 19)),
+            (Some("Bytes=990-5000"), Part(990, 999)),
+            (Some("bytes=999-"), Part(999, 999)),
+            (Some("bytes=-100"), Part(900, 999)),
+            (Some("bytes=-5000"), Part(0, 999)),
+            (Some("bytes=1000-"), Unsatisfiable),
+            (Some("bytes=99999999999999999999999-"), Unsatisfiable),
+            (Some("bytes=-0"), Unsatisfiable),
+            // Malformed, reversed, multi-part and foreign units are ignored
+            (Some("bytes=20-10"), Whole),
+            (Some("bytes=-"), Whole),
+            (Some("bytes=a-b"), Whole),
+            (Some("bytes=+1-5"), Whole),
+            (Some("bytes=0-1,5-6"), Whole),
+            (Some("items=0-5"), Whole),
+            (Some("nonsense"), Whole),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(parse_range(value, 1000), expected, "{:?}", value);
+        }
+        assert_eq!(parse_range(Some("bytes=0-"), 0), Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=-5"), 0), Unsatisfiable);
+    }
+
+    #[test]
+    fn test_serves_files_with_special_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Zażółć gęślą – 夜.mp3", "100% #1 a+b&c=d %41.mp3", "it's (live) [x];.mp3"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"0123456789").unwrap();
+            let r = get(&path, "", &[("Range", "bytes=2-4")]);
+            assert_eq!(r.status(), 206, "{}", name);
+            assert_eq!(r.body(), b"234");
+            assert_eq!(head_str(&r, "content-range"), "bytes 2-4/10");
+            assert_eq!(head_str(&r, "content-type"), "audio/mpeg");
+        }
+        // `?` cannot be in a Windows file name, but must not be cut off as a query
+        assert_eq!(decode_component(&encode_component("C:\\a?b#c%20.mp3")), "C:\\a?b#c%20.mp3");
+    }
+
+    #[test]
+    fn test_large_file_is_capped_and_reassembles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.wav");
+        let data: Vec<u8> = (0..MAX_BODY_BYTES * 2 + 77).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let mut got = Vec::new();
+        while got.len() < data.len() {
+            let r = get(&path, "", &[("Range", &format!("bytes={}-", got.len()))]);
+            assert_eq!(r.status(), 206);
+            assert!(r.body().len() as u64 <= MAX_BODY_BYTES);
+            assert_eq!(head_str(&r, "content-length"), r.body().len().to_string());
+            got.extend_from_slice(r.body());
+        }
+        assert!(got == data);
+
+        assert_eq!(get(&path, "", &[]).status(), 400, "no truncated 200");
+        let r = get(&path, "", &[("Range", "bytes=99999999-")]);
+        assert_eq!(r.status(), 416);
+        assert_eq!(head_str(&r, "content-range"), format!("bytes */{}", data.len()));
+        let r = send("HEAD", &path, "", &[]);
+        assert_eq!((r.status().as_u16(), r.body().len()), (200, 0));
+        assert_eq!(head_str(&r, "content-length"), data.len().to_string());
+        assert_eq!(send("POST", &path, "", &[]).status(), 405);
+    }
+
+    #[test]
+    fn test_small_file_without_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.flac");
+        std::fs::write(&path, b"abc").unwrap();
+        let r = get(&path, "", &[]);
+        assert_eq!((r.status().as_u16(), r.body().as_slice()), (200, b"abc".as_slice()));
+        assert_eq!(head_str(&r, "accept-ranges"), "bytes");
+    }
+
+    #[test]
+    fn test_rejects_invalid_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder.mp3");
+        std::fs::create_dir(&folder).unwrap();
+        let text = dir.path().join("secret.txt");
+        std::fs::write(&text, b"x").unwrap();
+        assert_eq!(get(&folder, "", &[]).status(), 403);
+        assert_eq!(get(&text, "", &[]).status(), 403);
+        assert_eq!(get(&dir.path().join("missing.mp3"), "", &[]).status(), 404);
+        assert_eq!(get(Path::new(""), "", &[]).status(), 404);
+    }
+
+    #[test]
+    fn test_old_version_is_refused_after_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.mp3");
+        std::fs::write(&path, b"first").unwrap();
+        let query = format!("?v={}", file_version(&std::fs::metadata(&path).unwrap()));
+        assert_eq!(get(&path, &query, &[]).status(), 200);
+        std::fs::write(&path, b"second version").unwrap();
+        assert_eq!(get(&path, &query, &[]).status(), 409);
+        // Nothing stays locked between requests
+        std::fs::rename(&path, dir.path().join("renamed.mp3")).unwrap();
+    }
+
+    #[test]
+    fn test_origins() {
+        assert_eq!(allowed_origin(Some(APP_ORIGIN), false), Some(APP_ORIGIN));
+        assert_eq!(allowed_origin(Some(DEV_ORIGIN), true), Some(DEV_ORIGIN));
+        assert_eq!(allowed_origin(Some(DEV_ORIGIN), false), None);
+        assert_eq!(allowed_origin(Some("null"), true), None);
+        assert_eq!(allowed_origin(None, false), Some(APP_ORIGIN));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("o.mp3");
+        std::fs::write(&path, b"abc").unwrap();
+        let r = get(&path, "", &[("Origin", APP_ORIGIN)]);
+        assert_eq!(head_str(&r, "access-control-allow-origin"), APP_ORIGIN);
+        let r = get(&path, "", &[("Origin", "https://evil.example")]);
+        assert_eq!((r.status().as_u16(), r.body().len()), (403, 0));
+        assert_eq!(head_str(&r, "access-control-allow-origin"), "");
+    }
+}

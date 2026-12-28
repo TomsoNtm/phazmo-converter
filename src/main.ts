@@ -1,6 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
 type AudioFormat = "m4a" | "mp3" | "flac" | "opus" | "wav";
@@ -328,6 +328,7 @@ let libCurrentDir = "";
 let libParentDir: string | null = null;
 let libAudio: HTMLAudioElement | null = null;
 let libAudioUrl: string | null = null;
+let libStreamUrl: string | null = null;
 let playingLibPath: string | null = null;
 
 // True Fisher-Yates bag shuffle (zero repeats until every track in folder has played!) + Loop mode
@@ -1461,6 +1462,7 @@ function stopAndResetPreviewAudio() {
   if (previewAudio) { disconnectAudioFromVisualizer(previewAudio); previewAudio.pause(); previewAudio.src = ""; previewAudio = null; }
   if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
   previewTrackId = null; previewLoading = false;
+  releaseMediaSession("preview");
   syncPlayButtonUI();
 }
 
@@ -1749,6 +1751,9 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
         if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist();
       };
       previewAudio = audio; previewTrackId = track.id;
+      bindMediaSession("preview", audio, () => {
+        setMediaMetadata(track.title, track.artist, track.album, track.artworkUrlHiRes || track.artworkUrl);
+      });
 
       // Fast Rust waveform peak extraction (~60-120ms via 8kHz mono pipe, zero WebView2 AudioContext stall!)
       const targetId = track.id;
@@ -2502,6 +2507,32 @@ function scheduleProgressUiRefresh() {
   }, 180);
 }
 
+// Taskbar progress of the running export. Calls are chained, because async IPC may finish out of order.
+const TASKBAR_ERROR_MS = 4000;
+let taskbarSig = "none";
+let taskbarFailed = false;
+let taskbarErrorTimer: number | null = null;
+let taskbarChain: Promise<void> = Promise.resolve();
+
+function setTaskbarProgress(status: ProgressBarStatus, progress?: number) {
+  if (taskbarErrorTimer !== null) { clearTimeout(taskbarErrorTimer); taskbarErrorTimer = null; }
+  const sig = progress === undefined ? status : `${status}:${progress}`;
+  if (sig === taskbarSig) return;
+  taskbarSig = sig;
+  taskbarChain = taskbarChain.then(() => getCurrentWindow().setProgressBar({ status, progress })).catch(() => {});
+}
+
+function finishTaskbarProgress() {
+  if (!taskbarFailed) {
+    // No progress value here: Windows shows the bar again when a value follows "none"
+    if (taskbarErrorTimer === null) setTaskbarProgress(ProgressBarStatus.None);
+    return;
+  }
+  taskbarFailed = false;
+  setTaskbarProgress(ProgressBarStatus.Error, 100);
+  taskbarErrorTimer = window.setTimeout(() => setTaskbarProgress(ProgressBarStatus.None), TASKBAR_ERROR_MS);
+}
+
 function updateExportProgressFromQueue() {
   if (queueJobs.size === 0) return;
   let sum = 0;
@@ -2520,6 +2551,7 @@ function updateExportProgressFromQueue() {
   });
   const avg = Math.min(100, Math.round(sum / Math.max(1, counted)));
   if (isDownloading) updateDownloadButton(avg);
+  if (activeBgItemId !== null) setTaskbarProgress(ProgressBarStatus.Normal, avg);
   scheduleProgressUiRefresh();
 }
 
@@ -2658,6 +2690,134 @@ async function handleResolve() {
   }
 }
 
+// Windows media overlay & media keys. The player started last owns the session.
+type MediaOwner = "library" | "preview";
+let mediaOwner: MediaOwner | null = null;
+let mediaAudio: HTMLAudioElement | null = null;
+let mediaMetaSeq = 0;
+
+function setMediaMetadata(
+  title: string,
+  artist: string,
+  album?: string,
+  artwork?: string | null | Promise<string | null>
+) {
+  const mySeq = ++mediaMetaSeq;
+  const apply = (src?: string | null) => {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title, artist, album: album ?? "", artwork: src ? [{ src }] : [],
+    });
+  };
+  apply();
+  Promise.resolve(artwork)
+    .then((src) => { if (src && mySeq === mediaMetaSeq) apply(src); })
+    .catch(() => {});
+}
+
+function toggleFromMediaKey(play: boolean) {
+  const audio = mediaOwner === "library" ? libAudio : previewAudio;
+  if (!audio || audio.paused !== play) return;
+  if (mediaOwner === "library") {
+    btnMiniPlay.click();
+  } else if (getActiveDeckTrack()?.id === previewTrackId) {
+    btnPlayPreview.click();
+  } else {
+    // Inline preview of a playlist row
+    if (play) {
+      pauseAllOtherPlayers("preview");
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+    renderTracklist();
+  }
+}
+
+function syncMediaState(audio: HTMLAudioElement) {
+  if (audio !== mediaAudio || (audio !== libAudio && audio !== previewAudio)) return;
+  navigator.mediaSession.playbackState = audio.paused ? "paused" : "playing";
+  const { duration, currentTime, playbackRate } = audio;
+  try {
+    if (Number.isFinite(duration) && duration > 0 && Number.isFinite(currentTime)) {
+      navigator.mediaSession.setPositionState({
+        duration, playbackRate, position: Math.max(0, Math.min(currentTime, duration)),
+      });
+    } else {
+      navigator.mediaSession.setPositionState();
+    }
+  } catch {}
+}
+
+/** Follows the element's own events, so every way of starting or pausing it is covered. */
+function bindMediaSession(owner: MediaOwner, audio: HTMLAudioElement, applyMetadata: () => void) {
+  audio.addEventListener("play", () => {
+    if (audio !== (owner === "library" ? libAudio : previewAudio)) return;
+    if (audio !== mediaAudio) {
+      mediaOwner = owner;
+      mediaAudio = audio;
+      const isLib = owner === "library";
+      const ms = navigator.mediaSession;
+      ms.setActionHandler("play", () => toggleFromMediaKey(true));
+      ms.setActionHandler("pause", () => toggleFromMediaKey(false));
+      ms.setActionHandler("previoustrack", isLib ? () => playAdjacentLibraryTrack(-1) : null);
+      ms.setActionHandler("nexttrack", isLib ? () => playAdjacentLibraryTrack(1) : null);
+      ms.setActionHandler("seekto", isLib ? (d) => {
+        if (!libAudio || !Number.isFinite(libAudio.duration) || !Number.isFinite(d.seekTime)) return;
+        libAudio.currentTime = Math.max(0, Math.min(d.seekTime!, libAudio.duration));
+      } : null);
+      applyMetadata();
+    }
+    syncMediaState(audio);
+  });
+  for (const ev of ["pause", "seeked", "durationchange"]) {
+    audio.addEventListener(ev, () => syncMediaState(audio));
+  }
+}
+
+function releaseMediaSession(owner: MediaOwner) {
+  if (mediaOwner !== owner) return;
+  mediaOwner = null;
+  mediaAudio = null;
+  mediaMetaSeq++;
+  const ms = navigator.mediaSession;
+  for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as const) {
+    ms.setActionHandler(action, null);
+  }
+  ms.metadata = null;
+  ms.playbackState = "none";
+  ms.setPositionState();
+}
+
+// Local audio: small files play from a Blob, which later edits of the file cannot touch.
+// Large ones are streamed in parts by the Rust `phazmo-media` scheme (local_media.rs).
+const STREAM_MIN_BYTES = 24 * 1024 * 1024;
+const shouldStream = (item: LibraryTrack) => item.sizeBytes >= STREAM_MIN_BYTES;
+
+/** `v` pins the file version: after a change on disk the old URL fails instead of mixing two versions. */
+const localStreamUrl = (item: LibraryTrack) =>
+  `${convertFileSrc(item.path, "phazmo-media")}?v=${item.modifiedMs}-${item.sizeBytes}`;
+
+function createStreamedAudio(item: LibraryTrack): HTMLAudioElement {
+  const audio = new Audio();
+  audio.crossOrigin = "anonymous"; // Must precede src: Web Audio plays silence for media without CORS
+  audio.src = localStreamUrl(item);
+  return audio;
+}
+
+function createAudioBlobUrl(buf: ArrayBuffer, ext: string): string {
+  const mime =
+    ext === "mp3"
+      ? "audio/mpeg"
+      : ext === "flac"
+        ? "audio/flac"
+        : ext === "wav"
+          ? "audio/wav"
+          : ext === "opus" || ext === "ogg"
+            ? "audio/ogg"
+            : "audio/mp4";
+  return URL.createObjectURL(new Blob([buf], { type: mime }));
+}
+
 // Library
 function pauseAllOtherPlayers(except: "preview" | "library" | "trim") {
   if (except !== "preview" && previewAudio && !previewAudio.paused) {
@@ -2673,6 +2833,8 @@ function pauseAllOtherPlayers(except: "preview" | "library" | "trim") {
     ltIconPlay.classList.remove("hidden");
     ltIconPause.classList.add("hidden");
   }
+  // The trim player has no overlay of its own, so media keys must not resume the paused player
+  if (except === "trim" && mediaOwner) releaseMediaSession(mediaOwner);
 }
 
 function pauseLibraryIfPlaying() {
@@ -2692,7 +2854,9 @@ function closeModalsForDeletedPath(path: string) {
 function stopLibraryAudio(keepVisible = false) {
   if (libAudio) { disconnectAudioFromVisualizer(libAudio); libAudio.pause(); libAudio.src = ""; libAudio = null; }
   if (libAudioUrl) { URL.revokeObjectURL(libAudioUrl); libAudioUrl = null; }
+  libStreamUrl = null;
   if (!keepVisible) {
+    releaseMediaSession("library");
     playingLibPath = null;
     miniPlayer.classList.add("hidden");
     document.body.classList.remove("has-docked-player");
@@ -2862,33 +3026,87 @@ async function playLibraryTrack(item: LibraryTrack, fromQueueNav = false) {
   miniPlayer.classList.remove("hidden");
   document.body.classList.add("has-docked-player");
   renderLibraryList();
+  await startLibraryAudio(item, mySeq, shouldStream(item));
+}
+
+/** Pending while tags are being written, so a broken stream is not reopened in the middle of it. */
+let libFileEdit: Promise<void> = Promise.resolve();
+function beginLibFileEdit(): () => void {
+  let done!: () => void;
+  libFileEdit = new Promise((res) => { done = res; });
+  return done;
+}
+
+let libMediaKey = "";
+function setLibraryMediaMetadata(item: LibraryTrack) {
+  libMediaKey = libCoverKey(item);
+  setMediaMetadata(item.title, item.artist, item.album, getLibraryCover(item));
+}
+
+async function startLibraryAudio(item: LibraryTrack, mySeq: number, streamed: boolean, startSec = 0, autoplay = true) {
+  const isStale = () => mySeq !== libPlaySeq || playingLibPath !== item.path;
+  let audio: HTMLAudioElement | null = null;
   try {
-    const buf = await invoke<ArrayBuffer>("read_local_audio", { path: item.path });
-    if (mySeq !== libPlaySeq || playingLibPath !== item.path) return;
-    const mime = item.ext === "mp3" ? "audio/mpeg" : item.ext === "flac" ? "audio/flac" : item.ext === "opus" ? "audio/ogg" : "audio/mp4";
-    libAudioUrl = URL.createObjectURL(new Blob([buf], { type: mime }));
-    const audio = new Audio(libAudioUrl);
-    audio.volume = Math.pow(globalVolume, 2.2);
-    attachAudioToVisualizer(audio);
-    audio.onloadedmetadata = () => {
-      miniTimeDur.textContent = formatSec(audio.duration || item.durationSec);
+    if (streamed) {
+      audio = createStreamedAudio(item);
+      libStreamUrl = localStreamUrl(item);
+      const el = audio;
+      audio.onerror = async () => {
+        await libFileEdit;
+        // The path may have changed by a rename since this track was started
+        if (libAudio === el && playingLibPath) reopenLibraryAudio({ ...item, path: playingLibPath }, false);
+      };
+    } else {
+      const buf = await invoke<ArrayBuffer>("read_local_audio", { path: item.path });
+      if (isStale()) return;
+      libAudioUrl = createAudioBlobUrl(buf, item.ext);
+      audio = new Audio(libAudioUrl);
+    }
+    const el = audio;
+    el.volume = Math.pow(globalVolume, 2.2);
+    attachAudioToVisualizer(el);
+    el.onloadedmetadata = () => {
+      miniTimeDur.textContent = formatSec(el.duration || item.durationSec);
     };
-    audio.ontimeupdate = () => {
-      if (!isLibScrubbing && audio.duration > 0) {
-        miniProgressFill.style.width = `${(audio.currentTime / audio.duration) * 100}%`;
-        miniTimeCur.textContent = formatSec(audio.currentTime);
-        miniTimeDur.textContent = formatSec(audio.duration);
+    el.ontimeupdate = () => {
+      if (!isLibScrubbing && el.duration > 0) {
+        miniProgressFill.style.width = `${(el.currentTime / el.duration) * 100}%`;
+        miniTimeCur.textContent = formatSec(el.currentTime);
+        miniTimeDur.textContent = formatSec(el.duration);
       }
     };
-    audio.onended = () => {
+    el.onended = () => {
       playAdjacentLibraryTrack(1, true);
     };
-    libAudio = audio;
-    await audio.play();
+    libAudio = el;
+    bindMediaSession("library", el, () => setLibraryMediaMetadata(item));
+    if (startSec > 0) el.currentTime = startSec;
+    if (autoplay) await el.play();
     syncMiniPlayerUI();
   } catch (err) {
+    // Replaced by a newer player, paused before it started, or already handled by onerror above
+    if (isStale() || (audio && libAudio !== audio) || (streamed && audio?.error)) return;
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    releaseMediaSession("library");
     showToast(`Playback error: ${err}`, { type: "error" });
   }
+}
+
+/** Continue the current track from the same position on a fresh source. */
+function reopenLibraryAudio(item: LibraryTrack, streamed: boolean) {
+  if (!libAudio) return;
+  const startSec = libAudio.currentTime;
+  const autoplay = !libAudio.paused;
+  stopLibraryAudio(true);
+  startLibraryAudio(item, libPlaySeq, streamed, startSec, autoplay);
+}
+
+/** After a library refresh: follow changes of the playing file (tags, external edits). */
+function syncPlayingLibraryTrack() {
+  const item = playingLibPath ? libraryTracks.find((t) => t.path === playingLibPath) : undefined;
+  if (!item || !libAudio) return;
+  if (mediaOwner === "library" && libMediaKey !== libCoverKey(item)) setLibraryMediaMetadata(item);
+  if (libStreamUrl && libStreamUrl !== localStreamUrl(item)) reopenLibraryAudio(item, shouldStream(item));
 }
 
 function computeLibraryDuplicateKeys(): Set<string> {
@@ -3555,36 +3773,49 @@ async function openLibraryTrimModal(item: LibraryTrack) {
   requestAnimationFrame(drawLibraryTrimWave);
 
   try {
-    const buf = await invoke<ArrayBuffer>("read_local_audio", { path: item.path });
-    if (mySeq !== ltLoadSeq || ltPath !== item.path) return;
-    const mime =
-      item.ext === "mp3"
-        ? "audio/mpeg"
-        : item.ext === "flac"
-          ? "audio/flac"
-          : item.ext === "wav"
-            ? "audio/wav"
-            : item.ext === "opus" || item.ext === "ogg"
-              ? "audio/ogg"
-              : "audio/mp4";
-    const createdUrl = URL.createObjectURL(new Blob([buf], { type: mime }));
-    const audio = new Audio(createdUrl);
-    audio.volume = Math.pow(globalVolume, 2.2);
-    try {
-      await new Promise<void>((res, rej) => {
-        audio.onloadedmetadata = () => res();
-        audio.onerror = () => rej(new Error("Audio load failed"));
-      });
-    } catch (e) {
-      URL.revokeObjectURL(createdUrl);
-      throw e;
+    let buf: ArrayBuffer | null = null;
+    const readBuf = async () => (buf ??= await invoke<ArrayBuffer>("read_local_audio", { path: item.path }));
+    const isStale = () => mySeq !== ltLoadSeq || ltPath !== item.path;
+    const load = async (streamed: boolean): Promise<HTMLAudioElement | null> => {
+      const blobUrl = streamed ? null : createAudioBlobUrl(await readBuf(), item.ext);
+      const el = blobUrl ? new Audio(blobUrl) : createStreamedAudio(item);
+      el.volume = Math.pow(globalVolume, 2.2);
+      try {
+        await new Promise<void>((res, rej) => {
+          el.onloadedmetadata = () => res();
+          el.onerror = () => rej(new Error("Audio load failed"));
+        });
+      } catch (e) {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        throw e;
+      }
+      if (isStale()) {
+        el.src = "";
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        return null;
+      }
+      ltAudioUrl = blobUrl;
+      ltAudio = el;
+      return el;
+    };
+    const audio = shouldStream(item) ? await load(true).catch(() => load(false)) : await load(false);
+    if (!audio) return;
+    if (!ltAudioUrl) {
+      // The file changed under a running stream: continue from a Blob at the same position
+      audio.onerror = async () => {
+        if (ltAudio !== audio) return;
+        const sec = audio.currentTime;
+        const wasPlaying = !audio.paused;
+        try {
+          const el = await load(false);
+          if (!el) return;
+          el.currentTime = sec;
+          if (wasPlaying) { await el.play(); startLibraryTrimLoop(); }
+        } catch (err) {
+          if (!isStale()) showToast(`Trim load failed: ${err}`);
+        }
+      };
     }
-    if (mySeq !== ltLoadSeq || ltPath !== item.path) {
-      URL.revokeObjectURL(createdUrl);
-      return;
-    }
-    ltAudioUrl = createdUrl;
-    ltAudio = audio;
     if (audio.duration && Number.isFinite(audio.duration)) {
       ltDur = audio.duration;
       ltEnd = ltDur;
@@ -3605,7 +3836,7 @@ async function openLibraryTrimModal(item: LibraryTrack) {
     let ac: AudioContext | null = null;
     try {
       ac = new AudioContext();
-      const decoded = await ac.decodeAudioData(buf.slice(0));
+      const decoded = await ac.decodeAudioData((await readBuf()).slice(0));
       const ch = decoded.getChannelData(0);
       const totalBars = 140;
       const step = Math.max(1, Math.floor(ch.length / totalBars));
@@ -3694,6 +3925,7 @@ async function refreshLibrary() {
     libraryTracks = res.tracks;
     libFolderPath.textContent = res.currentDir;
     btnLibBack.classList.toggle("hidden", !libParentDir);
+    syncPlayingLibraryTrack();
   } catch {
     libraryFolders = [];
     libraryTracks = [];
@@ -4092,6 +4324,7 @@ async function init() {
     const prevPath = editingTagsPath;
     btnTagsSave.disabled = true;
     btnTagsSave.textContent = "SAVING…";
+    const editDone = beginLibFileEdit();
     try {
       const yStr = tagsYear.value.replace(/\D/g, "").slice(0, 4);
       const newStem = tagsFilename.value.trim();
@@ -4115,6 +4348,7 @@ async function init() {
     } catch (err) {
       showToast(`Save failed: ${err}`);
     } finally {
+      editDone();
       btnTagsSave.disabled = false;
       btnTagsSave.textContent = "SAVE TAGS";
     }
@@ -4673,6 +4907,7 @@ function openBatchTagsModal() {
     }
     btnBtApply.disabled = true;
     btnBtApply.textContent = "APPLYING…";
+    const editDone = beginLibFileEdit();
     try {
       let msg = "";
       const summary = (verb: string, r: BatchTagsResult, skipped = 0) => {
@@ -4706,6 +4941,7 @@ function openBatchTagsModal() {
     } catch (err) {
       showToast(`Batch error: ${err}`);
     } finally {
+      editDone();
       btnBtApply.disabled = false;
       renderBatchTagsPreview();
     }
@@ -5047,6 +5283,7 @@ function formatElapsedShort(ms: number): string {
     if (!first) {
       isDownloading = false;
       updateDownloadButton();
+      finishTaskbarProgress();
       renderQueueDrawer();
       return;
     }
@@ -5080,6 +5317,7 @@ function formatElapsedShort(ms: number): string {
       activeBgBatchByJobId.set(b.id, b);
     }
     activeBatchStartMs = performance.now();
+    setTaskbarProgress(ProgressBarStatus.Normal, 0);
     lastBatchElapsedSummary = "";
     // Keep items as "queued" until Rust actually starts downloading/converting them!
     renderQueueDrawer();
@@ -5118,6 +5356,7 @@ function formatElapsedShort(ms: number): string {
         b.status = "error";
         b.error = String(err);
       });
+      taskbarFailed = true;
       activeBgItemId = null;
       activeBgBatchIds = [];
       activeBgBatchByJobId.clear();
@@ -5206,6 +5445,7 @@ function formatElapsedShort(ms: number): string {
       if (currentTab === "library") refreshLibrary();
       else libraryDirty = true;
 
+      if (firstErr) taskbarFailed = true;
       const hasMore = !bgQueuePaused && bgQueue.some((it) => it.status === "queued");
       if (hasMore) {
         pumpBackgroundQueue();
@@ -5214,6 +5454,7 @@ function formatElapsedShort(ms: number): string {
     }
 
     isDownloading = false;
+    finishTaskbarProgress();
     if (firstErr) {
       triggerExportErrorState(firstErr);
     } else if (hadCancelled && doneInBatch === 0) {

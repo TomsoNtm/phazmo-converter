@@ -1,5 +1,6 @@
 pub mod beam;
 pub mod downloader;
+pub mod local_media;
 pub mod models;
 pub mod soundcloud;
 pub mod storage;
@@ -34,7 +35,6 @@ use tokio::sync::RwLock;
 const MAX_AUDIO_CACHE_BYTES: u64 = 150 * 1024 * 1024; // 150 MB hard LRU cap (~50-60 Opus tracks)
 const MAX_LIBRARY_CACHE_ENTRIES: usize = 20_000;
 const LIBRARY_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
-const PLAYABLE_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac", "webm", "mp4", "mkv"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 fn path_ext_lower(p: &std::path::Path) -> String {
@@ -987,13 +987,7 @@ async fn read_local_audio(path: String) -> Result<tauri::ipc::Response, String> 
     let meta = tokio::fs::metadata(&p)
         .await
         .map_err(|e| format!("Could not open the file: {}", e))?;
-    if !meta.is_file() {
-        return Err("The selected path is not a file.".into());
-    }
-    let ext = path_ext_lower(&p);
-    if !PLAYABLE_AUDIO_EXTS.contains(&ext.as_str()) {
-        return Err(format!("Unsupported audio format (.{})", ext));
-    }
+    local_media::validate_playable(&p, &meta)?;
     let bytes = tokio::fs::read(&p)
         .await
         .map_err(|e| format!("Could not open the file: {}", e))?;
@@ -2402,7 +2396,7 @@ async fn stage_dropped_local_file(request: tauri::ipc::Request<'_>) -> Result<St
         .and_then(|e| e.to_str())
         .unwrap_or("mp3")
         .to_ascii_lowercase();
-    if !PLAYABLE_AUDIO_EXTS.contains(&ext.as_str()) {
+    if !local_media::is_playable_ext(&ext) {
         return Err(format!("Unsupported file type: .{}", ext));
     }
     let stem = path_obj
@@ -2933,6 +2927,11 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol(local_media::SCHEME, |_ctx, request, responder| {
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(local_media::respond(&request, tauri::is_dev()));
+            });
+        })
         .setup(|app| {
             // Prune temp audio cache off the main thread so window startup is instant
             tauri::async_runtime::spawn_blocking(|| {
