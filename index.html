@@ -183,21 +183,22 @@
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
-                      <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
-                        <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
-                          <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
-                            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path>
-                          </svg>
-                          <svg class="vol-icon-off hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
-                            <line x1="23" y1="9" x2="17" y2="15"></line>
-                            <line x1="17" y1="9" x2="23" y2="15"></line>
-                          </svg>
-                        </button>
-                        <input id="trim-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
-                        <span id="trim-vol-tip" class="vol-tip">60%</span>
-                      </div>
+                      <button id="btn-trim-loop" type="button" class="text-btn trim-loop-btn" title="Loop Selection (Hotkey: L)">Loop</button>
+                    </div>
+                    <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
+                      <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
+                        <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
+                          <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path>
+                        </svg>
+                        <svg class="vol-icon-off hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
+                          <line x1="23" y1="9" x2="17" y2="15"></line>
+                          <line x1="17" y1="9" x2="23" y2="15"></line>
+                        </svg>
+                      </button>
+                      <input id="trim-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
+                      <span id="trim-vol-tip" class="vol-tip">60%</span>
                     </div>
                     <div class="trim-actions">
                       <label class="fade-pill" title="Fade In duration">
@@ -222,15 +223,14 @@
                           <option value="5">5s</option>
                         </select>
                       </label>
-                      <button id="btn-trim-loop" type="button" class="text-btn trim-loop-btn" title="Loop Selection (Hotkey: L)">Loop</button>
-                      <button id="btn-drag-slice" type="button" class="text-btn drag-slice-btn" title="Click to save the selection as WAV, then drag this button into your DAW or a folder">Drag Slice</button>
+                      <button id="btn-drag-slice" type="button" class="text-btn drag-slice-btn dj-only" title="Click to save the selection as WAV, then drag this button into your DAW or a folder">Make WAV Slice</button>
                       <button id="btn-chapters" type="button" class="text-btn hidden" title="Trim to a chapter, or save a whole set as separate files">Chapters</button>
+                      <button id="btn-reset-trim" type="button" class="text-btn trim-reset-btn is-off">Reset</button>
                       <button id="btn-auto-trim" type="button" class="text-btn">Trim Silence</button>
-                      <button id="btn-reset-trim" type="button" class="text-btn is-off">Reset</button>
                     </div>
                   </div>
 
-                  <div id="waveform-wrap" class="waveform-wrap" title="Space: Play · I/O: In/Out · Scroll: Zoom">
+                  <div id="waveform-wrap" class="waveform-wrap">
                     <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
                     <div id="waveform-skeleton" class="waveform-skeleton hidden" aria-live="polite">
                       <div class="wave-skel-bars" aria-hidden="true">
@@ -394,7 +394,7 @@
                 <div class="field-label-row">
                   <label class="mono-label" for="folder-input">SAVE DIRECTORY</label>
                   <span class="folder-links">
-                    <button id="btn-open-slices" type="button" class="text-btn hidden" title="Open the folder with your Drag Slice files">Slices</button>
+                    <button id="btn-open-slices" type="button" class="text-btn dj-only hidden" title="Open the folder with your WAV slices">Slices</button>
                     <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
                   </span>
                 </div>
@@ -686,7 +686,7 @@
               <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
               <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
               <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
-              <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(beat grid, hot cues &amp; Auto-Flow sets)</span></span></label>
+              <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(beat grid, hot cues, WAV slices &amp; Auto-Flow sets)</span></span></label>
             </div>
           </details>
 

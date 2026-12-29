@@ -1495,7 +1495,7 @@ const sliceSig = () =>
 
 function syncSliceButton() {
   if (slice && slice.sig !== sliceSig()) slice = null;
-  const label = isSlicing ? "Slicing…" : slice ? "Drag Me" : "Drag Slice";
+  const label = isSlicing ? "Slicing…" : slice ? "Drag to DAW" : "Make WAV Slice";
   if (btnDragSlice.textContent === label) return;
   btnDragSlice.textContent = label;
   btnDragSlice.disabled = isSlicing;
@@ -1535,7 +1535,7 @@ async function prepareSlice() {
       type: "ok", actionLabel: "Open Folder", onAction: openSlicesFolder,
     });
   } catch (err) {
-    showToast(`Drag Slice: ${err}`, { type: "error" });
+    showToast(`WAV slice: ${err}`, { type: "error" });
   } finally {
     isSlicing = false;
     syncSliceButton();
@@ -4928,8 +4928,8 @@ function paletteCommands(words: string[]): PaletteCommand[] {
       { group: "Deck", label: `${isLocalDeck() ? "Export" : "Download"} "${activeTrack.title}"`, kbd: "Ctrl Enter", run: () => btnDownload.click() },
       { group: "Deck", label: "Toggle Loop Selection", kbd: "L", run: () => btnTrimLoop.click() },
       { group: "Deck", label: "Trim Silence", run: () => btnAutoTrim.click() },
-      { group: "Deck", label: "Prepare Drag Slice (WAV)", run: prepareSlice },
     );
+    if (chkDjTools.checked) actions.push({ group: "Deck", label: "Prepare WAV Slice", run: prepareSlice });
     if (canHaveChapters(activeTrack)) actions.push({ group: "Deck", label: "Chapters & Split Set", run: openChapters });
     if (!btnSwitchSource.classList.contains("hidden")) {
       actions.push({ group: "Deck", label: "Switch YouTube Audio Source", run: () => btnSwitchSource.click() });
@@ -5673,7 +5673,7 @@ function batchScopeLabel(count: number): string {
   selectFadeOut.addEventListener("change", () => { clearRevealState(); drawWaveform(); syncStreamCopyPill(); });
   chkWavMarkers.addEventListener("change", persistConfig);
 
-  // Pro Trimmer: Loop Selection (L), Drag Slice to DAW, Experimental Chapters
+  // Pro Trimmer: Loop Selection (L), WAV slice to DAW, Experimental Chapters
   const toggleTrimLoop = () => {
     trimLoopEnabled = !trimLoopEnabled;
     btnTrimLoop.classList.toggle("active", trimLoopEnabled);
