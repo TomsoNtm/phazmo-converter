@@ -51,6 +51,8 @@ pub struct UsbCopyEstimate {
     pub files: usize,
     pub opus_files: usize,
     pub missing_files: usize,
+    /// For example `FAT32`, `exFAT` or `NTFS`; missing when Windows does not tell
+    pub file_system: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,7 +117,27 @@ fn estimate(req: &UsbCopyRequest) -> UsbCopyEstimate {
         files: sizes.iter().flatten().count(),
         opus_files: req.tracks.iter().filter(|t| is_opus(t)).count(),
         missing_files: sizes.iter().filter(|s| s.is_none()).count(),
+        file_system: file_system(Path::new(&req.dest_dir)),
     }
+}
+
+/// Older players read only FAT32 drives, so the window warns about others.
+#[cfg(target_os = "windows")]
+fn file_system(path: &Path) -> Option<String> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let (mut root, mut name) = ([0u16; 512], [0u16; 64]);
+    unsafe {
+        GetVolumePathNameW(&HSTRING::from(path.as_os_str()), &mut root).ok()?;
+        GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)).ok()?;
+    }
+    let end = name.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16_lossy(&name[..end])).filter(|n| !n.is_empty())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn file_system(_: &Path) -> Option<String> {
+    None
 }
 
 /// Make a new folder; one that exists is never reused, so nothing in it can be replaced.
@@ -440,6 +462,7 @@ mod tests {
         std::fs::write(&song, b"abc").unwrap();
         let mut req = request(dir.path(), &[&song], OpusTo::Wav);
         assert!(estimate(&req).fits);
+        assert!(estimate(&req).file_system.is_some() || cfg!(not(target_os = "windows")));
         req.tracks[0].duration_sec = 1 << 40;
         let plan = estimate(&req);
         assert!(!plan.fits && plan.opus_files == 1 && plan.missing_files == 0);

@@ -9,7 +9,12 @@ const GROUPS: [string, [string[], string][]][] = [
     [["←", "→"], "Skip 2 s, with Shift 10 s"],
     [["↑", "↓"], "Volume"],
     [["M"], "Mute"],
+    [["?"], "Show this list"],
     [["Esc"], "Close the open window"],
+  ]],
+  ["Downloader", [
+    [["Enter"], "Open the link, or search YouTube for a song name"],
+    [["Ctrl", "Enter"], "Download or export what is on the deck"],
   ]],
   ["Trimming", [
     [["I"], "Set the start here"],

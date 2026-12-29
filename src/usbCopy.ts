@@ -14,6 +14,8 @@ interface UsbEstimate {
   files: number;
   opusFiles: number;
   missingFiles: number;
+  /** For example "FAT32"; null when Windows does not tell */
+  fileSystem: string | null;
 }
 
 interface UsbProgress {
@@ -56,6 +58,7 @@ const opusRow = $<HTMLDivElement>("usb-opus-row");
 const opusLabel = $<HTMLSpanElement>("usb-opus-label");
 const opusTo = $<HTMLSelectElement>("usb-opus-to");
 const space = $<HTMLDivElement>("usb-space");
+const fsNote = $<HTMLParagraphElement>("usb-fs-note");
 const progress = $<HTMLDivElement>("usb-progress");
 const progressText = $<HTMLDivElement>("usb-progress-text");
 const progressFill = $<HTMLDivElement>("usb-progress-fill");
@@ -94,6 +97,7 @@ function syncCopying() {
 async function updateSpace() {
   const seq = ++estimateSeq;
   space.classList.remove("is-error");
+  fsNote.classList.add("hidden");
   btnCopy.disabled = true;
   if (!dest.value) {
     space.textContent = "Choose a folder on the drive.";
@@ -108,6 +112,9 @@ async function updateSpace() {
     if (est.missingFiles > 0) parts.push(`${files(est.missingFiles)} no longer there`);
     space.textContent = parts.join(" · ");
     space.classList.toggle("is-error", !est.fits);
+    const isOther = est.fileSystem !== null && !/^FAT/i.test(est.fileSystem);
+    fsNote.classList.toggle("hidden", !isOther);
+    if (isOther) fsNote.textContent = `This drive uses ${est.fileSystem}. Older CDJs and other players read only FAT32, so check yours before a gig.`;
     btnCopy.disabled = !est.fits || est.files === 0;
   } catch (err) {
     if (seq !== estimateSeq) return;

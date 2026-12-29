@@ -238,7 +238,15 @@ interface AsciiArtHost {
 }
 
 let isWindowShown = true;
+let isStageShown = true;
 let start = () => {};
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+/** The Library and Settings tabs have no moving picture, and the pattern behind them stands still. */
+export function setAsciiStage(shown: boolean) {
+  isStageShown = shown;
+  start();
+}
 
 /** Nothing moves while the window is minimized or in the tray. */
 export function setWindowShown(shown: boolean) {
@@ -256,8 +264,17 @@ export function startAsciiArt(host: AsciiArtHost) {
   let ambientMs = -Infinity;
   let isRunning = false;
 
+  const isStill = () => document.hidden || !isWindowShown || !isStageShown || reducedMotion.matches;
+  /** One picture without movement, for a new size or when Windows is set to show no animations. */
+  const drawStill = () => {
+    if (isRunning || document.hidden || !isWindowShown) return;
+    drawAmbient(0);
+    if (idleStage.offsetParent !== null) drawDisc(0, spin);
+    if (!eqStrip.classList.contains("hidden") && eqStrip.offsetParent !== null) drawEqualizer(0, false, false, null);
+  };
+
   const frame = (now: number) => {
-    if (document.hidden || !isWindowShown) {
+    if (isStill()) {
       isRunning = false;
       return;
     }
@@ -286,11 +303,15 @@ export function startAsciiArt(host: AsciiArtHost) {
     }
   };
   start = () => {
-    if (isRunning || document.hidden || !isWindowShown) return;
+    if (isRunning) return;
+    if (isStill()) return drawStill();
     isRunning = true;
     lastMs = performance.now();
     requestAnimationFrame(frame);
   };
   document.addEventListener("visibilitychange", start);
+  reducedMotion.addEventListener("change", start);
+  const resized = new ResizeObserver(drawStill);
+  [document.body, idleStage, eqStrip].forEach((el) => resized.observe(el));
   start();
 }

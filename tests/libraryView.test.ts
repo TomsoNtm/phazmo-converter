@@ -46,3 +46,21 @@ test("the best file of a duplicate group is kept, and copies made on purpose", (
   assert.deepEqual(lowerQualityDuplicates(list, groups).sort(), [list[0].path, list[2].path].sort());
   assert.deepEqual(show(list, { ext: "dups" }).slice(0, 2), ["Song", "song"]);
 });
+
+test("a lossless file made from a stream does not replace the native one", () => {
+  const worse = (list: LibraryTrack[]) => lowerQualityDuplicates(list, duplicateGroups(list));
+  const m4a = track("Song", { ext: "m4a", fromStream: true });
+  const opus = track("Song", { ext: "opus", fromStream: true });
+  const mp3 = track("Song", { fromStream: true });
+  const streamFlac = track("Song", { ext: "flac", sizeBytes: 9000, fromStream: true });
+  const ownFlac = track("Song", { ext: "flac" });
+  assert.deepEqual(worse([streamFlac, m4a]), [streamFlac.path]);
+  assert.deepEqual(worse([streamFlac, opus]), [streamFlac.path]);
+  assert.deepEqual(worse([streamFlac, mp3]), [mp3.path]);
+  assert.deepEqual(worse([ownFlac, m4a, streamFlac]).sort(), [m4a.path, streamFlac.path].sort());
+  // Exported WAV files have no tags, so their source is not known
+  const wav = track("Song", { ext: "wav" });
+  assert.deepEqual(worse([wav, m4a]), []);
+  assert.deepEqual(worse([wav, mp3]), [mp3.path]);
+  assert.deepEqual(worse([wav, track("Song", { ext: "m4a" })]).length, 1);
+});

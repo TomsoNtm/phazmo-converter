@@ -94,6 +94,7 @@ export interface AppConfig {
   concurrency: number;
   oauthToken: string;
   acoustidUserKey?: string;
+  djTools?: boolean;
   cachedClientId?: string;
   normalizeAudio: boolean;
   filenameTemplate: string;
@@ -159,6 +160,8 @@ export interface LibraryTrack {
   trackNumber?: number;
   bpm?: number;
   initialKey?: string;
+  /** Its comment has a page link, so the sound comes from a (nearly always lossy) stream. */
+  fromStream?: boolean;
 }
 
 export interface LibraryFolder {
@@ -206,6 +209,11 @@ export interface EditableFileTags {
   artist: string;
   album: string;
   year?: number;
+  genre: string;
+  /** The user's own part of the comment tag */
+  comment: string;
+  /** Page the file came from. It shares the comment tag and always stays. */
+  sourceLink?: string;
   bpm?: number;
   /** Shown form, for example "8A (Am)" */
   initialKey?: string;

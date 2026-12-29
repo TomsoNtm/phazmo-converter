@@ -1,7 +1,7 @@
 //! The Library tab: lists the audio files of a folder, watches it for changes, and finds, shows and
 //! deletes single files.
 
-use crate::downloader::metadata::{musical_tags, open_tagged, read_cover_thumbnail};
+use crate::downloader::metadata::{link_in_comment, musical_tags, open_tagged, read_cover_thumbnail};
 use crate::downloader::musical_key;
 use crate::downloader::workfiles::WORK_PREFIX;
 use crate::local_media::modified_ms;
@@ -137,6 +137,7 @@ fn read_library_track(p: &Path, meta: &Metadata) -> LibraryTrack {
         track_number: None,
         bpm: None,
         initial_key: None,
+        from_stream: false,
     };
     // Covers are loaded separately (`get_library_cover`), only for rows that are on screen.
     // One damaged file that crashes the reader must not hide the whole Library.
@@ -151,6 +152,7 @@ fn read_library_track(p: &Path, meta: &Metadata) -> LibraryTrack {
             track.album = tag.album().map(|a| a.into_owned());
             track.year = tag.year();
             track.track_number = tag.track();
+            track.from_stream = tag.comment().is_some_and(|c| link_in_comment(&c).is_some());
             let (bpm, key) = musical_tags(tag, mp4_tempo);
             (track.bpm, track.initial_key) = (bpm, key.map(|k| musical_key::label(&k)));
         }
@@ -341,11 +343,145 @@ fn delete_file(path: &str, output_dir: &str, permanent: bool) -> Result<(), Stri
     if !is_path_within_dir(&file, &dir) {
         return Err("Refusing to delete file outside the configured output directory.".into());
     }
-    if permanent {
-        std::fs::remove_file(&file).map_err(|e| format!("Failed to delete file: {e}"))
-    } else {
-        recycle::move_to_recycle_bin(&file)
+    let remove = |file: &Path| {
+        if permanent {
+            std::fs::remove_file(file).map_err(|e| format!("Failed to delete file: {e}"))
+        } else {
+            recycle::move_to_recycle_bin(file)
+        }
+    };
+    remove(&file)?;
+    let lyrics = file.with_extension("lrc");
+    if lyrics.is_file() && !lyrics_shared(&file, &[]) {
+        let _ = remove(&lyrics); // the song itself is gone, so this is no reason to report a failure
     }
+    Ok(())
+}
+
+/// Another file of the same song (`song.flac` next to `song.mp3`) uses the same lyrics.
+fn lyrics_shared(song: &Path, except: &[&Path]) -> bool {
+    DELETABLE_EXTS.iter().map(|ext| song.with_extension(ext)).any(|p| p != song && !except.contains(&p.as_path()) && p.is_file())
+}
+
+/// Give the `.lrc` files of renamed songs their new names. Never replaces other lyrics.
+pub(crate) fn move_lyrics(moved: &[(PathBuf, PathBuf)]) {
+    let new_names: Vec<&Path> = moved.iter().map(|(_, to)| to.as_path()).collect();
+    let mut left: Vec<_> = moved.iter().map(|(from, to)| (from, from.with_extension("lrc"), to.with_extension("lrc"))).collect();
+    left.retain(|(_, from, to)| from != to && from.is_file());
+    // One song may take the old name of another, whose lyrics have to go first
+    loop {
+        let before = left.len();
+        left.retain(|(song, from, to)| {
+            let same_file = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
+            if to.exists() && !same_file {
+                return true;
+            }
+            let _ = if lyrics_shared(song, &new_names) { std::fs::copy(from, to).map(|_| ()) } else { std::fs::rename(from, to) };
+            false
+        });
+        if left.is_empty() || left.len() == before {
+            return;
+        }
+    }
+}
+
+/// Songs renamed by the batch tools: old and new path.
+#[tauri::command]
+pub async fn move_lyrics_files(moved: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let ok = |(from, to): &(PathBuf, PathBuf)| is_library_file(from) && is_library_file(to) && to.is_file() && from.parent() == to.parent();
+        move_lyrics(&moved.into_iter().filter(ok).collect::<Vec<_>>());
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
+
+fn lyrics_text(song: &Path) -> Option<String> {
+    let file = song.with_extension("lrc");
+    if !is_library_file(song) || std::fs::metadata(&file).ok()?.len() > MAX_LYRICS_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(file).ok()?;
+    let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Text of the `.lrc` file next to a song.
+#[tauri::command]
+pub async fn read_lyrics(path: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || lyrics_text(Path::new(&path))).await.map_err(|e| e.to_string())
+}
+
+/// Lyrics from one LRCLIB answer: with times when it has them. The flag tells which.
+fn lrclib_lyrics(json: &serde_json::Value) -> Option<(bool, String)> {
+    let text = |key: &str| json[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    text("syncedLyrics").map(|t| (true, t)).or_else(|| text("plainLyrics").map(|t| (false, t)))
+}
+
+/// The best search result of the same length: a different length means another version of the song.
+fn best_lyrics(results: &[serde_json::Value], duration_sec: u64) -> Option<String> {
+    let same_length = |r: &&serde_json::Value| {
+        duration_sec == 0 || r["duration"].as_f64().is_some_and(|d| (d - duration_sec as f64).abs() <= 3.0)
+    };
+    let found: Vec<_> = results.iter().filter(same_length).filter_map(lrclib_lyrics).collect();
+    found.iter().find(|(synced, _)| *synced).or_else(|| found.first()).map(|(_, text)| text.clone())
+}
+
+/// Get lyrics from the free public LRCLIB database and keep them next to the song.
+#[tauri::command]
+pub async fn fetch_lyrics(
+    state: State<'_, AppState>,
+    path: String,
+    artist: String,
+    title: String,
+    duration_sec: u64,
+) -> Result<String, String> {
+    let song = PathBuf::from(&path);
+    if !is_library_file(&song) || !song.is_file() {
+        return Err("Audio file not found.".into());
+    }
+    if let Some(text) = read_lyrics(path).await? {
+        return Ok(text);
+    }
+    let (artist, title) = (artist.trim(), title.trim());
+    if artist.is_empty() || title.is_empty() {
+        return Err("Add the artist and title in Edit Tags first, so the lyrics can be found.".into());
+    }
+    let ask = |address: &'static str, with_length: bool| {
+        let mut query = vec![("artist_name", artist.to_string()), ("track_name", title.to_string())];
+        if with_length && duration_sec > 0 {
+            query.push(("duration", duration_sec.to_string()));
+        }
+        let request = state
+            .sc
+            .http
+            .get(address)
+            .query(&query)
+            .header("User-Agent", concat!("Phazmo/", env!("CARGO_PKG_VERSION"), " (https://github.com/TomsoNtm/phazmo-converter)"))
+            .timeout(Duration::from_secs(10));
+        async move {
+            let answer = request.send().await.map_err(|_| "Could not reach the lyrics database (lrclib.net).".to_string())?;
+            match answer.status() {
+                reqwest::StatusCode::NOT_FOUND => Ok(serde_json::Value::Null),
+                s if s.is_success() => answer.json().await.map_err(|_| "The lyrics database sent a wrong answer.".to_string()),
+                s => Err(format!("The lyrics database is not available now ({}).", s.as_u16())),
+            }
+        }
+    };
+    let exact = lrclib_lyrics(&ask("https://lrclib.net/api/get", true).await?);
+    let text = match exact {
+        Some((true, text)) => text,
+        // Not known under this exact name, or without times
+        _ => {
+            let results = ask("https://lrclib.net/api/search", false).await.unwrap_or_default();
+            let found = results.as_array().and_then(|list| best_lyrics(list, duration_sec));
+            found.or(exact.map(|(_, text)| text)).ok_or("No lyrics found for this song.")?
+        }
+    };
+    tokio::fs::write(song.with_extension("lrc"), &text).await.map_err(|e| format!("Could not save the lyrics: {e}"))?;
+    Ok(text)
 }
 
 pub fn format_explorer_select_arg(path: &str) -> String {
@@ -439,6 +575,54 @@ mod tests {
         assert!(note.exists() && outside.exists());
         delete_file(&song.to_string_lossy(), &library, true).unwrap();
         assert!(!song.exists());
+    }
+
+    #[test]
+    fn lyrics_are_deleted_with_the_last_file_of_a_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        for name in ["a.mp3", "a.flac", "a.lrc", "b.lrc"] {
+            std::fs::write(file(name), b"x").unwrap();
+        }
+        let delete = |name: &str| delete_file(&file(name).to_string_lossy(), &dir.path().to_string_lossy(), true).unwrap();
+        delete("a.mp3");
+        assert!(file("a.lrc").exists());
+        delete("a.flac");
+        assert!(!file("a.lrc").exists() && file("b.lrc").exists());
+    }
+
+    #[test]
+    fn lyrics_are_read_and_picked_by_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        assert_eq!(lyrics_text(&song), None);
+        std::fs::write(dir.path().join("a.lrc"), "\u{feff}[00:01.00]Hej\r\n").unwrap();
+        assert_eq!(lyrics_text(&song).as_deref(), Some("[00:01.00]Hej"));
+        assert_eq!(lyrics_text(&dir.path().join("a.txt")), None);
+
+        let results = [
+            serde_json::json!({ "duration": 300.0, "syncedLyrics": "[00:01.00]extended" }),
+            serde_json::json!({ "duration": 200.0, "plainLyrics": "plain", "syncedLyrics": null }),
+            serde_json::json!({ "duration": 202.0, "plainLyrics": "x", "syncedLyrics": "[00:01.00]right" }),
+        ];
+        assert_eq!(best_lyrics(&results, 201).as_deref(), Some("[00:01.00]right"));
+        assert_eq!(best_lyrics(&results[..2], 201).as_deref(), Some("plain"));
+        assert_eq!(best_lyrics(&results, 100), None);
+    }
+
+    #[test]
+    fn files_from_a_stream_are_recognized() {
+        use crate::downloader::metadata::{edit_tags, tests::make_sine, TagEdit};
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.flac");
+        if !make_sine(&song, &["-c:a", "flac"]) {
+            return; // no FFmpeg here
+        }
+        for (comment, from_stream) in [("ripped from CD", false), ("https://soundcloud.com/a/b | sc_id:1", true)] {
+            edit_tags(&song, &TagEdit { comment: Some(comment.into()), ..Default::default() }).unwrap();
+            let meta = std::fs::metadata(&song).unwrap();
+            assert_eq!(read_library_track(&song, &meta).from_stream, from_stream, "{comment}");
+        }
     }
 
     #[test]

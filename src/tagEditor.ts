@@ -27,6 +27,12 @@ const title = $<HTMLInputElement>("tags-title");
 const artist = $<HTMLInputElement>("tags-artist");
 const album = $<HTMLInputElement>("tags-album");
 const year = $<HTMLInputElement>("tags-year");
+const genre = $<HTMLInputElement>("tags-genre");
+const comment = $<HTMLInputElement>("tags-comment");
+const sourceNote = $<HTMLDivElement>("tags-source");
+const wavNote = $<HTMLDivElement>("tags-wav-note");
+const btnCover = $<HTMLButtonElement>("btn-tags-cover");
+const artWrap = $<HTMLDivElement>("tags-art-wrap");
 const bpm = $<HTMLInputElement>("tags-bpm");
 const key = $<HTMLInputElement>("tags-key");
 const btnTap = $<HTMLButtonElement>("btn-tags-tap");
@@ -34,7 +40,7 @@ const btnAutoId = $<HTMLButtonElement>("btn-tags-autoid");
 const btnSave = $<HTMLButtonElement>("btn-tags-save");
 const btnNext = $<HTMLButtonElement>("btn-tags-next");
 
-const TEXT_FIELDS = [filename, title, artist, album, year];
+const TEXT_FIELDS = [filename, title, artist, album, year, genre, comment];
 
 /** Files and their order are fixed when the window opens: saving moves a file in the Newest list. */
 let list: LibraryTrack[] = [];
@@ -113,8 +119,16 @@ function showFile(): Promise<void> {
   artist.value = item.artist;
   album.value = item.album ?? "";
   year.value = item.year ? String(item.year) : "";
+  genre.value = comment.value = "";
+  sourceNote.classList.add("hidden");
   setBpm(item.bpm ?? null);
   key.value = item.initialKey ?? "";
+  // The app writes no text tags to WAV, so typing them in would only end with an error
+  const isWav = item.ext.toLowerCase() === "wav";
+  wavNote.classList.toggle("hidden", !isWav);
+  TEXT_FIELDS.forEach((el) => { el.disabled = isWav; });
+  btnCover.disabled = btnAutoId.disabled = isWav;
+  artWrap.classList.toggle("editable", !isWav);
   art.removeAttribute("src");
   loading = readFile(item.path);
   return loading;
@@ -128,6 +142,10 @@ async function readFile(path: string) {
     artist.value = tags.artist;
     album.value = tags.album;
     year.value = tags.year ? String(tags.year) : "";
+    genre.value = tags.genre;
+    comment.value = tags.comment;
+    sourceNote.classList.toggle("hidden", !tags.sourceLink);
+    sourceNote.textContent = sourceNote.title = tags.sourceLink ? `Source link stays: ${tags.sourceLink}` : "";
     setBpm(tags.bpm ?? null);
     key.value = tags.initialKey ?? "";
     if (tags.artworkDataUrl) art.src = tags.artworkDataUrl;
@@ -180,6 +198,9 @@ async function saveFile(): Promise<boolean> {
         artist: artist.value.trim(),
         album: album.value.trim() || null,
         year: years ? Number(years) : null,
+        genre: genre.value,
+        // Only when changed: the field shows line breaks of other programs as one line
+        comment: comment.value !== saved.text[TEXT_FIELDS.indexOf(comment)] ? comment.value : null,
         customCoverPath: customCover,
         newFilename: filename.value.trim() || null,
       });
@@ -218,6 +239,7 @@ async function save(goNext: boolean) {
 }
 
 async function pickCover() {
+  if (btnCover.disabled) return;
   const path = currentPath;
   try {
     const picked = await open({ multiple: false, filters: [{ name: "Cover Image", extensions: ["jpg", "jpeg", "png", "webp"] }] });
@@ -234,7 +256,7 @@ async function pickCover() {
 /** Fill the fields from the acoustic fingerprint. The user saves them. */
 export async function autoIdentify() {
   const path = currentPath;
-  if (!path) return;
+  if (!path || btnAutoId.disabled) return;
   btnAutoId.disabled = true;
   btnAutoId.textContent = "Identifying…";
   try {
@@ -259,8 +281,8 @@ export function bindTagEditor(tagHost: TagEditorHost) {
   $<HTMLButtonElement>("btn-tags-close").addEventListener("click", requestCloseTagEditor);
   $<HTMLButtonElement>("btn-tags-cancel").addEventListener("click", closeTagEditor);
   modal.addEventListener("click", (e) => { if (e.target === modal) requestCloseTagEditor(); });
-  $<HTMLDivElement>("tags-art-wrap").addEventListener("click", pickCover);
-  $<HTMLButtonElement>("btn-tags-cover").addEventListener("click", pickCover);
+  artWrap.addEventListener("click", pickCover);
+  btnCover.addEventListener("click", pickCover);
   btnAutoId.addEventListener("click", autoIdentify);
   btnSave.addEventListener("click", () => save(false));
   btnNext.addEventListener("click", () => save(true));

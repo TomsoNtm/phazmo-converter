@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { $ } from "./dom";
+import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
 import { errorReason, foldText, formatBytes, formatDuration, formatElapsedShort } from "./text";
 import type {
@@ -45,7 +45,7 @@ export interface QueueHost {
   onSaved(paths: string[]): void;
   onIdle(): void;
   onFinished(error: string | null, onlyCanceled: boolean): void;
-  showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; sticky?: boolean }): void;
+  showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number; sticky?: boolean }): void;
   playLibraryTrack(item: LibraryTrack): Promise<void>;
   canPickSource(track: TrackInfo): boolean;
   matchSpecOf(track: TrackInfo): string;
@@ -60,6 +60,9 @@ export interface QueueHost {
 let host: QueueHost;
 
 const btnQueueDrawer = $<HTMLButtonElement>("btn-queue-drawer");
+const queueLabel = $<HTMLSpanElement>("queue-label");
+const queuePillBar = $<HTMLSpanElement>("queue-pill-bar");
+const queuePillFill = $<HTMLSpanElement>("queue-pill-fill");
 const queueBadge = $<HTMLSpanElement>("queue-badge");
 const queueErrorBadge = $<HTMLSpanElement>("queue-error-badge");
 const queueBackdrop = $<HTMLDivElement>("queue-backdrop");
@@ -96,6 +99,43 @@ export const closeQueueDrawer = () => {
   stopUsage();
 };
 
+type QueueGroup = "running" | "waiting" | "attention" | "done";
+
+/** What needs the user or works now is on top; saved files are folded away. */
+const groupOf = (it: BgQueueItem): QueueGroup =>
+  it.status === "running" ? "running" : it.status === "queued" ? "waiting" : it.status === "done" && !needsCheck(it) ? "done" : "attention";
+
+function createGroup(isFolded: boolean) {
+  const el = document.createElement(isFolded ? "details" : "div");
+  el.className = "queue-group hidden";
+  const head = document.createElement(isFolded ? "summary" : "div");
+  head.className = "queue-group-head";
+  el.appendChild(head);
+  return { el, head };
+}
+const queueGroups: Record<QueueGroup, ReturnType<typeof createGroup>> = {
+  running: createGroup(false),
+  waiting: createGroup(false),
+  attention: createGroup(false),
+  done: createGroup(true),
+};
+const doneGroup = queueGroups.done.el as HTMLDetailsElement;
+/** Set by a click on the heading; until then the group is open when there is nothing else to see. */
+let isDoneOpen: boolean | null = null;
+queueGroups.done.head.addEventListener("click", () => { isDoneOpen = !doneGroup.open; });
+
+function renderGroupHeads() {
+  const counts: Record<QueueGroup, number> = { running: 0, waiting: 0, attention: 0, done: 0 };
+  queue.items.forEach((it) => { if (matchesQueueFilter(it)) counts[groupOf(it)]++; });
+  const names: Record<QueueGroup, string> = { running: "NOW", waiting: "NEXT", attention: "NEEDS A LOOK", done: "READY" };
+  for (const group of Object.keys(queueGroups) as QueueGroup[]) {
+    const { el, head } = queueGroups[group];
+    el.classList.toggle("hidden", counts[group] === 0);
+    setText(head, `${names[group]} ${counts[group]}`);
+  }
+  doneGroup.open = isDoneOpen ?? counts.running + counts.waiting + counts.attention === 0;
+}
+
 type QueueCardRefs = {
   card: HTMLDivElement;
   titleEl: HTMLDivElement;
@@ -105,6 +145,7 @@ type QueueCardRefs = {
   checkEl?: HTMLDivElement;
   lastStatus: string;
   lastOutputPath?: string;
+  group?: QueueGroup;
   /** Everything the card shows; an equal value needs no DOM work. */
   sig: string;
 };
@@ -170,6 +211,13 @@ function renderQueueCardActions(refs: QueueCardRefs, item: BgQueueItem) {
     }
     refs.actsEl.appendChild(bRetry);
   } else if (item.status === "done" && item.outputPath) {
+    if (!needsCheck(item)) {
+      const bPlay = document.createElement("button");
+      bPlay.type = "button"; bPlay.className = "lib-action-btn"; bPlay.textContent = "Play";
+      bPlay.title = "Play or pause the saved file";
+      bPlay.addEventListener("click", () => playSaved(item));
+      refs.actsEl.appendChild(bPlay);
+    }
     const bOpen = document.createElement("button");
     bOpen.type = "button"; bOpen.className = "lib-action-btn"; bOpen.textContent = "Folder";
     bOpen.addEventListener("click", () => {
@@ -182,6 +230,14 @@ function renderQueueCardActions(refs: QueueCardRefs, item: BgQueueItem) {
   if (refs.checkEl) refs.card.insertBefore(refs.checkEl, refs.card.lastElementChild);
   refs.lastStatus = cardState(item);
   refs.lastOutputPath = item.outputPath;
+}
+
+async function playSaved(item: BgQueueItem) {
+  try {
+    await host.playLibraryTrack(await invoke<LibraryTrack>("get_library_track", { path: item.outputPath }));
+  } catch (err) {
+    host.showToast(`Playback failed: ${friendlyError(err).text}`, { type: "error" });
+  }
 }
 
 const cardState = (item: BgQueueItem) => `${item.status}${needsCheck(item) ? "?" : ""}`;
@@ -230,13 +286,7 @@ function createCheckRow(item: BgQueueItem): HTMLDivElement {
     b.addEventListener("click", run);
     acts.appendChild(b);
   };
-  add("Play", "Play or pause the saved file", async () => {
-    try {
-      await host.playLibraryTrack(await invoke<LibraryTrack>("get_library_track", { path: item.outputPath }));
-    } catch (err) {
-      host.showToast(`Playback failed: ${err}`, { type: "error" });
-    }
-  });
+  add("Play", "Play or pause the saved file", () => playSaved(item));
   add("Keep", "This is the right recording", async () => {
     source.confirmed = true;
     renderQueueDrawer();
@@ -283,11 +333,33 @@ function setCounts(el: HTMLElement, parts: string[], failed: number, time = "") 
   if (time) el.append(`${el.childNodes.length > 0 ? " · " : ""}${time}`);
 }
 
+/** "12/48 · 8.4 MB/s" on the button in the header, for the lists that are not finished yet. */
+function renderQueuePill(activeCount: number) {
+  const isActive = activeCount > 0;
+  queuePillBar.classList.toggle("hidden", !isActive);
+  queueBadge.classList.toggle("hidden", isActive || queue.unresumed.length === 0);
+  if (!isActive) {
+    setText(queueLabel, "Queue");
+    btnQueueDrawer.title = "Download Queue";
+    return;
+  }
+  const isPending = (it: BgQueueItem) => it.status === "queued" || it.status === "running";
+  const openBatches = new Set(queue.items.filter(isPending).map((it) => it.batchId));
+  const current = queue.items.filter((it) => it.status !== "canceled" && openBatches.has(it.batchId));
+  const settled = current.filter((it) => !isPending(it)).length;
+  const running = current.filter((it) => it.status === "running");
+  const speed = running.reduce((sum, it) => sum + it.speedMbps, 0);
+  const state = queue.paused ? " · Paused" : speed > 0 ? ` · ${speed.toFixed(1)} MB/s` : "";
+  setText(queueLabel, `${settled}/${current.length}${state}`);
+  btnQueueDrawer.title = `Download Queue: ${settled} of ${current.length} finished`;
+  const done = settled + running.reduce((sum, it) => sum + it.progress / 100, 0);
+  queuePillFill.style.width = `${Math.min(100, (done / current.length) * 100).toFixed(1)}%`;
+}
+
 export function renderQueueDrawer() {
   const activeCount = queue.items.filter((it) => it.status === "queued" || it.status === "running").length;
-  const pendingCount = activeCount + queue.unresumed.length;
-  queueBadge.textContent = String(pendingCount);
-  queueBadge.classList.toggle("hidden", pendingCount === 0);
+  queueBadge.textContent = String(queue.unresumed.length);
+  renderQueuePill(activeCount);
   const failedCount = queue.items.filter((it) => it.status === "error").length;
   queueErrorBadge.textContent = String(failedCount);
   queueErrorBadge.classList.toggle("hidden", failedCount === 0);
@@ -320,6 +392,7 @@ export function renderQueueDrawer() {
   if (queue.items.length === 0) {
     queueCardMap.clear();
     queueSub.textContent = queueSub.title = queue.paused ? "Paused" : "Idle · drop links anytime";
+    isDoneOpen = null;
     queueList.innerHTML = `<div class="queue-empty">Queue is empty.<br/>Export tracks to run downloads in the background.</div>`;
     return;
   }
@@ -339,8 +412,10 @@ export function renderQueueDrawer() {
   queueSub.title = queueSub.textContent ?? "";
 
   // Clear empty-state placeholder if transitioning from empty -> non-empty
-  const emptyEl = queueList.querySelector(".queue-empty");
-  if (emptyEl) emptyEl.remove();
+  if (!doneGroup.parentElement) {
+    for (const { el, head } of Object.values(queueGroups)) el.replaceChildren(head);
+    queueList.replaceChildren(...Object.values(queueGroups).map((g) => g.el));
+  }
 
   const aliveIds = new Set<string>();
   queue.items.forEach((item) => {
@@ -366,7 +441,6 @@ export function renderQueueDrawer() {
       fillEl.className = "queue-item-fill";
       bar.appendChild(fillEl);
       card.append(top, bar);
-      queueList.appendChild(card);
       refs = { card, titleEl, subEl, actsEl, fillEl, lastStatus: "", lastOutputPath: undefined, sig: "" };
       queueCardMap.set(item.id, refs);
     }
@@ -379,7 +453,12 @@ export function renderQueueDrawer() {
     if (refs.sig === sig) return;
     refs.sig = sig;
 
-    refs.card.className = `queue-item${item.status === "done" ? " is-done" : ""}${item.status === "error" ? " is-error" : ""}${visible ? "" : " hidden"}`;
+    const group = groupOf(item);
+    if (refs.group !== group) {
+      refs.group = group;
+      queueGroups[group].el.appendChild(refs.card);
+    }
+    refs.card.className = `queue-item is-${item.status}${visible ? "" : " hidden"}`;
     const title = item.customFilename || item.track.title;
     refs.titleEl.textContent = title;
     const artist = item.track.artist && !foldText(title).includes(foldText(item.track.artist)) ? `${item.track.artist} · ` : "";
@@ -408,6 +487,8 @@ export function renderQueueDrawer() {
     }
     refs.fillEl.style.width = `${item.status === "done" ? 100 : Math.max(0, Math.min(100, item.progress))}%`;
   });
+
+  renderGroupHeads();
 
   // Remove DOM nodes for cleared items
   for (const [id, refs] of Array.from(queueCardMap.entries())) {
@@ -461,7 +542,11 @@ function renderBatchSummaries() {
     sub.className = "queue-item-sub";
     setCounts(
       sub,
-      canceled > 0 ? [`${batch.saved} saved`, `${canceled} canceled`] : [`${batch.saved} saved`],
+      [
+        `${Math.max(0, batch.saved - toCheck)} ready`,
+        ...(toCheck > 0 ? [`${toCheck} to check`] : []),
+        ...(canceled > 0 ? [`${canceled} canceled`] : []),
+      ],
       failed.length,
       batch.elapsedMs > 0 ? formatElapsedShort(batch.elapsedMs) : ""
     );
@@ -691,6 +776,15 @@ export function bindQueue(queueHost: QueueHost) {
   });
 }
 
+/** Show what needs a look: only that kind when there is one, else the whole list, which has it on top. */
+function reviewQueue() {
+  const failed = queue.items.some((it) => it.status === "error");
+  const toCheck = queue.items.some(needsCheck);
+  queue.filter = failed === toCheck ? null : toCheck ? { check: true } : {};
+  openQueueDrawer();
+  queueList.scrollTop = 0;
+}
+
 /** Follow the engine. */
 export async function listenToQueue() {
   await listen<DownloadProgressEvent>("download-progress", (ev) => {
@@ -761,11 +855,13 @@ export async function listenToQueue() {
       }
       let finishedCount = 0;
       let errInBatch = 0;
+      let toCheck = 0;
       for (const cur of queue.items) {
         if (!batchIdSet.has(cur.id)) continue;
         if (cur.status !== "canceled") finishedCount++;
         if (cur.status === "done") {
           doneInBatch++;
+          if (needsCheck(cur)) toCheck++;
           if (cur.outputPath) savedPaths.push(cur.outputPath);
         }
         else if (cur.status === "error") errInBatch++;
@@ -773,13 +869,16 @@ export async function listenToQueue() {
       const elapsedBatch = queue.batchStartMs ? performance.now() - queue.batchStartMs : 0;
       if (elapsedBatch > 0 && doneInBatch > 0) {
         queue.lastElapsed = formatElapsedShort(elapsedBatch);
-        const msg =
-          errInBatch > 0
-            ? `Downloaded ${doneInBatch}/${finishedCount} tracks in ${queue.lastElapsed} (${errInBatch} failed)`
-            : finishedCount > 1
-              ? `Downloaded ${finishedCount} tracks in ${queue.lastElapsed}`
-              : `Saved track in ${queue.lastElapsed}`;
-        host.showToast(msg, { type: errInBatch > 0 ? "warn" : "ok", sticky: finishedCount > 1 });
+        const needsLook = errInBatch > 0 || toCheck > 0;
+        const parts = [`${doneInBatch - toCheck} ready`];
+        if (toCheck > 0) parts.push(`${toCheck} to check`);
+        if (errInBatch > 0) parts.push(`${errInBatch} failed`);
+        const msg = finishedCount > 1 ? parts.join(" · ") : toCheck > 0 ? "Saved, but check if it is the right recording" : `Saved track in ${queue.lastElapsed}`;
+        host.showToast(msg, {
+          type: needsLook ? "warn" : "ok",
+          sticky: finishedCount > 1,
+          ...(needsLook ? { actionLabel: "Review", durationMs: 10_000, onAction: reviewQueue } : {}),
+        });
       }
       queue.batches
         .filter((b) => queue.items.some((it) => it.batchId === b.id && batchIdSet.has(it.id)))
