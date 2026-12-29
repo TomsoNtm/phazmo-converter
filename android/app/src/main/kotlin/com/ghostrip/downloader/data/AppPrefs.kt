@@ -58,6 +58,13 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(KEY_FILENAME_TEMPLATE, clean).apply()
     }
 
+    /** Off at first: finding lyrics sends the artist and title to lrclib.net. */
+    fun getShowLyrics(): Boolean = prefs.getBoolean(KEY_SHOW_LYRICS, false)
+
+    fun setShowLyrics(show: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_LYRICS, show).apply()
+    }
+
     /** The queue as text, see UnfinishedJob. */
     fun getUnfinishedJobs(): String = prefs.getString(KEY_UNFINISHED_JOBS, null).orEmpty()
 
@@ -192,6 +199,7 @@ class AppPrefs(context: Context) {
         private const val KEY_FOLDER_URI = "custom_folder_uri"
         private const val KEY_FOLDER_LABEL = "custom_folder_label"
         private const val KEY_FILENAME_TEMPLATE = "filename_template"
+        private const val KEY_SHOW_LYRICS = "show_lyrics"
         private const val KEY_UNFINISHED_JOBS = "unfinished_jobs"
         const val DEFAULT_FILENAME_TEMPLATE = "{artist} - {title}"
         const val DEFAULT_FOLDER = "Music/Phazmo"

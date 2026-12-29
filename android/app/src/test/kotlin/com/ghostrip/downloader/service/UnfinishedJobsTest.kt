@@ -66,4 +66,16 @@ class UnfinishedJobsTest {
         assertFalse(jobs.hasActive("https://youtu.be/a", AudioFormat.MP3))
         assertFalse(jobs.hasActive("https://youtu.be/b", AudioFormat.FLAC))
     }
+
+    @Test
+    fun theFilesPickedOnThePcStayWithTheJob() {
+        val url = "http://192.168.1.5:5000/?token=123456"
+        val picked = listOf("/file/0?token=123456", "/file/7?token=123456")
+        val one = job("beam", JobStatus.QUEUED).copy(url = url, isBeam = true, beamPaths = picked)
+        val restored = UnfinishedJob.decode(UnfinishedJob.encode(UnfinishedJob.of(listOf(one, job("a", JobStatus.QUEUED)))))
+        assertEquals(listOf(picked, null), restored.map { it.toPausedJob("Paused").beamPaths })
+
+        assertTrue(listOf(one).hasActive(url, one.format, picked))
+        assertFalse(listOf(one).hasActive(url, one.format, picked.take(1)))
+    }
 }

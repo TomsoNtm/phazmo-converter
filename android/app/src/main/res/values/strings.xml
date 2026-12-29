@@ -151,8 +151,14 @@
     <string name="beam_pin">6 digit PIN</string>
     <string name="beam_connect">Connect</string>
     <string name="beam_connecting">Connecting…</string>
-    <string name="beam_skip_hint">Tracks already on this phone are skipped.</string>
-    <string name="beam_save_all">Save all</string>
+    <string name="beam_receive">Receive</string>
+    <string name="beam_receive_count">Receive (%1$d)</string>
+    <string name="beam_select_all">Select all</string>
+    <string name="beam_select_none">Clear selection</string>
+    <string name="beam_selected">%1$d of %2$d · %3$s</string>
+    <string name="beam_on_phone">Already on this phone</string>
+    <string name="beam_all_on_phone">All these tracks are already on this phone.</string>
+    <string name="beam_not_audio">Not an audio file</string>
     <string name="beam_error_address">This is not a Phazmo Beam address on your Wi-Fi</string>
     <string name="beam_error_pin">Wrong PIN. Check the one on the PC.</string>
     <string name="beam_error_unreachable">Cannot reach the PC. Keep Beam open and use the same Wi-Fi.</string>
@@ -173,10 +179,6 @@
     <plurals name="notif_done_batch_text">
         <item quantity="one">Saved %1$d track to %2$s</item>
         <item quantity="other">Saved %1$d tracks to %2$s</item>
-    </plurals>
-    <plurals name="beam_summary">
-        <item quantity="one">%1$d track, %2$s</item>
-        <item quantity="other">%1$d tracks, %2$s</item>
     </plurals>
 
     <!-- Formats -->
@@ -219,4 +221,12 @@
     <string name="beam_address_label">ADDRESS FROM THE PC</string>
     <string name="beam_pin_label">PIN</string>
     <string name="app_version">PHAZMO v%1$s</string>
+
+    <!-- Lyrics -->
+    <string name="lyrics">Lyrics</string>
+    <string name="lyrics_searching">Searching…</string>
+    <string name="lyrics_none">No lyrics</string>
+    <string name="lyrics_retry">No answer · Retry</string>
+    <string name="settings_lyrics_title">LYRICS IN THE PLAYER</string>
+    <string name="settings_lyrics_hint">Shown when lrclib.net has them. The artist and title are sent there.</string>
 </resources>

@@ -1,6 +1,7 @@
 package com.ghostrip.downloader.engine
 
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.LibraryTrackItem
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -154,6 +155,9 @@ object BeamClient {
             savedStem.equals(stem, ignoreCase = true) || copyMark.replace(savedStem, "").equals(stem, ignoreCase = true)
         }
     }
+
+    /** The files of the phone in the form [isAlreadySaved] reads. */
+    fun namesBySize(tracks: List<LibraryTrackItem>): Map<Long, List<String>> = tracks.groupBy({ it.sizeBytes }, { it.displayName })
 
     /** Downloads to [dest] and continues where it stopped when the Wi-Fi drops for a moment. */
     fun download(

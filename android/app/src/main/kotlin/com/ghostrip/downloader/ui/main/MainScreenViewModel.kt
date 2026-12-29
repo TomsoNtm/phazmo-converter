@@ -19,6 +19,7 @@ import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamCancelSignal
 import com.ghostrip.downloader.engine.BeamClient
+import com.ghostrip.downloader.engine.BeamFile
 import com.ghostrip.downloader.engine.BeamPinException
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.NotBeamException
@@ -50,10 +51,17 @@ data class BeamUiState(
     val needsPin: Boolean = false,
     val loading: Boolean = false,
     @param:StringRes val error: Int? = null,
-    /** Null until the PC has answered. */
-    val trackCount: Int? = null,
-    val totalBytes: Long = 0,
-)
+    /** What the PC offers; null until it has answered. */
+    val files: List<BeamListItem>? = null,
+    /** The picked files, by [BeamFile.downloadPath]. */
+    val chosen: Set<String> = emptySet(),
+) {
+    val choosable: List<BeamListItem> get() = files.orEmpty().filter { it.canChoose }
+}
+
+data class BeamListItem(val file: BeamFile, val isOnPhone: Boolean) {
+    val canChoose: Boolean get() = !isOnPhone && file.filename != null
+}
 
 data class MainUiState(
     val activeTab: AppTab = AppTab.DOWNLOADER,
@@ -62,6 +70,7 @@ data class MainUiState(
     val defaultFormat: AudioFormat = AudioFormat.MP3,
     val filenameTemplate: String = AppPrefs.DEFAULT_FILENAME_TEMPLATE,
     val customFolderLabel: String? = null,
+    val showLyrics: Boolean = false,
     val clipboardSuggestion: ClipboardSuggestion? = null,
     val showEngineDialog: Boolean = false,
     val engineVersion: EngineVersion? = null,
@@ -92,6 +101,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
             defaultFormat = prefs.getDefaultFormat(),
             filenameTemplate = prefs.getFilenameTemplate(),
             customFolderLabel = prefs.getCustomFolderLabel(),
+            showLyrics = prefs.getShowLyrics(),
         ),
     )
 
@@ -150,6 +160,11 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         if (template.isNotBlank()) {
             prefs.setFilenameTemplate(template)
         }
+    }
+
+    fun onShowLyricsChange(show: Boolean) {
+        prefs.setShowLyrics(show)
+        localState.update { it.copy(showLyrics = show) }
     }
 
     fun onCustomFolderSelected(treeUri: Uri) {
@@ -312,7 +327,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         localState.update { it.copy(beam = null) }
     }
 
-    /** Reads the track list, so the user sees how much there is before anything is saved. */
+    /** Reads the track list, so the user can pick from it before anything is saved. */
     fun checkBeam() {
         val beam = localState.value.beam ?: return
         if (beam.loading) return
@@ -332,7 +347,12 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch(Dispatchers.IO) {
             val answer = try {
                 val files = BeamClient.fetchManifest(address, signal)
-                asked.copy(loading = false, trackCount = files.size, totalBytes = files.sumOf { it.sizeBytes })
+                val saved = BeamClient.namesBySize(prefs.loadLibraryTracks())
+                val items = files.map { file ->
+                    BeamListItem(file, isOnPhone = file.filename?.let { BeamClient.isAlreadySaved(it, file.sizeBytes, saved) } == true)
+                }
+                val answered = asked.copy(loading = false, files = items)
+                answered.copy(chosen = answered.choosable.mapTo(mutableSetOf()) { it.file.downloadPath })
             } catch (_: BeamPinException) {
                 asked.copy(loading = false, needsPin = true, pin = "", address = address.copy(pin = null).url, error = R.string.beam_error_pin)
             } catch (_: NotBeamException) {
@@ -345,10 +365,26 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun toggleBeamFile(path: String) {
+        updateBeam { it.copy(chosen = if (path in it.chosen) it.chosen - path else it.chosen + path) }
+    }
+
+    /** Picks everything, or nothing when everything is picked already. */
+    fun toggleAllBeamFiles() {
+        updateBeam { beam ->
+            val all = beam.choosable.mapTo(mutableSetOf()) { it.file.downloadPath }
+            beam.copy(chosen = if (beam.chosen.size == all.size) emptySet() else all)
+        }
+    }
+
     fun acceptBeam() {
-        val address = localState.value.beam?.let(::beamAddress) ?: return
+        val beam = localState.value.beam ?: return
+        val address = beamAddress(beam) ?: return
+        // In the order of the PC
+        val paths = beam.choosable.map { it.file.downloadPath }.filter { it in beam.chosen }
+        if (paths.isEmpty()) return
         closeBeam()
-        DownloadService.enqueue(appContext, address.url, localState.value.selectedFormat)
+        DownloadService.enqueue(appContext, address.url, localState.value.selectedFormat, paths)
     }
 
     private fun cancelBeamCheck() {

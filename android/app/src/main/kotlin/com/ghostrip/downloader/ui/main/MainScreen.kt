@@ -43,6 +43,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -61,8 +64,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -92,6 +98,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -104,7 +112,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.fileLabel
 import com.ghostrip.downloader.data.formatMegabytes
+import com.ghostrip.downloader.data.readableFileName
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.UrlResolver
@@ -232,6 +242,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
                         onResetFolder = viewModel::onResetFolder,
                         onSelectDefaultFormat = viewModel::onDefaultFormatChange,
                         onFilenameTemplateChange = viewModel::onFilenameTemplateChange,
+                        onShowLyricsChange = viewModel::onShowLyricsChange,
                         onUpdateYtDlp = viewModel::updateYtDlp,
                     )
                 }
@@ -244,6 +255,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
         NowPlayingSheet(
             sheet = playerSheet,
             player = player,
+            showLyrics = state.showLyrics,
             onShare = { viewModel.share(it.uri, it.mimeType) },
         )
 
@@ -257,7 +269,9 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
                 onAddressChange = viewModel::onBeamAddressChange,
                 onPinChange = viewModel::onBeamPinChange,
                 onCheck = viewModel::checkBeam,
-                onSaveAll = viewModel::acceptBeam,
+                onToggleFile = viewModel::toggleBeamFile,
+                onToggleAll = viewModel::toggleAllBeamFiles,
+                onReceive = viewModel::acceptBeam,
                 onClose = viewModel::closeBeam,
             )
         }
@@ -309,10 +323,10 @@ private fun TopBar(
             Text(
                 text = stringResource(R.string.brand_upper),
                 color = FgBright,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold,
                 fontFamily = JetBrainsMono,
-                letterSpacing = 2.sp,
+                letterSpacing = 1.5.sp,
             )
         }
 
@@ -457,36 +471,30 @@ private fun BeamDialog(
     onAddressChange: (String) -> Unit,
     onPinChange: (String) -> Unit,
     onCheck: () -> Unit,
-    onSaveAll: () -> Unit,
+    onToggleFile: (String) -> Unit,
+    onToggleAll: () -> Unit,
+    onReceive: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val count = beam.trackCount
+    val files = beam.files
     DarkmatterDialog(
         title = stringResource(R.string.beam_title),
         onDismiss = onClose,
-        confirmText = stringResource(
-            when {
-                beam.loading -> R.string.beam_connecting
-                count != null -> R.string.beam_save_all
-                else -> R.string.beam_connect
-            },
-        ),
-        confirmEnabled = !beam.loading && count != 0 && beam.address.isNotBlank(),
-        onConfirm = if (count != null) onSaveAll else onCheck,
+        confirmText = when {
+            beam.loading -> stringResource(R.string.beam_connecting)
+            files == null -> stringResource(R.string.beam_connect)
+            beam.chosen.isEmpty() -> stringResource(R.string.beam_receive)
+            else -> stringResource(R.string.beam_receive_count, beam.chosen.size)
+        },
+        confirmEnabled = if (files != null) beam.chosen.isNotEmpty() else !beam.loading && beam.address.isNotBlank(),
+        onConfirm = if (files != null) onReceive else onCheck,
         dismissText = stringResource(R.string.btn_cancel),
+        scrolls = files == null,
     ) {
-        Column {
-            if (count != null) {
-                val size = Formatter.formatShortFileSize(LocalContext.current, beam.totalBytes)
-                Text(
-                    text = pluralStringResource(R.plurals.beam_summary, count, count, size),
-                    color = FgBright,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(stringResource(R.string.beam_skip_hint), color = FgNormal, fontSize = 14.sp)
-            } else {
+        if (files != null) {
+            BeamFileList(beam, files, onToggleFile, onToggleAll)
+        } else {
+            Column {
                 Text(stringResource(R.string.beam_hint), color = FgNormal, fontSize = 14.sp)
                 Spacer(Modifier.height(16.dp))
                 if (onScan != null) {
@@ -500,11 +508,98 @@ private fun BeamDialog(
                     SectionLabel(stringResource(R.string.beam_pin_label), Modifier.padding(bottom = 6.dp))
                     BeamTextField(beam.pin, onPinChange, stringResource(R.string.beam_pin), KeyboardType.Number)
                 }
+                if (beam.error != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(stringResource(beam.error), color = DangerRed, fontSize = 13.sp)
+                }
             }
-            if (beam.error != null) {
-                Spacer(Modifier.height(10.dp))
-                Text(stringResource(beam.error), color = DangerRed, fontSize = 13.sp)
+        }
+    }
+}
+
+/** Everything the PC offers. What the phone already has is shown, but cannot be picked. */
+@Composable
+private fun BeamFileList(beam: BeamUiState, files: List<BeamListItem>, onToggleFile: (String) -> Unit, onToggleAll: () -> Unit) {
+    val choosable = beam.choosable
+    Column {
+        if (choosable.isEmpty()) {
+            Text(stringResource(R.string.beam_all_on_phone), color = FgNormal, fontSize = 14.sp)
+        } else {
+            val bytes = choosable.sumOf { if (it.file.downloadPath in beam.chosen) it.file.sizeBytes else 0L }
+            val state = when (beam.chosen.size) {
+                0 -> ToggleableState.Off
+                choosable.size -> ToggleableState.On
+                else -> ToggleableState.Indeterminate
             }
+            BeamCheckRow(
+                state = state,
+                enabled = true,
+                onClick = onToggleAll,
+                title = stringResource(if (state == ToggleableState.On) R.string.beam_select_none else R.string.beam_select_all),
+                titleColor = AccentOrange,
+                subtitle = stringResource(
+                    R.string.beam_selected,
+                    beam.chosen.size,
+                    choosable.size,
+                    Formatter.formatShortFileSize(LocalContext.current, bytes),
+                ),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+        LazyColumn {
+            items(files, key = { it.file.downloadPath }) { item ->
+                val path = item.file.downloadPath
+                val name = item.file.filename
+                BeamCheckRow(
+                    state = ToggleableState(path in beam.chosen),
+                    enabled = item.canChoose,
+                    onClick = { onToggleFile(path) },
+                    title = name?.let(::readableFileName) ?: stringResource(R.string.beam_not_audio),
+                    titleColor = if (item.canChoose) FgBright else FgMuted,
+                    subtitle = if (item.isOnPhone) stringResource(R.string.beam_on_phone) else fileLabel(name.orEmpty(), item.file.sizeBytes),
+                    subtitleColor = if (item.isOnPhone) OkGreen else FgMuted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BeamCheckRow(
+    state: ToggleableState,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    title: String,
+    titleColor: Color,
+    subtitle: String,
+    subtitleColor: Color = FgMuted,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .triStateToggleable(state, enabled = enabled, role = Role.Checkbox, onClick = onClick)
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TriStateCheckbox(
+            state = state,
+            onClick = null,
+            enabled = enabled,
+            colors = CheckboxDefaults.colors(
+                checkedColor = AccentOrange,
+                checkmarkColor = AccentOnOrange,
+                uncheckedColor = FgMuted,
+                disabledUncheckedColor = BorderSubtle,
+            ),
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = titleColor, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = subtitleColor, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -892,7 +987,7 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
             color = TealSecondary,
             fontSize = 12.sp,
             fontFamily = JetBrainsMono,
-            fontWeight = FontWeight.Bold,
+            fontWeight = FontWeight.ExtraBold,
             letterSpacing = 1.sp,
         )
         Spacer(Modifier.width(10.dp))
@@ -990,7 +1085,7 @@ private fun ExportPanel(
                 Text(
                     text = stringResource(R.string.btn_export_audio),
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.ExtraBold,
                     fontFamily = JetBrainsMono,
                     letterSpacing = 1.2.sp,
                 )
@@ -1013,6 +1108,7 @@ private fun SettingsTab(
     onResetFolder: () -> Unit,
     onSelectDefaultFormat: (AudioFormat) -> Unit,
     onFilenameTemplateChange: (String) -> Unit,
+    onShowLyricsChange: (Boolean) -> Unit,
     onUpdateYtDlp: () -> Unit,
 ) {
     Column(
@@ -1025,13 +1121,13 @@ private fun SettingsTab(
         // SAF Folder picker section
         Panel {
             Column(modifier = Modifier.padding(14.dp)) {
-                SectionLabel(stringResource(R.string.settings_folder_title))
+                SectionLabel(stringResource(R.string.settings_folder_title), color = FgNormal)
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = state.customFolderLabel ?: stringResource(R.string.settings_folder_default),
                     color = FgBright,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1049,7 +1145,7 @@ private fun SettingsTab(
                             modifier = Modifier.size(20.dp),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 13.sp)
+                        Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
                     if (state.customFolderLabel != null) {
                         OutlinedButton(
@@ -1059,7 +1155,7 @@ private fun SettingsTab(
                             contentPadding = PaddingValues(horizontal = 14.dp),
                             modifier = Modifier.height(44.dp),
                         ) {
-                            Text(stringResource(R.string.settings_folder_reset), color = FgMuted, fontSize = 13.sp)
+                            Text(stringResource(R.string.settings_folder_reset), color = FgNormal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -1069,7 +1165,7 @@ private fun SettingsTab(
         // Default format section
         Panel {
             Column(modifier = Modifier.padding(14.dp)) {
-                SectionLabel(stringResource(R.string.settings_default_format))
+                SectionLabel(stringResource(R.string.settings_default_format), color = FgNormal)
                 Spacer(Modifier.height(8.dp))
                 FormatPicker(selected = state.defaultFormat, onSelect = onSelectDefaultFormat)
             }
@@ -1078,7 +1174,7 @@ private fun SettingsTab(
         // Filename template section
         Panel {
             Column(modifier = Modifier.padding(14.dp)) {
-                SectionLabel(stringResource(R.string.settings_filename_title))
+                SectionLabel(stringResource(R.string.settings_filename_title), color = FgNormal)
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier
@@ -1096,8 +1192,9 @@ private fun SettingsTab(
                         singleLine = true,
                         textStyle = TextStyle(
                             color = FgBright,
-                            fontSize = 13.sp,
+                            fontSize = 14.sp,
                             fontFamily = JetBrainsMono,
+                            fontWeight = FontWeight.SemiBold,
                         ),
                         cursorBrush = SolidColor(AccentOrange),
                         modifier = Modifier.fillMaxWidth(),
@@ -1122,8 +1219,9 @@ private fun SettingsTab(
                             Text(
                                 text = preset,
                                 color = if (active) AccentOrange else FgMuted,
-                                fontSize = 11.sp,
+                                fontSize = 12.sp,
                                 fontFamily = JetBrainsMono,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                             )
@@ -1134,8 +1232,35 @@ private fun SettingsTab(
                 Text(
                     text = stringResource(R.string.settings_filename_hint),
                     color = FgMuted,
-                    fontSize = 11.sp,
-                    fontFamily = JetBrainsMono,
+                    fontSize = 13.sp,
+                )
+            }
+        }
+
+        // Lyrics section
+        Panel {
+            Row(
+                modifier = Modifier
+                    .toggleable(state.showLyrics, role = Role.Switch, onValueChange = onShowLyricsChange)
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    SectionLabel(stringResource(R.string.settings_lyrics_title), color = FgNormal)
+                    Spacer(Modifier.height(6.dp))
+                    Text(stringResource(R.string.settings_lyrics_hint), color = FgMuted, fontSize = 13.sp)
+                }
+                Spacer(Modifier.width(14.dp))
+                Switch(
+                    checked = state.showLyrics,
+                    onCheckedChange = null,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AccentOnOrange,
+                        checkedTrackColor = AccentOrange,
+                        uncheckedThumbColor = FgMuted,
+                        uncheckedTrackColor = RecessedDark,
+                        uncheckedBorderColor = BorderHighlight,
+                    ),
                 )
             }
         }
@@ -1143,7 +1268,7 @@ private fun SettingsTab(
         // Engine update section
         Panel {
             Column(modifier = Modifier.padding(14.dp)) {
-                SectionLabel(stringResource(R.string.settings_engine_title))
+                SectionLabel(stringResource(R.string.settings_engine_title), color = FgNormal)
                 Spacer(Modifier.height(6.dp))
                 Text(
                     // The engine dialog shows the answer itself when it is open over this tab
@@ -1153,7 +1278,7 @@ private fun SettingsTab(
                         stringResource(R.string.engine_dialog_loading)
                     },
                     color = FgNormal,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                 )
                 Spacer(Modifier.height(10.dp))
                 OutlinedButton(
@@ -1170,7 +1295,7 @@ private fun SettingsTab(
                             stringResource(R.string.engine_dialog_update)
                         },
                         color = AccentOrange,
-                        fontSize = 13.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }

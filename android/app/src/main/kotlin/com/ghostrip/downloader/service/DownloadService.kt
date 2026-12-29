@@ -123,8 +123,9 @@ class DownloadService : Service() {
                     ?: AppPrefs(this).getDefaultFormat()
 
                 val retried = intent.getStringExtra(EXTRA_JOB_ID)?.let(DownloadCoordinator::findJob)
+                val beamPaths = intent.getStringArrayListExtra(EXTRA_BEAM_PATHS)
                 // A second tap on Retry, or a link that is shared while it is already in the queue
-                if (retried?.isPending == true || (retried == null && DownloadCoordinator.jobs.value.hasActive(url, format))) {
+                if (retried?.isPending == true || (retried == null && DownloadCoordinator.jobs.value.hasActive(url, format, beamPaths))) {
                     synchronized(batchLock) { lastStartId = startId }
                     return START_NOT_STICKY
                 }
@@ -141,6 +142,7 @@ class DownloadService : Service() {
                         status = JobStatus.QUEUED,
                         savedIds = retried?.savedIds.orEmpty(),
                         isBeam = isBeam,
+                        beamPaths = beamPaths,
                     )
                     if (retried?.status == JobStatus.PAUSED) notifManager.cancel(NOTIF_ID_PAUSED)
                     if (retried != null) DownloadCoordinator.updateJob(jobId) { job } else DownloadCoordinator.addJob(job)
@@ -310,6 +312,7 @@ class DownloadService : Service() {
         engine.receiveFromPc(
             jobId = req.jobId,
             address = address,
+            chosen = DownloadCoordinator.findJob(req.jobId)?.beamPaths,
             onProgress = { number, count, fraction ->
                 progress.fileReached = number
                 progress.stage = getString(R.string.stage_receiving, number, count)
@@ -660,24 +663,35 @@ class DownloadService : Service() {
         const val EXTRA_FORMAT = "extra_format"
         const val EXTRA_JOB_ID = "extra_job_id"
         const val EXTRA_UPDATE_ENGINE = "extra_update_engine"
+        const val EXTRA_BEAM_PATHS = "extra_beam_paths"
         private const val WAKE_LOCK_LIMIT_MS = 60 * 60 * 1_000L
 
-        fun enqueue(context: Context, url: String, format: AudioFormat) = enqueue(context, url, format, null, false)
+        /** [beamPaths] are the files picked from the list of the PC; null means all of them. */
+        fun enqueue(context: Context, url: String, format: AudioFormat, beamPaths: List<String>? = null) =
+            enqueue(context, url, format, null, false, beamPaths)
 
         fun retry(context: Context, job: DownloadJobUi, updateEngine: Boolean) =
-            enqueue(context, job.url, job.format, job.id, updateEngine)
+            enqueue(context, job.url, job.format, job.id, updateEngine, job.beamPaths)
 
         fun resumeAll(context: Context) {
             DownloadCoordinator.jobs.value.paused().forEach { retry(context, it, updateEngine = false) }
         }
 
-        private fun enqueue(context: Context, url: String, format: AudioFormat, jobId: String?, updateEngine: Boolean) {
+        private fun enqueue(
+            context: Context,
+            url: String,
+            format: AudioFormat,
+            jobId: String?,
+            updateEngine: Boolean,
+            beamPaths: List<String>?,
+        ) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE
                 putExtra(EXTRA_URL, url)
                 putExtra(EXTRA_FORMAT, format.name)
                 putExtra(EXTRA_JOB_ID, jobId)
                 putExtra(EXTRA_UPDATE_ENGINE, updateEngine)
+                putStringArrayListExtra(EXTRA_BEAM_PATHS, beamPaths?.let { ArrayList(it) })
             }
             try {
                 ContextCompat.startForegroundService(context, intent)
@@ -685,7 +699,7 @@ class DownloadService : Service() {
                 // Android 12 and newer refuse this while the app is in the background
                 Log.w(TAG, "Android refused to start the download service", e)
                 val reason = context.getString(R.string.paused_not_allowed)
-                DownloadCoordinator.keepForLater(context, url, format, jobId, reason)
+                DownloadCoordinator.keepForLater(context, url, format, jobId, beamPaths, reason)
                 postPausedNotification(context, reason)
             }
         }

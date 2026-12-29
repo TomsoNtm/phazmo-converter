@@ -376,8 +376,9 @@ class DownloaderEngine(private val appContext: Context) {
             }
         }
 
-        fun runYtDlp(): Throwable? {
+        fun runYtDlp(quick: Boolean): Throwable? {
             val request = audioRequest(target, format, stagingDir, archive, finishedList)
+            if (quick) request.addOption("--extractor-args", QUICK_YOUTUBE_CLIENT)
             return try {
                 YoutubeDL.getInstance().execute(request, processId) { progress, _, line ->
                     // A cancel that came before the process had started
@@ -399,15 +400,22 @@ class DownloaderEngine(private val appContext: Context) {
             }
         }
 
-        var failure = runYtDlp()
+        val isYouTube = UrlResolver.detectSupportedSourceKey(target) == "youtube"
+        var failure = runYtDlp(quick = isYouTube)
         saveFinished()
+        if (failure != null && isYouTube && saveError == null && !isCancelled() &&
+            YtDlpErrors.classify(failure.message.orEmpty()) in WORTH_ALL_CLIENTS
+        ) {
+            failure = runYtDlp(quick = false)
+            saveFinished()
+        }
         if (failure != null && saveError == null && !isCancelled() &&
             YtDlpErrors.isRejectedSession(failure.message.orEmpty())
         ) {
             onStage(appContext.getString(R.string.stage_retrying))
             delay(REJECTED_SESSION_PAUSE_MS)
             if (!isCancelled()) {
-                failure = runYtDlp()
+                failure = runYtDlp(quick = false)
                 saveFinished()
             }
         }
@@ -468,10 +476,12 @@ class DownloaderEngine(private val appContext: Context) {
         return UrlResolver.parseYtDlpSearch(response.out)
     }
 
-    /** Copies everything the PC shares with Beam that the phone does not have yet. */
+    /** Copies the [chosen] files the PC shares with Beam, or all of them when null, that the phone does not have yet. */
     suspend fun receiveFromPc(
         jobId: String,
         address: BeamAddress,
+        /** The [BeamFile.downloadPath] of each. */
+        chosen: List<String>?,
         onProgress: (fileNumber: Int, fileCount: Int, fraction: Float) -> Unit,
         isCancelled: () -> Boolean,
     ): DownloadOutcome = withContext(Dispatchers.IO) {
@@ -480,7 +490,7 @@ class DownloaderEngine(private val appContext: Context) {
         try {
             // A cancel that came before the signal was there
             if (isCancelled()) signal.cancel()
-            receiveFiles(jobId, address, signal, onProgress, isCancelled)
+            receiveFiles(jobId, address, chosen?.toSet(), signal, onProgress, isCancelled)
         } finally {
             beamSignals.remove(jobId, signal)
         }
@@ -489,18 +499,18 @@ class DownloaderEngine(private val appContext: Context) {
     private fun receiveFiles(
         jobId: String,
         address: BeamAddress,
+        chosen: Set<String>?,
         signal: BeamCancelSignal,
         onProgress: (fileNumber: Int, fileCount: Int, fraction: Float) -> Unit,
         isCancelled: () -> Boolean,
     ): DownloadOutcome {
         val files = try {
-            BeamClient.fetchManifest(address, signal)
+            BeamClient.fetchManifest(address, signal).filter { chosen == null || it.downloadPath in chosen }
         } catch (e: IOException) {
             if (isCancelled()) throw CancellationException("Cancelled")
             throw e
         }
-        val savedNamesBySize = prefs.loadLibraryTracks()
-            .groupBy({ it.sizeBytes }, { it.displayName })
+        val savedNamesBySize = BeamClient.namesBySize(prefs.loadLibraryTracks())
             .mapValues { it.value.toMutableList() }
             .toMutableMap()
         val totalBytes = files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
@@ -644,6 +654,16 @@ class DownloaderEngine(private val appContext: Context) {
 
     private companion object {
         const val REJECTED_SESSION_PAUSE_MS = 3_000L
+
+        /**
+         * The client the PC uses too. It needs no JavaScript, which takes a phone about 17 seconds per track.
+         * A yt-dlp that does not know the name goes on with its own clients.
+         */
+        const val QUICK_YOUTUBE_CLIENT = "youtube:player_client=visionos"
+
+        /** Failures of that client which another one may not have. */
+        val WORTH_ALL_CLIENTS = setOf(ErrorKind.FORBIDDEN, ErrorKind.OUTDATED, ErrorKind.UNAVAILABLE, ErrorKind.OTHER)
+
         const val STAGING_PREFIX = "phazmo_"
         const val BEAM_PREFIX = "beam_"
 

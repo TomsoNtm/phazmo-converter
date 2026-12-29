@@ -50,7 +50,9 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,6 +92,7 @@ import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import com.ghostrip.downloader.R
+import com.ghostrip.downloader.data.LyricLine
 import com.ghostrip.downloader.data.fileLabel
 import com.ghostrip.downloader.ui.ChevronDown
 import com.ghostrip.downloader.ui.Pause
@@ -129,9 +132,11 @@ private val BAR_COVER_CORNER = 8.dp
  * with a pull down, the arrow or Back. The cover grows out of the small one on the bar.
  */
 @Composable
-internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, onShare: (PlayerItem) -> Unit) {
+internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, showLyrics: Boolean, onShare: (PlayerItem) -> Unit) {
     // Stays on the screen while the sheet folds away after the player was stopped
     val item = rememberLast(player.current) ?: return
+    // The choice between the lyrics and the cover stays for the next track
+    var isLyricsOpen by rememberSaveable { mutableStateOf(true) }
     if (!sheet.isVisible) return
     BackHandler(enabled = sheet.isOpen, onBack = sheet::close)
 
@@ -152,7 +157,15 @@ internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, onSha
             ),
     ) {
         SheetBackground(item, sheet)
-        SheetContent(item, player, sheet, onShare = { onShare(item) })
+        SheetContent(
+            item = item,
+            player = player,
+            sheet = sheet,
+            lyrics = rememberLyrics(item, player.durationMs, showLyrics),
+            isLyricsOpen = isLyricsOpen,
+            onToggleLyrics = { isLyricsOpen = !isLyricsOpen },
+            onShare = { onShare(item) },
+        )
     }
 }
 
@@ -177,7 +190,15 @@ private fun SheetBackground(item: PlayerItem, sheet: PlayerSheetState) {
 }
 
 @Composable
-private fun SheetContent(item: PlayerItem, player: InAppPlayer, sheet: PlayerSheetState, onShare: () -> Unit) {
+private fun SheetContent(
+    item: PlayerItem,
+    player: InAppPlayer,
+    sheet: PlayerSheetState,
+    lyrics: LyricsState?,
+    isLyricsOpen: Boolean,
+    onToggleLyrics: () -> Unit,
+    onShare: () -> Unit,
+) {
     var container by remember { mutableStateOf<LayoutCoordinates?>(null) }
     // The place of the cover without the movement of the sheet
     val onCoverPlaced = { cover: LayoutCoordinates ->
@@ -185,6 +206,10 @@ private fun SheetContent(item: PlayerItem, player: InAppPlayer, sheet: PlayerShe
         Unit
     }
     val fadeIn = Modifier.graphicsLayer { alpha = progress(sheet.progress, CONTROLS_FROM, CONTROLS_IN) }
+    val lines = lyrics?.lines.orEmpty().takeIf { isLyricsOpen && it.isNotEmpty() }
+    val controls = @Composable {
+        TrackAndControls(item, player) { if (lyrics != null) LyricsButton(lyrics, isLyricsOpen, onToggleLyrics) }
+    }
 
     BoxWithConstraints(
         Modifier
@@ -198,13 +223,13 @@ private fun SheetContent(item: PlayerItem, player: InAppPlayer, sheet: PlayerShe
             SheetHeader(player.queue, sheet::close, onShare, fadeIn)
             if (isWide) {
                 Row(Modifier.fillMaxSize().padding(horizontal = 28.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Cover(item, player, sheet, onCoverPlaced, Modifier.weight(0.8f).fillMaxHeight().padding(vertical = 12.dp))
+                    CoverOrLyrics(item, player, sheet, lines, onCoverPlaced, Modifier.weight(0.8f).fillMaxHeight().padding(vertical = 12.dp))
                     Spacer(Modifier.size(28.dp))
-                    Column(Modifier.weight(1.2f).then(fadeIn)) { TrackAndControls(item, player) }
+                    Column(Modifier.weight(1.2f).then(fadeIn)) { controls() }
                 }
             } else {
-                Cover(item, player, sheet, onCoverPlaced, Modifier.weight(1f).fillMaxWidth().padding(horizontal = 28.dp, vertical = 16.dp))
-                Column(fadeIn.padding(horizontal = 28.dp)) { TrackAndControls(item, player) }
+                CoverOrLyrics(item, player, sheet, lines, onCoverPlaced, Modifier.weight(1f).fillMaxWidth().padding(horizontal = 28.dp, vertical = 16.dp))
+                Column(fadeIn.padding(horizontal = 28.dp)) { controls() }
                 Spacer(Modifier.height(28.dp))
             }
         }
@@ -226,7 +251,7 @@ private fun SheetHeader(queue: PlayQueue<PlayerItem>?, onClose: () -> Unit, onSh
                 color = FgNormal,
                 fontSize = 11.sp,
                 fontFamily = JetBrainsMono,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 1.4.sp,
                 maxLines = 1,
             )
@@ -254,6 +279,29 @@ private fun trackChange(direction: Int): ContentTransform {
     return ContentTransform(enter, exit, sizeTransform = SizeTransform(clip = false))
 }
 
+/** The lyrics take the place of the cover, but only in the open player: the cover still flies to and from the bar. */
+@Composable
+private fun CoverOrLyrics(
+    item: PlayerItem,
+    player: InAppPlayer,
+    sheet: PlayerSheetState,
+    lines: List<LyricLine>?,
+    onCoverPlaced: (LayoutCoordinates) -> Unit,
+    modifier: Modifier,
+) {
+    val shown = animateFloatAsState(if (lines != null) 1f else 0f, tween(TRACK_CHANGE_MS), label = "lyrics")
+    fun lyricsAlpha() = shown.value * progress(sheet.progress, CONTROLS_FROM, CONTROLS_IN)
+    val lastLines = rememberLast(lines)
+    Box(modifier) {
+        Cover(item, player, sheet, onCoverPlaced, alpha = { 1f - lyricsAlpha() }, Modifier.fillMaxSize())
+        if (lastLines != null && (lines != null || shown.value > 0f)) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = lyricsAlpha() }) {
+                key(lastLines) { LyricsView(lastLines, player, Modifier.fillMaxSize()) }
+            }
+        }
+    }
+}
+
 /** On its way from the small cover on the bar to its place here. Only drawn elsewhere: the layout never moves. */
 @Composable
 private fun Cover(
@@ -261,6 +309,7 @@ private fun Cover(
     player: InAppPlayer,
     sheet: PlayerSheetState,
     onPlaced: (LayoutCoordinates) -> Unit,
+    alpha: () -> Float,
     modifier: Modifier,
 ) {
     val playingScale by animateFloatAsState(
@@ -285,6 +334,7 @@ private fun Cover(
                     val scale = sheet.coverScale() * lerp(1f, playingScale, part)
                     scaleX = scale
                     scaleY = scale
+                    this.alpha = alpha()
                 },
         ) {
             AnimatedContent(
@@ -344,13 +394,13 @@ private fun CoverPicture(item: PlayerItem, sheet: PlayerSheetState) {
 }
 
 @Composable
-private fun TrackAndControls(item: PlayerItem, player: InAppPlayer) {
+private fun TrackAndControls(item: PlayerItem, player: InAppPlayer, lyricsButton: @Composable () -> Unit) {
     AnimatedContent(
         targetState = item,
         transitionSpec = { trackChange(player.direction) },
         modifier = Modifier.fillMaxWidth(),
         label = "title",
-    ) { TrackTexts(it) }
+    ) { TrackTexts(it) { if (it == item) lyricsButton() } }
     Spacer(Modifier.height(10.dp))
     SeekBar(item, player)
     Spacer(Modifier.height(8.dp))
@@ -358,7 +408,7 @@ private fun TrackAndControls(item: PlayerItem, player: InAppPlayer) {
 }
 
 @Composable
-private fun TrackTexts(item: PlayerItem) {
+private fun TrackTexts(item: PlayerItem, lyricsButton: @Composable () -> Unit) {
     val info = rememberTrackInfo(item.uri, item.sizeBytes, item.fileName)
     Column(Modifier.fillMaxWidth()) {
         Text(
@@ -375,8 +425,12 @@ private fun TrackTexts(item: PlayerItem) {
             Text(text = it, color = FgMuted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         val label = fileLabel(item.fileName, item.sizeBytes)
-        if (label.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
             Text(
                 text = label,
                 color = FgNormal,
@@ -388,6 +442,7 @@ private fun TrackTexts(item: PlayerItem) {
                     .border(1.dp, BorderSubtle, CircleShape)
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
+            lyricsButton()
         }
     }
 }

@@ -151,8 +151,14 @@
     <string name="beam_pin">6-cyfrowy PIN</string>
     <string name="beam_connect">Połącz</string>
     <string name="beam_connecting">Łączenie…</string>
-    <string name="beam_skip_hint">Utwory, które już są w telefonie, zostaną pominięte.</string>
-    <string name="beam_save_all">Zapisz wszystko</string>
+    <string name="beam_receive">Odbierz</string>
+    <string name="beam_receive_count">Odbierz (%1$d)</string>
+    <string name="beam_select_all">Zaznacz wszystko</string>
+    <string name="beam_select_none">Odznacz wszystko</string>
+    <string name="beam_selected">%1$d z %2$d · %3$s</string>
+    <string name="beam_on_phone">Już w telefonie</string>
+    <string name="beam_all_on_phone">Wszystkie te utwory są już w telefonie.</string>
+    <string name="beam_not_audio">To nie jest plik audio</string>
     <string name="beam_error_address">To nie jest adres Phazmo Beam w Twojej sieci Wi-Fi</string>
     <string name="beam_error_pin">Zły PIN. Sprawdź kod na PC.</string>
     <string name="beam_error_unreachable">Brak połączenia z PC. Zostaw Beam otwarty i użyj tej samej sieci Wi-Fi.</string>
@@ -181,12 +187,6 @@
         <item quantity="few">Zapisano %1$d utwory w %2$s</item>
         <item quantity="many">Zapisano %1$d utworów w %2$s</item>
         <item quantity="other">Zapisano %1$d utworu w %2$s</item>
-    </plurals>
-    <plurals name="beam_summary">
-        <item quantity="one">%1$d utwór, %2$s</item>
-        <item quantity="few">%1$d utwory, %2$s</item>
-        <item quantity="many">%1$d utworów, %2$s</item>
-        <item quantity="other">%1$d utworu, %2$s</item>
     </plurals>
 
     <!-- Formats -->
@@ -229,4 +229,12 @@
     <string name="beam_address_label">ADRES Z KOMPUTERA</string>
     <string name="beam_pin_label">PIN</string>
     <string name="app_version">PHAZMO v%1$s</string>
+
+    <!-- Lyrics -->
+    <string name="lyrics">Słowa</string>
+    <string name="lyrics_searching">Szukam słów…</string>
+    <string name="lyrics_none">Brak słów</string>
+    <string name="lyrics_retry">Brak odpowiedzi · Ponów</string>
+    <string name="settings_lyrics_title">SŁOWA W ODTWARZACZU</string>
+    <string name="settings_lyrics_hint">Pokazują się, gdy ma je lrclib.net. Trafia tam wykonawca i tytuł utworu.</string>
 </resources>

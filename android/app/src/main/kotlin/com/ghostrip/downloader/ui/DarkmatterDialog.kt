@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +51,8 @@ internal fun DarkmatterDialog(
     confirmColor: Color = AccentOrange,
     /** For labels too long for half of the dialog: the buttons go one under the other. */
     stackButtons: Boolean = false,
+    /** False when the content has a list that scrolls by itself. */
+    scrolls: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -59,6 +63,8 @@ internal fun DarkmatterDialog(
             modifier = Modifier
                 .padding(horizontal = 24.dp, vertical = 16.dp)
                 .widthIn(max = 420.dp)
+                // The window reaches under the system bars, so a long list must not fill it
+                .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.82f).dp)
                 .fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
@@ -67,7 +73,7 @@ internal fun DarkmatterDialog(
                 Column(
                     modifier = Modifier
                         .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState()),
+                        .then(if (scrolls) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                 ) {
                     content()
                 }

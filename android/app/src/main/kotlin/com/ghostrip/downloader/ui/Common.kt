@@ -82,10 +82,10 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier, color: Co
     Text(
         text = text,
         color = color,
-        fontSize = 11.sp,
+        fontSize = 12.sp,
         fontFamily = JetBrainsMono,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 1.2.sp,
+        fontWeight = FontWeight.ExtraBold,
+        letterSpacing = 0.8.sp,
         modifier = modifier,
     )
 }
@@ -130,8 +130,8 @@ private fun FormatCard(format: AudioFormat, selected: Boolean, onClick: () -> Un
             Text(
                 text = format.title,
                 color = titleColor,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.ExtraBold,
                 fontFamily = JetBrainsMono,
                 maxLines = 1,
             )
@@ -139,7 +139,7 @@ private fun FormatCard(format: AudioFormat, selected: Boolean, onClick: () -> Un
             Text(
                 text = stringResource(format.subtitle),
                 color = subtitleColor,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
