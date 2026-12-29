@@ -1580,7 +1580,7 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
 }
 .waveform-hud {
   position: absolute;
-  top: 6px;
+  bottom: 16px; /* clear of the zoom bar below and the fade diamonds above */
   transform: translateX(-50%);
   pointer-events: none;
   z-index: 6;
