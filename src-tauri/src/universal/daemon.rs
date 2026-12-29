@@ -43,6 +43,8 @@ sys.stdout = open(os.devnull, "w", encoding="utf-8")
 import yt_dlp
 
 FMT = "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best"
+# For an M4A that takes the audio as it is (YouTube itag 140)
+AAC_FMT = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
 IDLE_SECS = 300
 write_lock = threading.Lock()
 last_activity = [time.monotonic()]
@@ -75,8 +77,8 @@ def js_opts(qjs):
         runtimes["quickjs"] = {"path": qjs}
     return {"js_runtimes": runtimes, "remote_components": ["ejs:github"]}
 
-def get_ydl(profile, qjs=None):
-    key = f"{profile}|{qjs or ''}"
+def get_ydl(profile, qjs=None, aac=False):
+    key = f"{profile}|{qjs or ''}|{aac}"
     inst = getattr(_tls, key, None)
     if inst is not None:
         return inst
@@ -86,7 +88,7 @@ def get_ydl(profile, qjs=None):
         setattr(_tls, key, inst)
         return inst
     base = {
-        "format": FMT,
+        "format": AAC_FMT if aac else FMT,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -114,7 +116,7 @@ def get_ydl(profile, qjs=None):
 # Downloads nobody waits for any more
 dropped = set()
 
-def download(rid, url, dest, fast, qjs, timeout):
+def download(rid, url, dest, fast, aac, qjs, timeout):
     deadline = time.monotonic() + timeout
     reported = [0.0]
     def report(p):
@@ -133,7 +135,7 @@ def download(rid, url, dest, fast, qjs, timeout):
     opts = {
         "progress_hooks": [give_up, report],
         "socket_timeout": 10,
-        "format": FMT,
+        "format": AAC_FMT if aac else FMT,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -159,16 +161,16 @@ def search(query):
     keep = ("id", "title", "uploader", "channel", "description", "duration", "view_count", "url", "webpage_url")
     return {"ok": True, "entries": [{k: e.get(k) for k in keep} for e in info.get("entries") or [] if e]}
 
-def extract(url, fast, qjs):
+def extract(url, fast, aac, qjs):
     # Two-stage extract: fast tuned profile first (skips tv_samsung + webpage), fallback to full profile
     info = None
     if fast and ("youtube.com" in url or "youtu.be" in url):
         try:
-            info = get_ydl("yt_fast").extract_info(url, download=False)
+            info = get_ydl("yt_fast", aac=aac).extract_info(url, download=False)
         except Exception:
             info = None
     if info is None:
-        info = get_ydl("yt_full", qjs).extract_info(url, download=False)
+        info = get_ydl("yt_full", qjs, aac).extract_info(url, download=False)
 
     direct_url = info.get("url") or ""
     proto = (info.get("protocol") or "").lower()
@@ -194,15 +196,16 @@ def handle_request(req):
     url = req.get("url", "")
     fast = bool(req.get("fast", True))
     dest = req.get("dest", "")
+    aac = bool(req.get("aac"))
     try:
         if cmd == "download":
-            reply = download(rid, url, dest, fast, req.get("qjs"), req.get("timeout", 60))
+            reply = download(rid, url, dest, fast, aac, req.get("qjs"), req.get("timeout", 60))
         elif cmd == "search":
             reply = search(url)
         elif cmd == "client_config":
             reply = client_config()
         else:
-            reply = extract(url, fast, req.get("qjs"))
+            reply = extract(url, fast, aac, req.get("qjs"))
     except Exception as e:
         reply = {"ok": False, "error": yt_dlp.utils.remove_terminal_sequences(str(e))[:280]}
     # Only this process can delete the unfinished file: Windows keeps it locked while the download still runs
@@ -691,6 +694,7 @@ impl WarmYtDlpDaemon {
         &self,
         page_url: &str,
         fast: bool,
+        prefer_aac: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<ExtractedStream, String> {
         // Fast and full profile share this RPC, so it must fit a cold QuickJS solve (~20s)
@@ -698,6 +702,7 @@ impl WarmYtDlpDaemon {
             "cmd": "extract",
             "url": page_url,
             "fast": fast,
+            "aac": prefer_aac,
             "qjs": js_runtime::installed().await.map(|p| p.to_string_lossy().to_string()),
         }), 45, cancel, |_, _| {})
         .await
@@ -710,11 +715,13 @@ impl WarmYtDlpDaemon {
     }
 
     /// Download directly inside the warm in-RAM `yt_dlp` daemon (~1.2s, 0 spawns, 0 %TEMP% unpack!).
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_in_daemon(
         &self,
         page_url: &str,
         dest_path: &Path,
         fast: bool,
+        prefer_aac: bool,
         qjs: Option<&Path>,
         cancel: Option<&AtomicBool>,
         on_progress: impl Fn(f32, f32),
@@ -729,6 +736,7 @@ impl WarmYtDlpDaemon {
                     "url": page_url,
                     "dest": part.to_string_lossy().to_string(),
                     "fast": fast,
+                    "aac": prefer_aac,
                     "qjs": qjs.map(|p| p.to_string_lossy()),
                 }),
                 // The full profile may spend ~20s on a cold QuickJS solve before downloading
@@ -806,11 +814,14 @@ impl WarmYtDlpDaemon {
     ///
     /// Arch 6 always comes first, because its refusal takes only ~0.1 s. A Python method that YouTube keeps
     /// refusing is left out for a minute.
+    ///
+    /// `prefer_aac`: take YouTube's AAC instead of Opus, for an M4A that is not encoded again.
     pub async fn fast_download_audio<F>(
         &self,
         http: &Client,
         page_url: &str,
         dest_path: &Path,
+        prefer_aac: bool,
         cancel: Arc<AtomicBool>,
         on_progress: F,
     ) -> Result<(), String>
@@ -821,6 +832,9 @@ impl WarmYtDlpDaemon {
             trace::event("tier", json!({ "tier": tier, "ms": trace::ms(since), "error": error }));
         };
 
+        // Other sites may offer only a weak M4A next to better audio
+        let prefer_aac = prefer_aac && extract_youtube_video_id(page_url).is_some();
+
         // Tier 1: Arch 6 Zero-Python VISIONOS (YouTube / YT Music only — SoundCloud & other sites skip cleanly!)
         // The file server refuses some guest sessions with 403 for every file, while a new session on the
         // same connection works, so a refused transfer is retried with a new session. Other transfer
@@ -828,7 +842,7 @@ impl WarmYtDlpDaemon {
         for attempt in 0..3 {
             let t = Instant::now();
             let a6 = tokio::select! {
-                res = self.arch6.extract_visionos(http, page_url) => res,
+                res = self.arch6.extract_visionos(http, page_url, prefer_aac) => res,
                 _ = cancelled(&cancel) => return Err("Cancelled".into()),
             };
             step("a_extract", t, a6.as_ref().err());
@@ -879,7 +893,7 @@ impl WarmYtDlpDaemon {
         // Tier 2: Tuned Arch 5 (Warm daemon extract + &range= streaming)
         if let Some(attempt) = may_try(0, "b") {
             let t = Instant::now();
-            let stream = self.extract_direct_stream(page_url, true, Some(&cancel)).await;
+            let stream = self.extract_direct_stream(page_url, true, prefer_aac, Some(&cancel)).await;
             step("b_extract", t, stream.as_ref().err());
             let res = match stream {
                 Ok(stream) => {
@@ -913,7 +927,7 @@ impl WarmYtDlpDaemon {
             let is_fast = tier == 1;
             let qjs = if is_fast { None } else { js_runtime::for_full_profile(http, page_url).await };
             let t = Instant::now();
-            let res = self.download_in_daemon(page_url, dest_path, is_fast, qjs.as_deref(), Some(&cancel), &on_progress).await;
+            let res = self.download_in_daemon(page_url, dest_path, is_fast, prefer_aac, qjs.as_deref(), Some(&cancel), &on_progress).await;
             step(name, t, res.as_ref().err());
             record(tier, attempt, Outcome::of(&res));
             if res.is_ok() {
@@ -1013,7 +1027,7 @@ mod tests {
                 let (daemon, url, dest) = (daemon.clone(), url.clone(), dir.path().join(format!("{i}.raw")));
                 tokio::spawn(async move {
                     let seen = std::sync::Mutex::new(Vec::new());
-                    daemon.download_in_daemon(&url, &dest, true, None, None, |pct, _| seen.lock().unwrap().push(pct)).await.unwrap();
+                    daemon.download_in_daemon(&url, &dest, true, false, None, None, |pct, _| seen.lock().unwrap().push(pct)).await.unwrap();
                     seen.into_inner().unwrap()
                 })
             })
@@ -1021,7 +1035,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let started = Instant::now();
         // Refused at once, but only a free thread can say so
-        assert!(daemon.extract_direct_stream("http://127.0.0.1:1/x", false, None).await.is_err());
+        assert!(daemon.extract_direct_stream("http://127.0.0.1:1/x", false, false, None).await.is_err());
         assert!(!downloads.iter().any(|d| d.is_finished()), "answered after {:?}", started.elapsed());
         for download in downloads {
             let seen = download.await.unwrap();
@@ -1046,7 +1060,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("a.raw");
         let daemon = WarmYtDlpDaemon::new();
-        daemon.download_in_daemon(&format!("{base}/a.mp3"), &dest, true, None, None, |_, _| {}).await.unwrap();
+        daemon.download_in_daemon(&format!("{base}/a.mp3"), &dest, true, false, None, None, |_, _| {}).await.unwrap();
         daemon.shutdown().await;
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 50_000);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -1080,7 +1094,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("phazmo_live_arch5_test.raw");
         let t1 = std::time::Instant::now();
         daemon
-            .fast_download_audio(&http, &matched, &tmp, Arc::new(AtomicBool::new(false)), |_, _| {})
+            .fast_download_audio(&http, &matched, &tmp, false, Arc::new(AtomicBool::new(false)), |_, _| {})
             .await
             .expect("fast_download_audio failed");
         let sz = std::fs::metadata(&tmp).unwrap().len();

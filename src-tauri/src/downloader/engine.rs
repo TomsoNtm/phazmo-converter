@@ -5,7 +5,7 @@ use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::metadata::{fetch_artwork_bytes, read_existing_tags, write_metadata};
 use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse};
 use crate::models::{
-    AudioFormat, DownloadBatchRequest, DownloadProgressEvent, DownloadTrackRequest, EncodingSpeed,
+    AudioFormat, AudioQuality, DownloadBatchRequest, DownloadProgressEvent, DownloadTrackRequest, EncodingSpeed,
     StreamCandidate, StreamCodec, StreamProtocol, TrackInfo,
 };
 use crate::soundcloud::api::{sanitize_filename, SoundCloudClient};
@@ -23,7 +23,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
 pub async fn run_download_batch<F>(
@@ -245,6 +245,8 @@ struct SharedSource {
     state: tokio::sync::Mutex<SharedState>,
     /// Keeps the file through the whole batch, whatever its size and age.
     _keep: InUse,
+    /// Held by every part while it uses the file, so a cut-off one is deleted only when nobody reads it.
+    readers: tokio::sync::RwLock<()>,
 }
 
 #[derive(Default)]
@@ -267,7 +269,10 @@ fn shared_sources(tracks: &[DownloadTrackRequest]) -> std::collections::HashMap<
     }
     uses.into_iter()
         .filter(|(_, n)| *n > 1)
-        .map(|(id, _)| (id, SharedSource { state: Default::default(), _keep: InUse::new(&crate::preview_cache_path(id)) }))
+        .map(|(id, _)| {
+            let keep = InUse::new(&crate::preview_cache_path(id));
+            (id, SharedSource { state: Default::default(), _keep: keep, readers: Default::default() })
+        })
         .collect()
 }
 
@@ -787,6 +792,16 @@ async fn music_part<F>(batch: &Batch<F>, job: &Job, page_url: &str) -> Trim {
     fetch_sponsorblock_trim(&batch.sc.http, &video_id, video_sec, wanted_sec).await
 }
 
+/// YouTube's AAC (itag 140) goes into an M4A as it is. A track that is encoded anyway is better made from Opus;
+/// SponsorBlock may cut it too.
+fn prefers_aac(req: &DownloadBatchRequest, item: &DownloadTrackRequest) -> bool {
+    req.format == AudioFormat::M4a
+        && req.quality == AudioQuality::Best
+        && !req.normalize_audio
+        && !req.sponsorblock_enabled
+        && [item.trim_start_sec, item.trim_end_sec, item.fade_in_sec, item.fade_out_sec].iter().all(Option::is_none)
+}
+
 /// One page with every download method, the fastest first.
 async fn download_page_audio<F>(batch: &Arc<Batch<F>>, job: &Arc<Job>, url: &str, to: &Path) -> Result<(), String>
 where
@@ -797,8 +812,10 @@ where
         let (batch, job) = (batch.clone(), job.clone());
         move |pct: f32, mbps: f32| batch.report_progress(&job, "downloading", pct * 0.8, mbps, None, None)
     };
+    // The parts of one set share its download, and most of them are encoded again
+    let prefer_aac = prefers_aac(req, &job.item) && !batch.shared.contains_key(&job.item.track.id);
     // Arch 6 / 5 / 4 Hyper-Engine (pure Rust, then the warm in-RAM daemon)
-    let fast = daemon.fast_download_audio(&sc.http, url, to, job.cancel.clone(), progress()).await;
+    let fast = daemon.fast_download_audio(&sc.http, url, to, prefer_aac, job.cancel.clone(), progress()).await;
     let Err(fast_err) = fast else { return Ok(()) };
     job.check_cancelled()?;
     // Final safety-net fallback to yt-dlp.exe CLI
@@ -921,6 +938,11 @@ where
         tokio::spawn(async move { fetch_lrclib_lyrics(&http, &artist, &title, total_sec.round() as u64).await })
     });
 
+    let shared = batch.shared.get(&track.id);
+    let reading = match shared {
+        Some(shared) => Some(job.unless_cancelled(shared.readers.read()).await?),
+        None => None,
+    };
     let source = get_source(batch, job, &candidates).await;
     // The next track of the list starts downloading while this one waits for FFmpeg
     drop(dl_permit);
@@ -950,6 +972,7 @@ where
 
     batch.report(job, "converting", None, None);
     let encode_start = Instant::now();
+    let source_written = written_at(source.file.path());
     let conversion = process_audio(
         &batch.ffmpeg_path,
         source.file.path(),
@@ -966,13 +989,26 @@ where
         req.flac_compression.unwrap_or(5),
         ff_threads,
     );
-    job.unless_cancelled(conversion).await?.map_err(|e| e.to_string())?;
+    if let Err(err) = job.unless_cancelled(conversion).await? {
+        let err = err.to_string();
+        let cached = crate::preview_cache_path(track.id);
+        // The next try, also one within the next hours, must download again instead of taking the same file
+        if err.contains("incomplete") && source.file.path() == cached {
+            drop((cpu_permit, source, reading));
+            let _alone = match shared {
+                Some(shared) => Some(job.unless_cancelled(shared.readers.write()).await?),
+                None => None,
+            };
+            remove_cut_off(&cached, source_written).await;
+        }
+        return Err(err);
+    }
     // Writing tags only waits for the disk, so the next track may use the processor now
     drop(cpu_permit);
     job.check_cancelled()?;
     let encode_ms = trace::ms(encode_start);
     let Source { file, artwork, .. } = source;
-    drop(file);
+    drop((file, reading));
 
     // Spotify-compatible tags and cover
     let tag_start = Instant::now();
@@ -1025,6 +1061,28 @@ where
         }
     }
     Ok(output.path.clone())
+}
+
+/// When a file was written: tells a download from the one that took its place.
+fn written_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Deletes a cut-off download from the cache, unless a new one is there by now.
+async fn remove_cut_off(cached: &Path, written: Option<SystemTime>) {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // The waveform or BPM of the deck may still read it
+    for _ in 0..50 {
+        if written_at(cached) != written {
+            return;
+        }
+        match tokio::fs::remove_file(cached).await {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Beat markers (RIFF cue points) for Premiere Pro, Audition and others. The file is fine without them.
@@ -1179,6 +1237,56 @@ mod tests {
             covers.get(&http, &track(format!("{base}/{i}.jpg"))).await;
         }
         assert_eq!(covers.0.lock().unwrap().len(), Covers::MAX);
+    }
+
+    #[test]
+    fn test_aac_only_for_an_m4a_that_is_not_encoded_again() {
+        let item: DownloadTrackRequest = serde_json::from_value(json!({ "track": {
+            "id": 1, "title": "a", "rawTitle": "a", "artist": "a", "uploader": "a", "durationMs": 0, "permalinkUrl": "",
+            "streams": [], "duplicateStatus": "none", "suggestedFilename": "a",
+        }}))
+        .unwrap();
+        let req: DownloadBatchRequest = serde_json::from_value(json!({
+            "tracks": [], "outputDir": "", "format": "m4a", "quality": "best", "embedArtwork": true,
+            "embedMetadata": true, "createPlaylistSubfolder": false, "concurrency": 1,
+        }))
+        .unwrap();
+        assert!(prefers_aac(&req, &item));
+        for change in [
+            |r: &mut DownloadBatchRequest| r.format = AudioFormat::Opus,
+            |r: &mut DownloadBatchRequest| r.quality = AudioQuality::Kbps256,
+            |r: &mut DownloadBatchRequest| r.normalize_audio = true,
+            |r: &mut DownloadBatchRequest| r.sponsorblock_enabled = true,
+        ] {
+            let mut req = req.clone();
+            change(&mut req);
+            assert!(!prefers_aac(&req, &item));
+        }
+        for change in [
+            |i: &mut DownloadTrackRequest| i.trim_start_sec = Some(1.0),
+            |i: &mut DownloadTrackRequest| i.trim_end_sec = Some(9.0),
+            |i: &mut DownloadTrackRequest| i.fade_in_sec = Some(1.0),
+            |i: &mut DownloadTrackRequest| i.fade_out_sec = Some(1.0),
+        ] {
+            let mut item = item.clone();
+            change(&mut item);
+            assert!(!prefers_aac(&req, &item));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_cut_off_download_is_deleted_but_not_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cached = dir.path().join("cache.raw");
+        std::fs::write(&cached, b"cut").unwrap();
+        let old = written_at(&cached);
+        // Another part has downloaded it again meanwhile
+        let newer = old.map(|t| t + std::time::Duration::from_secs(5)).unwrap();
+        std::fs::File::options().write(true).open(&cached).unwrap().set_modified(newer).unwrap();
+        remove_cut_off(&cached, old).await;
+        assert!(cached.exists());
+        remove_cut_off(&cached, written_at(&cached)).await;
+        assert!(!cached.exists());
     }
 
     #[test]

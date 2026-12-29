@@ -126,7 +126,53 @@ pub async fn force_update_ytdlp(http: &Client) -> Result<String, String> {
     let mut last_failure = YTDLP_DL_LOCK.lock().await;
     install_ytdlp(http, checksum::YTDLP_RELEASE, &local_ytdlp_path()).await?;
     *last_failure = None;
+    *extractor_errors() = ExtractorErrors::new();
     Ok(get_ytdlp_version().await.unwrap_or_else(|| "latest".into()))
+}
+
+/// In an error message when a newer yt-dlp is likely to help; the queue looks for it to offer the update.
+pub const UPDATE_RECOMMENDED: &str = "yt-dlp update recommended";
+/// Failures this far apart are not one series.
+const SERIES_GAP: Duration = Duration::from_secs(600);
+
+/// YouTube videos in a row that yt-dlp could not get for a reason that an outdated yt-dlp causes.
+struct ExtractorErrors {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl ExtractorErrors {
+    const fn new() -> Self {
+        Self { count: 0, last: None }
+    }
+
+    /// Adds the marker to `error` when the series says so. A broken "nsig" challenge needs no series; a refusal
+    /// or a missing format may be about one video or a bad moment.
+    fn mark(&mut self, error: String) -> String {
+        let low = error.to_ascii_lowercase();
+        let is_nsig = low.contains("nsig");
+        let is_extractor = is_nsig
+            || ["requested format is not available", "http error 403", "403: forbidden"].iter().any(|s| low.contains(s));
+        if !is_extractor {
+            return error;
+        }
+        if self.last.is_none_or(|t| t.elapsed() > SERIES_GAP) {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = Some(Instant::now());
+        if is_nsig || self.count >= 3 {
+            format!("{error} ({UPDATE_RECOMMENDED})")
+        } else {
+            error
+        }
+    }
+}
+
+static EXTRACTOR_ERRORS: std::sync::Mutex<ExtractorErrors> = std::sync::Mutex::new(ExtractorErrors::new());
+
+fn extractor_errors() -> std::sync::MutexGuard<'static, ExtractorErrors> {
+    EXTRACTOR_ERRORS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn is_soundcloud_url(raw: &str) -> bool {
@@ -2196,6 +2242,7 @@ where
             "try": attempt_idx, "ms": trace::ms(attempt_start), "ok": ok, "error": errors,
         }));
         if ok && dest_path.exists() {
+            *extractor_errors() = ExtractorErrors::new();
             on_progress(100.0, 0.0);
             return Ok(());
         }
@@ -2211,7 +2258,8 @@ where
         }
     }
 
-    Err(last_err)
+    let is_youtube = crate::universal::arch6::extract_youtube_video_id(page_url).is_some();
+    Err(if is_youtube { extractor_errors().mark(last_err) } else { last_err })
 }
 
 /// yt-dlp reports every step and gives up on a dead connection after 20 s, so this long without a line means it hangs.
@@ -2335,6 +2383,24 @@ mod tests {
         assert!(next_line(&mut out).await.unwrap().starts_with("Destination"));
         assert_eq!(next_line(&mut out).await.as_deref(), Some("PROG: 50.0%|1048576"));
         assert_eq!(next_line(&mut out).await, None);
+    }
+
+    #[test]
+    fn test_a_series_of_extractor_errors_recommends_an_update() {
+        let is_marked = |errors: &mut ExtractorErrors, text: &str| errors.mark(text.into()).contains(UPDATE_RECOMMENDED);
+        let mut errors = ExtractorErrors::new();
+        assert!(!is_marked(&mut errors, "unable to download video data: HTTP Error 403: Forbidden"));
+        assert!(!is_marked(&mut errors, "Video unavailable"), "not about yt-dlp");
+        assert!(!is_marked(&mut errors, "[youtube] x: Requested format is not available"));
+        assert_eq!(
+            errors.mark("HTTP Error 403: Forbidden".into()),
+            "HTTP Error 403: Forbidden (yt-dlp update recommended)",
+            "the third in a row"
+        );
+        // Old failures do not add up with new ones
+        errors.last = Instant::now().checked_sub(SERIES_GAP + Duration::from_secs(1));
+        assert!(!is_marked(&mut errors, "HTTP Error 403: Forbidden"));
+        assert!(is_marked(&mut ExtractorErrors::new(), "nsig extraction failed"), "needs no series");
     }
 
     #[test]

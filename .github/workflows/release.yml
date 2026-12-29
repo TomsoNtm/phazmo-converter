@@ -83,6 +83,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body: |
+            ### Which file do I need?
+
+            | File | Pick it when |
+            |---|---|
+            | **Setup** `.exe` (`x64-setup.exe`) | Most Windows PCs: installer with a Start Menu shortcut and an uninstaller |
+            | **Portable** `.exe` (`x64-portable.exe`) | Windows without installing: one file you can run from any folder |
+            | **Android** `.apk` (`android-arm64.apk`) | Works on almost all modern Android phones (2017+) |
           generate_release_notes: true
           files: |
             release_assets/Phazmo_*_x64-setup.exe

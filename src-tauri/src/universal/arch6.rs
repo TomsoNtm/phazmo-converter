@@ -182,10 +182,10 @@ impl Arch6Client {
         let _ = self.get_or_fetch_visitor_data(http).await;
     }
 
-    /// Extract highest-quality direct audio stream (preferring itag 251 WebM/Opus or 140 M4A/AAC)
-    /// directly via YouTube's InnerTube `VISIONOS` client (~120 ms, ZERO Python, ZERO JS).
+    /// Extract highest-quality direct audio stream (itag 251 WebM/Opus, or itag 140 M4A/AAC first with
+    /// `prefer_aac`, so an M4A can be made from it without encoding again) directly via YouTube's InnerTube `VISIONOS` client (~120 ms, ZERO Python, ZERO JS).
     /// Includes automatic HTTP 429 exponential backoff + `visitorData` rotation for 200+ track batches.
-    pub async fn extract_visionos(&self, http: &Client, page_url: &str) -> Result<Arch6Stream, String> {
+    pub async fn extract_visionos(&self, http: &Client, page_url: &str, prefer_aac: bool) -> Result<Arch6Stream, String> {
         let video_id = extract_youtube_video_id(page_url)
             .ok_or_else(|| "Not a YouTube video URL".to_string())?;
 
@@ -266,11 +266,13 @@ impl Arch6Client {
                 .as_array()
                 .ok_or_else(|| "Arch6 missing adaptiveFormats".to_string())?;
 
-            // Audio with a direct `url` (no signatureCipher): itag 251 (Opus ~20 kHz), then 140 (M4A AAC), then by bitrate
+            // Audio with a direct `url` (no signatureCipher): itag 251 (Opus ~20 kHz), then 140 (M4A AAC), then by bitrate.
+            // With `prefer_aac` the first two change places.
+            let (first, second) = if prefer_aac { (140, 251) } else { (251, 140) };
             let rank = |f: &Value| {
                 let tier = match f["itag"].as_u64() {
-                    Some(251) => 2,
-                    Some(140) => 1,
+                    Some(itag) if itag == first => 2,
+                    Some(itag) if itag == second => 1,
                     _ => 0,
                 };
                 (tier, f["bitrate"].as_u64().unwrap_or(0))
@@ -749,7 +751,7 @@ mod tests {
     async fn test_tracks_that_start_together_share_one_session() {
         let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { playable("https://x", 1) } else { session(n) }).await;
         let (client, http) = (Arch6Client::with_base_url(&yt.base), Client::new());
-        let all = futures::future::join_all((0..8).map(|_| client.extract_visionos(&http, VIDEO))).await;
+        let all = futures::future::join_all((0..8).map(|_| client.extract_visionos(&http, VIDEO, false))).await;
         assert!(all.iter().all(|r| r.as_ref().is_ok_and(|s| s.visitor == "CgSession0%3D%3D" && s.user_agent == UA_VISIONOS)));
         assert_eq!(yt.requests("/sw.js_data").len(), 1);
 
@@ -770,6 +772,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_aac_is_taken_only_when_asked_for() {
+        let yt = FakeYouTube::start(|path, n, _| {
+            if path != PLAYER {
+                return session(n);
+            }
+            let format = |itag: u64, mime: &str, bitrate: u64| json!({ "itag": itag, "mimeType": mime, "bitrate": bitrate, "url": "https://x" });
+            let formats = [format(139, "audio/mp4", 50_000), format(140, "audio/mp4", 130_000), format(251, "audio/webm", 160_000)];
+            let body = json!({ "playabilityStatus": { "status": "OK" }, "streamingData": { "adaptiveFormats": formats } });
+            answer("200 OK", "", body.to_string())
+        })
+        .await;
+        let (client, http) = (Arch6Client::with_base_url(&yt.base), Client::new());
+        for (prefer_aac, itag) in [(true, 140), (false, 251)] {
+            assert_eq!(client.extract_visionos(&http, VIDEO, prefer_aac).await.unwrap().itag, itag, "{prefer_aac}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_429_waits_as_long_as_asked_and_takes_a_new_session() {
         let yt = FakeYouTube::start(|path, n, _| match (path, n) {
             (PLAYER, 0) => answer("429 Too Many Requests", "Retry-After: 1\r\n", ""),
@@ -778,7 +798,7 @@ mod tests {
         })
         .await;
         let started = Instant::now();
-        let stream = Arch6Client::with_base_url(&yt.base).extract_visionos(&Client::new(), VIDEO).await.unwrap();
+        let stream = Arch6Client::with_base_url(&yt.base).extract_visionos(&Client::new(), VIDEO, false).await.unwrap();
         assert_eq!(stream.visitor, "CgSession1%3D%3D");
         assert!((900..1900).contains(&started.elapsed().as_millis()), "{:?}", started.elapsed());
 
@@ -786,7 +806,7 @@ mod tests {
         let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { answer("429 Too Many Requests", "Retry-After: 3600\r\n", "") } else { session(n) }).await;
         let (client, http, started) = (Arch6Client::with_base_url(&yt.base), Client::new(), Instant::now());
         for _ in 0..3 {
-            assert!(client.extract_visionos(&http, VIDEO).await.unwrap_err().contains("429"));
+            assert!(client.extract_visionos(&http, VIDEO, false).await.unwrap_err().contains("429"));
         }
         assert!(started.elapsed().as_secs() < 2);
         assert_eq!(yt.requests(PLAYER).len(), 1);
@@ -808,7 +828,7 @@ mod tests {
         ] {
             let yt = refuse(status, reason).await;
             let client = Arch6Client::with_base_url(&yt.base);
-            let err = client.extract_visionos(&http, VIDEO).await.unwrap_err();
+            let err = client.extract_visionos(&http, VIDEO, false).await.unwrap_err();
             assert!(err.contains(reason), "{err}");
             assert_eq!(client.visitor_data.read().await.is_none(), new_session, "{reason}");
             assert_eq!(yt.requests(PLAYER).len(), 1, "asking again changes nothing");
@@ -816,7 +836,7 @@ mod tests {
         assert!("This content isn't available, try again later.".contains(TRY_LATER));
 
         let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { answer("403 Forbidden", "", "") } else { session(n) }).await;
-        assert_eq!(Arch6Client::with_base_url(&yt.base).extract_visionos(&http, VIDEO).await.unwrap_err(), "Arch6 HTTP 403");
+        assert_eq!(Arch6Client::with_base_url(&yt.base).extract_visionos(&http, VIDEO, false).await.unwrap_err(), "Arch6 HTTP 403");
     }
 
     #[tokio::test]
@@ -875,7 +895,7 @@ mod tests {
         address.set(yt.base.clone()).unwrap();
         let mut daemon = crate::universal::daemon::WarmYtDlpDaemon::new();
         daemon.arch6 = std::sync::Arc::new(Arch6Client::with_base_url(&yt.base));
-        daemon.fast_download_audio(&Client::new(), VIDEO, &dest, Default::default(), |_, _| {}).await.unwrap();
+        daemon.fast_download_audio(&Client::new(), VIDEO, &dest, false, Default::default(), |_, _| {}).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), [9; 50_000]);
         assert_eq!((yt.requests("/sw.js_data").len(), yt.requests("/v").len()), (2, 2));
     }
