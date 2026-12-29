@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { $ } from "./dom";
 import { friendlyError } from "./errors";
+import { PAUSE_ICON, PLAY_ICON, SPINNER } from "./icons";
 import { previewBlobUrl } from "./localAudio";
 import { formatDuration } from "./text";
 import type { SourceCandidate, StreamCandidate, TrackInfo } from "./types";
@@ -46,7 +47,7 @@ export function pauseSourcePreview() {
 }
 
 function setPlayState(button: HTMLButtonElement, state: "play" | "loading" | "pause") {
-  button.textContent = { play: "▶", loading: "…", pause: "❚❚" }[state];
+  button.innerHTML = { play: PLAY_ICON, loading: SPINNER, pause: PAUSE_ICON }[state];
 }
 
 function stopPreview() {

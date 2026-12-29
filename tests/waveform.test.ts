@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { beatGrid, checkSpectral, endAfterBars, levelBetween, nearestBeat, silhouette, snapToBeat, withoutSilence } from "../src/waveform.ts";
+import { beatGrid, checkSpectral, endAfterBars, hotCueAt, levelBetween, nearestBeat, silhouette, snapToBeat, withoutSilence } from "../src/waveform.ts";
 
 test("silence at both ends is cut with a short margin", () => {
   const bars = [0, 2, 50, 80, 6, 40, 3, 0, 0, 0];
@@ -60,4 +60,14 @@ test("the silhouette keeps the shape of the track", () => {
   const [loud, silent] = silhouette({ bars: [], spectral }, 2);
   assert.deepEqual(loud.bands, { low: 0.25, mid: 0.25, high: 0.5 });
   assert.equal(silent.bands, null);
+});
+
+test("a click on the flag of a hot cue finds it", () => {
+  const cues = [{ name: "A", startSec: 20, num: 0 }, { name: "B", startSec: 21, num: 1 }, { name: "C", startSec: 100, num: 2 }];
+  const at = (x: number, y: number, view = { start: 0, end: 100, total: 100 }) => hotCueAt({ width: 500, height: 100 }, cues, view, x, y)?.num;
+  assert.equal(at(102, 80), 0);
+  assert.equal(at(110, 80), 1); // Drawn later, so it lies on top
+  assert.equal(at(102, 60), undefined); // The line alone is not a button
+  assert.equal(at(495, 80), 2); // At the end the flag stands on the left side of the line
+  assert.equal(at(102, 80, { start: 50, end: 100, total: 100 }), undefined);
 });

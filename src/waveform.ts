@@ -163,23 +163,56 @@ export function drawBeatGrid({ ctx, w, h, dpr }: SharpCanvas, beats: number[], v
   }
 }
 
-/** Hot cues: a line with a numbered flag. */
-export function drawHotCues({ ctx, w, h, dpr }: SharpCanvas, cues: HotCue[], view: WaveView) {
-  const span = Math.max(0.01, view.end - view.start);
-  const size = Math.round(12 * dpr);
-  const y = h - size - Math.round(12 * dpr);
+/** A short, dim flash of the beat line that a handle was pulled to; `left` goes from 1 to 0. */
+export function drawSnapFlash({ ctx, w, h, dpr }: SharpCanvas, sec: number, view: WaveView, left: number) {
+  if (left <= 0 || sec < view.start || sec > view.end) return;
+  const x = ((sec - view.start) / Math.max(0.01, view.end - view.start)) * w;
+  const width = (2 + 4 * left) * dpr;
+  ctx.fillStyle = `rgba(255, 213, 184, ${0.4 * left})`;
+  ctx.fillRect(x - width / 2, 0, width, h);
+}
+
+const FLAG_PX = 12;
+/** Line and flag of a cue on a picture of this size; `scale` is the number of its pixels in one CSS pixel. */
+function cuePlace(cue: HotCue, view: WaveView, w: number, h: number, scale: number) {
+  const size = Math.round(FLAG_PX * scale);
+  const x = Math.round(((cue.startSec - view.start) / Math.max(0.01, view.end - view.start)) * w);
+  return { x, flagX: x + size > w ? x - size : x, flagY: h - 2 * size, size };
+}
+
+const inView = (cue: HotCue, view: WaveView) => cue.startSec >= view.start && cue.startSec <= view.end;
+
+/** The cue whose flag is at this place, in CSS pixels. The one drawn last lies on top. */
+export function hotCueAt(box: { width: number; height: number }, cues: HotCue[], view: WaveView, x: number, y: number): HotCue | undefined {
+  return cues.filter((cue) => {
+    if (!inView(cue, view)) return false;
+    const { flagX, flagY, size } = cuePlace(cue, view, box.width, box.height, 1);
+    return x >= flagX && x <= flagX + size && y >= flagY && y <= flagY + size;
+  }).at(-1);
+}
+
+/** Hot cues: a line with a numbered flag. `accent` is 1 for a cue that was just pressed and falls to 0. */
+export function drawHotCues({ ctx, w, h, dpr }: SharpCanvas, cues: HotCue[], view: WaveView, accent: (num: number) => number) {
   ctx.font = `700 ${Math.round(9 * dpr)}px "Cascadia Mono", Consolas, monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (const cue of cues) {
-    if (cue.startSec < view.start || cue.startSec > view.end) continue;
-    const x = Math.round(((cue.startSec - view.start) / span) * w);
+    if (!inView(cue, view)) continue;
+    const { x, flagX, flagY, size } = cuePlace(cue, view, w, h, dpr);
+    const lit = accent(cue.num);
+    const line = Math.max(1, Math.round((1.5 + 1.3 * lit) * dpr));
     ctx.fillStyle = CUE_COLORS[cue.num % CUE_COLORS.length];
-    ctx.fillRect(x, 0, Math.max(1, Math.round(1.5 * dpr)), h);
-    const flagX = x + size > w ? x - size : x;
-    ctx.fillRect(flagX, y, size, size);
+    if (lit > 0) {
+      const edge = 2 * dpr;
+      ctx.globalAlpha = 0.28 * lit;
+      ctx.fillRect(x - edge, 0, line + 2 * edge, h);
+      ctx.fillRect(flagX - edge, flagY - edge, size + 2 * edge, size + 2 * edge);
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillRect(x, 0, line, h);
+    ctx.fillRect(flagX, flagY, size, size);
     ctx.fillStyle = "#121113";
-    ctx.fillText(String(cue.num + 1), flagX + size / 2, y + size / 2 + dpr * 0.5);
+    ctx.fillText(String(cue.num + 1), flagX + size / 2, flagY + size / 2 + dpr * 0.5);
   }
 }
 

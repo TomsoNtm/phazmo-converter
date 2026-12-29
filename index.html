@@ -19,6 +19,7 @@
         </div>
 
         <nav class="top-tabs" role="tablist" aria-label="Navigation">
+          <span class="tab-indicator" aria-hidden="true"></span>
           <button id="nav-home" type="button" class="top-tab active" role="tab">Downloader</button>
           <button id="nav-library" type="button" class="top-tab" role="tab">
             Library <span id="lib-count" class="tab-count">0</span>
@@ -31,17 +32,13 @@
             <span id="update-pill-text">Update</span>
           </button>
           <button id="btn-cmd-open" type="button" class="cmd-trigger-btn" title="Command Palette (Ctrl+K)">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"></circle><path d="m21 21-4.6-4.6"></path></svg>
             <kbd>Ctrl K</kbd>
           </button>
           <button id="btn-queue-drawer" type="button" class="queue-toggle-btn" title="Download Queue">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <line x1="8" y1="6" x2="21" y2="6"></line>
-              <line x1="8" y1="12" x2="21" y2="12"></line>
-              <line x1="8" y1="18" x2="21" y2="18"></line>
-              <circle cx="3.5" cy="6" r="1"></circle>
-              <circle cx="3.5" cy="12" r="1"></circle>
-              <circle cx="3.5" cy="18" r="1"></circle>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 5.5h12M9 12h12M9 18.5h12"></path>
+              <g fill="currentColor" stroke="none"><circle cx="3.7" cy="5.5" r="2.1"></circle><circle cx="3.7" cy="12" r="2.1"></circle><circle cx="3.7" cy="18.5" r="2.1"></circle></g>
             </svg>
             <span id="queue-label" class="queue-label">Queue</span>
             <span id="queue-badge" class="queue-badge hidden">0</span>
@@ -64,7 +61,7 @@
               </svg>
             </button>
             <button id="btn-win-close" type="button" class="win-btn win-btn-close" title="Close" aria-label="Close">
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
                 <line x1="6" y1="6" x2="18" y2="18"></line>
                 <line x1="18" y1="6" x2="6" y2="18"></line>
               </svg>
@@ -98,13 +95,19 @@
               spellcheck="false"
             />
             <button id="btn-url-clear" type="button" class="url-clear-btn hidden" title="Clear URL" aria-label="Clear URL">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
                 <line x1="6" y1="6" x2="18" y2="18"></line>
                 <line x1="18" y1="6" x2="6" y2="18"></line>
               </svg>
             </button>
-            <button id="btn-paste" type="button" class="btn-sec btn-url" title="Paste from the clipboard and open. The clipboard is read only when you click">Paste</button>
-            <button id="btn-quick-dl" type="button" class="btn-sec btn-url hidden" title="Download at once with the current format (Ctrl+Enter)">Quick Download</button>
+            <button id="btn-paste" type="button" class="btn-sec btn-url" title="Paste from the clipboard and open. The clipboard is read only when you click">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4.5" width="14" height="17" rx="2.5"></rect><path d="M9 4.5a3 3 0 0 1 6 0V7H9z" fill="currentColor"></path></svg>
+              Paste
+            </button>
+            <button id="btn-quick-dl" type="button" class="btn-sec btn-url hidden" title="Download at once with the current format (Ctrl+Enter)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5 13.5h6L10 21l8.5-11H12z"></path></svg>
+              Quick Download
+            </button>
             <button id="btn-resolve" class="btn-analyze" title="Open the link or search for the song name">
               <span id="resolve-arrow">ANALYZE</span>
               <span id="resolve-spinner" class="spinner hidden"></span>
@@ -175,24 +178,19 @@
                   <div class="trim-bar">
                     <div class="trim-play-group">
                       <button id="btn-play-preview" type="button" class="play-btn" title="Play / Pause (Space)">
-                        <svg id="icon-play" width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
-                          <polygon points="6 3 20 12 6 21 6 3"></polygon>
-                        </svg>
-                        <svg id="icon-pause" class="hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
-                          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
-                          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
-                        </svg>
+                        <svg id="icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
+                        <svg id="icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
                       <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
                         <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
-                          <svg class="vol-icon-on" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-                            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                          <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
+                            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path>
                           </svg>
-                          <svg class="vol-icon-off hidden" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                          <svg class="vol-icon-off hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
                             <line x1="23" y1="9" x2="17" y2="15"></line>
                             <line x1="17" y1="9" x2="23" y2="15"></line>
                           </svg>
@@ -443,7 +441,10 @@
                 <button id="btn-cancel" type="button" class="btn-sec">Clear</button>
                 <div id="beam-wrap" class="beam-wrap">
                   <button id="btn-download" type="button" class="beam-btn" disabled>
-                    <span id="dl-label" class="dl-state">DOWNLOAD →</span>
+                    <span id="dl-idle" class="dl-state">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M6.8 10.2 12 15.4l5.2-5.2M5 20h14"></path></svg>
+                      <span id="dl-label">DOWNLOAD</span>
+                    </span>
                     <span id="dl-loading" class="dl-state dl-loading hidden">
                       <span class="dl-ring" aria-hidden="true"></span>
                       <span id="dl-pct">0%</span>
@@ -758,7 +759,7 @@
             <div class="spek-title">Lyrics</div>
             <div id="lyrics-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-lyrics-close" type="button" class="win-btn" title="Close" aria-label="Close lyrics">×</button>
+          <button id="btn-lyrics-close" type="button" class="win-btn" title="Close" aria-label="Close lyrics"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="lyrics-lines" class="lyrics-lines"></div>
       </section>
@@ -776,7 +777,7 @@
         <div class="dock-center">
           <div class="mini-controls">
             <button id="btn-mini-shuffle" type="button" class="mini-icon-btn" title="Shuffle (no repeats until full queue finishes)">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="16 3 21 3 21 8"></polyline>
                 <line x1="4" y1="20" x2="21" y2="3"></line>
                 <polyline points="21 16 21 21 16 21"></polyline>
@@ -785,18 +786,18 @@
               </svg>
             </button>
             <button id="btn-mini-prev" type="button" class="mini-icon-btn" title="Previous">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"></polygon><rect x="5" y="4" width="2.5" height="16" rx="1"></rect></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M18.8 6.4v11.2L10.2 12z"></path><path d="M5 5.8v12.4"></path></svg>
             </button>
             <button id="btn-mini-play" type="button" class="play-btn" title="Play / Pause (Space)">
-              <svg id="mini-icon-play" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
-              <svg id="mini-icon-pause" class="hidden" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+              <svg id="mini-icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
+              <svg id="mini-icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
             </button>
             <button id="btn-mini-next" type="button" class="mini-icon-btn mini-loop-btn" title="Next">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"></polygon><rect x="16.5" y="4" width="2.5" height="16" rx="1"></rect></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 6.4v11.2L13.8 12z"></path><path d="M19 5.8v12.4"></path></svg>
               <span id="mini-up-next" class="loop-one-badge hidden">0</span>
             </button>
             <button id="btn-mini-loop" type="button" class="mini-icon-btn mini-loop-btn" title="Loop: Off">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="17 1 21 5 17 9"></polyline>
                 <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
                 <polyline points="7 23 3 19 7 15"></polyline>
@@ -818,22 +819,22 @@
 
         <div class="dock-right">
           <button id="btn-mini-lyrics" type="button" class="mini-icon-btn" title="Lyrics" aria-label="Lyrics" aria-pressed="false">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="14" y2="12"></line><line x1="4" y1="18" x2="17" y2="18"></line></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="14" y2="12"></line><line x1="4" y1="18" x2="17" y2="18"></line></svg>
           </button>
           <button id="btn-mini-spek" type="button" class="mini-icon-btn" title="Mini-Spek spectrum of playing track">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="14"></line><line x1="9" y1="20" x2="9" y2="8"></line><line x1="14" y1="20" x2="14" y2="4"></line><line x1="19" y1="20" x2="19" y2="11"></line></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="14"></line><line x1="9" y1="20" x2="9" y2="8"></line><line x1="14" y1="20" x2="14" y2="4"></line><line x1="19" y1="20" x2="19" y2="11"></line></svg>
           </button>
           <button id="btn-mini-trim" type="button" class="mini-icon-btn" title="Quick trim playing track">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>
           </button>
           <div class="vol-control" id="mini-vol-wrap" title="Volume (scroll to adjust)">
             <button id="btn-mini-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
-              <svg class="vol-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path>
               </svg>
-              <svg class="vol-icon-off hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <svg class="vol-icon-off hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
                 <line x1="23" y1="9" x2="17" y2="15"></line>
                 <line x1="17" y1="9" x2="23" y2="15"></line>
               </svg>
@@ -841,7 +842,7 @@
             <input id="mini-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
             <span id="mini-vol-tip" class="vol-tip">60%</span>
           </div>
-          <button id="btn-mini-close" type="button" class="win-btn" title="Stop">×</button>
+          <button id="btn-mini-close" type="button" class="win-btn" title="Stop"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
       </div>
     </div>
@@ -857,7 +858,7 @@
           <div class="spek-head-right">
             <button id="btn-spek-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize this file to -14 LUFS (preserves tags & cover art)">Normalize -14 LUFS</button>
             <span id="spek-dot" class="spek-dot hidden" data-tip=""></span>
-            <button id="btn-spek-close" type="button" class="win-btn" title="Close">×</button>
+            <button id="btn-spek-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
           </div>
         </div>
         <div id="spek-body" class="spek-body">
@@ -900,7 +901,7 @@
           </div>
           <div class="spek-head-right">
             <span id="tags-counter" class="mono-dim tags-counter hidden"></span>
-            <button id="btn-tags-close" type="button" class="win-btn" title="Close">×</button>
+            <button id="btn-tags-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
           </div>
         </div>
         <div class="tags-body">
@@ -982,14 +983,14 @@
             <div id="lt-title" class="spek-title">Trim Audio</div>
             <div id="lt-sub" class="spek-meta">Preserves original tags &amp; cover art</div>
           </div>
-          <button id="btn-lt-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-lt-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
 
         <div class="trim-bar">
           <div class="trim-play-group">
             <button id="btn-lt-play" type="button" class="play-btn" title="Play / Pause">
-              <svg id="lt-icon-play" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
-              <svg id="lt-icon-pause" class="hidden" width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+              <svg id="lt-icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
+              <svg id="lt-icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
             </button>
             <span id="lt-playhead" class="trim-time">0:00</span>
           </div>
@@ -1044,7 +1045,7 @@
               <p class="view-sub">Choose where your music goes and in what format. You can change it later.</p>
             </div>
           </div>
-          <button id="btn-ob-close" type="button" class="win-btn" title="Close without saving" aria-label="Close">×</button>
+          <button id="btn-ob-close" type="button" class="win-btn" title="Close without saving" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
 
         <div class="field-block">
@@ -1127,7 +1128,7 @@
             <div class="spek-title">Send to Phone (Wi-Fi)</div>
             <div id="beam-sub" class="spek-meta">Scan QR with your phone on the same Wi-Fi</div>
           </div>
-          <button id="btn-beam-close" type="button" class="win-btn" title="Stop Beam &amp; Close">×</button>
+          <button id="btn-beam-close" type="button" class="win-btn" title="Stop Beam &amp; Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="beam-addresses" class="beam-addresses hidden"></div>
         <div id="beam-qr-wrap" class="beam-qr-wrap"></div>
@@ -1161,7 +1162,7 @@
             <div class="spek-title">Chapters</div>
             <div id="chapters-sub" class="spek-meta">Trim to a chapter or save many</div>
           </div>
-          <button id="btn-chapters-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-chapters-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div class="chapters-bar">
           <span id="chapters-tools" class="chapters-tools">
@@ -1187,7 +1188,7 @@
             <div id="source-modal-title" class="spek-title">Switch Audio Source</div>
             <div id="source-modal-sub" class="spek-meta">Pick a different YouTube match for this track</div>
           </div>
-          <button id="btn-source-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-source-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="source-list" class="source-list"></div>
       </div>
@@ -1201,7 +1202,7 @@
             <div id="update-modal-title" class="spek-title">Update Available</div>
             <div id="update-modal-sub" class="spek-meta">New release ready on GitHub</div>
           </div>
-          <button id="btn-update-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-update-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="update-changelog-body" class="update-changelog-box"></div>
         <div class="tags-actions">
@@ -1219,10 +1220,11 @@
             <div class="spek-title">Batch Tag Tools</div>
             <div id="bt-sub" class="spek-meta">Mp3tag-style lossless batch tagging &amp; renaming</div>
           </div>
-          <button id="btn-bt-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-bt-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
 
         <div class="bt-tabs">
+          <span class="tab-indicator" aria-hidden="true"></span>
           <button type="button" class="bt-tab active" data-mode="fn2tag">Filename → Tags</button>
           <button type="button" class="bt-tab" data-mode="tag2fn">Tags → Filename</button>
           <button type="button" class="bt-tab" data-mode="common">Set Common</button>
@@ -1280,7 +1282,7 @@
             <div class="spek-title">Set Architect</div>
             <div id="set-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-set-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-set-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="set-profiles" class="lib-filter-pills" role="group" aria-label="Kind of set"></div>
         <div id="set-list" class="set-list"></div>
@@ -1298,7 +1300,7 @@
             <div class="spek-title">Copy to USB</div>
             <div id="usb-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-usb-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-usb-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="usb-form" class="usb-form">
           <div class="field-block">
@@ -1341,7 +1343,7 @@
       <div class="onboard-card shortcuts-card">
         <div class="spek-head">
           <div class="spek-title">Keyboard Shortcuts</div>
-          <button id="btn-shortcuts-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-shortcuts-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="shortcuts-list" class="shortcuts-list"></div>
       </div>
@@ -1356,7 +1358,7 @@
             <div class="spek-title">Download Queue</div>
             <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
           </div>
-          <button id="btn-queue-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-queue-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="queue-head-actions" class="queue-head-actions">
           <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
@@ -1401,7 +1403,7 @@
             <div id="confirm-title" class="spek-title">Confirm Action</div>
             <div id="confirm-detail" class="spek-meta"></div>
           </div>
-          <button id="btn-confirm-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-confirm-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div class="tags-actions">
           <button id="btn-confirm-cancel" type="button" class="btn-sec">Cancel</button>
@@ -1418,7 +1420,7 @@
             <div class="spek-title">Copy Report</div>
             <div class="spek-meta">Titles, artists, links and your name are left out. Nothing is sent.</div>
           </div>
-          <button id="btn-report-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-report-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <pre id="report-text" class="report-text" tabindex="0"></pre>
         <div class="tags-actions">
@@ -1436,7 +1438,7 @@
             <div class="spek-title">Ghost Sync Manager</div>
             <div id="gs-sub" class="spek-meta">Watched playlists &amp; sync status</div>
           </div>
-          <button id="btn-gs-close" type="button" class="win-btn" title="Close">×</button>
+          <button id="btn-gs-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="gs-list" class="source-list"></div>
       </div>

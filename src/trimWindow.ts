@@ -315,6 +315,8 @@ export function bindTrimWindow(h: TrimHost) {
   $<HTMLButtonElement>("btn-lt-close").addEventListener("click", closeTrimWindow);
   $<HTMLButtonElement>("btn-lt-cancel").addEventListener("click", closeTrimWindow);
   modal.addEventListener("click", (e) => { if (e.target === modal) closeTrimWindow(); });
+  // The window opens a bit smaller, so the picture gets its real size at the end
+  modal.addEventListener("transitionend", (e) => { if (e.target === modal.firstElementChild) draw(); });
   btnPlay.addEventListener("click", async () => {
     if (!audio) return;
     if (audio.paused) {
