@@ -14,6 +14,7 @@ import { fitCanvas } from "./canvas";
 import { bindCommandPalette, closeCommandPalette, isCommandPaletteOpen, toggleCommandPalette, type PaletteCommand } from "./commandPalette";
 import { enhanceCustomSelects, syncCustomSelects } from "./customSelect";
 import { $, setText } from "./dom";
+import { EQ_BANDS } from "./spectrum";
 import {
   bindQueue, closeQueueDrawer, createQueueBatch, listenToQueue, openQueueDrawer, playlistOrder, pumpBackgroundQueue, queue, queueDrawer,
   renderQueueDrawer, restoreQueue, writePlaylistFile,
@@ -112,17 +113,17 @@ let vizAudioCtx: AudioContext | null = null;
 let vizAnalyser: AnalyserNode | null = null;
 /** Only the deck preview goes through it: Live A/B of the -14 LUFS setting. */
 let previewGainNode: GainNode | null = null;
-let vizDataArray: Uint8Array<ArrayBuffer> | null = null;
+let vizDataArray: Float32Array<ArrayBuffer> | null = null;
 const connectedMediaSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
 
 function openAudioGraph() {
   if (!vizAudioCtx || !vizAnalyser || !previewGainNode) {
     vizAudioCtx = new AudioContext();
     vizAnalyser = vizAudioCtx.createAnalyser();
-    vizAnalyser.fftSize = 64;
-    vizAnalyser.smoothingTimeConstant = 0.72;
+    vizAnalyser.fftSize = 2048;
+    vizAnalyser.smoothingTimeConstant = 0; // The equalizer moves its bars by itself
     vizAnalyser.connect(vizAudioCtx.destination);
-    vizDataArray = new Uint8Array(new ArrayBuffer(vizAnalyser.frequencyBinCount));
+    vizDataArray = new Float32Array(vizAnalyser.frequencyBinCount);
     previewGainNode = vizAudioCtx.createGain();
     previewGainNode.connect(vizAnalyser);
   }
@@ -242,7 +243,6 @@ const previewArt = $<HTMLImageElement>("preview-art");
 const previewTitle = $<HTMLHeadingElement>("preview-title");
 const previewArtist = $<HTMLParagraphElement>("preview-artist");
 const previewStats = $<HTMLDivElement>("preview-stats");
-const btnChangeCover = $<HTMLButtonElement>("btn-change-cover");
 
 const trimPanel = $<HTMLDivElement>("trim-panel");
 const btnPlayPreview = $<HTMLButtonElement>("btn-play-preview");
@@ -268,7 +268,6 @@ const trimHandleEnd = $<HTMLDivElement>("trim-handle-end");
 const trimStartLabel = $<HTMLElement>("trim-start-label");
 const trimEndLabel = $<HTMLElement>("trim-end-label");
 const trimClipDuration = $<HTMLSpanElement>("trim-clip-duration");
-const trimHint = $<HTMLSpanElement>("trim-hint");
 
 const metaEditor = $<HTMLDivElement>("meta-editor");
 const metaTitleInput = $<HTMLInputElement>("meta-title");
@@ -287,6 +286,7 @@ const tracklistEl = $<HTMLDivElement>("tracklist");
 const estSizeEl = $<HTMLSpanElement>("est-size");
 const qualityLabel = $<HTMLLabelElement>("quality-label");
 const streamCopyPill = $<HTMLSpanElement>("stream-copy-pill");
+const fmtLine = $<HTMLParagraphElement>("fmt-line");
 const upscaleWarnEl = $<HTMLParagraphElement>("upscale-warn");
 const selectFormat = $<HTMLSelectElement>("select-format");
 const selectQuality = $<HTMLSelectElement>("select-quality");
@@ -585,7 +585,7 @@ function syncAnalyzeButtonState() {
     Boolean(resolved) &&
     (inputVal === resolved!.permalinkUrl || (lastResolvedRawInput !== "" && inputVal === lastResolvedRawInput));
   const loadedLocal = matchesLoaded && isLocalDeck();
-  btnQuickDl.classList.toggle("hidden", linksInText(inputVal).length === 0);
+  btnQuickDl.classList.toggle("hidden", matchesLoaded || linksInText(inputVal).length === 0);
   btnResolve.classList.toggle("is-loaded", Boolean(loadedLocal));
   btnResolve.classList.toggle("is-secondary", matchesLoaded);
   resolveArrow.textContent = loadedLocal ? "LOADED" : "ANALYZE";
@@ -932,33 +932,16 @@ function clearRevealState() {
   btnOpenInLibrary.classList.add("hidden");
 }
 
+/** Only for a real trap: a lossless format cannot give back what a lossy source has lost. The signal path tells the rest. */
 function updateUpscaleWarning() {
-  if (!resolved || !resolved.tracks[0]) {
-    upscaleWarnEl.classList.add("hidden");
-    return;
-  }
-  const t = resolved.tracks[0];
-  const url = t.bestStream?.url || "";
-  const isLosslessLocal =
-    url.startsWith("local::") &&
-    /\.(wav|flac)$/i.test(url);
-  if (isLosslessLocal) {
-    upscaleWarnEl.classList.add("hidden");
-    return;
-  }
-  const fmt = selectFormat.value as AudioFormat;
-  const q = selectQuality.value;
-  const codec = sourceCodec(t);
-  const native = codec === "aac" ? "M4A" : codec === "opus" ? "OPUS" : codec === "mp3" ? "MP3" : "M4A / OPUS";
-  if (fmt === "flac") {
-    upscaleWarnEl.textContent = `Lossy source — FLAC adds file size without extra detail. ${native} recommended.`;
-    upscaleWarnEl.classList.remove("hidden");
-  } else if (fmt === "mp3" && codec !== "mp3" && (q === "320" || q === "best")) {
-    upscaleWarnEl.textContent = `Lossy source — MP3 320k re-encodes audio. ${native} keeps native stream.`;
-    upscaleWarnEl.classList.remove("hidden");
-  } else {
-    upscaleWarnEl.classList.add("hidden");
-  }
+  const t = resolved?.tracks[0];
+  const codec = t && sourceCodec(t);
+  const fmt = selectFormat.value;
+  const isTrap = codec !== undefined && !isLosslessCodec(codec) && (fmt === "flac" || fmt === "wav");
+  upscaleWarnEl.classList.toggle("hidden", !isTrap);
+  if (!isTrap) return;
+  const native = { aac: "M4A", opus: "OPUS", mp3: "MP3" }[codec] ?? "M4A / OPUS";
+  upscaleWarnEl.textContent = `Lossy source — ${fmt.toUpperCase()} adds file size without extra detail. ${native} recommended.`;
 }
 
 /** The running Spek scan. It keeps its file open, also after the window is closed. */
@@ -1723,17 +1706,17 @@ function drawWaveform() {
   setText(trimPlayheadEl, time(currentSec));
   trimPlayheadEl.style.minWidth = `${formatMs(trackDurationSec).length}ch`;
   const clipSec = Math.max(0, trimEndSec - trimStartSec);
-  setText(trimClipDuration, `Clip: ${time(clipSec)}`);
-  setText(deckRangeReadout, `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}`);
-
   const trimmed = isTrimActive();
+  setText(trimClipDuration, `Clip: ${time(clipSec)}`);
+  trimClipDuration.classList.toggle("hidden", !trimmed);
+  setText(deckRangeReadout, trimmed ? `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}` : "");
+
   btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed && !hasFades());
-  trimHint.classList.toggle("hidden", precise);
   syncSliceButton();
 }
 
 /** As many as the equalizer has, so its bars grow out of these. */
-const SILHOUETTE_BARS = 28;
+const SILHOUETTE_BARS = EQ_BANDS;
 let silhouetteOf: { bars: number[]; spectral: SpectralWave | null; w: number; h: number } | null = null;
 
 /** While nothing plays, the equalizer strip shows the shape of the track on the deck. */
@@ -1962,8 +1945,21 @@ function autoTrimSilence() {
 // ============================================================
 // UI SYNC & CONFIG
 // ============================================================
+/** One line about the chosen format, under the row of formats. */
+function syncFormatLine() {
+  const kbps = selectQuality.value === "best" ? "320" : selectQuality.value;
+  setText(fmtLine, {
+    m4a: "M4A · Compatible AAC — Recommended",
+    mp3: `MP3 · ${kbps} kbps — Plays everywhere`,
+    flac: "FLAC · Lossless — Large files",
+    opus: "OPUS · Original — Smallest files",
+    wav: "WAV · 24-bit for DAWs — No tags",
+  }[selectFormat.value as AudioFormat]);
+}
+
 function syncFormatButtonsUI() {
   const fmt = selectFormat.value as AudioFormat;
+  syncFormatLine();
   filenameExt.textContent = `.${fmt}`;
   document.querySelectorAll<HTMLButtonElement>(".fmt-btn[data-fmt]:not(.ob-fmt)").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.fmt === fmt);
@@ -5657,7 +5653,7 @@ function batchScopeLabel(count: number): string {
     });
   });
 
-  // Format 2x2 grid
+  // Format row
   document.querySelectorAll<HTMLButtonElement>(".fmt-btn[data-fmt]:not(.ob-fmt)").forEach((btn) => {
     btn.addEventListener("click", async () => {
       clearRevealState();
@@ -5670,7 +5666,7 @@ function batchScopeLabel(count: number): string {
   selectQuality.addEventListener("change", async () => {
     clearRevealState();
     updateEstimatedFileSize();
-    updateUpscaleWarning();
+    syncFormatLine();
     await persistConfig();
   });
   selectFadeIn.addEventListener("change", () => { clearRevealState(); drawWaveform(); syncStreamCopyPill(); });
@@ -5873,7 +5869,6 @@ function batchScopeLabel(count: number): string {
   previewArtWrap.addEventListener("click", () => {
     if (getActiveDeckTrack()) pickCustomCoverArt();
   });
-  btnChangeCover.addEventListener("click", pickCustomCoverArt);
 
   btnSwapMeta.addEventListener("click", () => {
     const t = getActiveDeckTrack();
@@ -6756,8 +6751,9 @@ function batchScopeLabel(count: number): string {
       return isDownloading;
     },
     spectrum: () => {
-      if (vizDataArray) vizAnalyser?.getByteFrequencyData(vizDataArray);
-      return vizDataArray;
+      if (!vizAnalyser || !vizDataArray) return null;
+      vizAnalyser.getFloatFrequencyData(vizDataArray);
+      return { db: vizDataArray, sampleRate: vizAnalyser.context.sampleRate, gain: Math.pow(globalVolume, 2.2) };
     },
   });
   await Promise.all([refreshFfmpegStatus(), refreshLibrary()]); // the first one starts a program, the list must not wait for it

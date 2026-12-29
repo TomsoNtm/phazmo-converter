@@ -359,11 +359,10 @@ body.win-maximized .app-shell {
 
 @media (max-height: 760px) {
   .deck-right { gap: 7px; padding: 12px 14px; }
-  .deck-right .fmt-grid { gap: 6px; }
-  .deck-right .fmt-btn { padding: 7px 10px; }
-  .deck-right .mini-cd-strip { height: 32px; }
-  body.has-docked-player .deck-right .mini-cd-strip { display: none; }
-  body.has-docked-player .deck-right .export-actions { margin-top: auto; }
+  .deck-right .mini-cd-strip { height: 48px; }
+  /* WAV has one more row, and the player at the bottom leaves no room for both */
+  body.has-docked-player .deck-right:has(#wav-markers-row:not(.hidden)) .mini-cd-strip { display: none; }
+  body.has-docked-player .deck-right:has(#wav-markers-row:not(.hidden)) .export-actions { margin-top: auto; }
 }
 
 @media (max-width: 860px) {
@@ -399,6 +398,8 @@ body.win-maximized .app-shell {
   color: var(--muted);
   flex-shrink: 0;
 }
+/* Empty until the track is trimmed, but it keeps its place */
+#deck-range-readout:empty::before { content: "\200b"; }
 .panel-head-left { display: flex; align-items: center; gap: 8px; }
 .btn-back-pl {
   border: 1px solid var(--border-hi); border-radius: 5px;
@@ -547,8 +548,15 @@ body.win-maximized .app-shell {
   transition: border-color 0.18s, box-shadow 0.22s;
   box-shadow: var(--well);
 }
-@media (min-height: 740px) {
-  #waveform-wrap { height: clamp(150px, 19vh, 165px); }
+/* On the deck the waveform takes the free height; the panel ends where the waveform stops growing */
+#trim-panel { flex: 1 0 auto; max-height: 364px; }
+body.dj-tools #trim-panel { max-height: 394px; }
+#trim-panel > :not(.waveform-wrap) { flex-shrink: 0; }
+#waveform-wrap { flex: 1 0 112px; height: auto; max-height: 300px; }
+@media (max-height: 760px) {
+  .deck-left { padding: 12px 14px; }
+  .deck-left .preview-body { gap: 10px; }
+  #waveform-wrap { flex-basis: 88px; }
 }
 .waveform-wrap.is-zoomed { border-color: var(--primary); }
 .waveform-wrap.is-scrubbing { cursor: ew-resize; border-color: rgba(244, 244, 246, 0.55); }
@@ -676,6 +684,14 @@ body.win-maximized .app-shell {
 .fmt-name { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--fg-bright); }
 .fmt-btn.active .fmt-name { color: var(--primary); }
 .fmt-desc { font-size: 10.5px; color: var(--muted); }
+.fmt-pick { display: flex; flex-direction: column; gap: 6px; }
+.fmt-seg {
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; padding: 3px;
+  border-radius: 9px; border: 1px solid var(--border); background: var(--recessed); box-shadow: var(--well);
+}
+.fmt-seg .fmt-btn { align-items: center; padding: 6px 0; border-radius: 6px; border-color: transparent; background: transparent; }
+.fmt-seg .fmt-btn:hover:not(.active) { background: rgba(255, 255, 255, 0.04); }
+.fmt-seg .fmt-btn.active { border-color: var(--primary); background: rgba(231, 138, 83, 0.14); box-shadow: var(--bevel); }
 
 .quality-inline { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .stream-copy-pill {
@@ -720,10 +736,11 @@ body.win-maximized .app-shell {
 .mini-cd-strip {
   position: relative;
   margin-top: auto;
-  height: 46px;
+  height: clamp(56px, 9.5vh, 104px);
   border-radius: 10px;
   background: var(--recessed);
-  border: 1px solid var(--border);
+  /* Warms up with the bass drum */
+  border: 1px solid color-mix(in srgb, rgba(231, 138, 83, 0.6) calc(var(--kick, 0) * 100%), var(--border));
   overflow: hidden;
   padding: 5px 6px 0;
   box-shadow: var(--well);

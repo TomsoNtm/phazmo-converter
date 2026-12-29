@@ -230,7 +230,7 @@
                     </div>
                   </div>
 
-                  <div id="waveform-wrap" class="waveform-wrap">
+                  <div id="waveform-wrap" class="waveform-wrap" title="Space: Play · I/O: In/Out · Scroll: Zoom">
                     <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
                     <div id="waveform-skeleton" class="waveform-skeleton hidden" aria-live="polite">
                       <div class="wave-skel-bars" aria-hidden="true">
@@ -267,8 +267,7 @@
 
                   <div class="trim-foot">
                     <span class="time-edit-wrap" title="Click to edit start time">START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
-                    <span id="trim-clip-duration" class="trim-clip-pill" title="Selected clip duration">Clip: 0:00</span>
-                    <span id="trim-hint" class="trim-hint">Space: Play · I/O: In/Out · Scroll: Zoom</span>
+                    <span id="trim-clip-duration" class="trim-clip-pill hidden" title="Selected clip duration">Clip: 0:00</span>
                     <span class="time-edit-wrap" title="Click to edit end time">END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
                   </div>
                 </div>
@@ -278,7 +277,6 @@
                   <div class="meta-editor-bar">
                     <span class="mono-label">METADATA TAGS</span>
                     <div class="meta-editor-actions">
-                      <button id="btn-change-cover" type="button" class="text-btn">Cover…</button>
                       <button id="btn-swap-meta" type="button" class="text-btn">⇄ Swap</button>
                       <button id="btn-use-uploader" type="button" class="text-btn">Use Uploader</button>
                     </div>
@@ -331,28 +329,16 @@
                 <span id="est-size" class="mono-teal"></span>
               </div>
 
-              <!-- 2x2 Tactile Format Selector -->
-              <div class="fmt-grid">
-                <button type="button" class="fmt-btn active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
-                  <span class="fmt-name">M4A</span>
-                  <span class="fmt-desc">Compatible AAC · Recommended</span>
-                </button>
-                <button type="button" class="fmt-btn" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
-                  <span class="fmt-name">MP3 · 320k</span>
-                  <span class="fmt-desc">Plays everywhere</span>
-                </button>
-                <button type="button" class="fmt-btn" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best">
-                  <span class="fmt-name">FLAC</span>
-                  <span class="fmt-desc">Large · no gain from streams</span>
-                </button>
-                <button type="button" class="fmt-btn" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best">
-                  <span class="fmt-name">OPUS</span>
-                  <span class="fmt-desc">Original · smallest files</span>
-                </button>
-                <button type="button" class="fmt-btn fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM. Saved without a title, artist or cover" data-fmt="wav" data-q="best">
-                  <span class="fmt-name">WAV · 24-bit</span>
-                  <span class="fmt-desc">For DAWs · largest files · no tags</span>
-                </button>
+              <!-- Format: one row, and one line about the chosen one -->
+              <div class="fmt-pick">
+                <div class="fmt-seg" role="group" aria-label="Audio format">
+                  <button type="button" class="fmt-btn active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best"><span class="fmt-name">M4A</span></button>
+                  <button type="button" class="fmt-btn" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320"><span class="fmt-name">MP3</span></button>
+                  <button type="button" class="fmt-btn" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best"><span class="fmt-name">FLAC</span></button>
+                  <button type="button" class="fmt-btn" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best"><span class="fmt-name">OPUS</span></button>
+                  <button type="button" class="fmt-btn" title="24-bit, 48 kHz uncompressed PCM. Saved without a title, artist or cover" data-fmt="wav" data-q="best"><span class="fmt-name">WAV</span></button>
+                </div>
+                <p id="fmt-line" class="fmt-desc"></p>
               </div>
 
               <!-- Context-aware Bitrate / Compression / Stream Copy row -->

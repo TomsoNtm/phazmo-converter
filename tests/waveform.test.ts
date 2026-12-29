@@ -49,13 +49,13 @@ test("snap and bar lengths follow the grid", () => {
 });
 
 test("the silhouette keeps the shape of the track", () => {
-  assert.deepEqual(silhouette({ bars: [], spectral: null }, 28), []);
+  assert.deepEqual(silhouette({ bars: [], spectral: null }, 32), []);
   const plain = silhouette({ bars: [10, 10, 100, 100], spectral: null }, 2);
   assert.ok(plain[0].level < plain[1].level && plain[1].level <= 1);
   assert.equal(plain[0].bands, null);
   // Fewer bins than bars, and silence, still give every bar
-  assert.equal(silhouette({ bars: [50, 60], spectral: null }, 28).length, 28);
-  assert.ok(silhouette({ bars: [0, 0, 0], spectral: null }, 28).every((b) => b.level > 0 && b.level < 0.2));
+  assert.equal(silhouette({ bars: [50, 60], spectral: null }, 32).length, 32);
+  assert.ok(silhouette({ bars: [0, 0, 0], spectral: null }, 32).every((b) => b.level > 0 && b.level < 0.2));
   const spectral = { low: [1, 0], mid: [1, 0], high: [2, 0], rms: [0.5, 0], peak: [1, 0], durationSec: 2 };
   const [loud, silent] = silhouette({ bars: [], spectral }, 2);
   assert.deepEqual(loud.bands, { low: 0.25, mid: 0.25, high: 0.5 });

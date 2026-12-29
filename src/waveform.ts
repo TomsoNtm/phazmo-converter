@@ -69,17 +69,23 @@ export function silhouette({ bars, spectral }: WaveSource, count: number): Silho
   });
 }
 
+/** Places of `count` bars on whole pixels, so their edges stay sharp. */
+export function barSlots(w: number, dpr: number, count: number): { x: number; width: number }[] {
+  const gap = Math.max(2, Math.round(2 * dpr));
+  const edge = (i: number) => Math.round((i * (w + gap)) / count);
+  return Array.from({ length: count }, (_, i) => ({ x: edge(i), width: Math.max(1, edge(i + 1) - gap - edge(i)) }));
+}
+
 /** The bars of `silhouette`, in the same places as those of the equalizer. */
 export function drawSilhouette({ ctx, w, h, dpr }: SharpCanvas, bars: SilhouetteBar[]) {
   ctx.clearRect(0, 0, w, h);
-  const gap = Math.max(2, Math.round(2.5 * dpr));
-  const barW = Math.max(2, (w - gap * (bars.length - 1)) / bars.length);
+  const slots = barSlots(w, dpr, bars.length);
   bars.forEach(({ level, bands }, i) => {
     let y = h;
     for (const name of ["low", "mid", "high"] as const) {
       const part = level * h * (bands ? bands[name] : name === "high" ? 1 : 0);
       ctx.fillStyle = BAND_COLORS[name];
-      ctx.fillRect(i * (barW + gap), y - part, barW, part);
+      ctx.fillRect(slots[i].x, y - part, slots[i].width, part);
       y -= part;
     }
   });
