@@ -85,6 +85,9 @@ const queueResumeBanner = $<HTMLDivElement>("queue-resume-banner");
 const queueResumeText = $<HTMLSpanElement>("queue-resume-text");
 const queueCanceledBanner = $<HTMLDivElement>("queue-canceled-banner");
 const queueCanceledText = $<HTMLSpanElement>("queue-canceled-text");
+const queueYtdlpBanner = $<HTMLDivElement>("queue-ytdlp-banner");
+const queueYtdlpText = $<HTMLSpanElement>("queue-ytdlp-text");
+const btnQueueYtdlp = $<HTMLButtonElement>("btn-queue-ytdlp");
 const queueHeadActions = $<HTMLDivElement>("queue-head-actions");
 const queueSummaries = $<HTMLDivElement>("queue-summaries");
 export const openQueueDrawer = () => {
@@ -158,6 +161,31 @@ const matchesQueueFilter = (it: BgQueueItem, f = queue.filter) =>
   !f ||
   ((!f.batchId || it.batchId === f.batchId) &&
     (f.check ? needsCheck(it) : it.status === "error" && (!f.reason || errorReason(it.error) === f.reason)));
+
+/** Failed because YouTube changed something that a newer yt-dlp knows; the engine marks these errors. */
+const needsYtdlpUpdate = (it: BgQueueItem) => it.status === "error" && /yt-dlp update recommended/i.test(it.error ?? "");
+
+let isUpdatingYtdlp = false;
+async function updateYtdlpAndRetry() {
+  if (isUpdatingYtdlp) return;
+  isUpdatingYtdlp = true;
+  btnQueueYtdlp.disabled = true;
+  btnQueueYtdlp.textContent = "Updating…";
+  try {
+    const version = await invoke<string>("update_ytdlp_now");
+    const failed = queue.items.filter(needsYtdlpUpdate);
+    failed.forEach(requeueItem);
+    resumeQueue();
+    host.showToast(`yt-dlp updated to v${version} · retrying ${failed.length} ${failed.length === 1 ? "download" : "downloads"}`, { type: "ok" });
+  } catch (err) {
+    host.showToast(`yt-dlp was not updated: ${friendlyError(err).text}`, { type: "error" });
+  } finally {
+    isUpdatingYtdlp = false;
+    btnQueueYtdlp.disabled = false;
+    btnQueueYtdlp.textContent = "Update yt-dlp & Retry";
+    renderQueueDrawer();
+  }
+}
 
 /** Failed items the buttons act on: those of the active filter. */
 const failedItems = () => queue.items.filter((it) => it.status === "error" && (queue.filter?.check || matchesQueueFilter(it)));
@@ -373,6 +401,9 @@ export function renderQueueDrawer() {
   const canceledCount = queue.items.filter((it) => it.status === "canceled").length;
   queueCanceledBanner.classList.toggle("hidden", canceledCount < 2);
   queueCanceledText.textContent = `${canceledCount} canceled`;
+  const outdatedCount = queue.items.filter(needsYtdlpUpdate).length;
+  queueYtdlpBanner.classList.toggle("hidden", outdatedCount === 0 && !isUpdatingYtdlp);
+  if (outdatedCount > 0) queueYtdlpText.textContent = `${outdatedCount} failed · yt-dlp may be out of date`;
   queueResumeBanner.classList.toggle("hidden", queue.unresumed.length === 0);
   queueResumeText.textContent = `${queue.unresumed.length} interrupted ${queue.unresumed.length === 1 ? "download" : "downloads"} saved`;
   renderBatchSummaries();
@@ -752,6 +783,7 @@ export function bindQueue(queueHost: QueueHost) {
     resumeQueue();
     host.showToast(`Retrying ${failed.length} failed ${failed.length === 1 ? "download" : "downloads"}`, { type: "ok" });
   });
+  btnQueueYtdlp.addEventListener("click", updateYtdlpAndRetry);
   $<HTMLButtonElement>("btn-queue-canceled-go").addEventListener("click", () => {
     const canceled = queue.items.filter((it) => it.status === "canceled");
     canceled.forEach(requeueItem);

@@ -1,18 +1,83 @@
 /** Parts of the waveform picture shared by the deck and the Library trim window. */
 import type { SharpCanvas } from "./canvas";
+import type { HotCue, SpectralWave } from "./types";
 
 export interface WaveRange { start: number; end: number; now: number }
+/** The part of the recording that is on the screen, in seconds. */
+export interface WaveView { start: number; end: number; total: number }
 
-/** `bar` gives the time and the level (0-1) of a bar. */
-export function drawWaveBars({ ctx, w, h, dpr }: SharpCanvas, count: number, gapPx: number, range: WaveRange, bar: (i: number) => [sec: number, level: number]) {
-  const gap = Math.max(1, Math.round(gapPx * dpr));
-  const barW = Math.max(1, (w - gap * (count - 1)) / count);
-  for (let i = 0; i < count; i++) {
-    const [sec, level] = bar(i);
-    const barH = Math.max(2 * dpr, level * h * 0.74);
-    ctx.fillStyle = sec < range.start || sec > range.end ? "rgba(255, 255, 255, 0.10)" : sec <= range.now ? "#e78a53" : "#5f8787";
-    ctx.fillRect(i * (barW + gap), (h - barH) / 2, barW, barH);
+const BAND_COLORS = { low: "#e78a53", mid: "#ffd5b8", high: "#5f8787" } as const;
+const RMS_COLOR = "rgba(255, 250, 245, 0.42)";
+export const CUE_COLORS = ["#34d399", "#38bdf8", "#f472b6", "#fbbf24"] as const;
+
+/** Level of the bins between two places given in bins (they may have a fraction). The loudest one wins, so no
+ * peak gets lost when many bins share a bar; when a bar is narrower than a bin, neighbours are blended. */
+export function levelBetween(values: ArrayLike<number>, from: number, to: number): number {
+  const last = values.length - 1;
+  if (last < 0) return 0;
+  if (to - from <= 1) {
+    const at = Math.max(0, Math.min(last, (from + to) / 2 - 0.5));
+    const i = Math.floor(at);
+    return values[i] + (values[Math.min(last, i + 1)] - values[i]) * (at - i);
   }
+  let level = 0;
+  for (let i = Math.max(0, Math.floor(from)); i <= Math.min(last, Math.ceil(to) - 1); i++) level = Math.max(level, values[i]);
+  return level;
+}
+
+/** The answer of the engine, or null when it cannot be drawn. */
+export function checkSpectral(wave: SpectralWave | null | undefined): SpectralWave | null {
+  const count = wave?.peak?.length ?? 0;
+  if (!wave || count < 2) return null;
+  return [wave.low, wave.mid, wave.high, wave.rms].every((band) => band?.length === count) ? wave : null;
+}
+
+export interface WaveSource {
+  /** Bars from 0 to 100 */
+  bars: number[];
+  spectral: SpectralWave | null;
+}
+
+/** Draws the visible part. `reveal` scales bar `i` of `count` during the opening animation. */
+export function drawWave(canvas: SharpCanvas, src: WaveSource, view: WaveView, range: WaveRange, reveal?: (i: number, count: number) => number) {
+  const { ctx, w, h, dpr } = canvas;
+  const total = Math.max(0.01, view.total);
+  const span = Math.max(0.01, view.end - view.start);
+  const { spectral } = src;
+  const gap = Math.max(1, Math.round((spectral ? 0.8 : 1.6) * dpr));
+  // Thin bars for three bands; the old picture keeps its 128 wide ones
+  const count = spectral ? Math.max(64, Math.floor(w / (Math.max(1, Math.round(2 * dpr)) + gap))) : 128;
+  const barW = Math.max(1, (w - gap * (count - 1)) / count);
+  const bar = (x: number, level: number, color: string, min = 0) => {
+    const barH = Math.max(min, level * h * 0.8);
+    if (barH <= 0) return;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, (h - barH) / 2, barW, barH);
+  };
+  for (let i = 0; i < count; i++) {
+    const from = view.start + (i / count) * span;
+    const to = view.start + ((i + 1) / count) * span;
+    const sec = (from + to) / 2;
+    const isOutside = sec < range.start || sec > range.end;
+    const isPlayed = sec <= range.now;
+    const scale = reveal ? reveal(i, count) : 1;
+    const x = i * (barW + gap);
+    const level = (values: number[]) => levelBetween(values, (from / total) * values.length, (to / total) * values.length);
+    if (!spectral) {
+      const color = isOutside ? "rgba(255, 255, 255, 0.10)" : isPlayed ? BAND_COLORS.low : BAND_COLORS.high;
+      bar(x, (Math.max(4, level(src.bars)) / 100) * scale, color, 2 * dpr);
+      continue;
+    }
+    const peak = Math.min(1, Math.max(0.02, level(spectral.peak)));
+    const bands = (["low", "mid", "high"] as const).map((name) => ({ name, value: Math.max(0, level(spectral[name])) }));
+    const loudest = Math.max(1e-6, ...bands.map((b) => b.value));
+    ctx.globalAlpha = isOutside ? 0.16 : isPlayed ? 1 : 0.6;
+    // The strongest band gives the outline, the others stand in front of it
+    bands.sort((a, b) => b.value - a.value);
+    for (const { name, value } of bands) bar(x, peak * (value / loudest) * scale, BAND_COLORS[name], value === loudest ? 2 * dpr : 0);
+    bar(x, Math.min(peak, Math.max(0, level(spectral.rms))) * scale * 0.7, RMS_COLOR);
+  }
+  ctx.globalAlpha = 1;
 }
 
 export function drawPlayhead({ ctx, h, dpr }: SharpCanvas, x: number) {
@@ -32,6 +97,86 @@ export function drawFade({ ctx, h, dpr }: SharpCanvas, x0: number, x1: number, i
   ctx.strokeStyle = "rgba(231, 138, 83, 0.85)";
   ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
   ctx.stroke(curve);
+}
+
+const BEATS_PER_BAR = 4;
+
+/** Beat lines, the first beat of each bar brighter. When beats stand too close, only bars are drawn. */
+export function drawBeatGrid({ ctx, w, h, dpr }: SharpCanvas, beats: number[], view: WaveView) {
+  if (beats.length < 2) return;
+  const span = Math.max(0.01, view.end - view.start);
+  const beatPx = ((beats[beats.length - 1] - beats[0]) / (beats.length - 1) / span) * w;
+  if (beatPx * BEATS_PER_BAR < 5 * dpr) return;
+  const onlyBars = beatPx < 6 * dpr;
+  for (let i = 0; i < beats.length; i++) {
+    const isBar = i % BEATS_PER_BAR === 0;
+    if ((onlyBars && !isBar) || beats[i] < view.start || beats[i] > view.end) continue;
+    ctx.fillStyle = isBar ? "rgba(244, 244, 246, 0.34)" : "rgba(244, 244, 246, 0.13)";
+    ctx.fillRect(Math.round(((beats[i] - view.start) / span) * w), 0, Math.max(1, Math.round(dpr)), h);
+  }
+}
+
+/** Hot cues: a line with a numbered flag. */
+export function drawHotCues({ ctx, w, h, dpr }: SharpCanvas, cues: HotCue[], view: WaveView) {
+  const span = Math.max(0.01, view.end - view.start);
+  const size = Math.round(12 * dpr);
+  const y = h - size - Math.round(12 * dpr);
+  ctx.font = `700 ${Math.round(9 * dpr)}px "Cascadia Mono", Consolas, monospace`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const cue of cues) {
+    if (cue.startSec < view.start || cue.startSec > view.end) continue;
+    const x = Math.round(((cue.startSec - view.start) / span) * w);
+    ctx.fillStyle = CUE_COLORS[cue.num % CUE_COLORS.length];
+    ctx.fillRect(x, 0, Math.max(1, Math.round(1.5 * dpr)), h);
+    const flagX = x + size > w ? x - size : x;
+    ctx.fillRect(flagX, y, size, size);
+    ctx.fillStyle = "#121113";
+    ctx.fillText(String(cue.num + 1), flagX + size / 2, y + size / 2 + dpr * 0.5);
+  }
+}
+
+/** Beats of the whole recording. The engine may know only some of them, so a steady tempo fills the rest. */
+export function beatGrid(beatTimes: number[], bpm: number | null | undefined, firstBeat: number | null | undefined, total: number): number[] {
+  const beats = beatTimes.filter((t) => Number.isFinite(t) && t >= 0 && t <= total);
+  const step = bpm && bpm > 0 ? 60 / bpm : beats.length > 1 ? (beats[beats.length - 1] - beats[0]) / (beats.length - 1) : 0;
+  if (step < 0.1) return beats;
+  if (beats.length === 0) {
+    if (firstBeat === null || firstBeat === undefined || firstBeat < 0) return [];
+    beats.push(firstBeat);
+  }
+  const first = beats[beats.length - 1];
+  for (let i = 1; first + i * step <= total; i++) beats.push(first + i * step);
+  return beats;
+}
+
+/** Index of the closest beat; -1 without beats. */
+export function nearestBeat(beats: number[], sec: number): number {
+  if (beats.length === 0) return -1;
+  let lo = 0;
+  let hi = beats.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (beats[mid] < sec) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 && sec - beats[lo - 1] <= beats[lo] - sec ? lo - 1 : lo;
+}
+
+/** Further than this from any beat the magnet does not pull. */
+const SNAP_MAX_SEC = 1;
+export function snapToBeat(beats: number[], sec: number): number {
+  const i = nearestBeat(beats, sec);
+  return i >= 0 && Math.abs(beats[i] - sec) <= SNAP_MAX_SEC ? beats[i] : sec;
+}
+
+/** End of a loop of `bars` bars that starts at `start`; null when there is no room or no grid. */
+export function endAfterBars(beats: number[], start: number, bars: number, total: number): number | null {
+  const i = nearestBeat(beats, start);
+  if (i < 0) return null;
+  const target = beats[i + bars * BEATS_PER_BAR];
+  const end = target === undefined ? NaN : start + (target - beats[i]);
+  return end <= total + 0.05 ? Math.min(end, total) : null;
 }
 
 const SILENT_BAR = 6;

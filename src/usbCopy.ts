@@ -123,11 +123,12 @@ async function updateSpace() {
   }
 }
 
-function openUsbCopy() {
+/** `set` is a ready order of tracks; without it the tracks come from the Library list. */
+export function openUsbCopy(set?: LibraryTrack[]) {
   if (!copying) {
-    tracks = host.targets();
+    tracks = set ?? host.targets();
     if (tracks.length === 0) return;
-    sub.textContent = `${host.scopeLabel(tracks.length)}, in the order on screen`;
+    sub.textContent = set ? `${files(set.length)}, in the order of the set` : `${host.scopeLabel(tracks.length)}, in the order on screen`;
     folder.value = host.folderName();
     dest.value = localStorage.getItem(DEST_KEY) ?? "";
     const opus = tracks.filter(isOpus).length;
@@ -168,7 +169,7 @@ async function copy() {
 
 export async function bindUsbCopy(usbHost: UsbHost) {
   host = usbHost;
-  $<HTMLButtonElement>("btn-bulk-usb").addEventListener("click", openUsbCopy);
+  $<HTMLButtonElement>("btn-bulk-usb").addEventListener("click", () => openUsbCopy());
   $<HTMLButtonElement>("btn-usb-close").addEventListener("click", closeUsbCopy);
   modal.addEventListener("click", (e) => { if (e.target === modal) closeUsbCopy(); });
   btnCancel.addEventListener("click", () => {
