@@ -51,7 +51,7 @@ import type {
   AudioQualityReport, CoreDepsInfo, BgQueueItem, PlaylistEntry, AudioMetrics, HotCue, SpectralWave, TrackStructure,
 } from "./types";
 import {
-  beatGrid, checkSpectral, CUE_COLORS, drawBeatGrid, drawFade, drawHotCues, drawPlayhead, drawWave, endAfterBars, snapToBeat, withoutSilence,
+  beatGrid, checkSpectral, CUE_COLORS, drawBeatGrid, drawFade, drawHotCues, drawPlayhead, drawSilhouette, drawWave, endAfterBars, silhouette, snapToBeat, withoutSilence,
 } from "./waveform";
 
 let config: AppConfig;
@@ -229,6 +229,7 @@ const plStepEl = $<HTMLSpanElement>("pl-step");
 const btnPrevTrack = $<HTMLButtonElement>("btn-prev-track");
 const btnNextTrack = $<HTMLButtonElement>("btn-next-track");
 const miniCdStrip = $<HTMLDivElement>("mini-cd-strip");
+const eqSilhouette = $<HTMLCanvasElement>("mini-eq-silhouette");
 const deckRangeReadout = $<HTMLSpanElement>("deck-range-readout");
 
 const previewSection = $<HTMLDivElement>("preview-section");
@@ -502,6 +503,7 @@ let volTipTimer: number | undefined;
 const btnLibBack = $<HTMLButtonElement>("btn-lib-back");
 const btnLibFolder = $<HTMLButtonElement>("btn-lib-folder");
 const libCrumbs = $<HTMLElement>("lib-crumbs");
+const libSummary = $<HTMLSpanElement>("lib-summary");
 const filenameLabel = $<HTMLLabelElement>("filename-label");
 const btnOpenOnboarding = $<HTMLButtonElement>("btn-open-onboarding");
 
@@ -1402,8 +1404,10 @@ function getViewWindow() {
   return { viewStart: start, viewEnd: end };
 }
 
+const MAX_ZOOM = 8;
+
 function animateZoomTo(newZoom: number, centerSec: number) {
-  targetZoom = Math.max(1, Math.min(8, newZoom));
+  targetZoom = Math.max(1, Math.min(MAX_ZOOM, newZoom));
   targetZoomCenterSec = Math.max(0, Math.min(trackDurationSec, centerSec));
   if (zoomAnimId !== null) return;
   const step = () => {
@@ -1685,6 +1689,28 @@ function drawWaveform() {
   btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed && !hasFades());
   trimHint.classList.toggle("hidden", precise);
   syncSliceButton();
+}
+
+/** As many as the equalizer has, so its bars grow out of these. */
+const SILHOUETTE_BARS = 28;
+let silhouetteOf: { bars: number[]; spectral: SpectralWave | null; w: number; h: number } | null = null;
+
+/** While nothing plays, the equalizer strip shows the shape of the track on the deck. */
+function syncEqSilhouette() {
+  if (miniCdStrip.classList.contains("hidden")) return;
+  const isOnDeck = getActiveDeckTrack() !== null;
+  const hasShape = isOnDeck && (deckSpectral !== null || waveformBars.length > 0);
+  const isLive = isDownloading || isPlayerRunning();
+  miniCdStrip.classList.toggle("has-shape", hasShape);
+  miniCdStrip.classList.toggle("is-live", isLive);
+  if (!hasShape || isLive) return;
+  const canvas = fitCanvas(eqSilhouette);
+  if (!canvas) return;
+  const { w, h } = canvas;
+  const was = silhouetteOf;
+  if (was && was.bars === waveformBars && was.spectral === deckSpectral && was.w === w && was.h === h) return;
+  silhouetteOf = { bars: waveformBars, spectral: deckSpectral, w, h };
+  drawSilhouette(canvas, silhouette({ bars: waveformBars, spectral: deckSpectral }, SILHOUETTE_BARS));
 }
 
 function startPlayheadLoop() {
@@ -3856,6 +3882,19 @@ function subfolderLabel(item: LibraryTrack): string {
   return dir.length > libCurrentDir.length + 1 ? ` · ${dir.slice(dir.lastIndexOf("\\") + 1)}` : "";
 }
 
+/** "16 tracks · 1 h 12 min · 210 MB" for the tracks in view. */
+function syncLibrarySummary() {
+  const count = libTracksInView.length;
+  const minutes = Math.round(libTracksInView.reduce((sum, t) => sum + Math.max(0, t.durationSec), 0) / 60);
+  const bytes = libTracksInView.reduce((sum, t) => sum + t.sizeBytes, 0);
+  const hours = Math.floor(minutes / 60);
+  const length = [hours > 0 ? `${hours} h` : "", minutes % 60 > 0 ? `${minutes % 60} min` : ""].filter(Boolean).join(" ");
+  // Tenths of a megabyte say nothing about a whole folder
+  const size = formatBytes(bytes).replace(/\.\d(?= MB)/, "");
+  libSummary.textContent = [`${count} ${count === 1 ? "track" : "tracks"}`, length, size].filter(Boolean).join(" · ");
+  libSummary.classList.toggle("hidden", count === 0);
+}
+
 function renderLibraryList() {
   const dupGroups = getLibraryDuplicatesCached();
   libCountEl.textContent = String(libraryTracks.length);
@@ -3879,6 +3918,7 @@ function renderLibraryList() {
   syncTempoRange(sortsByTempo(view));
   libTracksInView = visibleTracks(libraryTracks, view, dupGroups);
   renderedLibPaths = libTracksInView.map((t) => t.path);
+  syncLibrarySummary();
   const folders = libFilterExt === "all" && !harmonicFor ? libraryFolders.filter((f) => !q || foldText(f.name).includes(q)) : [];
   // BPM and Key get their own columns as soon as one track of the list has them
   libListEl.classList.toggle(
@@ -5972,7 +6012,7 @@ function batchScopeLabel(count: number): string {
       return;
     }
     const cSec = viewStart + ratio * (viewEnd - viewStart);
-    const nextZoom = Math.max(1, Math.min(20, e.deltaY < 0 ? targetZoom * 1.45 : targetZoom / 1.45));
+    const nextZoom = Math.max(1, Math.min(MAX_ZOOM, e.deltaY < 0 ? targetZoom * 1.45 : targetZoom / 1.45));
     const newSpan = trackDurationSec / nextZoom;
     const anchoredCenter = Math.max(0, Math.min(trackDurationSec, cSec + (0.5 - ratio) * newSpan));
     animateZoomTo(nextZoom, anchoredCenter);
@@ -6644,7 +6684,11 @@ function batchScopeLabel(count: number): string {
 
   startAsciiArt({
     isPlaying: isPlayerRunning,
-    isDownloading: () => isDownloading,
+    // Asked for every picture of the strip, so its silhouette follows the deck here too
+    isDownloading: () => {
+      syncEqSilhouette();
+      return isDownloading;
+    },
     spectrum: () => {
       if (vizDataArray) vizAnalyser?.getByteFrequencyData(vizDataArray);
       return vizDataArray;
