@@ -1192,6 +1192,7 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            app.state::<AppState>().beam.connect_window(app.handle().clone());
             // Prune temp audio cache off the main thread so window startup is instant
             tauri::async_runtime::spawn_blocking(|| {
                 prune_audio_cache_lru(&temp_files::temp_dir());
