@@ -6,9 +6,9 @@ import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
 import { createAudioBlobUrl, createStreamedAudio, decodePeaks, PLAY_AGAIN_SEC, shouldStream } from "./localAudio";
 import { formatMs } from "./text";
-import { clampEnd, clampStart, isTrimmed, nudgeSeconds } from "./trim";
-import type { LibraryTrack } from "./types";
-import { drawPlayhead, drawWaveBars, withoutSilence } from "./waveform";
+import { bindTimeEdit, clampEnd, clampStart, fadeGain, fadeLengths, isTrimmed, nudgeSeconds } from "./trim";
+import type { LibraryTrack, SpectralWave } from "./types";
+import { checkSpectral, drawFade, drawPlayhead, drawWave, withoutSilence } from "./waveform";
 
 interface TrimHost {
   showToast(msg: string, opts?: { type?: "error" }): void;
@@ -18,7 +18,8 @@ interface TrimHost {
   pauseOtherPlayers(): void;
   /** The file is going to be replaced. */
   releaseFile(path: string): void;
-  onSaved(): Promise<void>;
+  /** `newStartSec` is what was cut off at the start of a file that was overwritten; null for a copy. */
+  onSaved(path: string, newStartSec: number | null, lengthSec: number): Promise<void>;
 }
 let host: TrimHost;
 
@@ -32,6 +33,7 @@ const playhead = $<HTMLSpanElement>("lt-playhead");
 const hint = $<HTMLSpanElement>("lt-hint");
 const fadeIn = $<HTMLSelectElement>("lt-fade-in");
 const fadeOut = $<HTMLSelectElement>("lt-fade-out");
+const btnLoop = $<HTMLButtonElement>("btn-lt-loop");
 const waveWrap = $<HTMLDivElement>("lt-wave-wrap");
 const waveCanvas = $<HTMLCanvasElement>("lt-wave-canvas");
 const handleStart = $<HTMLDivElement>("lt-handle-start");
@@ -47,6 +49,8 @@ let openPath: string | null = null;
 let audio: HTMLAudioElement | null = null;
 let audioUrl: string | null = null;
 let bars: number[] = [];
+let spectral: SpectralWave | null = null;
+let isLooping = false;
 let total = 0;
 let start = 0;
 let end = 0;
@@ -88,19 +92,33 @@ function draw() {
   if (!canvas) return;
   const { ctx, w, h } = canvas;
   ctx.clearRect(0, 0, w, h);
-  const shown = bars.length > 0 ? bars : Array<number>(120).fill(32);
   const now = scrubSec ?? audio?.currentTime ?? start;
   const dur = Math.max(0.1, total);
-  drawWaveBars(canvas, shown.length, 1.5, { start, end, now }, (i) => [((i + 0.5) / shown.length) * dur, Math.max(4, shown[i]) / 100]);
+  const shown = bars.length > 0 ? bars : Array<number>(120).fill(32);
+  drawWave(canvas, { bars: shown, spectral }, { start: 0, end: dur, total: dur }, { start, end, now });
+  const fades = fadeLengths(start, end, Number(fadeIn.value), Number(fadeOut.value));
+  if (fades.fadeIn) drawFade(canvas, (start / dur) * w, ((start + fades.fadeIn) / dur) * w, true);
+  if (fades.fadeOut) drawFade(canvas, ((end - fades.fadeOut) / dur) * w, (end / dur) * w, false);
   drawPlayhead(canvas, (now / dur) * w);
 
   handleStart.style.left = `${(start / dur) * 100}%`;
   handleEnd.style.left = `${(end / dur) * 100}%`;
-  setText(startLabel, formatMs(start));
-  setText(endLabel, formatMs(end));
+  // Do not remove the input of a time that is being typed
+  if (!startLabel.querySelector("input")) setText(startLabel, formatMs(start));
+  if (!endLabel.querySelector("input")) setText(endLabel, formatMs(end));
   setText(playhead, formatMs(now));
   setText(clipDuration, `Clip: ${formatMs(Math.max(0, end - start))}`);
   hint.classList.toggle("hidden", isTrimmed(start, end, dur));
+}
+
+/** Loudness at the current place, with the fades. */
+const volumeNow = () =>
+  host.volume() * (audio ? fadeGain(audio.currentTime, start, end, Number(fadeIn.value), Number(fadeOut.value)) : 1);
+
+function toggleLoop() {
+  isLooping = !isLooping;
+  btnLoop.classList.toggle("active", isLooping);
+  btnLoop.setAttribute("aria-pressed", String(isLooping));
 }
 
 function moveHandle(which: Handle, sec: number) {
@@ -119,6 +137,9 @@ function followPlayback() {
   const tick = () => {
     frame = null;
     if (!audio || audio.paused) return;
+    // Near the end of the file `ended` may come before the next frame
+    if (audio.currentTime >= end && isLooping) audio.currentTime = start;
+    audio.volume = volumeNow();
     if (audio.currentTime >= end) {
       audio.pause();
       audio.currentTime = start;
@@ -144,6 +165,7 @@ export async function openTrimWindow(item: LibraryTrack) {
   end = total;
   lastHandle = "start";
   bars = [];
+  spectral = null;
   modal.classList.remove("hidden");
   requestAnimationFrame(draw);
 
@@ -170,6 +192,12 @@ export async function openTrimWindow(item: LibraryTrack) {
       }
       audioUrl = blobUrl;
       audio = el;
+      el.addEventListener("ended", () => {
+        if (audio !== el) return;
+        el.currentTime = start;
+        if (isLooping) el.play().then(followPlayback).catch(() => {});
+        else { syncPlayIcon(); draw(); }
+      });
       return el;
     };
     const opened = shouldStream(item) ? await load(true).catch(() => load(false)) : await load(false);
@@ -197,6 +225,13 @@ export async function openTrimWindow(item: LibraryTrack) {
     }
     draw();
 
+    invoke<SpectralWave>("compute_spectral_waveform", { path: item.path, bins: 2000 })
+      .then((wave) => {
+        if (isStale()) return;
+        spectral = checkSpectral(wave);
+        draw();
+      })
+      .catch(() => {}); // the plain bars stay
     let peaks = await invoke<number[]>("compute_waveform_peaks", { path: item.path, trackId: null }).catch(() => []);
     if (isStale()) return;
     if (peaks.length === 0) peaks = await decodePeaks((await readBuf()).slice(0), 140);
@@ -216,6 +251,8 @@ export function handleTrimWindowKey(e: KeyboardEvent) {
     btnPlay.click();
   } else if (nudge !== null) {
     moveHandle(lastHandle, (lastHandle === "start" ? start : end) + nudge);
+  } else if (key === "l" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    toggleLoop();
   } else if (!audio) {
     return;
   } else if (key === "arrowleft" || key === "arrowright") {
@@ -233,6 +270,7 @@ async function save(overwrite: boolean) {
   const path = openPath;
   if (!path) return;
   if (overwrite) host.releaseFile(path);
+  const cut = { start, length: end - start };
   stopAudio();
   btnCopy.disabled = btnOverwrite.disabled = true;
   btnOverwrite.textContent = "TRIMMING…";
@@ -248,7 +286,7 @@ async function save(overwrite: boolean) {
     if (openPath === path) closeTrimWindow(); // it may show another file by now
     if (overwrite) host.showUndoToast("Trimmed & overwritten", [path]);
     else host.showToast("Saved trimmed copy");
-    await host.onSaved();
+    await host.onSaved(path, overwrite ? cut.start : null, cut.length);
   } catch (err) {
     host.showToast(`Trim failed: ${friendlyError(err).text}`, { type: "error" });
   } finally {
@@ -282,6 +320,7 @@ export function bindTrimWindow(h: TrimHost) {
     if (audio.paused) {
       host.pauseOtherPlayers();
       if (audio.currentTime < start || audio.currentTime >= end - PLAY_AGAIN_SEC) audio.currentTime = start;
+      audio.volume = volumeNow();
       await audio.play();
       syncPlayIcon();
       followPlayback();
@@ -307,6 +346,10 @@ export function bindTrimWindow(h: TrimHost) {
     if (audio) audio.currentTime = 0;
     draw();
   });
+  btnLoop.addEventListener("click", toggleLoop);
+  for (const el of [fadeIn, fadeOut]) el.addEventListener("change", draw);
+  bindTimeEdit(startLabel, { get: () => (total > 0 ? start : null), set: (sec) => moveHandle("start", sec), redraw: draw });
+  bindTimeEdit(endLabel, { get: () => (total > 0 ? end : null), set: (sec) => moveHandle("end", sec), redraw: draw });
   for (const [el, which] of [[handleStart, "start"], [handleEnd, "end"]] as const) {
     el.addEventListener("pointerdown", (e) => {
       e.stopPropagation();

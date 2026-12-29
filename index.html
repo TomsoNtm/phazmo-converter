@@ -162,6 +162,14 @@
                   </div>
                 </div>
 
+                <!-- Where the sound comes from and what the export does to it -->
+                <div id="signal-row" class="signal-row hidden">
+                  <span id="signal-path" class="signal-path"></span>
+                  <span id="audio-metrics" class="metrics-pill hidden"></span>
+                  <span id="fake-lossless" class="metrics-pill is-fake hidden" title="A lossless file, but its sound ends at or below 16.5 kHz like in a lossy one. It was probably made from an MP3 or a stream">FAKE LOSSLESS</span>
+                  <span id="live-ab" class="live-ab hidden"></span>
+                </div>
+
                 <!-- Single-Track Zoomable Waveform Trim -->
                 <div id="trim-panel" class="trim-panel hidden">
                   <div class="trim-bar">
@@ -242,7 +250,21 @@
                     <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
                       <span class="trim-grip"></span>
                     </div>
-                    <div id="wave-zoom-track" class="wave-zoom-track hidden"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
+                    <div id="fade-handle-in" class="fade-handle" title="Drag to set Fade In"></div>
+                    <div id="fade-handle-out" class="fade-handle" title="Drag to set Fade Out"></div>
+                    <div id="wave-zoom-track" class="wave-zoom-track hidden" title="Drag to move the zoomed view"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
+                  </div>
+
+                  <div class="dj-row dj-only">
+                    <button id="btn-snap" type="button" class="lib-toggle" aria-pressed="false" title="Trim points and cues jump to the closest beat (Hotkey: S)">Snap to Beat</button>
+                    <span class="dj-group" role="group" aria-label="Clip length in bars">
+                      <button type="button" class="filter-pill" data-bars="4" title="Clip of 4 bars from START">4</button>
+                      <button type="button" class="filter-pill" data-bars="8" title="Clip of 8 bars from START">8</button>
+                      <button type="button" class="filter-pill" data-bars="16" title="Clip of 16 bars from START">16</button>
+                      <span class="mono-dim">bars</span>
+                    </span>
+                    <span id="hot-cues" class="dj-group" role="group" aria-label="Hot cues"></span>
+                    <button id="btn-auto-cues" type="button" class="text-btn hidden" title="Fill the empty hot cues with the intro, drop and outro found in the audio">Auto Cues</button>
                   </div>
 
                   <div class="trim-foot">
@@ -463,26 +485,22 @@
               <h2 class="view-title">Library</h2>
               <div class="lib-path-bar">
                 <button id="btn-lib-back" type="button" class="lib-back-btn hidden" title="Go up one folder (Backspace)">← Back</button>
-                <button id="btn-lib-folder" type="button" class="lib-folder-chip" title="Click to change default Library folder">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
-                  </svg>
-                  <span id="lib-folder-path">Music</span>
-                  <span class="lib-folder-change">Change</span>
-                </button>
+                <nav id="lib-crumbs" class="lib-crumbs" aria-label="Folder"></nav>
+                <button id="btn-lib-folder" type="button" class="text-btn lib-folder-change" title="Click to change default Library folder">Change</button>
               </div>
             </div>
             <div class="view-header-actions">
-              <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
               <button id="btn-beam-lib" type="button" class="btn-sec" title="Send tracks to your phone over the local Wi-Fi with a QR code (Phazmo Beam)">Send to Phone<span class="bulk-long"> (Wi-Fi)</span></button>
               <button id="btn-export-playlist" type="button" class="btn-sec" title="Export visible or selected tracks to .m3u8 or Rekordbox XML">Export…</button>
+              <button id="btn-auto-flow" type="button" class="btn-sec dj-only" title="Put the visible or selected tracks into a playing order by tempo and key">Auto-Flow…</button>
               <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
               <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
             </div>
           </div>
 
           <!-- Library Filter Pills & Sort Controls -->
-          <div class="lib-controls-bar">
+          <div id="lib-controls-bar" class="lib-controls-bar">
+            <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
             <div class="lib-filter-pills" id="lib-filter-pills">
               <button type="button" class="filter-pill active" data-ext="all">ALL</button>
               <button type="button" class="filter-pill" data-ext="m4a">M4A</button>
@@ -494,6 +512,10 @@
               <button type="button" id="pill-harmonic" class="filter-pill filter-pill-harmonic hidden" title="Clear harmonic Camelot filter"></button>
             </div>
             <div class="lib-sort-group">
+              <div id="lib-density" class="lib-filter-pills" role="group" aria-label="Row height">
+                <button type="button" class="filter-pill" data-density="comfortable" title="Rows with more space">Comfortable</button>
+                <button type="button" class="filter-pill" data-density="compact" title="Lower rows, more tracks on the screen">Compact</button>
+              </div>
               <button id="btn-lib-subfolders" type="button" class="lib-toggle" title="Show tracks from all subfolders in one list">Include subfolders</button>
               <span id="lib-sort-label" class="mono-label">SORT</span>
               <select id="lib-sort" class="studio-select">
@@ -520,6 +542,7 @@
               <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze<span class="bulk-long"> BPM/Key</span></button>
               <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
               <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize<span class="bulk-long"> -14 LUFS</span></button>
+              <button id="btn-bulk-flow" type="button" class="btn-sec btn-sm dj-only hidden" title="Put the selected tracks into a playing order by tempo and key">Auto-Flow…</button>
               <button id="btn-bulk-usb" type="button" class="btn-sec btn-sm hidden" title="Copy the selected files with a playlist to a USB drive">Copy to USB…</button>
               <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete<span class="bulk-long"> Selected</span></button>
             </div>
@@ -672,7 +695,7 @@
               <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
               <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
               <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
-              <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(for the coming DJ features)</span></span></label>
+              <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(beat grid, hot cues &amp; Auto-Flow sets)</span></span></label>
             </div>
           </details>
 
@@ -979,6 +1002,7 @@
                 <option value="0">0s</option><option value="0.5">0.5s</option><option value="1">1s</option><option value="2">2s</option><option value="3">3s</option><option value="5">5s</option>
               </select>
             </label>
+            <button id="btn-lt-loop" type="button" class="text-btn trim-loop-btn" aria-pressed="false" title="Loop Selection (Hotkey: L)">Loop</button>
             <button id="btn-lt-silence" type="button" class="text-btn">Trim Silence</button>
             <button id="btn-lt-reset" type="button" class="text-btn">Reset</button>
           </div>
@@ -991,10 +1015,10 @@
         </div>
 
         <div class="trim-foot">
-          <span>START <strong id="lt-start-lbl">0:00.0</strong></span>
+          <span title="Click to edit start time">START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong></span>
           <span id="lt-clip-duration" class="trim-clip-pill">Clip: 0:00</span>
           <span id="lt-hint" class="trim-hint">Space: Play · I/O: In/Out · Alt+←→: 10ms</span>
-          <span>END <strong id="lt-end-lbl">0:00.0</strong></span>
+          <span title="Click to edit end time">END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
         </div>
 
         <div class="tags-actions">
@@ -1244,6 +1268,25 @@
     </div>
 
     <!-- Copy to USB Modal -->
+    <!-- Set Architect (DJ Tools) -->
+    <div id="set-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card set-card">
+        <div class="spek-head">
+          <div>
+            <div class="spek-title">Set Architect</div>
+            <div id="set-sub" class="spek-meta"></div>
+          </div>
+          <button id="btn-set-close" type="button" class="win-btn" title="Close">×</button>
+        </div>
+        <div id="set-profiles" class="lib-filter-pills" role="group" aria-label="Kind of set"></div>
+        <div id="set-list" class="set-list"></div>
+        <div class="tags-actions">
+          <button id="btn-set-usb" type="button" class="btn-sec">Copy to USB…</button>
+          <button id="btn-set-export" type="button" class="btn-analyze">EXPORT PLAYLIST</button>
+        </div>
+      </div>
+    </div>
+
     <div id="usb-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="onboard-card usb-card">
         <div class="spek-head">
@@ -1325,6 +1368,10 @@
           <button id="btn-queue-resume-go" type="button" class="btn-accent btn-xs">Resume</button>
           <button id="btn-queue-resume-dismiss" type="button" class="text-btn">Dismiss</button>
         </div>
+      </div>
+      <div id="queue-ytdlp-banner" class="queue-resume-banner hidden">
+        <span id="queue-ytdlp-text" class="mono-dim"></span>
+        <button id="btn-queue-ytdlp" type="button" class="btn-accent btn-xs">Update yt-dlp &amp; Retry</button>
       </div>
       <div id="queue-canceled-banner" class="queue-resume-banner hidden">
         <span id="queue-canceled-text" class="mono-dim"></span>
