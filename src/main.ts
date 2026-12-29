@@ -4,6 +4,7 @@ import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
 import { setAsciiStage, setWindowShown, startAsciiArt } from "./asciiArt";
+import { initAsciiCoverMorph } from "./asciiCoverMorph";
 import { bindBeam, closeBeam, isBeamOpen } from "./beam";
 import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } from "./analyze";
 import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
@@ -6701,4 +6702,5 @@ function batchScopeLabel(count: number): string {
   }
 }
 
+initAsciiCoverMorph();
 init();
