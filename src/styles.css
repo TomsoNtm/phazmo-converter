@@ -489,7 +489,7 @@ body.win-maximized .app-shell {
 .drag-slice-btn.is-ready { color: var(--primary); cursor: grab; }
 .trim-actions .text-btn { white-space: nowrap; flex-shrink: 0; font-size: 10.5px; padding: 2px 3px; }
 .fade-pill {
-  display: inline-flex; align-items: center; gap: 3px;
+  display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
   padding: 2px 5px; border-radius: 6px;
   background: var(--recessed); border: 1px solid var(--border);
   font-family: var(--mono); font-size: 9.5px; color: var(--muted);
@@ -500,6 +500,12 @@ body.win-maximized .app-shell {
   cursor: pointer;
 }
 .fade-select option { background: #141418; color: var(--fg-bright); }
+/* At the smallest window all buttons, with Chapters too, still fit in one line */
+@container trim (max-width: 475px) {
+  .trim-actions { gap: 1px; }
+  .trim-actions .fade-pill { padding: 2px 3px; letter-spacing: -0.04em; }
+  .trim-actions .dm-select-btn.is-compact { gap: 2px; padding-left: 2px; padding-right: 2px; }
+}
 .editable-time {
   cursor: pointer; padding: 1px 4px; border-radius: 4px;
   transition: background 0.14s, color 0.14s;
@@ -523,6 +529,9 @@ body.win-maximized .app-shell {
   touch-action: none;
   transition: border-color 0.18s, box-shadow 0.22s;
   box-shadow: var(--well);
+}
+@media (min-height: 740px) {
+  #waveform-wrap { height: clamp(150px, 19vh, 165px); }
 }
 .waveform-wrap.wave-enter {
   animation: wavePopIn 0.42s var(--ease) both;
@@ -699,6 +708,7 @@ body.win-maximized .app-shell {
 
 /* Full-Bleed Solid Beat-Reactive EQ Strip anchored right above Export Actions */
 .mini-cd-strip {
+  position: relative;
   margin-top: auto;
   height: 46px;
   border-radius: 10px;
@@ -707,8 +717,18 @@ body.win-maximized .app-shell {
   overflow: hidden;
   padding: 5px 6px 0;
   box-shadow: var(--well);
+  transition: opacity 0.3s var(--ease);
 }
-.mini-eq-canvas { width: 100%; height: 100%; display: block; }
+.mini-cd-strip:not(.has-shape, .is-live) { opacity: 0.45; }
+.mini-eq-canvas { width: 100%; height: 100%; display: block; transition: opacity 0.25s var(--ease); }
+/* The shape of the track at rest. On play it sinks to the floor while the live bars rise from there */
+.mini-eq-silhouette {
+  position: absolute; left: 6px; top: 5px; width: calc(100% - 12px); height: calc(100% - 5px);
+  opacity: 0; transform: scaleY(0.06); transform-origin: bottom; pointer-events: none;
+  transition: opacity 0.35s var(--ease), transform 0.4s var(--ease);
+}
+.mini-cd-strip.has-shape:not(.is-live) .mini-eq-silhouette { opacity: 0.5; transform: none; }
+.mini-cd-strip.has-shape:not(.is-live) .mini-eq-canvas { opacity: 0; }
 
 /* Export Actions + Calm Border-Beam Button */
 .export-actions {
@@ -757,6 +777,9 @@ body.win-maximized .app-shell {
   animation: beamSpin 14s steps(280) infinite;
   transition: opacity 0.25s ease;
 }
+
+/* A disabled button is see-through, so the light would show as a triangle behind it */
+.beam-wrap:not(.is-loading, .is-success, .is-error):has(.beam-btn:disabled)::before { display: none; }
 
 .beam-wrap:hover::before {
   opacity: 0.85;
@@ -1279,6 +1302,12 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
 .lib-crumb[aria-current] { flex-shrink: 0.2; color: var(--fg-bright); font-weight: 600; cursor: default; background: none; }
 .lib-crumb-sep { flex-shrink: 0; opacity: 0.5; }
 .lib-folder-change { flex-shrink: 0; }
+/* Above the path and not in its line, where it would squeeze the folder names in a small window */
+.lib-title-row { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.lib-summary {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
 
 /* Folder tiles inside Library: two to four in a row */
 .lib-folder-grid { display: grid; gap: 7px; grid-template-columns: repeat(auto-fill, minmax(max(200px, calc((100% - 21px) / 4)), 1fr)); }
@@ -1693,7 +1722,10 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+.lib-musical-tags > span { display: flex; align-items: center; justify-content: center; }
 .lib-musical-tags > span > * { width: 100%; justify-content: center; }
+/* One is a span and the other a button: without this their heights differ */
+.lib-musical-tags :is(.musical-pill, .bpm-badge) { box-sizing: border-box; height: 20px; padding: 0 6px; line-height: 1; }
 .lib-musical-none { font-family: var(--mono); font-size: 11px; color: var(--muted); opacity: 0.38; }
 
 /* Compact rows: 44 px each */

@@ -7,7 +7,7 @@ export interface WaveRange { start: number; end: number; now: number }
 export interface WaveView { start: number; end: number; total: number }
 
 const BAND_COLORS = { low: "#e78a53", mid: "#ffd5b8", high: "#5f8787" } as const;
-const RMS_COLOR = "rgba(255, 250, 245, 0.42)";
+const RMS_COLOR = "rgba(255, 250, 245, 0.25)";
 export const CUE_COLORS = ["#34d399", "#38bdf8", "#f472b6", "#fbbf24"] as const;
 
 /** Level of the bins between two places given in bins (they may have a fraction). The loudest one wins, so no
@@ -36,6 +36,53 @@ export interface WaveSource {
   /** Bars from 0 to 100 */
   bars: number[];
   spectral: SpectralWave | null;
+}
+
+export interface SilhouetteBar {
+  /** Height from 0 to 1 */
+  level: number;
+  /** Shares of the three bands, together 1; null without spectral data */
+  bands: { low: number; mid: number; high: number } | null;
+}
+
+const SILHOUETTE_MIN = 0.12;
+const SILHOUETTE_MAX = 0.9;
+
+/** The whole track as `count` bars. Averages, because the peaks of a loud song are all equally high. Empty without data. */
+export function silhouette({ bars, spectral }: WaveSource, count: number): SilhouetteBar[] {
+  const source = spectral ? spectral.rms : bars;
+  if (source.length === 0) return [];
+  const mean = (values: number[], i: number) => {
+    const from = Math.min(values.length - 1, Math.floor((i / count) * values.length));
+    const part = values.slice(from, Math.max(from + 1, Math.floor(((i + 1) / count) * values.length)));
+    return part.reduce((sum, v) => sum + Math.max(0, v), 0) / part.length;
+  };
+  const levels = Array.from({ length: count }, (_, i) => mean(source, i));
+  const loudest = Math.max(...levels);
+  return levels.map((value, i) => {
+    // The power makes quiet parts stand out from loud ones
+    const level = SILHOUETTE_MIN + (loudest > 0 ? (value / loudest) ** 1.5 : 0) * (SILHOUETTE_MAX - SILHOUETTE_MIN);
+    if (!spectral) return { level, bands: null };
+    const [low, mid, high] = [spectral.low, spectral.mid, spectral.high].map((band) => mean(band, i));
+    const sum = low + mid + high;
+    return { level, bands: sum > 0 ? { low: low / sum, mid: mid / sum, high: high / sum } : null };
+  });
+}
+
+/** The bars of `silhouette`, in the same places as those of the equalizer. */
+export function drawSilhouette({ ctx, w, h, dpr }: SharpCanvas, bars: SilhouetteBar[]) {
+  ctx.clearRect(0, 0, w, h);
+  const gap = Math.max(2, Math.round(2.5 * dpr));
+  const barW = Math.max(2, (w - gap * (bars.length - 1)) / bars.length);
+  bars.forEach(({ level, bands }, i) => {
+    let y = h;
+    for (const name of ["low", "mid", "high"] as const) {
+      const part = level * h * (bands ? bands[name] : name === "high" ? 1 : 0);
+      ctx.fillStyle = BAND_COLORS[name];
+      ctx.fillRect(i * (barW + gap), y - part, barW, part);
+      y -= part;
+    }
+  });
 }
 
 /** Draws the visible part. `reveal` scales bar `i` of `count` during the opening animation. */
