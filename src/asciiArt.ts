@@ -240,7 +240,6 @@ interface AsciiArtHost {
 let isWindowShown = true;
 let isStageShown = true;
 let start = () => {};
-const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 /** The Library and Settings tabs have no moving picture, and the pattern behind them stands still. */
 export function setAsciiStage(shown: boolean) {
@@ -264,8 +263,9 @@ export function startAsciiArt(host: AsciiArtHost) {
   let ambientMs = -Infinity;
   let isRunning = false;
 
-  const isStill = () => document.hidden || !isWindowShown || !isStageShown || reducedMotion.matches;
-  /** One picture without movement, for a new size or when Windows is set to show no animations. */
+  // Windows' "no animations" setting is not asked on purpose: the CD of the empty deck always spins
+  const isStill = () => document.hidden || !isWindowShown || !isStageShown;
+  /** One picture without movement, for a new size while nothing moves. */
   const drawStill = () => {
     if (isRunning || document.hidden || !isWindowShown) return;
     drawAmbient(0);
@@ -310,7 +310,6 @@ export function startAsciiArt(host: AsciiArtHost) {
     requestAnimationFrame(frame);
   };
   document.addEventListener("visibilitychange", start);
-  reducedMotion.addEventListener("change", start);
   const resized = new ResizeObserver(drawStill);
   [document.body, idleStage, eqStrip].forEach((el) => resized.observe(el));
   start();

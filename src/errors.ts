@@ -15,6 +15,8 @@ const NETWORK = /network error|error sending request|error decoding|connection (
 /** First match wins, so the narrow rules stand before the wide ones. */
 const RULES: [RegExp, string | ((raw: string) => string)][] = [
   [/age-restricted|confirm your age|login_required/, "Age-restricted (18+). Pick the browser where you use YouTube in Settings."],
+  // yt-dlp cannot open the cookies of Chrome and Edge since Windows encrypts them per app
+  [/dpapi/, "Windows locks the cookies of Chrome and Edge. Switch to Firefox in Settings"],
   [/unsupported url|is not a valid url/, "This link is not supported. Paste a link to a track or a playlist."],
   [/(?:available|blocked it|unavailable) (?:in|from) your (?:country|region|location)|geo.?restrict/, "Not available in your country"],
   [/not a bot|(?:http|error)\D{0,12}429\b|too many requests|rate.?limit/, (raw) => `${serviceName(raw)} is limiting this connection. Wait a few minutes, then Retry`],

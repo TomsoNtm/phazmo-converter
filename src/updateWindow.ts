@@ -20,6 +20,17 @@ const depUpdateState = $<HTMLSpanElement>("dep-update-state");
 const depAppVer = $<HTMLSpanElement>("dep-app-ver");
 let latestUpdateUrl: string | null = null;
 let latestUpdateInfo: UpdateCheckResult | null = null;
+/** An installer must never be run for the portable Phazmo.exe, so a later one-click update asks this first. */
+let isPortable = false;
+
+/** False also while the backend has no such command. */
+async function detectPortableBuild() {
+  try {
+    isPortable = (await invoke<boolean>("is_portable_build")) === true;
+  } catch {
+    isPortable = false;
+  }
+}
 
 export const isUpdateWindowOpen = () => !updateModal.classList.contains("hidden");
 export const closeUpdateWindow = () => updateModal.classList.add("hidden");
@@ -49,7 +60,7 @@ function renderInlineMarkdown(parent: HTMLElement, text: string) {
 
 function openUpdateModal(info: UpdateCheckResult) {
   updateModalTitle.textContent = `Phazmo v${info.latestVersion} Available`;
-  updateModalSub.textContent = `Current: v${info.currentVersion} → New: v${info.latestVersion}`;
+  updateModalSub.textContent = `Current: v${info.currentVersion} → New: v${info.latestVersion}${isPortable ? " · Portable" : ""}`;
   updateChangelogBody.innerHTML = "";
   const raw = (info.releaseNotes || "").trim();
   if (!raw) {
@@ -118,6 +129,7 @@ async function runAppUpdateCheck(manual = false) {
 
 export function bindUpdateWindow(toast: ShowToast) {
   showToast = toast;
+  detectPortableBuild();
   btnUpdateClose.addEventListener("click", () => updateModal.classList.add("hidden"));
   btnUpdateLater.addEventListener("click", () => updateModal.classList.add("hidden"));
   updateModal.addEventListener("click", (e) => {
