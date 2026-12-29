@@ -11,7 +11,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -26,7 +25,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -34,13 +32,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,6 +44,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -58,6 +56,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,6 +73,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,7 +85,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -104,7 +107,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -112,6 +114,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.AppUpdate
 import com.ghostrip.downloader.data.fileLabel
 import com.ghostrip.downloader.data.formatMegabytes
 import com.ghostrip.downloader.data.readableFileName
@@ -153,7 +156,8 @@ import com.ghostrip.downloader.ui.theme.TealSecondary
 import kotlinx.coroutines.delay
 
 private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} - {artist}")
-private val NAV_TILE_SHAPE = RoundedCornerShape(14.dp)
+private val NAV_LIGHT_WIDTH = 28.dp
+private const val NAV_FADE_MS = 160
 private const val PROGRESS_MS = 200L
 private const val DONE_HOLD_MS = 300L
 private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
@@ -243,6 +247,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
                         onFilenameTemplateChange = viewModel::onFilenameTemplateChange,
                         onShowLyricsChange = viewModel::onShowLyricsChange,
                         onUpdateYtDlp = viewModel::updateYtDlp,
+                        onCheckAppUpdate = viewModel::checkAppUpdate,
                     )
                 }
             }
@@ -259,6 +264,16 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
         )
 
         if (state.showEngineDialog) EngineDialog(state, viewModel)
+
+        // Waits until the user is done with the other dialogs
+        state.appUpdate?.takeIf { !state.showEngineDialog && state.beam == null && !isScanning }?.let { update ->
+            UpdateDialog(
+                update = update,
+                onDownload = viewModel::downloadAppUpdate,
+                onLater = viewModel::closeAppUpdate,
+                onSkip = viewModel::skipAppUpdate,
+            )
+        }
 
         // The dialog is a window of its own and would lie over the camera
         state.beam?.takeIf { !isScanning }?.let { beam ->
@@ -339,60 +354,55 @@ private fun TopBar(
     }
 }
 
+/** Quiet like the bars of the big music apps: the open tab has a filled, bright icon, and one thin light glides above it. */
 @Composable
 private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
-    HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
-    BoxWithConstraints(
+    val lightPlace = animateFloatAsState(
+        targetValue = activeTab.ordinal.toFloat(),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+        label = "navLight",
+    )
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xF0121215))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .drawBehind {
+                drawRect(BorderSubtle, size = Size(size.width, 1.dp.toPx()))
+                val light = Size(NAV_LIGHT_WIDTH.toPx(), 2.dp.toPx())
+                val tab = size.width / AppTab.entries.size
+                drawRoundRect(
+                    color = AccentOrange,
+                    topLeft = Offset(tab * (lightPlace.value + 0.5f) - light.width / 2f, 0f),
+                    size = light,
+                    cornerRadius = CornerRadius(light.height / 2f),
+                )
+            }
+            .selectableGroup(),
     ) {
-        val tabWidth = maxWidth / AppTab.entries.size
-        // One tile for all tabs, which glides from one to another; a turned screen starts afresh
-        val tilePlace = key(tabWidth) {
-            animateDpAsState(
-                targetValue = tabWidth * activeTab.ordinal,
-                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-                label = "navTile",
-            )
-        }
-        Box(Modifier.matchParentSize()) {
-            Box(
-                Modifier
-                    .offset { IntOffset(tilePlace.value.roundToPx(), 0) }
-                    .width(tabWidth)
-                    .fillMaxHeight()
-                    .background(
-                        Brush.verticalGradient(listOf(AccentOrange.copy(alpha = 0.22f), AccentOrange.copy(alpha = 0.12f))),
-                        NAV_TILE_SHAPE,
-                    )
-                    .border(1.dp, AccentOrange.copy(alpha = 0.40f), NAV_TILE_SHAPE),
-            )
-        }
-        Row(Modifier.fillMaxWidth()) {
-            BottomNavItem(
-                icon = Icons.Rounded.Download,
-                label = stringResource(R.string.tab_downloader),
-                selected = activeTab == AppTab.DOWNLOADER,
-                onClick = { onSelect(AppTab.DOWNLOADER) },
-                modifier = Modifier.weight(1f),
-            )
-            BottomNavItem(
-                icon = Icons.Rounded.LibraryMusic,
-                label = stringResource(R.string.tab_library),
-                selected = activeTab == AppTab.LIBRARY,
-                onClick = { onSelect(AppTab.LIBRARY) },
-                modifier = Modifier.weight(1f),
-            )
-            BottomNavItem(
-                icon = Icons.Rounded.Settings,
-                label = stringResource(R.string.tab_settings),
-                selected = activeTab == AppTab.SETTINGS,
-                onClick = { onSelect(AppTab.SETTINGS) },
-                modifier = Modifier.weight(1f),
-            )
-        }
+        BottomNavItem(
+            icon = Icons.Outlined.Download,
+            activeIcon = Icons.Rounded.Download,
+            label = stringResource(R.string.tab_downloader),
+            selected = activeTab == AppTab.DOWNLOADER,
+            onClick = { onSelect(AppTab.DOWNLOADER) },
+            modifier = Modifier.weight(1f),
+        )
+        BottomNavItem(
+            icon = Icons.Outlined.LibraryMusic,
+            activeIcon = Icons.Rounded.LibraryMusic,
+            label = stringResource(R.string.tab_library),
+            selected = activeTab == AppTab.LIBRARY,
+            onClick = { onSelect(AppTab.LIBRARY) },
+            modifier = Modifier.weight(1f),
+        )
+        BottomNavItem(
+            icon = Icons.Outlined.Settings,
+            activeIcon = Icons.Rounded.Settings,
+            label = stringResource(R.string.tab_settings),
+            selected = activeTab == AppTab.SETTINGS,
+            onClick = { onSelect(AppTab.SETTINGS) },
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -447,6 +457,45 @@ private fun EngineDialog(state: MainUiState, viewModel: MainScreenViewModel) {
             state.statusBanner?.let {
                 Spacer(Modifier.height(12.dp))
                 Text(it, color = AccentOrange, fontSize = 14.sp)
+            }
+        }
+    }
+}
+
+/** A new version of Phazmo itself. */
+@Composable
+private fun UpdateDialog(update: AppUpdate, onDownload: () -> Unit, onLater: () -> Unit, onSkip: () -> Unit) {
+    DarkmatterDialog(
+        title = stringResource(R.string.update_title, update.version),
+        onDismiss = onLater,
+        confirmText = stringResource(R.string.update_download),
+        onConfirm = onDownload,
+        dismissText = stringResource(R.string.update_later),
+        stackButtons = true,
+    ) {
+        Column {
+            val details = listOf("v${BuildConfig.VERSION_NAME} → v${update.version}", formatMegabytes(update.sizeBytes))
+            Text(
+                text = details.filter { it.isNotEmpty() }.joinToString(" · "),
+                color = FgMuted,
+                fontSize = 13.sp,
+                fontFamily = JetBrainsMono,
+            )
+            Spacer(Modifier.height(12.dp))
+            update.notes.ifEmpty { listOf(stringResource(R.string.update_no_notes)) }.forEach { note ->
+                Text(
+                    text = if (update.notes.isEmpty()) note else "•  $note",
+                    color = FgNormal,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
+            if (update.sizeBytes > 0) {
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(R.string.update_hint), color = FgMuted, fontSize = 13.sp)
+            }
+            TextButton(onClick = onSkip, contentPadding = PaddingValues(0.dp)) {
+                Text(stringResource(R.string.update_skip), color = FgMuted, fontSize = 13.sp)
             }
         }
     }
@@ -1112,6 +1161,7 @@ private fun SettingsTab(
     onFilenameTemplateChange: (String) -> Unit,
     onShowLyricsChange: (Boolean) -> Unit,
     onUpdateYtDlp: () -> Unit,
+    onCheckAppUpdate: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -1314,38 +1364,53 @@ private fun SettingsTab(
                 .fillMaxWidth()
                 .padding(top = 6.dp),
         )
+        TextButton(
+            onClick = onCheckAppUpdate,
+            enabled = !state.checkingAppUpdate,
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+        ) {
+            Text(
+                text = stringResource(if (state.checkingAppUpdate) R.string.settings_updating else R.string.update_check),
+                color = if (state.checkingAppUpdate) FgMuted else AccentOrange,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
     }
 }
 
 @Composable
 private fun BottomNavItem(
     icon: ImageVector,
+    activeIcon: ImageVector,
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tint by animateColorAsState(if (selected) AccentOrange else FgMuted, tween(160), label = "navTint")
+    val tint by animateColorAsState(if (selected) FgBright else FgMuted, tween(NAV_FADE_MS), label = "navTint")
     Column(
         modifier = modifier
-            .clip(NAV_TILE_SHAPE)
-            .clickable(onClick = onClick)
-            .padding(vertical = 7.dp),
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                interactionSource = null,
+                indication = ripple(bounded = false, radius = 40.dp),
+                onClick = onClick,
+            )
+            .padding(top = 11.dp, bottom = 9.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(24.dp),
-        )
-        Spacer(Modifier.height(3.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-        )
+        Crossfade(targetState = selected, animationSpec = tween(NAV_FADE_MS), label = "navIcon") { isActive ->
+            Icon(
+                imageVector = if (isActive) activeIcon else icon,
+                contentDescription = null, // The label says it
+                tint = tint,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(text = label, color = tint, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 

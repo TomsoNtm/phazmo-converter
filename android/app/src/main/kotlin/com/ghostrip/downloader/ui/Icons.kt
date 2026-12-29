@@ -51,6 +51,17 @@ val Icons.Rounded.Download: ImageVector by roundedIcon(
     "s-0.45,-1,-1,-1H6c-0.55,0,-1,0.45,-1,1Z",
 )
 
+/** The outlined pair of an icon belongs to a tab that is not open. */
+val Icons.Outlined.Download: ImageVector by roundedIcon(
+    "M19,9h-4V3H9v6H5l7,7l7,-7ZM11,11V5h2v6h1.17L12,13.17L9.83,11H11ZM5,18h14v2H5Z",
+)
+
+val Icons.Outlined.LibraryMusic: ImageVector by roundedIcon(
+    "M20,2H8c-1.1,0,-2,0.9,-2,2v12c0,1.1,0.9,2,2,2h12c1.1,0,2,-0.9,2,-2V4c0,-1.1,-0.9,-2,-2,-2ZM20,16H8V4h12V16Z" +
+        "M12.5,15c1.38,0,2.5,-1.12,2.5,-2.5V7h3V5h-4v5.51c-0.42,-0.32,-0.93,-0.51,-1.5,-0.51c-1.38,0,-2.5,1.12,-2.5,2.5" +
+        "S11.12,15,12.5,15ZM4,6H2v14c0,1.1,0.9,2,2,2h14v-2H4V6Z",
+)
+
 val Icons.Rounded.FolderOpen: ImageVector by lineIcon(Line("M4.5,6.5h5l2,2h8v9.5h-15Z", 3f, isFilled = true))
 
 val Icons.Rounded.LibraryMusic: ImageVector by roundedIcon(

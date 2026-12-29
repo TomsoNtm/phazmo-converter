@@ -72,6 +72,19 @@ class AppPrefs(context: Context) {
         prefs.edit().putString(KEY_UNFINISHED_JOBS, json).apply()
     }
 
+    /** When GitHub last answered the question about a new version by itself. */
+    fun getUpdateCheckedAt(): Long = prefs.getLong(KEY_UPDATE_CHECKED_AT, 0L)
+
+    fun setUpdateCheckedAt(timeMs: Long) {
+        prefs.edit().putLong(KEY_UPDATE_CHECKED_AT, timeMs).apply()
+    }
+
+    fun getSkippedUpdate(): String? = prefs.getString(KEY_SKIPPED_UPDATE, null)
+
+    fun setSkippedUpdate(tag: String) {
+        prefs.edit().putString(KEY_SKIPPED_UPDATE, tag).apply()
+    }
+
     /**
      * Lists downloaded audio files from either the user-chosen SAF directory or Music/Phazmo.
      */
@@ -201,6 +214,8 @@ class AppPrefs(context: Context) {
         private const val KEY_FILENAME_TEMPLATE = "filename_template"
         private const val KEY_SHOW_LYRICS = "show_lyrics"
         private const val KEY_UNFINISHED_JOBS = "unfinished_jobs"
+        private const val KEY_UPDATE_CHECKED_AT = "update_checked_at"
+        private const val KEY_SKIPPED_UPDATE = "skipped_update"
         const val DEFAULT_FILENAME_TEMPLATE = "{artist} - {title}"
         const val DEFAULT_FOLDER = "Music/Phazmo"
 

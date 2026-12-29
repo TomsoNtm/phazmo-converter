@@ -229,4 +229,16 @@
     <string name="lyrics_retry">No answer · Retry</string>
     <string name="settings_lyrics_title">LYRICS IN THE PLAYER</string>
     <string name="settings_lyrics_hint">Shown when lrclib.net has them. The artist and title are sent there.</string>
+
+    <!-- Update of the app -->
+    <string name="update_check">Check for app update</string>
+    <string name="update_title">Phazmo v%1$s is available</string>
+    <string name="update_no_notes">A new version of Phazmo is ready to download from GitHub.</string>
+    <string name="update_hint">Your browser downloads the APK. Open it when it is done to install the update.</string>
+    <string name="update_download">Download update</string>
+    <string name="update_later">Later</string>
+    <string name="update_skip">Skip this version</string>
+    <string name="update_none">You have the latest version of Phazmo</string>
+    <string name="update_failed">Could not check for updates. Check your connection.</string>
+    <string name="update_no_browser">No browser found on this device</string>
 </resources>

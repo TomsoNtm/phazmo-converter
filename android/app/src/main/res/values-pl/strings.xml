@@ -237,4 +237,16 @@
     <string name="lyrics_retry">Brak odpowiedzi · Ponów</string>
     <string name="settings_lyrics_title">SŁOWA W ODTWARZACZU</string>
     <string name="settings_lyrics_hint">Pokazują się, gdy ma je lrclib.net. Trafia tam wykonawca i tytuł utworu.</string>
+
+    <!-- Update of the app -->
+    <string name="update_check">Sprawdź aktualizację aplikacji</string>
+    <string name="update_title">Dostępna aktualizacja Phazmo v%1$s</string>
+    <string name="update_no_notes">Nowa wersja Phazmo jest gotowa do pobrania z GitHuba.</string>
+    <string name="update_hint">Plik APK pobierze przeglądarka. Otwórz go po pobraniu, aby zainstalować aktualizację.</string>
+    <string name="update_download">Pobierz aktualizację</string>
+    <string name="update_later">Później</string>
+    <string name="update_skip">Pomiń tę wersję</string>
+    <string name="update_none">Masz najnowszą wersję Phazmo</string>
+    <string name="update_failed">Nie udało się sprawdzić aktualizacji. Sprawdź połączenie.</string>
+    <string name="update_no_browser">Brak przeglądarki na urządzeniu</string>
 </resources>

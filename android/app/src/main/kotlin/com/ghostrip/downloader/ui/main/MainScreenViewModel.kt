@@ -10,11 +10,15 @@ import androidx.annotation.StringRes
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.AppUpdate
 import com.ghostrip.downloader.data.DeleteResult
 import com.ghostrip.downloader.data.LibraryTrackItem
 import com.ghostrip.downloader.data.TrackFiles
+import com.ghostrip.downloader.data.isNewerVersion
+import com.ghostrip.downloader.data.openInBrowser
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamCancelSignal
@@ -28,6 +32,7 @@ import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.DownloadService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,7 +40,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONException
 import java.io.IOException
+
+private const val UPDATE_CHECK_EVERY_MS = 24 * 60 * 60 * 1_000L
+private const val UPDATE_CHECK_DELAY_MS = 1_800L // after the start animation
 
 enum class AppTab { DOWNLOADER, LIBRARY, SETTINGS }
 
@@ -77,6 +87,8 @@ data class MainUiState(
     val showEngineDialog: Boolean = false,
     val engineVersion: EngineVersion? = null,
     val beam: BeamUiState? = null,
+    val appUpdate: AppUpdate? = null,
+    val checkingAppUpdate: Boolean = false,
     val customFolderAvailable: Boolean = true,
     val engineReady: Boolean = false,
     val engineInitError: String? = null,
@@ -132,6 +144,67 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         DownloadCoordinator.warmUp(appContext)
+        checkAppUpdateQuietly()
+    }
+
+    /** At most once a day, and without a word when there is no connection or nothing new. */
+    private fun checkAppUpdateQuietly() {
+        // A clock that was set back must not stop the checks
+        if (System.currentTimeMillis() - prefs.getUpdateCheckedAt() in 0 until UPDATE_CHECK_EVERY_MS) return
+        viewModelScope.launch {
+            delay(UPDATE_CHECK_DELAY_MS)
+            val latest = fetchLatestRelease() ?: return@launch
+            prefs.setUpdateCheckedAt(System.currentTimeMillis())
+            if (latest.tag != prefs.getSkippedUpdate()) offerIfNewer(latest)
+        }
+    }
+
+    /** The button in Settings: always answers, and shows a skipped version too. */
+    fun checkAppUpdate() {
+        if (localState.value.checkingAppUpdate) return
+        localState.update { it.copy(checkingAppUpdate = true) }
+        viewModelScope.launch {
+            val latest = fetchLatestRelease()
+            localState.update { it.copy(checkingAppUpdate = false) }
+            when {
+                latest == null -> toast(R.string.update_failed)
+                !offerIfNewer(latest) -> toast(R.string.update_none)
+            }
+        }
+    }
+
+    private suspend fun fetchLatestRelease(): AppUpdate? = withContext(Dispatchers.IO) {
+        try {
+            AppUpdate.fetchLatest(isArm64 = "arm64-v8a" in Build.SUPPORTED_ABIS)
+        } catch (_: IOException) {
+            null
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    private fun offerIfNewer(latest: AppUpdate): Boolean {
+        val isNewer = isNewerVersion(latest.tag, BuildConfig.VERSION_NAME)
+        if (isNewer) localState.update { it.copy(appUpdate = latest) }
+        return isNewer
+    }
+
+    fun closeAppUpdate() {
+        localState.update { it.copy(appUpdate = null) }
+    }
+
+    fun skipAppUpdate() {
+        localState.value.appUpdate?.let { prefs.setSkippedUpdate(it.tag) }
+        closeAppUpdate()
+    }
+
+    /**
+     * The browser downloads the APK and Android installs it. This way Phazmo does not need
+     * the permission to install apps.
+     */
+    fun downloadAppUpdate() {
+        val update = localState.value.appUpdate ?: return
+        if (openInBrowser(appContext, update.url)) closeAppUpdate() else toast(R.string.update_no_browser)
     }
 
     fun onTabSelect(tab: AppTab) {
