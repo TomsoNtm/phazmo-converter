@@ -183,7 +183,14 @@
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
-                      <button id="btn-trim-loop" type="button" class="text-btn trim-loop-btn" title="Loop Selection (Hotkey: L)">Loop</button>
+                      <button id="btn-trim-loop" type="button" class="mini-icon-btn" title="Loop selection (L)" aria-label="Loop selection" aria-pressed="false">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <polyline points="17 1 21 5 17 9"></polyline>
+                          <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                          <polyline points="7 23 3 19 7 15"></polyline>
+                          <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                        </svg>
+                      </button>
                     </div>
                     <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
                       <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">

@@ -120,15 +120,16 @@ body.win-maximized .app-shell {
 
 /* Studio Header */
 .studio-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr; /* The tabs stay in the middle, whatever the width of the sides */
   align-items: center;
-  justify-content: space-between;
   padding: 12px 18px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
 .brand {
+  justify-self: start;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -499,6 +500,7 @@ body.win-maximized .app-shell {
   .trim-bar > .vol-control { order: 3; }
 }
 .trim-play-group { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.trim-play-group .mini-icon-btn:not(:hover, .active) { color: var(--muted); }
 .play-btn {
   width: 30px; height: 30px; flex-shrink: 0; border-radius: 50%; border: none; box-shadow: var(--bevel-accent);
   background: var(--primary); color: var(--primary-fg);
@@ -2075,7 +2077,13 @@ body:not(.solid-mode) .docked-player {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* Header Right: Queue Drawer Toggle + Window Controls */
-.header-right { display: flex; align-items: center; gap: 10px; }
+.header-right { justify-self: end; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+/* A busy header must still fit beside the centered tabs: the key hint goes, and the update waits for the downloads */
+@media (max-width: 1280px) {
+  .header-right:has(.update-pill:not(.hidden), .queue-pill-bar:not(.hidden)) .cmd-trigger-btn kbd { display: none; }
+  .header-right:has(.update-pill:not(.hidden), .queue-pill-bar:not(.hidden)) .cmd-trigger-btn { padding: 0 8px; }
+  .header-right:has(.queue-pill-bar:not(.hidden)) .update-pill { display: none; }
+}
 .queue-toggle-btn { padding: 0 10px; font-size: 11px; font-weight: 600; }
 .queue-toggle-btn.has-active { border-color: rgba(231, 138, 83, 0.4); color: var(--primary); }
 .queue-badge {
@@ -2399,6 +2407,11 @@ select.dm-native-hidden { display: none !important; }
   display: flex; flex-direction: column; gap: 10px; padding: 14px 6px 6px 16px;
   background: #141317; border: 1px solid var(--border-hi); border-radius: 14px;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6), var(--bevel);
+}
+body.has-lib-bulk .lyrics-panel { bottom: calc(88px + var(--lib-bulk-h, 44px)); height: min(460px, calc(100% - 158px - var(--lib-bulk-h, 44px))); }
+/* In DUPS the bar stands at the top, under the controls */
+.app-shell:has(#view-library:not(.hidden) .lib-bulk-bar:not(.hidden, .is-floating)) .lyrics-panel {
+  height: min(460px, calc(100% - 242px - var(--lib-controls-h, 47px) - var(--lib-bulk-h, 44px)));
 }
 :is(.lyrics-panel, .lib-bulk-bar) { transition: opacity 180ms, transform 180ms var(--ease), display 180ms allow-discrete; }
 :is(.lyrics-panel, .lib-bulk-bar).hidden { opacity: 0; transform: translateY(14px); pointer-events: none; transition-duration: 120ms; transition-timing-function: ease-in; }

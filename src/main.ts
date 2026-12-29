@@ -4693,7 +4693,9 @@ function bindLibDensity() {
   }));
   // The duplicates bar stands right under the controls, which may take two lines
   const controls = $<HTMLDivElement>("lib-controls-bar");
-  new ResizeObserver(() => { viewLibrary.style.setProperty("--lib-controls-h", `${controls.offsetHeight}px`); }).observe(controls);
+  new ResizeObserver(() => { document.body.style.setProperty("--lib-controls-h", `${controls.offsetHeight}px`); }).observe(controls);
+  // The lyrics panel keeps clear of the bulk bar, which may take two lines
+  new ResizeObserver(() => { document.body.style.setProperty("--lib-bulk-h", `${libBulkBar.offsetHeight}px`); }).observe(libBulkBar);
 }
 
 async function refreshCoreDeps() {
@@ -5677,6 +5679,7 @@ function batchScopeLabel(count: number): string {
   const toggleTrimLoop = () => {
     trimLoopEnabled = !trimLoopEnabled;
     btnTrimLoop.classList.toggle("active", trimLoopEnabled);
+    btnTrimLoop.setAttribute("aria-pressed", String(trimLoopEnabled));
     showToast(trimLoopEnabled ? "Loop Selection ON" : "Loop Selection OFF");
   };
   btnTrimLoop.addEventListener("click", toggleTrimLoop);
