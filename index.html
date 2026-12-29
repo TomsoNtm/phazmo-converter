@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pl">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -18,7 +18,7 @@
           <span class="brand-name" data-tauri-drag-region>PHAZMO</span>
         </div>
 
-        <nav class="top-tabs" role="tablist" aria-label="Nawigacja">
+        <nav class="top-tabs" role="tablist" aria-label="Navigation">
           <button id="nav-home" type="button" class="top-tab active" role="tab">Downloader</button>
           <button id="nav-library" type="button" class="top-tab" role="tab">
             Library <span id="lib-count" class="tab-count">0</span>
@@ -43,9 +43,10 @@
               <circle cx="3.5" cy="12" r="1"></circle>
               <circle cx="3.5" cy="18" r="1"></circle>
             </svg>
-            <span>Queue</span>
+            <span id="queue-label" class="queue-label">Queue</span>
             <span id="queue-badge" class="queue-badge hidden">0</span>
             <span id="queue-error-badge" class="queue-badge is-error hidden" title="Failed downloads">0</span>
+            <span id="queue-pill-bar" class="queue-pill-bar hidden" aria-hidden="true"><span id="queue-pill-fill"></span></span>
           </button>
           <div class="win-controls">
             <button id="btn-win-min" type="button" class="win-btn" title="Minimize" aria-label="Minimize">
@@ -92,7 +93,7 @@
             <input
               id="url-input"
               type="text"
-              placeholder="Paste or drag a link (Spotify, SoundCloud, YouTube, YT Music...) or drop a file"
+              placeholder="Paste a link (Spotify, SoundCloud, YouTube...), type a song name, or drop a file"
               autocomplete="off"
               spellcheck="false"
             />
@@ -102,7 +103,9 @@
                 <line x1="18" y1="6" x2="6" y2="18"></line>
               </svg>
             </button>
-            <button id="btn-resolve" class="btn-analyze" title="Analyze link">
+            <button id="btn-paste" type="button" class="btn-sec btn-url" title="Paste from the clipboard and open. The clipboard is read only when you click">Paste</button>
+            <button id="btn-quick-dl" type="button" class="btn-sec btn-url hidden" title="Download at once with the current format (Ctrl+Enter)">Quick Download</button>
+            <button id="btn-resolve" class="btn-analyze" title="Open the link or search for the song name">
               <span id="resolve-arrow">ANALYZE</span>
               <span id="resolve-spinner" class="spinner hidden"></span>
             </button>
@@ -132,6 +135,13 @@
                   <span class="idle-title">Paste a link or drop an audio / video file</span>
                   <span class="idle-sub">Spotify · SoundCloud · YouTube · Local (.mp4 .mkv .wav .flac .mp3 .m4a)</span>
                   <button id="btn-browse-local" type="button" class="btn-browse-local">Browse Local File…</button>
+                </div>
+                <div id="recent-sources" class="recent-sources hidden">
+                  <div class="recent-head">
+                    <span class="mono-label">RECENT</span>
+                    <button id="btn-recent-clear" type="button" class="text-btn">Clear</button>
+                  </div>
+                  <div id="recent-list" class="recent-list"></div>
                 </div>
               </div>
 
@@ -304,8 +314,8 @@
               <!-- 2x2 Tactile Format Selector -->
               <div class="fmt-grid">
                 <button type="button" class="fmt-btn active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
-                  <span class="fmt-name">M4A · Best</span>
-                  <span class="fmt-desc">Original quality · Recommended</span>
+                  <span class="fmt-name">M4A</span>
+                  <span class="fmt-desc">Compatible AAC · Recommended</span>
                 </button>
                 <button type="button" class="fmt-btn" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
                   <span class="fmt-name">MP3 · 320k</span>
@@ -319,9 +329,9 @@
                   <span class="fmt-name">OPUS</span>
                   <span class="fmt-desc">Original · smallest files</span>
                 </button>
-                <button type="button" class="fmt-btn fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM" data-fmt="wav" data-q="best">
+                <button type="button" class="fmt-btn fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM. Saved without a title, artist or cover" data-fmt="wav" data-q="best">
                   <span class="fmt-name">WAV · 24-bit</span>
-                  <span class="fmt-desc">For DAWs · largest files</span>
+                  <span class="fmt-desc">For DAWs · largest files · no tags</span>
                 </button>
               </div>
 
@@ -369,7 +379,7 @@
                 <label class="check-row" title="Equalize perceived loudness across YouTube, SoundCloud, and local files">
                   <input id="chk-normalize" type="checkbox" />
                   <span class="check-box"></span>
-                  <span>Normalize Audio <span class="mono-dim">(-14 LUFS)</span></span>
+                  <span>Same Volume for All Songs <span class="mono-dim">(-14 LUFS)</span></span>
                 </label>
               </div>
 
@@ -410,7 +420,7 @@
                 <button id="btn-cancel" type="button" class="btn-sec">Clear</button>
                 <div id="beam-wrap" class="beam-wrap">
                   <button id="btn-download" type="button" class="beam-btn" disabled>
-                    <span id="dl-label" class="dl-state">EXPORT AUDIO →</span>
+                    <span id="dl-label" class="dl-state">DOWNLOAD →</span>
                     <span id="dl-loading" class="dl-state dl-loading hidden">
                       <span class="dl-ring" aria-hidden="true"></span>
                       <span id="dl-pct">0%</span>
@@ -464,7 +474,7 @@
             </div>
             <div class="view-header-actions">
               <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
-              <button id="btn-beam-lib" type="button" class="btn-sec" title="Phazmo Beam: send tracks to phone over local Wi-Fi (QR)">Beam</button>
+              <button id="btn-beam-lib" type="button" class="btn-sec" title="Send tracks to your phone over the local Wi-Fi with a QR code (Phazmo Beam)">Send to Phone<span class="bulk-long"> (Wi-Fi)</span></button>
               <button id="btn-export-playlist" type="button" class="btn-sec" title="Export visible or selected tracks to .m3u8 or Rekordbox XML">Export…</button>
               <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
               <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
@@ -564,7 +574,7 @@
               <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
               <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
               <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
-              <label class="check-row"><input id="chk-normalize-settings" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness (-14 LUFS) by default</span></label>
+              <label class="check-row"><input id="chk-normalize-settings" type="checkbox" /><span class="check-box"></span><span>Same Volume for All Songs (-14 LUFS)</span></label>
               <label class="check-row"><input id="chk-download-lyrics" type="checkbox" /><span class="check-box"></span><span>Download Synced Lyrics (.lrc via LRCLIB)</span></label>
               <label class="check-row"><input id="chk-sponsorblock" type="checkbox" /><span class="check-box"></span><span>Skip YouTube Intros / Talking (SponsorBlock)</span></label>
             </div>
@@ -583,7 +593,7 @@
                 <span>Encoding Speed</span>
                 <select id="select-encoding-speed" class="studio-select">
                   <option value="eco">Eco (Quiet · Low CPU)</option>
-                  <option value="balanced" selected>Balanced (Recommended)</option>
+                  <option value="balanced" selected>Balanced · Recommended · Fast</option>
                   <option value="turbo">Turbo (Max Speed)</option>
                 </select>
               </div>
@@ -640,6 +650,7 @@
             </summary>
             <div class="settings-acc-body">
               <input id="template-input" class="studio-in" type="text" placeholder="{title}" spellcheck="false" />
+              <div class="setting-note">Example: <span id="template-example" class="mono-bright"></span></div>
               <div class="template-presets">
                 <span class="mono-dim">Presets:</span>
                 <button type="button" class="preset-chip tpl-preset" data-tpl="{title}">{title}</button>
@@ -661,6 +672,7 @@
               <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
               <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
               <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
+              <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(for the coming DJ features)</span></span></label>
             </div>
           </details>
 
@@ -712,6 +724,18 @@
         </div>
       </div>
 
+      <!-- Lyrics of the playing song, over the player bar -->
+      <section id="lyrics-panel" class="lyrics-panel hidden" aria-label="Lyrics">
+        <div class="spek-head">
+          <div class="lyrics-head">
+            <div class="spek-title">Lyrics</div>
+            <div id="lyrics-sub" class="spek-meta"></div>
+          </div>
+          <button id="btn-lyrics-close" type="button" class="win-btn" title="Close" aria-label="Close lyrics">×</button>
+        </div>
+        <div id="lyrics-lines" class="lyrics-lines"></div>
+      </section>
+
       <!-- Global Full-Width Docked Bottom Player Bar (visible across all tabs) -->
       <div id="mini-player" class="docked-player hidden">
         <div id="dock-left-locate" class="dock-left dock-left-clickable" title="Click to locate playing track in Library">
@@ -740,8 +764,9 @@
               <svg id="mini-icon-play" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
               <svg id="mini-icon-pause" class="hidden" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
             </button>
-            <button id="btn-mini-next" type="button" class="mini-icon-btn" title="Next">
+            <button id="btn-mini-next" type="button" class="mini-icon-btn mini-loop-btn" title="Next">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"></polygon><rect x="16.5" y="4" width="2.5" height="16" rx="1"></rect></svg>
+              <span id="mini-up-next" class="loop-one-badge hidden">0</span>
             </button>
             <button id="btn-mini-loop" type="button" class="mini-icon-btn mini-loop-btn" title="Loop: Off">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
@@ -765,6 +790,9 @@
         </div>
 
         <div class="dock-right">
+          <button id="btn-mini-lyrics" type="button" class="mini-icon-btn" title="Lyrics" aria-label="Lyrics" aria-pressed="false">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="14" y2="12"></line><line x1="4" y1="18" x2="17" y2="18"></line></svg>
+          </button>
           <button id="btn-mini-spek" type="button" class="mini-icon-btn" title="Mini-Spek spectrum of playing track">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="14"></line><line x1="9" y1="20" x2="9" y2="8"></line><line x1="14" y1="20" x2="14" y2="4"></line><line x1="19" y1="20" x2="19" y2="11"></line></svg>
           </button>
@@ -899,7 +927,17 @@
               <label for="tags-key">KEY</label>
               <input id="tags-key" class="studio-in" type="text" maxlength="12" placeholder="Am, F#m or 8A" spellcheck="false" autocomplete="off" />
             </div>
+            <div class="meta-field">
+              <label for="tags-genre">GENRE</label>
+              <input id="tags-genre" class="studio-in" type="text" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="meta-field">
+              <label for="tags-comment">COMMENT</label>
+              <input id="tags-comment" class="studio-in" type="text" spellcheck="false" autocomplete="off" />
+            </div>
           </div>
+          <div id="tags-wav-note" class="setting-note hidden">WAV files keep no title, artist or cover here. Only BPM and key are saved.</div>
+          <div id="tags-source" class="spek-meta tags-source hidden"></div>
           <div class="tags-actions">
             <button id="btn-tags-cancel" type="button" class="btn-sec">Cancel</button>
             <button id="btn-tags-next" type="button" class="btn-sec hidden" title="Save and open the next file (Ctrl+Enter)">Save &amp; Next</button>
@@ -975,13 +1013,14 @@
             <img src="/mascot.png" class="onboard-mascot" alt="Phazmo" />
             <div>
               <span class="brand-name">WELCOME TO PHAZMO</span>
-              <p class="view-sub">Quick 1-step setup for your Library directory and default audio format.</p>
+              <p class="view-sub">Choose where your music goes and in what format. You can change it later.</p>
             </div>
           </div>
+          <button id="btn-ob-close" type="button" class="win-btn" title="Close without saving" aria-label="Close">×</button>
         </div>
 
         <div class="field-block">
-          <label class="mono-label" for="ob-folder">DEFAULT LIBRARY &amp; SAVE DIRECTORY</label>
+          <label class="mono-label" for="ob-folder">MUSIC FOLDER</label>
           <div class="folder-row">
             <input id="ob-folder" class="studio-in" type="text" readonly />
             <button id="btn-ob-folder" type="button" class="btn-sec">Browse…</button>
@@ -989,11 +1028,11 @@
         </div>
 
         <div class="field-block">
-          <span class="mono-label">DEFAULT EXPORT FORMAT</span>
+          <span class="mono-label">AUDIO FORMAT</span>
           <div class="fmt-grid">
             <button type="button" class="fmt-btn ob-fmt active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
-              <span class="fmt-name">M4A · Best</span>
-              <span class="fmt-desc">Original quality · Recommended</span>
+              <span class="fmt-name">M4A</span>
+              <span class="fmt-desc">Compatible AAC · Recommended</span>
             </button>
             <button type="button" class="fmt-btn ob-fmt" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
               <span class="fmt-name">MP3 · 320k</span>
@@ -1007,45 +1046,46 @@
               <span class="fmt-name">OPUS</span>
               <span class="fmt-desc">Original · smallest files</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM" data-fmt="wav" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM. Saved without a title, artist or cover" data-fmt="wav" data-q="best">
               <span class="fmt-name">WAV · 24-bit</span>
-              <span class="fmt-desc">For DAWs · largest files</span>
+              <span class="fmt-desc">For DAWs · largest files · no tags</span>
             </button>
           </div>
         </div>
 
         <div class="field-block">
-          <span class="mono-label">ENCODING SPEED PROFILE</span>
+          <span class="mono-label">SPEED</span>
           <div class="ob-speed-grid">
             <button type="button" class="fmt-btn ob-speed" data-speed="eco">
               <span class="fmt-name">Eco</span>
-              <span class="fmt-desc">Quiet · Low CPU</span>
+              <span class="fmt-desc">Quiet computer</span>
             </button>
             <button type="button" class="fmt-btn ob-speed active" data-speed="balanced">
               <span class="fmt-name">Balanced</span>
-              <span class="fmt-desc">2× Faster · Rec.</span>
+              <span class="fmt-desc">Recommended · Fast</span>
             </button>
             <button type="button" class="fmt-btn ob-speed" data-speed="turbo">
               <span class="fmt-name">Turbo</span>
-              <span class="fmt-desc">Max CPU Speed</span>
+              <span class="fmt-desc">Fastest</span>
             </button>
           </div>
         </div>
 
         <div class="field-block">
-          <span class="mono-label">SMART FEATURES</span>
+          <span class="mono-label">EXTRAS</span>
           <div class="ob-toggles">
-            <label class="check-row"><input id="ob-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto BPM &amp; Camelot Key <span class="mono-dim">(embeds TBPM / TKEY)</span></span></label>
-            <label class="check-row"><input id="ob-normalize" type="checkbox" /><span class="check-box"></span><span>Normalize Loudness <span class="mono-dim">(-14 LUFS)</span></span></label>
+            <label class="check-row"><input id="ob-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Find Tempo and Key of Every Song</span></label>
+            <label class="check-row"><input id="ob-normalize" type="checkbox" /><span class="check-box"></span><span>Same Volume for All Songs</span></label>
           </div>
         </div>
 
         <div class="onboard-deps">
-          <span class="mono-dim">Audio Engine: <strong id="ob-ff-status" class="mono-teal">Checking…</strong></span>
+          <span class="mono-dim">Needed tools: <strong id="ob-ff-status" class="mono-teal">Checking…</strong></span>
         </div>
 
         <div class="tags-actions">
           <button id="btn-ob-skip" type="button" class="text-btn hidden">Skip for now</button>
+          <button id="btn-ob-cancel" type="button" class="btn-sec">Cancel</button>
           <button id="btn-ob-start" type="button" class="btn-analyze">GET STARTED →</button>
         </div>
       </div>
@@ -1056,7 +1096,7 @@
       <div class="onboard-card beam-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Phazmo Beam (Wi-Fi Sync)</div>
+            <div class="spek-title">Send to Phone (Wi-Fi)</div>
             <div id="beam-sub" class="spek-meta">Scan QR with your phone on the same Wi-Fi</div>
           </div>
           <button id="btn-beam-close" type="button" class="win-btn" title="Stop Beam &amp; Close">×</button>
@@ -1075,8 +1115,13 @@
     <!-- Command Palette (Ctrl+K) Modal -->
     <div id="cmd-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="onboard-card cmd-card">
-        <input id="cmd-input" class="studio-in cmd-input" type="text" placeholder="Type a command or track name… (Esc to close)" autocomplete="off" spellcheck="false" />
+        <input id="cmd-input" class="studio-in cmd-input" type="text" placeholder="Type a command or track name…" autocomplete="off" spellcheck="false" />
         <div id="cmd-list" class="cmd-list"></div>
+        <div class="cmd-foot" aria-hidden="true">
+          <span><kbd class="cmd-kbd">↑</kbd> <kbd class="cmd-kbd">↓</kbd> Move</span>
+          <span><kbd class="cmd-kbd">Enter</kbd> Run</span>
+          <span><kbd class="cmd-kbd">Esc</kbd> Close</span>
+        </div>
       </div>
     </div>
 
@@ -1111,7 +1156,7 @@
       <div class="onboard-card update-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Switch Audio Source</div>
+            <div id="source-modal-title" class="spek-title">Switch Audio Source</div>
             <div id="source-modal-sub" class="spek-meta">Pick a different YouTube match for this track</div>
           </div>
           <button id="btn-source-close" type="button" class="win-btn" title="Close">×</button>
@@ -1230,6 +1275,7 @@
             </select>
           </div>
           <div id="usb-space" class="spek-meta"></div>
+          <p id="usb-fs-note" class="setting-note usb-fs-note hidden"></p>
           <p class="setting-note">Files are numbered in playlist order and your originals stay as they are. This is a plain folder, not a drive prepared by Rekordbox: beat grids and cue points are not copied.</p>
         </div>
         <div id="usb-progress" class="usb-progress hidden" role="status">

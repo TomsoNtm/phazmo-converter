@@ -25,6 +25,14 @@ const MIME: Record<string, string> = { mp3: "audio/mpeg", flac: "audio/flac", wa
 export const createAudioBlobUrl = (buf: ArrayBuffer, ext: string): string =>
   URL.createObjectURL(new Blob([buf], { type: MIME[ext] ?? "audio/mp4" }));
 
+/** Downloaded previews keep the format of their source, which only the first bytes tell. */
+export function previewBlobUrl(buf: ArrayBuffer): string {
+  const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+  const startsWith = (...bytes: number[]) => bytes.every((b, i) => head[i] === b);
+  const type = startsWith(0x1a, 0x45, 0xdf, 0xa3) ? "audio/webm" : startsWith(0x4f, 0x67, 0x67, 0x53) ? "audio/ogg" : "audio/mp4";
+  return URL.createObjectURL(new Blob([buf], { type }));
+}
+
 /** Waveform bars from 0 to 100, decoded here. Slower than the Rust command, which is asked first. */
 export async function decodePeaks(buf: ArrayBuffer, count: number): Promise<number[]> {
   const ac = new AudioContext();

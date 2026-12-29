@@ -391,6 +391,42 @@ pub fn read_source_link(path: &Path) -> Option<String> {
     read_source_info(path).link
 }
 
+pub fn link_in_comment(comment: &str) -> Option<&str> {
+    let link = comment.split(" | ").next()?.trim();
+    let is_link = link.starts_with("https://") || link.starts_with("http://");
+    (is_link && !link.contains(char::is_whitespace)).then_some(link)
+}
+
+/// Split a comment into what `build_track_comment` wrote and the user's own text after it.
+pub fn split_comment(comment: &str) -> (Vec<&str>, String) {
+    let parts: Vec<&str> = comment.split(" | ").collect();
+    let is_ours = |(i, part): (usize, &&str)| {
+        let part = part.trim();
+        (i == 0 && link_in_comment(part).is_some()) || part.starts_with("sc_id:") || part.starts_with(SOURCE_MARK)
+    };
+    let ours = parts.iter().enumerate().take_while(|p| is_ours((p.0, p.1))).count();
+    (parts[..ours].to_vec(), parts[ours..].join(" | "))
+}
+
+/// The comment with another text from the user. The link to the source always stays.
+pub fn comment_with_note(comment: &str, note: &str) -> String {
+    let (mut parts, _) = split_comment(comment);
+    let note = note.trim();
+    if !note.is_empty() {
+        parts.push(note);
+    }
+    parts.join(" | ")
+}
+
+pub fn read_comment(path: &Path) -> String {
+    let opened = open_tagged(path, ParseOptions::new().read_properties(false).read_cover_art(false));
+    let comment = opened.ok().and_then(|(file, _)| {
+        let tag = file.primary_tag().or_else(|| file.first_tag())?;
+        tag.comment().map(Cow::into_owned)
+    });
+    comment.unwrap_or_default()
+}
+
 #[derive(Debug, Default)]
 pub struct SourceInfo {
     pub link: Option<String>,
@@ -408,12 +444,8 @@ pub fn read_source_info(path: &Path) -> SourceInfo {
     let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) else {
         return SourceInfo::default();
     };
-    let link = tag.comment().and_then(|comment| {
-        let link = comment.split(" | ").next()?.trim();
-        let is_link = link.starts_with("https://") || link.starts_with("http://");
-        (is_link && !link.contains(char::is_whitespace)).then(|| link.to_string())
-    });
     let comment = tag.comment().unwrap_or_default().into_owned();
+    let link = link_in_comment(&comment).map(str::to_string);
     let part = |mark: &str| comment.split(" | ").skip(1).find_map(|p| p.trim().strip_prefix(mark)).map(str::to_string);
     SourceInfo {
         audio: part(SOURCE_MARK).filter(|u| u.starts_with("https://")),
@@ -1044,6 +1076,19 @@ pub mod tests {
             assert_eq!((left.bpm, left.initial_key), (None, None), "{name}");
             assert_eq!(left.title, "Second", "{name}");
         }
+    }
+
+    #[test]
+    fn a_note_in_the_comment_never_replaces_the_source() {
+        let source = "https://soundcloud.com/a/b | sc_id:12 | audio:https://youtu.be/x";
+        assert_eq!(comment_with_note(source, " my note "), format!("{source} | my note"));
+        let noted = format!("{source} | old | text");
+        assert_eq!(split_comment(&noted).1, "old | text");
+        assert_eq!(comment_with_note(&noted, "new"), format!("{source} | new"));
+        assert_eq!(comment_with_note(&noted, ""), source);
+        assert_eq!(comment_with_note("just mine", "other"), "other");
+        assert_eq!(split_comment("see https://a.b | x"), (vec![], "see https://a.b | x".to_string()));
+        assert_eq!(split_comment(""), (vec![], String::new()));
     }
 
     #[test]
