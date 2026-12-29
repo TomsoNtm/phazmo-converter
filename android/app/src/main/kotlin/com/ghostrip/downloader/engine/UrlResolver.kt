@@ -14,6 +14,25 @@ data class CatalogTrack(
     val durationSec: Double?,
 )
 
+/** One song of a Spotify playlist or album. */
+data class SpotifyEntry(
+    /** The Spotify track id. */
+    val id: String,
+    val track: CatalogTrack,
+)
+
+/** A Spotify playlist or album as far as the public embed page shows it. */
+data class SpotifyCollection(
+    val name: String,
+    val entries: List<SpotifyEntry>,
+    /** Rows on the embed page, which stops at [UrlResolver.SPOTIFY_EMBED_LIMIT]; also counts podcast episodes. */
+    val listedCount: Int,
+    /** Songs in the whole list, when it is known to be longer than what the embed page shows. */
+    val totalCount: Int? = null,
+    /** The list goes on after what the embed page shows, or may do so. */
+    val isCut: Boolean = false,
+)
+
 /** Playlist, album or artist link from a DRM catalog: it has no single matching song. */
 class CollectionLinkException : Exception("Playlist and album links are not supported")
 
@@ -21,6 +40,19 @@ object UrlResolver {
     private val urlRegex = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
     private val jsonLdRegex = Regex("""<script[^>]*application/ld\+json[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
     private val isoDurationRegex = Regex("""PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?""")
+    private val spotifyCollectionRegex = Regex(
+        """open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/)?(?:user/[^/]+/)?(playlist|album)/([A-Za-z0-9]+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val nextDataRegex = Regex("""<script id="__NEXT_DATA__" type="application/json">([\s\S]+?)</script>""")
+    private val songCountRegex = Regex("""·\s*(\d+)\s+(?:songs|items)\b""")
+
+    const val SPOTIFY_EMBED_LIMIT = 100
+
+    private const val PAGE_LIMIT = 150_000
+
+    /** A full embed page with 100 songs is already longer than [PAGE_LIMIT], and cut off JSON cannot be read. */
+    private const val EMBED_LIMIT = 4_000_000
 
     fun extractUrl(raw: String): String? {
         val match = urlRegex.find(raw.trim())?.value ?: return null
@@ -74,11 +106,7 @@ object UrlResolver {
      * 2) Fetch static SSR OpenGraph tags with curl/8.0 UA (browser UAs get JS shells on Spotify!).
      */
     fun readCatalogTrack(rawUrl: String): CatalogTrack? {
-        val expandedUrl = if (rawUrl.lowercase().contains("spotify.link/")) {
-            resolveRedirectUrl(rawUrl.trim())
-        } else {
-            rawUrl.trim()
-        }
+        val expandedUrl = expandShortLink(rawUrl)
         if (isCatalogCollectionUrl(expandedUrl)) throw CollectionLinkException()
         val cleanUrl = stripTracking(expandedUrl)
 
@@ -96,6 +124,56 @@ object UrlResolver {
         val html = fetchText(cleanUrl, userAgent = "curl/8.0").orEmpty()
         return parseCatalogHtml(html, fallbackTitle = oembedTitle)
     }
+
+    /** A spotify.link address says nothing about what it points at until the redirect is followed. */
+    fun expandShortLink(rawUrl: String): String =
+        if (rawUrl.lowercase().contains("spotify.link/")) resolveRedirectUrl(rawUrl.trim()) else rawUrl.trim()
+
+    /** "playlist" or "album" and its id, for a Spotify list this app can download. */
+    internal fun spotifyCollectionRef(url: String): Pair<String, String>? {
+        val match = spotifyCollectionRegex.find(url.substringBefore('?').substringBefore('#')) ?: return null
+        return match.groupValues[1].lowercase() to match.groupValues[2]
+    }
+
+    /** The songs of a Spotify list, read like the desktop app does. Null when Spotify does not answer with them. */
+    fun readSpotifyCollection(kind: String, id: String): SpotifyCollection? {
+        val embed = fetchText("https://open.spotify.com/embed/$kind/$id", userAgent = "curl/8.0", limit = EMBED_LIMIT)
+        val collection = parseSpotifyEmbed(embed.orEmpty()) ?: return null
+        if (collection.listedCount < SPOTIFY_EMBED_LIMIT) return collection
+        // Only the public page says how long the whole list is
+        val total = parseSpotifySongCount(fetchText("https://open.spotify.com/$kind/$id", userAgent = "curl/8.0").orEmpty())
+        return collection.copy(
+            totalCount = total?.takeIf { it > collection.listedCount },
+            isCut = total == null || total > collection.listedCount,
+        )
+    }
+
+    internal fun parseSpotifyEmbed(html: String): SpotifyCollection? {
+        val json = nextDataRegex.find(html)?.groupValues?.get(1) ?: return null
+        val entity = runCatching {
+            JSONObject(json).getJSONObject("props").getJSONObject("pageProps")
+                .getJSONObject("state").getJSONObject("data").getJSONObject("entity")
+        }.getOrNull() ?: return null
+        val rows = entity.optJSONArray("trackList") ?: return null
+        val listArtist = text(entity, "subtitle").orEmpty()
+        val entries = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }.mapNotNull { row ->
+            val uri = text(row, "uri") ?: return@mapNotNull null
+            // Podcast episodes have no song to look for
+            if (!uri.startsWith("spotify:track:")) return@mapNotNull null
+            val trackId = uri.removePrefix("spotify:track:").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val title = text(row, "title")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            // Spotify puts a no-break space between the artists
+            val artist = (text(row, "subtitle") ?: listArtist).replace('\u00a0', ' ').trim()
+            val seconds = row.optLong("duration").takeIf { it > 0 }?.let { it / 1000.0 }
+            SpotifyEntry(trackId, CatalogTrack(displayTitle(artist, title), artist, title, seconds))
+        }.distinctBy { it.id }
+        val name = (text(entity, "name") ?: text(entity, "title")).orEmpty().trim()
+        return SpotifyCollection(name.ifEmpty { "Spotify" }, entries, listedCount = rows.length())
+    }
+
+    internal fun parseSpotifySongCount(html: String): Int? =
+        extractMetaTag(html, "music:song_count")?.trim()?.toIntOrNull()
+            ?: extractMetaTag(html, "og:description")?.let { songCountRegex.find(it)?.groupValues?.get(1)?.toIntOrNull() }
 
     fun youtubeSearchUrl(query: String): String =
         "https://www.youtube.com/results?search_query=" + URLEncoder.encode(query, "UTF-8")
@@ -220,7 +298,7 @@ object UrlResolver {
         current
     }.getOrDefault(url)
 
-    private fun fetchText(url: String, userAgent: String): String? = runCatching {
+    private fun fetchText(url: String, userAgent: String, limit: Int = PAGE_LIMIT): String? = runCatching {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 8_000
@@ -231,7 +309,7 @@ object UrlResolver {
         }
         try {
             if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText().take(150_000) }
+                conn.inputStream.bufferedReader().use { it.readText().take(limit) }
             } else {
                 null
             }

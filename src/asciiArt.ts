@@ -6,9 +6,9 @@ type Rgb = readonly [number, number, number];
 const TEAL: Rgb = [95, 135, 135];
 const AMBER: Rgb = [231, 138, 83];
 const CREAM: Rgb = [255, 232, 214];
-const COLORS = [TEAL, AMBER, CREAM];
+export const COLORS = [TEAL, AMBER, CREAM];
 
-const MONO = `"Cascadia Mono", "Consolas", monospace`;
+export const MONO = `"Cascadia Mono", "Consolas", monospace`;
 
 interface GridLayout { cols: number; rows: number; cellW: number; cellH: number; left: number; top: number; font: string }
 
@@ -115,7 +115,7 @@ function drawAmbient(now: number) {
 }
 
 const discCanvas = $<HTMLCanvasElement>("ascii-cd-3d");
-const DISC_CHARS = " .:-=+*#%@";
+export const DISC_CHARS = " .:-=+*#%@";
 const discGrid = new CharGrid(DISC_CHARS);
 const RINGS = 20;
 const SPOKES = 72;
@@ -124,21 +124,69 @@ const spokes = Array.from({ length: SPOKES }, (_, i) => {
   return { angle, cos: Math.cos(angle), sin: Math.sin(angle) };
 });
 
+export const DISC_POINTS = (RINGS + 1) * SPOKES;
+/** How far from the hole (0) to the rim (1) a point of the disc lies. */
+export const discRing = (point: number) => Math.floor(point / SPOKES) / RINGS;
+
+// One phase for everything that shows the disc, so it never jumps when it moves between canvases
+let spin = 0;
+let speed = 0.42;
+let restSpeed = 0.42;
+let discMs = 0;
+let isDiscTaken = false;
+
+/** Moves the disc on to this moment. The first call of a frame counts, the next ones change nothing. */
+export function turnDisc(now: number, goal = isBoosted ? 7 : restSpeed) {
+  const dt = Math.min(0.05, Math.max(0, now - discMs) / 1000);
+  discMs = Math.max(discMs, now);
+  speed += (goal - speed) * (1 - Math.pow(0.94, dt * 60));
+  spin += speed * dt;
+}
+
+/** The deck transition draws the disc by itself until `returnDisc`. */
+export function takeDisc() {
+  isDiscTaken = true;
+  discCanvas.style.visibility = "hidden";
+}
+
+export function returnDisc() {
+  isDiscTaken = false;
+  showDisc();
+  discCanvas.style.visibility = "";
+}
+
+/** Draws the disc as it is now. A canvas that comes back to the screen would show its old picture for a moment. */
+export function showDisc() {
+  turnDisc(performance.now());
+  drawDisc();
+}
+
+export const discAngle = () => spin;
+
+export function kickDisc() {
+  speed = 7;
+}
+
+/** The disc on a grid of characters: brightness (0 for an empty cell) and point of every cell, and the place of every point. */
+interface DiscView { cols: number; rows: number; cellW: number; cellH: number; light: Float32Array; nearest: Int16Array; x: Float32Array; y: Float32Array }
+
+const pointX = new Float32Array(DISC_POINTS);
+const pointY = new Float32Array(DISC_POINTS);
+
+/** Size of a character of the disc, in screen pixels. */
+export const discCell = (dpr: number) => ({ cellW: 7.8 * dpr, cellH: 7.8 * dpr * 1.24 });
+
 /** A disc tilted in space: every point of it is projected with perspective, the nearest one in a cell wins. */
-function drawDisc(now: number, spin: number) {
-  const canvas = fitCanvas(discCanvas);
-  if (!canvas) return;
-  const { w, h, dpr } = canvas;
+export function projectDisc(w: number, h: number, dpr: number): DiscView {
+  const now = discMs;
   const tiltX = 0.88 + Math.sin(now * 0.00055) * 0.14;
   const tiltY = Math.sin(now * 0.0008) * 0.28;
   const cosX = Math.cos(tiltX), sinX = Math.sin(tiltX);
   const cosY = Math.cos(tiltY), sinY = Math.sin(tiltY);
   const scale = Math.min(w, h) * 0.44;
-  const cellW = 7.8 * dpr;
-  const cellH = cellW * 1.24;
+  const { cellW, cellH } = discCell(dpr);
   const cols = Math.ceil(w / cellW) + 1;
   const rows = Math.ceil(h / cellH) + 1;
-  discGrid.begin(canvas, { cols, rows, cellW, cellH, left: -cellW / 2, top: -cellH / 2, font: `600 ${Math.round(cellH * 0.9)}px ${MONO}` });
 
   // Iridescent rotating reflections
   const sheen = spokes.map(({ angle }) =>
@@ -146,6 +194,7 @@ function drawDisc(now: number, spin: number) {
     Math.pow(0.5 + 0.5 * Math.cos(2 * (angle + spin * 0.4 + 1.2)), 3.0) * 0.45 * 0.24);
   const depth = new Float32Array(cols * rows).fill(-Infinity);
   const light = new Float32Array(cols * rows);
+  const nearest = new Int16Array(cols * rows);
   for (let ring = 0; ring <= RINGS; ring++) {
     const r = 0.18 + (ring / RINGS) * 0.82; // 0.18 = center hole, 1.0 = outer edge
     const isRim = ring === RINGS || ring === 0;
@@ -159,23 +208,45 @@ function drawDisc(now: number, spin: number) {
       const col = Math.round((w * 0.5 + x0 * cosY * scale * persp) / cellW);
       const row = Math.round((h * 0.5 + (y0 * cosX - z1 * sinX) * scale * persp) / cellH);
       const cell = row * cols + col;
+      const point = ring * SPOKES + i;
+      pointX[point] = col * cellW;
+      pointY[point] = row * cellH;
       if (col < 0 || col >= cols || row < 0 || row >= rows || z <= depth[cell]) continue;
       let lum = 0.18 + sheen[i] + groove * 0.10;
       if (r < 0.34) lum *= 0.5;
       if (isRim) lum = Math.min(1, lum + 0.25);
       depth[cell] = z;
       light[cell] = lum;
+      nearest[cell] = point;
     }
   }
+  return { cols, rows, cellW, cellH, light, nearest, x: pointX, y: pointY };
+}
 
+/** Character, colour and alpha for a brightness. */
+function discLook(lum: number): [char: number, color: Rgb, alpha: number] {
+  const char = Math.min(DISC_CHARS.length - 1, Math.max(1, Math.floor(lum * (DISC_CHARS.length - 1))));
+  if (lum > 0.78) return [char, CREAM, 0.82 + lum * 0.18];
+  if (lum > 0.52) return [char, AMBER, 0.65 + lum * 0.30];
+  return [char, TEAL, 0.42 + lum * 0.48];
+}
+
+/** `partOf` tells about a point whether it is shown, or flashes because it has just landed. */
+export function drawDisc(target = discCanvas, partOf?: (point: number) => boolean | "flash"): DiscView | null {
+  const canvas = fitCanvas(target);
+  if (!canvas) return null;
+  const view = projectDisc(canvas.w, canvas.h, canvas.dpr);
+  const { cols, rows, cellW, cellH, light, nearest } = view;
+  discGrid.begin(canvas, { cols, rows, cellW, cellH, left: -cellW / 2, top: -cellH / 2, font: `600 ${Math.round(cellH * 0.9)}px ${MONO}` });
   light.forEach((lum, cell) => {
     if (lum === 0) return;
-    const char = Math.min(DISC_CHARS.length - 1, Math.max(1, Math.floor(lum * (DISC_CHARS.length - 1))));
-    if (lum > 0.78) discGrid.set(cell, char, CREAM, 0.82 + lum * 0.18);
-    else if (lum > 0.52) discGrid.set(cell, char, AMBER, 0.65 + lum * 0.30);
-    else discGrid.set(cell, char, TEAL, 0.42 + lum * 0.48);
+    const part = partOf ? partOf(nearest[cell]) : true;
+    const [char, color, alpha] = discLook(lum);
+    if (part === "flash") discGrid.set(cell, char, CREAM, 1);
+    else if (part) discGrid.set(cell, char, color, alpha);
   });
   discGrid.draw(canvas);
+  return view;
 }
 
 const eqCanvas = $<HTMLCanvasElement>("mini-eq-canvas");
@@ -238,7 +309,20 @@ interface AsciiArtHost {
 }
 
 let isWindowShown = true;
+let isStageShown = true;
+let isBoosted = false;
 let start = () => {};
+
+/** The Library and Settings tabs have no moving picture, and the pattern behind them stands still. */
+export function setAsciiStage(shown: boolean) {
+  isStageShown = shown;
+  start();
+}
+
+/** The CD of the empty deck spins up while a link loads, and slows down by itself after it. */
+export function boostSpin(on: boolean) {
+  isBoosted = on;
+}
 
 /** Nothing moves while the window is minimized or in the tray. */
 export function setWindowShown(shown: boolean) {
@@ -250,14 +334,22 @@ export function setWindowShown(shown: boolean) {
 export function startAsciiArt(host: AsciiArtHost) {
   const idleStage = $<HTMLDivElement>("idle-stage");
   const eqStrip = $<HTMLDivElement>("mini-cd-strip");
-  let spin = 0;
-  let speed = 0.42;
   let lastMs = 0;
   let ambientMs = -Infinity;
   let isRunning = false;
 
+  // Windows' "no animations" setting is not asked on purpose: the CD of the empty deck always spins
+  const isStill = () => document.hidden || !isWindowShown || !isStageShown;
+  /** One picture without movement, for a new size while nothing moves. */
+  const drawStill = () => {
+    if (isRunning || document.hidden || !isWindowShown) return;
+    drawAmbient(0);
+    if (idleStage.offsetParent !== null && !isDiscTaken) drawDisc();
+    if (!eqStrip.classList.contains("hidden") && eqStrip.offsetParent !== null) drawEqualizer(0, false, false, null);
+  };
+
   const frame = (now: number) => {
-    if (document.hidden || !isWindowShown) {
+    if (isStill()) {
       isRunning = false;
       return;
     }
@@ -265,20 +357,18 @@ export function startAsciiArt(host: AsciiArtHost) {
       requestAnimationFrame(frame);
       return;
     }
-    const dt = Math.min(0.05, (now - lastMs) / 1000);
     lastMs = now;
     const isPlaying = host.isPlaying();
     const isDownloading = host.isDownloading();
-    const targetSpeed = isDownloading ? 2.6 : isPlaying ? 1.15 : 0.42;
-    speed += (targetSpeed - speed) * (1 - Math.pow(0.94, dt * 60));
-    spin += speed * dt;
+    restSpeed = isDownloading ? 2.6 : isPlaying ? 1.15 : 0.42;
+    if (!isDiscTaken) turnDisc(now);
 
     if (now - ambientMs >= AMBIENT_MS) {
       ambientMs = now;
       drawAmbient(now);
     }
     const isIdle = !idleStage.classList.contains("hidden") && idleStage.offsetParent !== null;
-    if (isIdle) drawDisc(now, spin);
+    if (isIdle && !isDiscTaken) drawDisc();
     if (!eqStrip.classList.contains("hidden") && drawEqualizer(now, isDownloading, isPlaying, isPlaying ? host.spectrum() : null)) {
       requestAnimationFrame(frame);
     } else {
@@ -286,11 +376,14 @@ export function startAsciiArt(host: AsciiArtHost) {
     }
   };
   start = () => {
-    if (isRunning || document.hidden || !isWindowShown) return;
+    if (isRunning) return;
+    if (isStill()) return drawStill();
     isRunning = true;
     lastMs = performance.now();
     requestAnimationFrame(frame);
   };
   document.addEventListener("visibilitychange", start);
+  const resized = new ResizeObserver(drawStill);
+  [document.body, idleStage, eqStrip].forEach((el) => resized.observe(el));
   start();
 }

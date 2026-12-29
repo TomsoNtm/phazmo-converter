@@ -1,8 +1,9 @@
-use crate::downloader::ffmpeg::decode_mono;
+use crate::downloader::ffmpeg::{decode_mono, detect_ffmpeg};
+use crate::downloader::waveform::stream_mono;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +340,163 @@ pub async fn analyze_track_musical(
     tokio::task::spawn_blocking(move || analyze_pcm_musical(&samples, 11025.0)).await.map_err(|e| e.to_string())
 }
 
+/// A place worth a cue point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoCue {
+    pub name: String,
+    pub start_sec: f64,
+    pub num: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackStructure {
+    pub bpm: Option<f64>,
+    pub initial_key: Option<String>,
+    pub first_beat_sec: Option<f64>,
+    /// Up to the end of the track
+    pub beat_times_sec: Vec<f32>,
+    /// Intro, Drop and Outro; one that the track does not have is left out.
+    pub auto_cues: Vec<AutoCue>,
+}
+
+const STRUCTURE_RATE: u32 = 11025;
+
+/// Loudness of the bass (below 150 Hz) and of everything, ten times a second.
+#[derive(Default)]
+struct BassCurve {
+    bass: Vec<f32>,
+    full: Vec<f32>,
+    filter: (f32, f32),
+    sums: (f32, f32),
+    count: usize,
+}
+
+impl BassCurve {
+    const FRAME: usize = 1102;
+    const FRAME_SEC: f64 = Self::FRAME as f64 / STRUCTURE_RATE as f64;
+
+    fn push(&mut self, samples: &[f32]) {
+        let k = 1.0 - (-2.0 * PI * 150.0 / STRUCTURE_RATE as f32).exp();
+        for &s in samples {
+            self.filter.0 += k * (s - self.filter.0);
+            self.filter.1 += k * (self.filter.0 - self.filter.1);
+            self.sums.0 += self.filter.1 * self.filter.1;
+            self.sums.1 += s * s;
+            self.count += 1;
+            if self.count == Self::FRAME {
+                self.bass.push((self.sums.0 / Self::FRAME as f32).sqrt());
+                self.full.push((self.sums.1 / Self::FRAME as f32).sqrt());
+                (self.sums, self.count) = ((0.0, 0.0), 0);
+            }
+        }
+    }
+
+    /// Start of the drop and of the outro in seconds, accurate to one frame.
+    fn drop_and_outro(&self) -> (Option<f64>, Option<f64>) {
+        /// Frames looked at on each side of a change: about four seconds, two bars of most music
+        const SPAN: usize = 40;
+        let n = self.bass.len();
+        let loudest = self.full.iter().copied().fold(0.0, f32::max);
+        if n < 4 * SPAN || loudest < 1e-4 {
+            return (None, None);
+        }
+        let mut sums = vec![0.0f64];
+        for b in &self.bass {
+            sums.push(sums[sums.len() - 1] + *b as f64);
+        }
+        let mean = |from: usize, to: usize| ((sums[to] - sums[from]) / (to - from) as f64) as f32;
+
+        // Usual level of the loud parts
+        let mut levels: Vec<f32> = (0..=n - SPAN).map(|i| mean(i, i + SPAN)).collect();
+        levels.sort_by(f32::total_cmp);
+        let strong = levels[levels.len() * 9 / 10];
+        if strong < loudest * 0.02 {
+            return (None, None); // no bass worth the name
+        }
+        let audible = |v: &f32| *v > loudest * 0.02;
+        let opening = self.full.iter().position(audible).unwrap_or(0);
+        let ending = self.full.iter().rposition(audible).map_or(n, |i| i + 1);
+
+        // Drop: the bass was away for a while and then stays
+        let step = |i: usize| {
+            let (before, after) = (mean(i - SPAN, i), mean(i, i + SPAN));
+            (before < strong * 0.4 && after > strong * 0.7).then_some(after - before)
+        };
+        let drop = (opening + SPAN..=n - SPAN).find(|i| step(*i).is_some()).map(|first| {
+            let steps = (first..=n - SPAN).map_while(|i| step(i).map(|s| (i, s)));
+            let at = steps.max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map_or(first, |s| s.0);
+            // Between two kicks the change is spread out; the first strong frame near it is the hit
+            (at.saturating_sub(10)..at + 10).find(|i| self.bass[*i] > strong * 0.6).unwrap_or(at)
+        });
+
+        // Outro: the bass is gone for good, yet the track goes on for at least two seconds
+        let outro = self.bass.iter().rposition(|b| *b > strong * 0.5).map(|i| i + 1);
+        let outro = outro.filter(|i| *i >= n * 3 / 4 && i + 20 <= ending);
+
+        let seconds = |i: usize| i as f64 * Self::FRAME_SEC;
+        (drop.map(seconds), outro.map(seconds))
+    }
+}
+
+/// The beat within half a beat of `sec`, or `sec` itself where the grid does not reach.
+fn nearest_beat(beats: &[f32], bpm: f64, sec: f64) -> f64 {
+    // The change is somewhere inside its frame
+    let middle = sec + BassCurve::FRAME_SEC / 2.0;
+    let nearest = beats.iter().map(|b| *b as f64).min_by(|a, b| (a - middle).abs().total_cmp(&(b - middle).abs()));
+    nearest.filter(|b| bpm > 0.0 && (b - middle).abs() <= 30.0 / bpm + 0.001).unwrap_or(sec)
+}
+
+fn track_structure(head: &[f32], curve: &BassCurve, total_sec: f64) -> TrackStructure {
+    let mut found = analyze_pcm_musical(head, STRUCTURE_RATE as f32);
+    extend_beat_grid(&mut found.beat_times_sec, found.bpm, total_sec);
+    let beats = found.beat_times_sec;
+    // Rounded to milliseconds, so the f32 does not show up as 0.20000000298
+    let ms = |sec: f64| (sec * 1000.0).round() / 1000.0;
+    let first_beat_sec = beats.first().map(|b| ms(*b as f64));
+    let (drop, outro) = curve.drop_and_outro();
+    let snap = |sec: Option<f64>| sec.map(|s| ms(nearest_beat(&beats, found.bpm, s)));
+    let auto_cues = [("Intro", first_beat_sec), ("Drop", snap(drop)), ("Outro", snap(outro))]
+        .into_iter()
+        .zip(0..)
+        .filter_map(|((name, start), num)| Some(AutoCue { name: name.into(), start_sec: start?, num }))
+        .collect();
+    let has_sound = head.iter().any(|s| s.abs() > 1e-4);
+    TrackStructure {
+        bpm: Some(found.bpm).filter(|b| *b > 0.0),
+        initial_key: Some(found.key).filter(|_| has_sound),
+        first_beat_sec,
+        beat_times_sec: beats,
+        auto_cues,
+    }
+}
+
+/// Tempo, key, beat grid and cue points of a file. Tempo and key are the same as from `analyze_track_musical`.
+#[tauri::command]
+pub async fn analyze_track_structure(path: String) -> Result<TrackStructure, String> {
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return Err("Audio file not found.".into());
+    }
+    let ff = detect_ffmpeg().await.path.ok_or("FFmpeg not installed.")?;
+    let rate = STRUCTURE_RATE as usize;
+    let (mut head, mut curve, mut total) = (Vec::new(), BassCurve::default(), 0usize);
+    stream_mono(&ff, &path, STRUCTURE_RATE, |samples| {
+        let wanted = (90 * rate - head.len()).min(samples.len());
+        head.extend_from_slice(&samples[..wanted]);
+        curve.push(samples);
+        total += samples.len();
+    })
+    .await?;
+    if total < 3 * rate {
+        return Err("The file is too short to measure BPM and key.".into());
+    }
+    tokio::task::spawn_blocking(move || track_structure(&head, &curve, total as f64 / rate as f64))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Continue the constant-tempo beat grid past the analyzed 90 s up to the end of the track.
 pub fn extend_beat_grid(beats: &mut Vec<f32>, bpm: f64, total_sec: f64) {
     let Some(&first) = beats.first().filter(|_| bpm > 0.0) else { return };
@@ -427,6 +585,62 @@ pub fn append_wav_beat_markers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 120 BPM with the first beat at 0.2 s: hi-hats all the time, kick and bass only within `bass`.
+    fn arranged(secs: f64, bass: &[(f64, f64)]) -> TrackStructure {
+        let mut noise = Noise(7);
+        let pcm: Vec<f32> = (0..(secs * SR as f64) as usize)
+            .map(|i| {
+                let t = i as f64 / SR as f64;
+                let since = (t - 0.2).rem_euclid(0.5) as f32;
+                let hat = noise.next() * 0.15 * (-since * 60.0).exp();
+                let on = bass.iter().any(|(from, to)| (*from..*to).contains(&t));
+                let kick = if on { (2.0 * PI * 55.0 * since).sin() * 0.8 * (-since * 9.0).exp() } else { 0.0 };
+                hat + kick
+            })
+            .collect();
+        let mut curve = BassCurve::default();
+        pcm.chunks(1777).for_each(|c| curve.push(c));
+        track_structure(&pcm[..pcm.len().min(90 * SR as usize)], &curve, secs)
+    }
+
+    fn cue(found: &TrackStructure, name: &str) -> Option<(f64, i32)> {
+        found.auto_cues.iter().find(|c| c.name == name).map(|c| (c.start_sec, c.num))
+    }
+
+    #[test]
+    fn structure_finds_intro_drop_and_outro() {
+        let found = arranged(120.0, &[(16.2, 60.2), (70.2, 104.2)]);
+        assert!((found.bpm.unwrap() - 120.0).abs() < 0.1, "{:?}", found.bpm);
+        let near = |name: &str, sec: f64, num: i32| {
+            let (at, n) = cue(&found, name).unwrap_or_else(|| panic!("no {name}: {:?}", found.auto_cues));
+            assert!((at - sec).abs() < 0.06 && n == num, "{name} at {at}, not {sec}");
+        };
+        near("Intro", 0.2, 0);
+        near("Drop", 16.2, 1);
+        near("Outro", 104.2, 2);
+        assert_eq!(found.first_beat_sec, cue(&found, "Intro").map(|c| c.0));
+        assert!(*found.beat_times_sec.last().unwrap() > 119.0);
+    }
+
+    #[test]
+    fn structure_leaves_out_what_is_not_there() {
+        // Bass from the first to the last second: the drop is the return after the break
+        let found = arranged(100.0, &[(0.0, 40.2), (56.2, 100.0)]);
+        assert!((cue(&found, "Drop").unwrap().0 - 56.2).abs() < 0.06, "{:?}", found.auto_cues);
+        assert_eq!(cue(&found, "Outro"), None);
+        let steady = arranged(60.0, &[(0.0, 60.0)]);
+        assert_eq!(steady.auto_cues.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Intro"]);
+        let hats = arranged(60.0, &[]);
+        assert_eq!(cue(&hats, "Drop").or(cue(&hats, "Outro")), None);
+
+        let mut curve = BassCurve::default();
+        let silence = vec![0.0; 40 * SR as usize];
+        curve.push(&silence);
+        let json = serde_json::to_value(track_structure(&silence, &curve, 40.0)).unwrap();
+        let nothing = serde_json::json!({"bpm": null, "initialKey": null, "firstBeatSec": null, "beatTimesSec": [], "autoCues": []});
+        assert_eq!(json, nothing);
+    }
 
     #[test]
     fn test_bpm_and_key_detection_on_synth_120bpm_a_minor() {

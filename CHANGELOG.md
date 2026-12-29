@@ -5,6 +5,56 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+A major studio upgrade: 3-band spectral waveforms, synced lyrics, song search by name, DJ Set Architect & Rekordbox beatgrid/cues, Centrifuge ASCII deck transitions, Beam 2.0, tougher YouTube engine resilience, and Spotify playlists on Android.
+
+### Added
+
+**Deck, Waveform & Visuals**
+- **3-band Spectral Waveform**: low (teal), mid (amber), and high (cream) frequency bands with RMS core, up to 8× zoom with interactive zoom-pan bar, draggable Fade In / Fade Out handles, and bottom-aligned time HUD.
+- **ASCII Cover Morph & Centrifuge Deck Transitions**: the ASCII CD spins up on analyze, morphs into a color ASCII mosaic of the real cover art, and sweeps the whole Signal & Trim Deck in a 60 fps Centrifuge transition on Load and Clear.
+- **Resting EQ Silhouette**: idle equalizer strip displays the 28-bar spectral silhouette of the loaded track and hands off smoothly to the live FFT visualizer on playback.
+- **Signal Path & Live A/B Normalization**: shows exact source-to-export path (stream copy vs re-encode), `kHz · LUFS` pill, `FAKE LOSSLESS` warning, and live `-14 LUFS` A/B preview toggle.
+- **Quick Trim Parity**: audible fade curves, Loop (`L`), and direct `START` / `END` time editing in the Quick Trim window.
+
+**Everyday Workflow & Player**
+- **Search by song name**: type a song title directly into the URL bar to pick from YouTube results with instant candidate audio preview (`Play`) and duration delta badges.
+- **Paste & Quick Download**: dedicated Paste button and 1-click `Quick Download` alongside `Analyze`.
+- **Synced Lyrics (`.lrc`)**: built-in Lyrics panel in the bottom player with live line highlighting, click-to-seek, on-demand LRCLIB fetch, and automatic `.lrc` sidecar rename/delete.
+- **Continuous Playback & Up Next**: browsing other folders no longer stops the current album; added `Play Next`, `Add to Up Next`, and `Continue Listening` resume after restart.
+- **Library Upgrade**: dense studio table with Compact mode, sticky filter bar, clickable breadcrumbs, folder tiles, and live folder summary (`tracks · duration · size`).
+- **Command Palette & Recent**: grouped `Ctrl+K` palette with match highlighting, plus a `Recent` sources strip on the empty deck.
+
+**DJ Tools (optional toggle in Settings)**
+- **Beatgrid, Snap & Hot Cues**: 4/8/16-bar loop selection, `S` beat snap, and `1`–`4` Hot Cues on the deck waveform.
+- **Set Architect ("Auto-Flow")**: automatic harmonic/tempo ordering (Warm-up, Peak-time, Harmonic Flow) with 8-second crossfade `Audition` preview and direct export to USB or Rekordbox.
+- **Rekordbox XML 2.0**: exports beatgrid `<TEMPO>` and Hot/Memory `<POSITION_MARK>` cues.
+
+**Phazmo Beam 2.0**
+- **Browser audio player (`?inline=1`)** and streaming **`/all.zip`** (ZIP64, iPhone-friendly) directly from the phone web UI.
+- **Only New filter** (`beam_sent.json`) and **Reverse Beam** (`POST /api/beam-in`) to send links from phone to PC.
+
+**Android**
+- **Spotify playlists & albums** (up to 100 tracks) with resumable queue.
+- **Android 15+ FGS & `WAITING_NETWORK`**: automatic pause/resume on network drops or service limits, plus instant Beam cancel.
+- **Continuous In-App Player** with queue playback and headphone-unplug auto-pause.
+- **R8 minification & resource shrinking**: arm64 APK reduced from ~62 MB to ~53 MB.
+
+### Improved
+- **YouTube resilience**: `TierHealth` circuit breaker skips failing Python tiers during 403 storms, separated `meta_pool` / `dl_pool`, 250 ms live progress, dynamic `client_config` from `yt_dlp.zip`, single-flight `visitorData`, `Retry-After` handling, per-range chunk retries, and `yt-dlp update recommended` banner.
+- **M4A stream copy**: downloads YouTube AAC (`itag 140`) without re-encoding when no trim/fade/normalization is applied.
+- **Audio DSP & completeness**: `loudnorm` (`dual_mono=true`) now runs before `afade` to prevent fade pumping; FFmpeg verifies output duration and retries truncated downloads.
+- **Matching & performance**: Deezer and iTunes sample fallbacks, classical/album scoring, `FILE_ATTRIBUTE_TEMPORARY` temp files, batch artwork cache, and early `cpu_permit` release.
+- **AcoustID 2027 readiness**: registered Phazmo application key and added optional user API key field in Settings with iTunes fallback.
+- **Security**: strict Content Security Policy (CSP) enabled in `tauri.conf.json`; Beam enforces PIN before `connected`, adds 30 s transfer timeout, cancels active transfers on stop, and removes wildcard CORS.
+- **Library & Tagging**: `Genre` and `Comment` in Tag Editor (preserving source links), smarter `Keep Best` (never picks stream-transcoded FLAC/WAV over native M4A/OPUS), and NTFS/exFAT warning in `Copy to USB`.
+
+### Fixed
+- Pressing `Esc`, `Cancel`, or clicking the backdrop in Onboarding no longer saves partial settings.
+- `Hide >10m` now deselects hidden playlist items with Undo support.
+- Fixed Settings tab collapsing on wide screens and removed the ASCII CD phase jump after `Clear`.
+
 ## [0.6.5] - 2026-12-28
 
 The biggest update so far: a faster and tougher download engine, songs matched by sound, a queue that survives anything, new tools for DJs and a rebuilt Android app.

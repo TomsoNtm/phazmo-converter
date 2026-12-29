@@ -4,15 +4,15 @@
 use crate::downloader::engine::detect_downloaded_codec;
 use crate::downloader::ffmpeg::{background_ffmpeg, build_audio_filters, detect_ffmpeg, effective_trim, plain_wav_header, process_audio, FfmpegError};
 use crate::downloader::metadata::{
-    carry_over_id3v2, edit_tags, format_for_ext, musical_tags, open_tagged, read_existing_tags, read_source_info, update_metadata,
-    ExistingTags, TagEdit,
+    carry_over_id3v2, comment_with_note, edit_tags, format_for_ext, link_in_comment, musical_tags, open_tagged, read_comment,
+    read_existing_tags, read_source_info, split_comment, update_metadata, ExistingTags, MetadataError, TagEdit,
 };
 use crate::downloader::musical_key;
 use crate::downloader::workfiles::{publish, work_path};
 use crate::models::{AudioFormat, AudioQuality, StreamCodec};
 use crate::soundcloud::api::sanitize_filename;
 use crate::temp_files::TempFile;
-use crate::{audio_undo, data_url, path_ext_lower, preview, tag_journal, AppState};
+use crate::{audio_undo, data_url, library, path_ext_lower, preview, tag_journal, AppState};
 use std::path::{Path, PathBuf};
 use tauri::State;
 
@@ -35,6 +35,11 @@ pub struct EditableFileTags {
     artist: String,
     album: String,
     year: Option<u32>,
+    genre: String,
+    /// The user's own part of the comment
+    comment: String,
+    /// Page the file came from. It shares the comment tag and cannot be edited.
+    source_link: Option<String>,
     bpm: Option<f64>,
     /// Shown form, for example `8A (Am)`
     initial_key: Option<String>,
@@ -54,6 +59,9 @@ pub async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
             artist: String::new(),
             album: String::new(),
             year: None,
+            genre: String::new(),
+            comment: String::new(),
+            source_link: None,
             bpm: None,
             initial_key: None,
             artwork_data_url: None,
@@ -66,6 +74,10 @@ pub async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
         found.artist = tag.artist().unwrap_or_default().into_owned();
         found.album = tag.album().unwrap_or_default().into_owned();
         found.year = tag.year();
+        found.genre = tag.genre().unwrap_or_default().into_owned();
+        let comment = tag.comment().unwrap_or_default();
+        found.comment = split_comment(&comment).1;
+        found.source_link = link_in_comment(&comment).map(str::to_string);
         let (bpm, key) = musical_tags(tag, mp4_tempo);
         (found.bpm, found.initial_key) = (bpm, key.map(|k| musical_key::label(&k)));
         let cover = tag.pictures().first().filter(|pic| (1..=MAX_COVER_BYTES).contains(&pic.data().len()));
@@ -92,6 +104,8 @@ pub async fn save_file_tags(
     artist: String,
     album: Option<String>,
     year: Option<u32>,
+    genre: Option<String>,
+    comment: Option<String>,
     custom_cover_path: Option<String>,
     new_filename: Option<String>,
 ) -> Result<String, String> {
@@ -117,7 +131,13 @@ pub async fn save_file_tags(
         track.artist = artist.trim().to_string();
         track.album = album.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
         track.year = year;
+        if let Some(genre) = genre {
+            track.genre = Some(genre.trim().to_string());
+        }
         update_metadata(&file, &track, artwork.as_deref()).map_err(|e| e.to_string())?;
+        if let Some(note) = comment {
+            save_note(&file, &note).map_err(|e| e.to_string())?;
+        }
         match new_filename {
             Some(name) => rename(file, &sanitize_filename(name.trim()), &ext),
             None => Ok(file),
@@ -127,6 +147,15 @@ pub async fn save_file_tags(
     let final_path = final_path.to_string_lossy().to_string();
     state.forget_library_entries(&[path, final_path.clone()]).await;
     Ok(final_path)
+}
+
+/// Change the user's part of the comment. The link that Sync and Switch Source need stays.
+fn save_note(file: &Path, note: &str) -> Result<(), MetadataError> {
+    let old = read_comment(file);
+    if split_comment(&old).1.trim() == note.trim() {
+        return Ok(());
+    }
+    edit_tags(file, &TagEdit { comment: Some(comment_with_note(&old, note)), ..Default::default() })
 }
 
 /// Rename a file in its folder; ` (2)` and so on when another file has the name.
@@ -150,6 +179,7 @@ fn rename(file: PathBuf, new_stem: &str, ext: &str) -> Result<PathBuf, String> {
         tag_journal::files_moved(&tag_journal::app_dir(), "", &moved);
     }
     audio_undo::files_moved(&moved);
+    library::move_lyrics(&moved);
     Ok(target)
 }
 
@@ -386,6 +416,7 @@ pub async fn replace_library_audio(state: State<'_, AppState>, path: String, url
         // BPM and key belong to the old recording
         (existing.track.bpm, existing.track.initial_key) = (None, None);
         let info = read_source_info(&src);
+        let note = split_comment(&read_comment(&src)).1;
         if let Some(link) = info.link {
             existing.track.permalink_url = link;
             existing.track.id = info.sc_id.unwrap_or(0);
@@ -396,6 +427,7 @@ pub async fn replace_library_audio(state: State<'_, AppState>, path: String, url
                 carry_over_id3v2(&src, work.path())?;
             }
             update_metadata(work.path(), &existing.track, existing.artwork.as_deref())?;
+            save_note(work.path(), &note)?;
             let no_values = TagEdit { bpm: Some(0.0), initial_key: Some(String::new()), ..Default::default() };
             edit_tags(work.path(), &no_values)
         };
@@ -431,6 +463,53 @@ mod tests {
         assert_eq!(rename(file("Other (2).mp3"), "Other", "mp3").unwrap(), file("Other (2).mp3"));
         assert_eq!(std::fs::read(file("Other.mp3")).unwrap(), b"Other.mp3");
     }
+
+    #[test]
+    fn lyrics_follow_a_renamed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        for name in ["a.mp3", "a.lrc", "b.lrc", "two.mp3", "two.flac", "two.lrc"] {
+            std::fs::write(file(name), name).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(file(name)).ok();
+        let path = rename(file("a.mp3"), "A", "mp3").unwrap();
+        let path = rename(path, "new", "mp3").unwrap();
+        assert_eq!((read("new.lrc"), read("a.lrc")), (Some("a.lrc".into()), None));
+        // Lyrics of another song are never replaced
+        rename(path, "b", "mp3").unwrap();
+        assert_eq!((read("b.lrc"), read("new.lrc")), (Some("b.lrc".into()), Some("a.lrc".into())));
+        // Another format of the same song still needs its lyrics
+        rename(file("two.mp3"), "three", "mp3").unwrap();
+        assert_eq!((read("three.lrc"), read("two.lrc")), (Some("two.lrc".into()), Some("two.lrc".into())));
+        // A batch where one song takes the old name of another
+        for name in ["c.mp3", "d.mp3", "c.lrc", "d.lrc"] {
+            std::fs::write(file(name), name).unwrap();
+        }
+        std::fs::rename(file("d.mp3"), file("e.mp3")).unwrap();
+        std::fs::rename(file("c.mp3"), file("d.mp3")).unwrap();
+        library::move_lyrics(&[(file("c.mp3"), file("d.mp3")), (file("d.mp3"), file("e.mp3"))]);
+        assert_eq!((read("d.lrc"), read("e.lrc"), read("c.lrc")), (Some("c.lrc".into()), Some("d.lrc".into()), None));
+    }
+
+    #[test]
+    fn a_note_is_saved_next_to_the_source_link() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, codec) in [("a.mp3", "libmp3lame"), ("a.m4a", "aac"), ("a.flac", "flac")] {
+            let path = dir.path().join(name);
+            if !make_sine(&path, &["-c:a", codec]) {
+                return; // no FFmpeg here
+            }
+            let source = "https://soundcloud.com/a/b | sc_id:7";
+            edit_tags(&path, &TagEdit { comment: Some(source.into()), ..Default::default() }).unwrap();
+            save_note(&path, "peak time").unwrap();
+            assert_eq!(read_comment(&path), format!("{source} | peak time"), "{name}");
+            let info = read_source_info(&path);
+            assert_eq!((info.link.as_deref(), info.sc_id), (Some("https://soundcloud.com/a/b"), Some(7)), "{name}");
+            save_note(&path, "").unwrap();
+            assert_eq!(read_comment(&path), source, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn edited_audio_keeps_its_format() {
         use lofty::prelude::*;

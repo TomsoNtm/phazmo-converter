@@ -7,6 +7,16 @@ pub fn temp_dir() -> PathBuf {
     std::env::temp_dir().join("sounddrop_tmp")
 }
 
+/// A new empty file for audio that is needed for some seconds only. Windows then keeps it in memory while there is
+/// room, instead of writing every downloaded song to the SSD twice.
+pub async fn create_scratch(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(target_os = "windows")]
+    options.attributes(0x100); // FILE_ATTRIBUTE_TEMPORARY
+    options.open(path).await
+}
+
 /// A temp or work file that is deleted when it goes out of scope, unless it was moved to its final place before.
 /// Cleanup of old files leaves it alone.
 pub struct TempFile(InUse);
@@ -70,6 +80,22 @@ mod tests {
         drop(work);
         TempFile::new(kept.clone()).keep();
         assert!(!left.exists() && dir.path().join("song").exists() && kept.exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_scratch_file_is_marked_as_temporary() {
+        use std::os::windows::fs::MetadataExt;
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.raw");
+        for text in ["longer", "new"] {
+            let mut file = create_scratch(&path).await.unwrap();
+            file.write_all(text.as_bytes()).await.unwrap();
+            file.flush().await.unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_ne!(std::fs::metadata(&path).unwrap().file_attributes() & 0x100, 0);
     }
 
     #[cfg(target_os = "windows")]

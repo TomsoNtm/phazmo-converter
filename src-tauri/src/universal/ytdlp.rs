@@ -36,6 +36,15 @@ pub fn local_ytdlp_path() -> PathBuf {
         })
 }
 
+/// A hidden yt-dlp that ends together with its task. Its output is UTF-8, whatever the code page of Windows.
+fn ytdlp_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8").kill_on_drop(true);
+    cmd
+}
+
 /// Serializes yt-dlp downloads and remembers when the last one failed.
 static YTDLP_DL_LOCK: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
 const UPDATE_COOLDOWN: Duration = Duration::from_secs(600);
@@ -89,12 +98,7 @@ pub async fn ensure_ytdlp(http: &Client) -> Result<String, String> {
     }
 
     // Fallback to system PATH only if offline
-    let mut probe = Command::new("yt-dlp");
-    probe.arg("--version");
-    #[cfg(target_os = "windows")]
-    probe.creation_flags(CREATE_NO_WINDOW);
-    probe.kill_on_drop(true);
-    if let Ok(out) = probe.output().await {
+    if let Ok(out) = ytdlp_command("yt-dlp").arg("--version").output().await {
         if out.status.success() {
             return Ok("yt-dlp".into());
         }
@@ -110,12 +114,7 @@ pub async fn get_ytdlp_version() -> Option<String> {
     } else {
         "yt-dlp".to_string()
     };
-    let mut cmd = Command::new(&bin);
-    cmd.arg("--version");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.kill_on_drop(true);
-    let out = cmd.output().await.ok()?;
+    let out = ytdlp_command(&bin).arg("--version").output().await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -127,7 +126,53 @@ pub async fn force_update_ytdlp(http: &Client) -> Result<String, String> {
     let mut last_failure = YTDLP_DL_LOCK.lock().await;
     install_ytdlp(http, checksum::YTDLP_RELEASE, &local_ytdlp_path()).await?;
     *last_failure = None;
+    *extractor_errors() = ExtractorErrors::new();
     Ok(get_ytdlp_version().await.unwrap_or_else(|| "latest".into()))
+}
+
+/// In an error message when a newer yt-dlp is likely to help; the queue looks for it to offer the update.
+pub const UPDATE_RECOMMENDED: &str = "yt-dlp update recommended";
+/// Failures this far apart are not one series.
+const SERIES_GAP: Duration = Duration::from_secs(600);
+
+/// YouTube videos in a row that yt-dlp could not get for a reason that an outdated yt-dlp causes.
+struct ExtractorErrors {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl ExtractorErrors {
+    const fn new() -> Self {
+        Self { count: 0, last: None }
+    }
+
+    /// Adds the marker to `error` when the series says so. A broken "nsig" challenge needs no series; a refusal
+    /// or a missing format may be about one video or a bad moment.
+    fn mark(&mut self, error: String) -> String {
+        let low = error.to_ascii_lowercase();
+        let is_nsig = low.contains("nsig");
+        let is_extractor = is_nsig
+            || ["requested format is not available", "http error 403", "403: forbidden"].iter().any(|s| low.contains(s));
+        if !is_extractor {
+            return error;
+        }
+        if self.last.is_none_or(|t| t.elapsed() > SERIES_GAP) {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = Some(Instant::now());
+        if is_nsig || self.count >= 3 {
+            format!("{error} ({UPDATE_RECOMMENDED})")
+        } else {
+            error
+        }
+    }
+}
+
+static EXTRACTOR_ERRORS: std::sync::Mutex<ExtractorErrors> = std::sync::Mutex::new(ExtractorErrors::new());
+
+fn extractor_errors() -> std::sync::MutexGuard<'static, ExtractorErrors> {
+    EXTRACTOR_ERRORS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn is_soundcloud_url(raw: &str) -> bool {
@@ -159,7 +204,7 @@ pub(super) fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
 
 use unicode_normalization::UnicodeNormalization;
 
-fn strip_diacritics_lower(s: &str) -> String {
+pub(super) fn strip_diacritics_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.nfkd() {
         let c = match ch {
@@ -177,7 +222,7 @@ fn strip_diacritics_lower(s: &str) -> String {
 
 /// Artist names of "A, B & C x D" (split on `,`, `&`, `;`, or word-bounded ` x ` / ` × ` —
 /// NEVER on bare `'x'` which breaks "Max", "Alex G", "xxxtentacion"!)
-fn split_artists(artist: &str) -> Vec<String> {
+pub(super) fn split_artists(artist: &str) -> Vec<String> {
     static ARTIST_SPLIT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     ARTIST_SPLIT_RE
         .get_or_init(|| regex::Regex::new(r"(?i)\s*[,&;]\s*|\s+[x×]\s+").unwrap())
@@ -188,7 +233,7 @@ fn split_artists(artist: &str) -> Vec<String> {
 }
 
 /// Spaces do not count: "U96" is "U 96".
-fn contains_name(haystack: &str, name: &str) -> bool {
+pub(super) fn contains_name(haystack: &str, name: &str) -> bool {
     haystack.contains(name) || (name.len() >= 3 && haystack.replace(' ', "").contains(&name.replace(' ', "")))
 }
 
@@ -246,6 +291,8 @@ pub fn score_yt_music_candidate(
 
     let title = strip_diacritics_lower(title_raw);
     let uploader = strip_diacritics_lower(uploader_raw);
+    // YouTube Music names everybody who plays on a song, `uploader` is only the first of them
+    let artists = strip_diacritics_lower(entry["artists"].as_str().unwrap_or(""));
     let desc = desc_raw.to_lowercase();
 
     let tgt_title = strip_diacritics_lower(target_title);
@@ -280,7 +327,7 @@ pub fn score_yt_music_candidate(
         } else if contains_name(&uploader, part) {
             score += 90;
             artist_matched = true;
-        } else if contains_name(&title, part) {
+        } else if contains_name(&title, part) || contains_name(&artists, part) {
             score += 45;
             artist_matched = true;
         }
@@ -430,6 +477,29 @@ pub fn score_yt_music_candidate(
     score
 }
 
+/// Tells equally good uploads of one song apart by the album they are from. Another album says nothing: the
+/// same recording is also on compilations and deluxe editions.
+fn album_points(entry: &Value, album: Option<&str>) -> i32 {
+    let found = strip_diacritics_lower(entry["album"].as_str().unwrap_or(""));
+    let wanted = strip_diacritics_lower(album.unwrap_or(""));
+    if found.is_empty() || wanted.is_empty() {
+        0
+    } else if found == wanted {
+        40
+    } else if format!(" {found} ").contains(&format!(" {wanted} ")) || format!(" {wanted} ").contains(&format!(" {found} ")) {
+        25
+    } else {
+        0
+    }
+}
+
+/// One of these musicians plays on the upload.
+fn has_performer(entry: &Value, performers: &[String]) -> bool {
+    let named = ["title", "uploader", "channel", "artists", "description"].iter().filter_map(|k| entry[*k].as_str());
+    let named = strip_diacritics_lower(&named.collect::<Vec<_>>().join(" "));
+    performers.iter().any(|p| contains_name(&named, p))
+}
+
 /// Extract the primary (first) artist from a multi-artist string like "ak47liltwan, gustaw muszla, benzoplaymaker".
 pub fn extract_primary_artist(artist: &str) -> String {
     artist
@@ -467,10 +537,7 @@ async fn search_with_ytdlp(http: &Client, daemon: Option<&WarmYtDlpDaemon>, quer
 }
 
 async fn run_ytdlp_flat_search(ytdlp: &str, query: &str) -> Option<Vec<Value>> {
-    let mut cmd = Command::new(ytdlp);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.kill_on_drop(true);
+    let mut cmd = ytdlp_command(ytdlp);
     cmd.args([
         "--flat-playlist",
         "--dump-single-json",
@@ -529,6 +596,21 @@ fn collect_ytm_songs(val: &Value, out: &mut Vec<Value>) {
                         })
                         .unwrap_or_default();
 
+                    // Names of the artists and the album are links to their pages
+                    let linked = |prefix: &str| -> Vec<&str> {
+                        cols.and_then(|c| c.get(1))
+                            .and_then(|c| c["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter(|r| {
+                                let page = r["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str();
+                                page.is_some_and(|id| id.starts_with(prefix))
+                            })
+                            .filter_map(|r| r["text"].as_str())
+                            .collect()
+                    };
+                    let (artists, album) = (linked("UC").join(", "), linked("MPRE").first().copied());
+
                     let duration = sub_runs.iter().rev().find_map(|s| parse_mmss_to_sec(s));
                     // Skip leading YT Music type labels ("Utwór", "Song", "Wideo", "Video", "Teledysk")
                     // so the real artist is extracted instead of the type label!
@@ -549,6 +631,8 @@ fn collect_ytm_songs(val: &Value, out: &mut Vec<Value>) {
                             "id": vid,
                             "title": title,
                             "uploader": uploader,
+                            "artists": artists,
+                            "album": album,
                             "duration": duration,
                             "webpage_url": format!("https://music.youtube.com/watch?v={}", vid),
                             "is_ytm_song": true
@@ -869,37 +953,55 @@ async fn find_best_audio_source(
     artist: &str,
     title: &str,
     expected_dur_sec: Option<f64>,
+    album: Option<&str>,
     exclude: &[String],
 ) -> Result<(Value, i32, &'static str), String> {
     let excluded = |e: &Value| {
         ["id", "webpage_url", "url"].iter().filter_map(|k| e[*k].as_str()).any(|v| exclude.iter().any(|x| x == v))
     };
+    // Everybody has recorded the famous classical pieces, so there the musicians decide
+    let performers = catalog::classical_performers(artist, title);
+    let is_performance = |e: &Value| performers.as_ref().is_none_or(|p| has_performer(e, p));
     type Found = (Value, i32, &'static str);
     let mut best: Option<Found> = None;
     let consider = |best: &mut Option<Found>, entries: Vec<Value>, source: &'static str| {
         for entry in entries.into_iter().filter(|e| !excluded(e)) {
-            let score = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
+            let mut score = score_yt_music_candidate(&entry, artist, title, expected_dur_sec);
+            // These only choose between uploads of the right piece
+            if score >= 40 {
+                score += album_points(&entry, album);
+                score += if performers.is_some() && is_performance(&entry) { 90 } else { 0 };
+            }
             if best.as_ref().is_none_or(|b| score > b.1) {
                 *best = Some((entry, score, source));
             }
         }
     };
-    let is_sure = |(entry, score, _): &Found, needed: i32| *score >= needed && is_right_length(entry, expected_dur_sec);
+    let is_sure = |(entry, score, _): &Found, needed: i32| {
+        *score >= needed && is_right_length(entry, expected_dur_sec) && is_performance(entry)
+    };
 
     let primary = extract_primary_artist(artist);
     let all_artists = artist.replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
     let is_artist_known = !primary.is_empty() && primary.to_lowercase() != "unknown artist";
     let main_query = if is_artist_known { format!("{} {}", primary, title) } else { title.to_string() };
 
+    let full_query = performers.as_ref().map(|performers| {
+        let first = strip_diacritics_lower(&primary);
+        let others: Vec<&str> = performers.iter().filter(|p| **p != first).take(2).map(String::as_str).collect();
+        format!("{main_query} {}", others.join(" "))
+    });
+
     // Tier 0: Direct YouTube Music official Songs search (~0.35s, zero yt-dlp startup!)
-    consider(&mut best, search_ytmusic_songs(http, &main_query).await, "YouTube");
+    let songs = search_ytmusic_songs(http, full_query.as_ref().unwrap_or(&main_query)).await;
+    consider(&mut best, songs, "YouTube");
     if let Some(found) = best.take_if(|b| is_sure(b, 200)) {
         return Ok(found);
     }
 
     trace::event("search_html", json!({ "best_so_far": best.as_ref().map(|b| b.1) }));
     // Tier 0.5: YouTube search without yt-dlp. "topic" favours the official art tracks but can hide small artists.
-    for query in [format!("{} topic", main_query), main_query.clone()] {
+    for query in [full_query.unwrap_or_else(|| format!("{} topic", main_query)), main_query.clone()] {
         let Some(entries) = search_youtube(http, &query).await else { break };
         consider(&mut best, entries, "YouTube");
         // A copy on a stranger's channel only wins when the second query finds no official upload
@@ -1000,8 +1102,9 @@ async fn resolve_catalog_via_youtube(
         .find_map(|p| if p.len() == 4 { p.parse::<u32>().ok() } else { None });
 
     // 3. Multi-source cascade search (YT Music Songs -> YouTube -> SoundCloud backup)
+    let known_album = album.as_deref().filter(|a| *a != og_title);
     let (best_entry, _best_score, source_name) =
-        find_best_audio_source(http, None, &artist, &og_title, expected_dur_sec, &[]).await?;
+        find_best_audio_source(http, None, &artist, &og_title, expected_dur_sec, known_album, &[]).await?;
 
     let mut track = parse_ytdlp_track(
         &best_entry,
@@ -1053,6 +1156,9 @@ async fn resolve_catalog_via_youtube(
     })
 }
 
+/// Label of a classical piece played by somebody else.
+pub(super) const OTHER_PERFORMER: &str = "other performer";
+
 /// What a listener would question about a chosen recording: `(labels, probably wrong)`.
 fn review_match(entry: &Value, artist: &str, title: &str, expected_sec: Option<f64>, score: i32) -> (Vec<String>, bool) {
     let found_title = entry["title"].as_str().unwrap_or("");
@@ -1088,6 +1194,10 @@ fn review_match(entry: &Value, artist: &str, title: &str, expected_sec: Option<f
     if !artists.is_empty() && uploader != "release topic" && !artists.iter().any(known) {
         reasons.push("other channel".into());
     }
+    // The composer's name fits every recording of a classical piece
+    if catalog::classical_performers(artist, title).is_some_and(|performers| !has_performer(entry, &performers)) {
+        reasons.push(OTHER_PERFORMER.into());
+    }
 
     // "Song 2" for "Song"; a year or a number from the artist's name says nothing
     let explained = format!("{norm_wanted} {} {uploader}", strip_diacritics_lower(artist));
@@ -1117,6 +1227,17 @@ pub async fn resolve_ytmatch_url(
     spec: &str,
     dead: &[String],
 ) -> Result<SourceMatch, String> {
+    resolve_ytmatch_on_album(http, daemon, spec, None, dead).await
+}
+
+/// The same with the album of the song, which is not part of `spec`: remembered matches are kept by `spec`.
+pub async fn resolve_ytmatch_on_album(
+    http: &Client,
+    daemon: Option<&WarmYtDlpDaemon>,
+    spec: &str,
+    album: Option<&str>,
+    dead: &[String],
+) -> Result<SourceMatch, String> {
     if dead.is_empty() {
         if let Some(hit) = matches::lookup(spec) {
             trace::event("remembered", json!({ "url": hit.url }));
@@ -1135,7 +1256,7 @@ pub async fn resolve_ytmatch_url(
     let mut exclude = matches::refused(spec);
     exclude.extend_from_slice(dead);
     let (best_entry, best_score, source_name) =
-        find_best_audio_source(http, daemon, artist, title, expected_dur_sec, &exclude).await?;
+        find_best_audio_source(http, daemon, artist, title, expected_dur_sec, album, &exclude).await?;
     if !dead.is_empty() && (best_score < 190 || !is_right_length(&best_entry, expected_dur_sec)) {
         return Err("No other upload of this track is a safe match.".into());
     }
@@ -1659,10 +1780,7 @@ async fn resolve_universal_direct(
 ) -> Result<ResolveResult, String> {
     let ytdlp = ensure_ytdlp(http).await?;
 
-    let mut cmd = Command::new(&ytdlp);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.kill_on_drop(true);
+    let mut cmd = ytdlp_command(&ytdlp);
     cmd.args([
         "--dump-single-json",
         "--flat-playlist",
@@ -2095,9 +2213,7 @@ where
         if attempt_idx > 0 {
             let _ = tokio::fs::remove_file(dest_path).await;
         }
-        let mut cmd = Command::new(&ytdlp);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = ytdlp_command(&ytdlp);
 
         if !use_fast_client {
             let qjs = js_runtime::for_full_profile(http, page_url).await;
@@ -2126,6 +2242,7 @@ where
             "try": attempt_idx, "ms": trace::ms(attempt_start), "ok": ok, "error": errors,
         }));
         if ok && dest_path.exists() {
+            *extractor_errors() = ExtractorErrors::new();
             on_progress(100.0, 0.0);
             return Ok(());
         }
@@ -2141,7 +2258,8 @@ where
         }
     }
 
-    Err(last_err)
+    let is_youtube = crate::universal::arch6::extract_youtube_video_id(page_url).is_some();
+    Err(if is_youtube { extractor_errors().mark(last_err) } else { last_err })
 }
 
 /// yt-dlp reports every step and gives up on a dead connection after 20 s, so this long without a line means it hangs.
@@ -2195,7 +2313,7 @@ async fn run_with_progress(
     Ok((status.success(), errors))
 }
 
-/// yt-dlp prints file paths in the Windows code page, so a line does not have to be valid UTF-8.
+/// An older yt-dlp from the PATH may print file paths in the Windows code page, so a line does not have to be valid UTF-8.
 async fn next_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
     let mut line = Vec::new();
     let read = reader.read_until(b'\n', &mut line).await.ok()?;
@@ -2268,6 +2386,24 @@ mod tests {
     }
 
     #[test]
+    fn test_a_series_of_extractor_errors_recommends_an_update() {
+        let is_marked = |errors: &mut ExtractorErrors, text: &str| errors.mark(text.into()).contains(UPDATE_RECOMMENDED);
+        let mut errors = ExtractorErrors::new();
+        assert!(!is_marked(&mut errors, "unable to download video data: HTTP Error 403: Forbidden"));
+        assert!(!is_marked(&mut errors, "Video unavailable"), "not about yt-dlp");
+        assert!(!is_marked(&mut errors, "[youtube] x: Requested format is not available"));
+        assert_eq!(
+            errors.mark("HTTP Error 403: Forbidden".into()),
+            "HTTP Error 403: Forbidden (yt-dlp update recommended)",
+            "the third in a row"
+        );
+        // Old failures do not add up with new ones
+        errors.last = Instant::now().checked_sub(SERIES_GAP + Duration::from_secs(1));
+        assert!(!is_marked(&mut errors, "HTTP Error 403: Forbidden"));
+        assert!(is_marked(&mut ExtractorErrors::new(), "nsig extraction failed"), "needs no series");
+    }
+
+    #[test]
     fn test_only_one_search_tries_again_after_a_pause() {
         let gate = SearchGate::new();
         assert!(gate.may_ask() && gate.may_ask(), "open until the first refusal");
@@ -2302,6 +2438,68 @@ mod tests {
         assert_eq!(review("Lucky 2", "Radiohead", 200.0, "Lucky").0, ["number 2"]);
         assert_eq!(review("Удача", "Radiohead", 200.0, "Lucky"), (vec!["other title".to_string()], false));
         assert_eq!(review("Lucky (2017 Remaster)", "Radiohead", 200.0, "Lucky"), (vec![], false));
+    }
+
+    #[test]
+    fn test_ytdlp_answers_in_utf8() {
+        let cmd = ytdlp_command("yt-dlp");
+        let env: Vec<_> = cmd.as_std().get_envs().map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap())).collect();
+        assert_eq!(env, [("PYTHONIOENCODING", "utf-8"), ("PYTHONUTF8", "1")]);
+    }
+
+    #[test]
+    fn test_album_and_all_artists_of_a_music_search() {
+        let run = |text: &str, page: &str| json!({ "text": text, "navigationEndpoint": { "browseEndpoint": { "browseId": page } } });
+        let answer = json!([{ "musicResponsiveListItemRenderer": {
+            "playlistItemData": { "videoId": "aaaaaaaaaaa" },
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Get Lucky" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    run("Daft Punk", "UC1"), { "text": " oraz " }, run("Nile Rodgers", "UC2"), { "text": " • " },
+                    run("Random Access Memories", "MPREb_1"), { "text": " • " }, { "text": "6:10" }] } } },
+            ] } }]);
+        let mut songs = Vec::new();
+        collect_ytm_songs(&answer, &mut songs);
+        let song = &songs[0];
+        assert_eq!((&song["uploader"], &song["duration"]), (&json!("Daft Punk"), &json!(370.0)));
+        assert_eq!((&song["artists"], &song["album"]), (&json!("Daft Punk, Nile Rodgers"), &json!("Random Access Memories")));
+
+        let points = |album: Option<&str>| album_points(song, album);
+        assert_eq!([points(None), points(Some("random access memories")), points(Some("Discovery"))], [0, 40, 0]);
+        assert_eq!(points(Some("Random Access Memories (10th Anniversary Edition)")), 25);
+        // A partner counts although the channel belongs to the first artist
+        let score = |song: &Value| score_yt_music_candidate(song, "Daft Punk, Nile Rodgers", "Get Lucky", Some(370.0));
+        let mut alone = song.clone();
+        alone["artists"] = json!("Daft Punk");
+        assert_eq!(score(song) - score(&alone), 45);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_classical_and_album_matches() {
+        let http = Client::new();
+        let songs = search_ytmusic_songs(&http, "Daft Punk Aerodynamic").await;
+        println!("{:?}", songs.iter().map(|s| format!("{} | {} | {}", s["title"], s["artists"], s["album"])).collect::<Vec<_>>());
+        assert!(songs.iter().any(|s| s["album"] == "Discovery" && s["artists"] == "Daft Punk"));
+        for (spec, player) in [
+            ("Johann Sebastian Bach, Glenn Gould|||Goldberg Variations, BWV 988 (1981 Recording): Aria|||185", "gould"),
+            ("Ludwig van Beethoven, Berliner Philharmoniker, Herbert von Karajan|||Symphony No. 5 in C Minor, Op. 67: I. Allegro con brio|||440", "karajan"),
+        ] {
+            let found = resolve_ytmatch_url(&http, None, spec, &[]).await.unwrap();
+            println!("{player}: {found:?}");
+            assert!(!found.url.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_classical_piece_by_other_musicians_is_doubtful() {
+        let review = |uploader: &str, artists: &str| {
+            let entry = json!({ "title": "Piano Concerto No. 21, K. 467: II. Andante", "uploader": uploader, "artists": artists, "duration": 400.0 });
+            review_match(&entry, "Wolfgang Amadeus Mozart, Maurizio Pollini, Wiener Philharmoniker", "Piano Concerto No. 21, K. 467: II. Andante", Some(400.0), 300).0
+        };
+        assert_eq!(review("Wolfgang Amadeus Mozart", "Wolfgang Amadeus Mozart, Géza Anda"), [OTHER_PERFORMER]);
+        assert!(review("Wolfgang Amadeus Mozart", "Wolfgang Amadeus Mozart, Maurizio Pollini").is_empty());
+        assert!(review("Wiener Philharmoniker - Topic", "").is_empty());
     }
 
     #[test]

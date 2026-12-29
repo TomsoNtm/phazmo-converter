@@ -1,12 +1,13 @@
+use crate::temp_files::create_scratch;
 use crate::universal::cancelled;
 use futures::stream::{self, StreamExt};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -20,7 +21,22 @@ pub enum DownloadError {
     Cancelled,
 }
 
-/// Download a direct progressive audio stream with progress & speed callbacks.
+/// Breaks before the second and the third try.
+const RETRY_BREAKS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
+
+/// False for an address that is refused or gone: asking again gives the same answer.
+fn is_passing(err: &reqwest::Error) -> bool {
+    err.status().is_none_or(|s| s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::REQUEST_TIMEOUT)
+}
+
+/// First byte and full length from "bytes 100-199/200".
+fn content_range(resp: &reqwest::Response) -> Option<(u64, Option<u64>)> {
+    let (range, total) = resp.headers().get("content-range")?.to_str().ok()?.strip_prefix("bytes ")?.split_once('/')?;
+    Some((range.split('-').next()?.parse().ok()?, total.parse().ok()))
+}
+
+/// Download a direct progressive audio stream with progress & speed callbacks. After a broken connection it goes on
+/// where it stopped.
 pub async fn download_progressive<F>(
     http: &Client,
     url: &str,
@@ -32,24 +48,58 @@ where
     F: FnMut(f32, f32), // (percent 0..100, speed MB/s)
 {
     let save = async {
-        let resp = http.get(url).send().await?.error_for_status()?;
-        let total = resp.content_length().unwrap_or(0);
-        let mut file = tokio::fs::File::create(dest_path).await?;
-        let mut stream = resp.bytes_stream();
-
+        let mut file = create_scratch(dest_path).await?;
         let start = Instant::now();
+        let mut total: u64 = 0;
         let mut downloaded: u64 = 0;
         let mut last_emit = Instant::now();
+        let mut breaks = RETRY_BREAKS.iter();
 
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
-            file.write_all(&bytes).await?;
-            downloaded += bytes.len() as u64;
+        loop {
+            let part = async {
+                let mut req = http.get(url).header("Accept-Encoding", "identity");
+                if downloaded > 0 {
+                    req = req.header("Range", format!("bytes={downloaded}-"));
+                }
+                let resp = req.send().await?.error_for_status()?;
+                let is_rest = resp.status() == StatusCode::PARTIAL_CONTENT
+                    && content_range(&resp).is_some_and(|(from, all)| from == downloaded && all.is_none_or(|all| all == total || total == 0));
+                if downloaded > 0 && !is_rest {
+                    // This server only gives whole files
+                    file.set_len(0).await?;
+                    file.rewind().await?;
+                    downloaded = 0;
+                    if resp.status() == StatusCode::PARTIAL_CONTENT {
+                        return Ok(false);
+                    }
+                }
+                if downloaded == 0 {
+                    total = resp.content_length().unwrap_or(0);
+                }
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk?;
+                    file.write_all(&bytes).await?;
+                    downloaded += bytes.len() as u64;
 
-            if last_emit.elapsed().as_millis() >= 100 {
-                let pct = if total > 0 { downloaded as f32 / total as f32 * 100.0 } else { 50.0 };
-                on_progress(pct.min(99.0), mbps(downloaded, start));
-                last_emit = Instant::now();
+                    if last_emit.elapsed().as_millis() >= 100 {
+                        let pct = if total > 0 { downloaded as f32 / total as f32 * 100.0 } else { 50.0 };
+                        on_progress(pct.min(99.0), mbps(downloaded, start));
+                        last_emit = Instant::now();
+                    }
+                }
+                Ok::<_, DownloadError>(true)
+            };
+            let err = match part.await {
+                Ok(true) => break,
+                Ok(false) => None,
+                Err(DownloadError::Http(e)) if is_passing(&e) => Some(e),
+                Err(e) => return Err(e),
+            };
+            match (breaks.next(), err) {
+                (Some(pause), _) => tokio::time::sleep(*pause).await,
+                (None, Some(e)) => return Err(e.into()),
+                (None, None) => return Err(std::io::Error::other("the file changed while it was being downloaded").into()),
             }
         }
 
@@ -118,11 +168,13 @@ where
 
     let fetch = |url: String| async move {
         let once = || async { http.get(&url).send().await?.error_for_status()?.bytes().await };
-        // Simple 2-attempt retry for transient CDN hiccups
-        match once().await {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => once().await,
+        for pause in RETRY_BREAKS {
+            match once().await {
+                Err(e) if is_passing(&e) => tokio::time::sleep(pause).await,
+                res => return res,
+            }
         }
+        once().await
     };
     let save = async {
         // Up to 8 segments at a time; `buffered` keeps their order
@@ -141,7 +193,7 @@ where
             })
             .buffered(8)
             .boxed();
-        let mut file = tokio::fs::File::create(dest_path).await?;
+        let mut file = create_scratch(dest_path).await?;
         while let Some(bytes) = segments.next().await {
             file.write_all(&bytes?).await?;
         }
@@ -196,6 +248,74 @@ mod tests {
 
         let gone = serve_for_test(vec![("list.m3u8", b"a\nb\n".to_vec()), ("a", b"a".to_vec())]).await;
         assert!(download_hls(&http, &format!("{gone}/list.m3u8"), &dest, Default::default(), |_, _| {}).await.is_err());
+    }
+
+    /// Answers the requests in order with these raw answers and returns what was asked.
+    async fn serve_raw(answers: Vec<Vec<u8>>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                log.lock().unwrap().push(String::from_utf8_lossy(&head).to_lowercase());
+                let _ = stream.write_all(&answer).await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn raw(status: &str, headers: &str, length: usize, body: &[u8]) -> Vec<u8> {
+        [format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n{headers}\r\n").as_bytes(), body].concat()
+    }
+
+    #[tokio::test]
+    async fn a_broken_download_goes_on_where_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let get = |base: String| {
+            let dest = dest.clone();
+            async move { download_progressive(&Client::new(), &format!("{base}/a.mp3"), &dest, Default::default(), |_, _| {}).await }
+        };
+        let (base, seen) = serve_raw(vec![
+            raw("200 OK", "", 10, b"0123"),
+            raw("206 Partial Content", "Content-Range: bytes 4-9/10\r\n", 6, b"456789"),
+        ])
+        .await;
+        get(base).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+        assert!(!seen.lock().unwrap()[0].contains("range:") && seen.lock().unwrap()[1].contains("range: bytes=4-\r\n"));
+
+        // A server that starts from the beginning again
+        let (base, _) = serve_raw(vec![raw("200 OK", "", 10, b"0123456"), raw("200 OK", "", 10, b"0123456789")]).await;
+        get(base).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"0123456789");
+
+        let (base, seen) = serve_raw(vec![raw("403 Forbidden", "", 0, b""), raw("200 OK", "", 1, b"x")]).await;
+        assert!(get(base).await.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1, "a refusal is not repeated");
+    }
+
+    #[tokio::test]
+    async fn a_segment_is_asked_for_again_after_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let (base, seen) = serve_raw(vec![
+            raw("200 OK", "", 2, b"a\n"),
+            raw("503 Service Unavailable", "", 0, b""),
+            raw("200 OK", "", 4, b"song"),
+        ])
+        .await;
+        let started = Instant::now();
+        download_hls(&Client::new(), &format!("{base}/list.m3u8"), &dest, Default::default(), |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"song");
+        assert!(started.elapsed() >= RETRY_BREAKS[0] && seen.lock().unwrap().len() == 3);
     }
 
     #[tokio::test]

@@ -12,6 +12,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ghostrip.downloader.MainActivity
@@ -33,7 +35,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -63,6 +75,11 @@ class DownloadService : Service() {
     private var pendingCount = 0
     private var lastStartId = -1
     private lateinit var wakeLock: PowerManager.WakeLock
+    private lateinit var network: NetworkMonitor
+
+    /** Time that may still be spent waiting for a connection, shared by all jobs of one batch. */
+    @Volatile
+    private var networkWaitLeftMs = BATCH_NETWORK_WAIT_MS
 
     @Volatile
     private var stoppedByTimeLimit = false
@@ -74,8 +91,9 @@ class DownloadService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phazmo:download")
             .apply { setReferenceCounted(false) }
         engine = DownloadCoordinator.getEngine(this)
+        network = NetworkMonitor(this)
         DownloadCoordinator.restoreUnfinishedJobs(this)
-        ensureNotificationChannels()
+        ensureNotificationChannels(this)
         startWorkerLoop()
     }
 
@@ -106,7 +124,7 @@ class DownloadService : Service() {
 
                 val retried = intent.getStringExtra(EXTRA_JOB_ID)?.let(DownloadCoordinator::findJob)
                 // A second tap on Retry, or a link that is shared while it is already in the queue
-                if (retried?.isActive == true || (retried == null && DownloadCoordinator.jobs.value.hasActive(url, format))) {
+                if (retried?.isPending == true || (retried == null && DownloadCoordinator.jobs.value.hasActive(url, format))) {
                     synchronized(batchLock) { lastStartId = startId }
                     return START_NOT_STICKY
                 }
@@ -124,6 +142,7 @@ class DownloadService : Service() {
                         savedIds = retried?.savedIds.orEmpty(),
                         isBeam = isBeam,
                     )
+                    if (retried?.status == JobStatus.PAUSED) notifManager.cancel(NOTIF_ID_PAUSED)
                     if (retried != null) DownloadCoordinator.updateJob(jobId) { job } else DownloadCoordinator.addJob(job)
                     val wasIdle = synchronized(batchLock) {
                         lastStartId = startId
@@ -136,6 +155,7 @@ class DownloadService : Service() {
                             lastSingleMime = null
                             lastFolderName = null
                             folderUnavailable = false
+                            networkWaitLeftMs = BATCH_NETWORK_WAIT_MS
                         }
                         batchTotalJobs++
                         pendingCount++
@@ -143,13 +163,14 @@ class DownloadService : Service() {
                     }
                     // Promote to foreground only when starting from idle so subsequent ACTION_ENQUEUE
                     // calls never overwrite the active job's progress notification or Cancel jobId.
-                    if (wasIdle) {
-                        promoteToForeground(
-                            title = getString(R.string.notif_downloading_title),
-                            text = getString(R.string.stage_queued),
-                            progress = -1,
-                            jobId = jobId,
-                        )
+                    if (wasIdle && !promoteToForeground(jobId)) {
+                        synchronized(batchLock) {
+                            batchTotalJobs--
+                            pendingCount--
+                        }
+                        pauseQueue(R.string.paused_not_allowed)
+                        stopSelf(startId)
+                        return START_NOT_STICKY
                     }
                     queue.trySend(
                         QueuedRequest(
@@ -170,7 +191,8 @@ class DownloadService : Service() {
             for (req in queue) {
                 activeJobId.set(req.jobId)
                 try {
-                    if (!DownloadCoordinator.isCancelled(req.jobId)) runJob(req)
+                    // Cancelled and paused jobs are still in the channel
+                    if (DownloadCoordinator.findJob(req.jobId)?.status == JobStatus.QUEUED) runJob(req)
                 } finally {
                     if (wakeLock.isHeld) wakeLock.release()
                     activeJobId.set(null)
@@ -184,12 +206,29 @@ class DownloadService : Service() {
         val beamAddress = BeamClient.parseAddress(req.url)
         val isBeam = beamAddress != null
         val progress = JobProgress(req.jobId, title = if (isBeam) getString(R.string.beam_title) else req.url)
-        updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage) }
+        updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage, detail = null) }
         progress.notify(-1, force = true)
         try {
-            val outcome = if (beamAddress != null) receive(req, beamAddress, progress) else download(req, progress)
-            showOutcome(req.jobId, outcome, isBeam, progress.title)
+            if (req.updateEngineFirst) updateEngine(progress)
+            val result = downloadWithNetworkRetry(
+                maxRetries = NETWORK_RETRY_PAUSES_MS.size,
+                // Beam reports no ids, but the number of the file it has got to grows in the same way
+                savedCount = { (DownloadCoordinator.findJob(req.jobId)?.savedIds?.size ?: 0) + progress.fileReached },
+                isNetworkFailure = { isNetworkFailure(it, isBeam) },
+                waitForNetwork = { retry -> waitForNetwork(req.jobId, retry, isBeam, progress) },
+            ) {
+                updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage) }
+                if (beamAddress != null) receive(req, beamAddress, progress) else download(req, progress)
+            }
+            if (result.networkLost) {
+                countSaved(result.outcome, isBeam, progress.title)
+                if (!stoppedByTimeLimit) pauseQueue(R.string.paused_no_network)
+            } else {
+                showOutcome(req.jobId, result.outcome, isBeam, progress.title)
+            }
         } catch (_: CancellationException) {
+            // Not the user's cancel when the service itself is going away
+            currentCoroutineContext().ensureActive()
             updateActive(req.jobId) { it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED) }
         } catch (e: Throwable) {
             updateActive(req.jobId) {
@@ -206,25 +245,81 @@ class DownloadService : Service() {
         }
     }
 
+    private suspend fun updateEngine(progress: JobProgress) {
+        progress.showStage(getString(R.string.settings_updating))
+        // Without a new version the retry still makes sense
+        runCatching { engine.updateYtDlp() }
+        DownloadCoordinator.refreshEngineVersion(this)
+        progress.stage = getString(R.string.stage_downloading)
+    }
+
+    /** A failure that a new try can solve once the connection is back. */
+    private fun isNetworkFailure(error: Throwable, isBeam: Boolean): Boolean {
+        if (error is NoSafeMatchException || error is BeamPinException || error is NotBeamException) return false
+        val kind = YtDlpErrors.classify(error.message.orEmpty())
+        return when {
+            kind == ErrorKind.NO_SPACE -> false
+            // With the Wi-Fi up it is the PC that does not answer, and BeamClient has already tried several times
+            isBeam -> !network.isOnline(lan = true)
+            kind == ErrorKind.NETWORK -> true
+            // Some messages do not say why, e.g. "Could not read this link"
+            else -> kind == ErrorKind.OTHER && !network.isOnline(lan = false)
+        }
+    }
+
+    /**
+     * Waits for a usable connection, for a limited time: this service may only run 6 hours a day, and waiting
+     * counts too. The job can be cancelled meanwhile.
+     */
+    private suspend fun waitForNetwork(jobId: String, retry: Int, isBeam: Boolean, progress: JobProgress): NetworkWait {
+        if (isStopped(jobId)) return NetworkWait.CANCELLED
+        val stage = progress.stage
+        progress.stage = getString(R.string.stage_waiting_network)
+        updateActive(jobId) { it.copy(status = JobStatus.WAITING_NETWORK, stage = progress.stage, progress = 0f) }
+        progress.notify(-1, force = true)
+
+        // A moment first: the phone may still be changing networks, and a site may need a breath
+        val pause = NETWORK_RETRY_PAUSES_MS[retry.coerceAtMost(NETWORK_RETRY_PAUSES_MS.lastIndex)]
+        val limit = minOf(SINGLE_NETWORK_WAIT_MS, networkWaitLeftMs).coerceAtLeast(pause + MIN_NETWORK_WAIT_MS)
+        // Without it the phone may sleep through the time limit
+        wakeLock.acquire(limit + MIN_NETWORK_WAIT_MS)
+        val started = SystemClock.elapsedRealtime()
+        val result = withTimeoutOrNull(limit) {
+            val online = flow {
+                delay(pause)
+                emitAll(network.online(lan = isBeam).filter { it })
+            }.map { NetworkWait.ONLINE }
+            // Cancel, or a pause by the time limit of Android
+            val stopped = DownloadCoordinator.jobs
+                .filter { DownloadCoordinator.findJob(jobId)?.status != JobStatus.WAITING_NETWORK }
+                .map { NetworkWait.CANCELLED }
+            merge(online, stopped).first()
+        } ?: NetworkWait.TIMED_OUT
+        networkWaitLeftMs = (networkWaitLeftMs - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(0L)
+        progress.stage = stage
+        return result
+    }
+
+    /** Stops everything that is still in the queue, with a way back: Resume all in the app. */
+    private fun pauseQueue(reason: Int) {
+        DownloadCoordinator.pausePendingJobs(getString(R.string.stage_paused), getString(reason))
+        postPausedNotification(this, getString(reason))
+    }
+
     private suspend fun receive(req: QueuedRequest, address: BeamAddress, progress: JobProgress): DownloadOutcome =
         engine.receiveFromPc(
             jobId = req.jobId,
             address = address,
             onProgress = { number, count, fraction ->
+                progress.fileReached = number
                 progress.stage = getString(R.string.stage_receiving, number, count)
                 progress.showFraction(fraction)
             },
             isCancelled = { isStopped(req.jobId) },
         )
 
-    private suspend fun download(req: QueuedRequest, progress: JobProgress): DownloadOutcome {
-        if (req.updateEngineFirst) {
-            progress.showStage(getString(R.string.settings_updating))
-            // Without a new version the retry still makes sense
-            runCatching { engine.updateYtDlp() }
-            DownloadCoordinator.refreshEngineVersion(this)
-        }
-        return engine.download(
+    private suspend fun download(req: QueuedRequest, progress: JobProgress): DownloadOutcome =
+        engine.download(
             processId = req.jobId,
             rawUrl = req.url,
             format = req.format,
@@ -237,7 +332,6 @@ class DownloadService : Service() {
             },
             isCancelled = { isStopped(req.jobId) },
         )
-    }
 
     private fun isStopped(jobId: String) = stoppedByTimeLimit || DownloadCoordinator.isCancelled(jobId)
 
@@ -249,6 +343,8 @@ class DownloadService : Service() {
     /** Shows how far one job is, on the screen and in the notification. */
     private inner class JobProgress(private val jobId: String, var title: String) {
         var stage = getString(R.string.stage_downloading)
+        /** The last Beam file that was worked on; stays 0 for other downloads. */
+        var fileReached = 0
         private var lastNotifMs = 0L
 
         fun showStage(text: String) {
@@ -290,18 +386,25 @@ class DownloadService : Service() {
                     savedUri = first?.uri,
                     savedMime = first?.mimeType,
                 )
-                it.isActive && !stoppedByTimeLimit -> it.copy(
+                it.isPending && !stoppedByTimeLimit -> it.copy(
                     stage = getString(R.string.stage_done),
                     progress = 1f,
                     status = JobStatus.DONE,
                     detail = summary,
                     savedUri = first?.uri,
                     savedMime = first?.mimeType,
-                    canRetry = outcome.failedCount > 0,
+                    canRetry = outcome.failedCount > 0 || outcome.notFoundCount > 0,
                 )
                 else -> it
             }
         }
+        countSaved(outcome, isBeam, title)
+    }
+
+    /** Remembers what a job has saved for the notification at the end of the batch. */
+    private fun countSaved(outcome: DownloadOutcome, isBeam: Boolean, title: String) {
+        val saved = outcome.savedTracks
+        val first = saved.firstOrNull()
         synchronized(batchLock) {
             batchCompletedFiles += saved.size
             saved.lastOrNull()?.let { lastFolderName = it.folderName }
@@ -325,6 +428,14 @@ class DownloadService : Service() {
             else -> getString(R.string.saved_multiple, saved.size)
         }
         if (outcome.skippedCount > 0) parts += getString(R.string.saved_skipped, outcome.skippedCount)
+        if (outcome.notFoundCount > 0) parts += getString(R.string.saved_not_found, outcome.notFoundCount)
+        outcome.listLimit?.let {
+            parts += if (it.total != null) {
+                getString(R.string.list_cut, it.taken, it.total)
+            } else {
+                getString(R.string.list_maybe_cut, it.taken)
+            }
+        }
         saved.firstOrNull { it.folderUnavailable }?.let { parts += getString(R.string.folder_unavailable, it.folderName) }
         outcome.error?.let { parts += describeError(it, isBeam) }
         return parts.joinToString(". ") { it.trimEnd('.') }
@@ -355,7 +466,7 @@ class DownloadService : Service() {
     /** Android 15 allows 6 hours of this work per day and crashes the app when the service does not stop. */
     override fun onTimeout(startId: Int, fgsType: Int) {
         stoppedByTimeLimit = true
-        DownloadCoordinator.failActiveJobs(getString(R.string.stage_error), getString(R.string.error_time_limit))
+        pauseQueue(R.string.paused_time_limit)
         activeJobId.get()?.let(::cancelProcess)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -384,7 +495,8 @@ class DownloadService : Service() {
             }
         }
         if (snapshot != null) {
-            postBatchCompletionNotification(snapshot)
+            // After the time limit the "paused" notification says what happened
+            if (!stoppedByTimeLimit) postBatchCompletionNotification(snapshot)
             // Re-check pendingCount under batchLock on Main so a concurrent ACTION_ENQUEUE is never killed
             serviceScope.launch(Dispatchers.Main) {
                 val shouldStopId = synchronized(batchLock) {
@@ -453,12 +565,25 @@ class DownloadService : Service() {
         notifManager.notify(NOTIF_ID_DONE, notif)
     }
 
-    private fun promoteToForeground(title: String, text: String, progress: Int, jobId: String) {
-        val notif = buildProgressNotification(title, text, progress, jobId)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID_PROGRESS, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID_PROGRESS, notif)
+    /** False when Android does not let the service start, e.g. after the daily limit of Android 15. */
+    private fun promoteToForeground(jobId: String): Boolean {
+        val notif = buildProgressNotification(
+            title = getString(R.string.notif_downloading_title),
+            text = getString(R.string.stage_queued),
+            progress = -1,
+            jobId = jobId,
+        )
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID_PROGRESS, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID_PROGRESS, notif)
+            }
+            true
+        } catch (e: IllegalStateException) {
+            // ForegroundServiceStartNotAllowedException, which only exists from Android 12
+            Log.w(TAG, "Android refused the foreground service", e)
+            false
         }
     }
 
@@ -499,23 +624,6 @@ class DownloadService : Service() {
             .build()
     }
 
-    private fun ensureNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val progressChannel = NotificationChannel(
-                CHANNEL_PROGRESS,
-                getString(R.string.notif_channel_progress),
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            val doneChannel = NotificationChannel(
-                CHANNEL_DONE,
-                getString(R.string.notif_channel_done),
-                NotificationManager.IMPORTANCE_DEFAULT,
-            )
-            notifManager.createNotificationChannel(progressChannel)
-            notifManager.createNotificationChannel(doneChannel)
-        }
-    }
-
     override fun onDestroy() {
         serviceScope.cancel()
         if (wakeLock.isHeld) wakeLock.release()
@@ -525,10 +633,18 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "Phazmo"
         private const val CHANNEL_PROGRESS = "phazmo_progress"
         private const val CHANNEL_DONE = "phazmo_done"
         private const val NOTIF_ID_PROGRESS = 1001
         private const val NOTIF_ID_DONE = 1002
+        private const val NOTIF_ID_PAUSED = 1003
+
+        /** One try per pause; the length of the list is the number of tries. */
+        private val NETWORK_RETRY_PAUSES_MS = longArrayOf(2_000L, 10_000L, 30_000L)
+        private const val SINGLE_NETWORK_WAIT_MS = 10 * 60 * 1_000L
+        private const val BATCH_NETWORK_WAIT_MS = 20 * 60 * 1_000L
+        private const val MIN_NETWORK_WAIT_MS = 30 * 1_000L
 
         const val ACTION_ENQUEUE = "com.phazmo.downloader.ACTION_ENQUEUE"
         const val ACTION_CANCEL = "com.phazmo.downloader.ACTION_CANCEL"
@@ -543,6 +659,10 @@ class DownloadService : Service() {
         fun retry(context: Context, job: DownloadJobUi, updateEngine: Boolean) =
             enqueue(context, job.url, job.format, job.id, updateEngine)
 
+        fun resumeAll(context: Context) {
+            DownloadCoordinator.jobs.value.paused().forEach { retry(context, it, updateEngine = false) }
+        }
+
         private fun enqueue(context: Context, url: String, format: AudioFormat, jobId: String?, updateEngine: Boolean) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_ENQUEUE
@@ -551,7 +671,54 @@ class DownloadService : Service() {
                 putExtra(EXTRA_JOB_ID, jobId)
                 putExtra(EXTRA_UPDATE_ENGINE, updateEngine)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: IllegalStateException) {
+                // Android 12 and newer refuse this while the app is in the background
+                Log.w(TAG, "Android refused to start the download service", e)
+                val reason = context.getString(R.string.paused_not_allowed)
+                DownloadCoordinator.keepForLater(context, url, format, jobId, reason)
+                postPausedNotification(context, reason)
+            }
+        }
+
+        private fun postPausedNotification(context: Context, reason: String) {
+            ensureNotificationChannels(context)
+            val openApp = PendingIntent.getActivity(
+                context,
+                NOTIF_ID_PAUSED,
+                Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = NotificationCompat.Builder(context, CHANNEL_DONE)
+                .setSmallIcon(R.drawable.ic_ghostrip)
+                .setContentTitle(context.getString(R.string.notif_paused_title))
+                .setContentText(reason)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+                .setAutoCancel(true)
+                .setContentIntent(openApp)
+                .build()
+            context.getSystemService(NotificationManager::class.java).notify(NOTIF_ID_PAUSED, notif)
+        }
+
+        private fun ensureNotificationChannels(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val progressChannel = NotificationChannel(
+                    CHANNEL_PROGRESS,
+                    context.getString(R.string.notif_channel_progress),
+                    NotificationManager.IMPORTANCE_LOW,
+                )
+                val doneChannel = NotificationChannel(
+                    CHANNEL_DONE,
+                    context.getString(R.string.notif_channel_done),
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                )
+                val manager = context.getSystemService(NotificationManager::class.java)
+                manager.createNotificationChannel(progressChannel)
+                manager.createNotificationChannel(doneChannel)
+            }
         }
 
         fun cancel(context: Context, jobId: String) {

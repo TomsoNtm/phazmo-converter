@@ -32,6 +32,17 @@ test("known errors become a sentence", () => {
   for (const [raw, wanted] of cases) assert.equal(text(raw), wanted, raw);
 });
 
+test("locked browser cookies point to Firefox", () => {
+  for (const raw of [
+    "ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927 for more info",
+    "Error: dpapi decryption failed",
+  ]) {
+    const error = friendlyError(raw, true);
+    assert.equal(error.text, "Windows locks the cookies of Chrome and Edge. Switch to Firefox in Settings", raw);
+    assert.equal(error.isAgeGate, false);
+  }
+});
+
 test("without internet the reason is named", () => {
   assert.equal(text("Network error: error sending request for url (https://x)", false), "No internet connection");
   assert.equal(text("Failed to resolve 'x' ([Errno 11001] getaddrinfo failed)", false), "No internet connection");

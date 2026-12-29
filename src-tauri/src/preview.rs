@@ -6,7 +6,8 @@ use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::workfiles::{is_in_use, InUse};
 use crate::models::{AudioFormat, AudioQuality, StreamCandidate, StreamCodec, StreamProtocol, TrackInfo};
 use crate::temp_files::{temp_dir, TempFile};
-use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_url};
+use crate::universal::catalog::album_of;
+use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_on_album};
 use crate::{local_media, path_ext_lower, AppState};
 use std::collections::HashMap;
 use std::future::Future;
@@ -220,7 +221,7 @@ async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile
     if spec.is_some() || first.url.starts_with("ytdlp::") {
         fetch_once(&state.in_flight_cache, track.id, &cached, |part| async move {
             let page_url = match spec {
-                Some(spec) => resolve_ytmatch_url(&state.sc.http, Some(&state.daemon), spec, &[]).await?.url,
+                Some(spec) => resolve_ytmatch_on_album(&state.sc.http, Some(&state.daemon), spec, album_of(track), &[]).await?.url,
                 None => first.url.trim_start_matches("ytdlp::").to_string(),
             };
             download_page_audio(state, &page_url, &part).await
@@ -280,7 +281,7 @@ async fn fetch_once<F: Future<Output = Result<(), String>>>(
 /// Audio of a YouTube or other page: the fast way first, then yt-dlp.
 pub(crate) async fn download_page_audio(state: &AppState, page_url: &str, dest: &Path) -> Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    if state.daemon.fast_download_audio(&state.sc.http, page_url, dest, cancel.clone(), |_, _| {}).await.is_ok() {
+    if state.daemon.fast_download_audio(&state.sc.http, page_url, dest, false, cancel.clone(), |_, _| {}).await.is_ok() {
         return Ok(());
     }
     let cookies = state.config.read().await.yt_cookies_browser.clone();

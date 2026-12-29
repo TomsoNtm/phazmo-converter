@@ -83,7 +83,7 @@ function renderAddresses(addresses: BeamAddress[]) {
 
 function renderStatus(status: BeamStatus, openedAt: number) {
   beamStatus.textContent = status.locked
-    ? "Closed after too many wrong PINs. Open Beam again for a new PIN."
+    ? "Closed after too many wrong PINs. Open Send to Phone again for a new PIN."
     : status.sent > 0
       ? `Sent ${status.sent} of ${status.total}`
       : status.connected
@@ -113,12 +113,12 @@ export function bindBeam({ getTargets, scopeLabel, showToast }: BeamHost) {
   btnBeamLib.addEventListener("click", async () => {
     const targets = getTargets();
     if (!targets.length) {
-      showToast("No visible audio files to beam");
+      showToast("No visible audio files to send");
       return;
     }
     try {
       const info = await invoke<BeamInfo>("start_beam_server", { paths: targets.map((t) => t.path) });
-      beamSub.textContent = `Beaming ${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over local Wi-Fi (${scopeLabel(targets.length)}). Scan the QR code, or type the address and PIN in a browser.`;
+      beamSub.textContent = `Sending ${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over local Wi-Fi (${scopeLabel(targets.length)}). Scan the QR code, or type the address and PIN in a browser.`;
       renderAddresses(info.addresses);
       beamPin.textContent = `PIN: ${info.pin}`;
       watchStatus(info.trackCount);

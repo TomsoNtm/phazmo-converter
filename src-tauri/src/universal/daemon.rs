@@ -1,5 +1,7 @@
 use crate::trace;
-use crate::universal::arch6::{download_query_range_streaming, Arch6Client, RangeSource, AGE_RESTRICTED, UA_VISIONOS};
+use crate::universal::arch6::{
+    download_query_range_streaming, extract_youtube_video_id, Arch6Client, RangeSource, AGE_RESTRICTED, TRY_LATER, UA_VISIONOS,
+};
 use crate::universal::cancelled;
 use crate::universal::checksum;
 use crate::universal::js_runtime;
@@ -7,15 +9,15 @@ use crate::universal::ytdlp::is_ytdlp_fresh;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW_LOW_PRIO: u32 = 0x08000000 | 0x00004000; // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
@@ -41,6 +43,8 @@ sys.stdout = open(os.devnull, "w", encoding="utf-8")
 import yt_dlp
 
 FMT = "bestaudio[abr>=220]/bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best"
+# For an M4A that takes the audio as it is (YouTube itag 140)
+AAC_FMT = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
 IDLE_SECS = 300
 write_lock = threading.Lock()
 last_activity = [time.monotonic()]
@@ -73,8 +77,8 @@ def js_opts(qjs):
         runtimes["quickjs"] = {"path": qjs}
     return {"js_runtimes": runtimes, "remote_components": ["ejs:github"]}
 
-def get_ydl(profile, qjs=None):
-    key = f"{profile}|{qjs or ''}"
+def get_ydl(profile, qjs=None, aac=False):
+    key = f"{profile}|{qjs or ''}|{aac}"
     inst = getattr(_tls, key, None)
     if inst is not None:
         return inst
@@ -84,7 +88,7 @@ def get_ydl(profile, qjs=None):
         setattr(_tls, key, inst)
         return inst
     base = {
-        "format": FMT,
+        "format": AAC_FMT if aac else FMT,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -112,8 +116,16 @@ def get_ydl(profile, qjs=None):
 # Downloads nobody waits for any more
 dropped = set()
 
-def download(rid, url, dest, fast, qjs, timeout):
+def download(rid, url, dest, fast, aac, qjs, timeout):
     deadline = time.monotonic() + timeout
+    reported = [0.0]
+    def report(p):
+        now = time.monotonic()
+        total = p.get("total_bytes") or p.get("total_bytes_estimate") or 0
+        if p.get("status") == "downloading" and total and now - reported[0] >= 0.25:
+            reported[0] = now
+            percent = min(100.0 * (p.get("downloaded_bytes") or 0) / total, 99.5)
+            send({"id": rid, "progress": percent, "speed": p.get("speed") or 0})
     def give_up(p):
         # Nobody waits for this download any more, or YouTube throttles it: free the thread
         if rid in dropped or time.monotonic() > deadline:
@@ -121,9 +133,9 @@ def download(rid, url, dest, fast, qjs, timeout):
         if p.get("status") == "downloading" and (p.get("elapsed") or 0) > 6 and (p.get("speed") or 1e9) < 100_000:
             raise yt_dlp.utils.DownloadCancelled("throttled")
     opts = {
-        "progress_hooks": [give_up],
+        "progress_hooks": [give_up, report],
         "socket_timeout": 10,
-        "format": FMT,
+        "format": AAC_FMT if aac else FMT,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -149,16 +161,16 @@ def search(query):
     keep = ("id", "title", "uploader", "channel", "description", "duration", "view_count", "url", "webpage_url")
     return {"ok": True, "entries": [{k: e.get(k) for k in keep} for e in info.get("entries") or [] if e]}
 
-def extract(url, fast, qjs):
+def extract(url, fast, aac, qjs):
     # Two-stage extract: fast tuned profile first (skips tv_samsung + webpage), fallback to full profile
     info = None
     if fast and ("youtube.com" in url or "youtu.be" in url):
         try:
-            info = get_ydl("yt_fast").extract_info(url, download=False)
+            info = get_ydl("yt_fast", aac=aac).extract_info(url, download=False)
         except Exception:
             info = None
     if info is None:
-        info = get_ydl("yt_full", qjs).extract_info(url, download=False)
+        info = get_ydl("yt_full", qjs, aac).extract_info(url, download=False)
 
     direct_url = info.get("url") or ""
     proto = (info.get("protocol") or "").lower()
@@ -172,19 +184,28 @@ def extract(url, fast, qjs):
         "ext": (info.get("ext") or "").lower(),
     }
 
+# How yt-dlp introduces itself as the client that Phazmo uses without Python
+def client_config():
+    from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+    found = INNERTUBE_CLIENTS["visionos"]
+    return {"ok": True, "client": {"client": found["INNERTUBE_CONTEXT"]["client"], "number": found["INNERTUBE_CONTEXT_CLIENT_NAME"]}}
+
 def handle_request(req):
     rid = req.get("id")
     cmd = req.get("cmd", "extract")
     url = req.get("url", "")
     fast = bool(req.get("fast", True))
     dest = req.get("dest", "")
+    aac = bool(req.get("aac"))
     try:
         if cmd == "download":
-            reply = download(rid, url, dest, fast, req.get("qjs"), req.get("timeout", 60))
+            reply = download(rid, url, dest, fast, aac, req.get("qjs"), req.get("timeout", 60))
         elif cmd == "search":
             reply = search(url)
+        elif cmd == "client_config":
+            reply = client_config()
         else:
-            reply = extract(url, fast, req.get("qjs"))
+            reply = extract(url, fast, aac, req.get("qjs"))
     except Exception as e:
         reply = {"ok": False, "error": yt_dlp.utils.remove_terminal_sequences(str(e))[:280]}
     # Only this process can delete the unfinished file: Windows keeps it locked while the download still runs
@@ -196,7 +217,9 @@ def handle_request(req):
     dropped.discard(rid)
     send({"id": rid, **reply})
 
-pool = ThreadPoolExecutor(max_workers=6)
+# Apart, so that slow downloads never keep a search waiting
+meta_pool = ThreadPoolExecutor(max_workers=4)
+dl_pool = ThreadPoolExecutor(max_workers=6)
 send({"id": 0, "ok": True, "ready": True})
 
 for raw in sys.stdin:
@@ -213,7 +236,7 @@ for raw in sys.stdin:
     if req.get("cmd") == "drop":
         dropped.add(req.get("id"))
         continue
-    pool.submit(handle_request, req)
+    (dl_pool if req.get("cmd") == "download" else meta_pool).submit(handle_request, req)
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,11 +248,21 @@ pub struct ExtractedStream {
     /// Results of a search request.
     #[serde(default)]
     pub entries: Option<Vec<serde_json::Value>>,
+    /// Answer to `client_config`.
+    #[serde(default)]
+    pub client: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct WorkerResponse {
     id: u64,
+    /// Percent of a download that is still running; the answer itself comes later.
+    #[serde(default)]
+    progress: Option<f32>,
+    /// Bytes per second.
+    #[serde(default)]
+    speed: f32,
+    #[serde(default)]
     ok: bool,
     #[serde(default)]
     url: String,
@@ -242,6 +275,8 @@ struct WorkerResponse {
     #[serde(default)]
     entries: Option<Vec<serde_json::Value>>,
     #[serde(default)]
+    client: Option<serde_json::Value>,
+    #[serde(default)]
     error: String,
 }
 
@@ -251,16 +286,109 @@ struct RunningWorker {
     child: Child,
 }
 
-type Waiter = oneshot::Sender<Result<ExtractedStream, String>>;
+type Reply = Result<ExtractedStream, String>;
+
+/// Who waits for a request.
+struct Waiter {
+    reply: oneshot::Sender<Reply>,
+    /// Percent and MB/s.
+    progress: watch::Sender<(f32, f32)>,
+}
+
+impl Waiter {
+    fn new() -> (Self, oneshot::Receiver<Reply>, watch::Receiver<(f32, f32)>) {
+        let (reply, on_reply) = oneshot::channel();
+        let (progress, on_progress) = watch::channel((0.0, 0.0));
+        (Self { reply, progress }, on_reply, on_progress)
+    }
+}
+
+/// A method that YouTube refuses again and again is left out for this long.
+const TIER_PAUSE: Duration = Duration::from_secs(60);
+const TIER_WINDOW: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outcome {
+    Worked,
+    /// 403, 429 or a similar answer about this computer, not about the video.
+    Refused,
+    /// Says nothing about the method: a missing video, a cancelled track, no Python.
+    Unclear,
+}
+
+impl Outcome {
+    fn of<T>(res: &Result<T, String>) -> Self {
+        let Err(err) = res else { return Self::Worked };
+        let err = err.to_lowercase();
+        let is_refusal = ["403", "429", "forbidden", "too many requests", "not a bot", TRY_LATER].iter().any(|s| err.contains(s));
+        if is_refusal { Self::Refused } else { Self::Unclear }
+    }
+}
+
+/// How YouTube answered one download method lately. With a big playlist every track would otherwise spend
+/// seconds on a method that is refused at the moment.
+#[derive(Default)]
+struct TierHealth(std::sync::Mutex<TierState>);
+
+#[derive(Default)]
+struct TierState {
+    /// Last clear results, true = refused.
+    recent: VecDeque<bool>,
+    paused_until: Option<Instant>,
+}
+
+/// Permission to try a method, handed back with the result.
+struct Attempt {
+    is_probe: bool,
+}
+
+impl TierHealth {
+    /// After a pause a single track tries the method; the others keep leaving it out until its result is known.
+    fn may_try(&self) -> Option<Attempt> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let Some(until) = state.paused_until else { return Some(Attempt { is_probe: false }) };
+        if now < until {
+            return None;
+        }
+        state.paused_until = Some(now + TIER_PAUSE);
+        Some(Attempt { is_probe: true })
+    }
+
+    fn record(&self, attempt: Attempt, outcome: Outcome) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if outcome == Outcome::Unclear {
+            if attempt.is_probe {
+                state.paused_until = Some(Instant::now()); // the next track may try instead
+            }
+            return;
+        }
+        let is_refused = outcome == Outcome::Refused;
+        if !is_refused && state.paused_until.is_some() {
+            *state = TierState::default();
+        }
+        state.recent.push_back(is_refused);
+        if state.recent.len() > TIER_WINDOW {
+            state.recent.pop_front();
+        }
+        let in_a_row = state.recent.iter().rev().take_while(|r| **r).count();
+        let in_all = state.recent.iter().filter(|r| **r).count();
+        if is_refused && (attempt.is_probe || in_a_row >= 3 || in_all > TIER_WINDOW / 2) {
+            state.paused_until = Some(Instant::now() + TIER_PAUSE);
+        }
+    }
+}
 
 /// How long a computer without a usable Python is not asked again; the check starts two processes (~0.5s).
-const NO_PYTHON_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+const NO_PYTHON_PAUSE: Duration = Duration::from_secs(60);
 
 /// Persistent warm `yt_dlp` JSON-RPC worker pool kept in RAM during active use,
 /// with automatic 5-minute idle sleep (0 MB RAM in System Tray) and zero-config
 /// portable Python bootstrap for Windows machines without Python installed.
 pub struct WarmYtDlpDaemon {
-    pub arch6: Arch6Client,
+    pub arch6: Arc<Arch6Client>,
+    /// YouTube's answers to the Python methods: address only, download, download with solved challenges.
+    tiers: [TierHealth; 3],
     worker: Arc<Mutex<Option<RunningWorker>>>,
     pending: Arc<Mutex<HashMap<u64, Waiter>>>,
     next_id: AtomicU64,
@@ -272,7 +400,8 @@ pub struct WarmYtDlpDaemon {
 impl WarmYtDlpDaemon {
     pub fn new() -> Self {
         Self {
-            arch6: Arch6Client::new(),
+            arch6: Arc::new(Arch6Client::new()),
+            tiers: Default::default(),
             worker: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -433,7 +562,7 @@ impl WarmYtDlpDaemon {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn warm yt_dlp daemon: {}", e))?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "Failed to open daemon stdin".to_string())?;
@@ -451,21 +580,28 @@ impl WarmYtDlpDaemon {
             let mut ready_tx_opt = Some(ready_tx);
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Ok(resp) = serde_json::from_str::<WorkerResponse>(&line) {
+                    if let Some(percent) = resp.progress {
+                        if let Some(waiter) = pending_map.lock().await.get(&resp.id) {
+                            let _ = waiter.progress.send((percent, resp.speed / 1_048_576.0));
+                        }
+                        continue;
+                    }
                     if resp.id == 0 {
                         if let Some(tx) = ready_tx_opt.take() {
                             let _ = tx.send(());
                         }
                         continue;
                     }
-                    let tx_opt = pending_map.lock().await.remove(&resp.id);
+                    let tx_opt = pending_map.lock().await.remove(&resp.id).map(|waiter| waiter.reply);
                     if let Some(tx) = tx_opt {
-                        if resp.ok && (!resp.url.is_empty() || resp.entries.is_some()) {
+                        if resp.ok && (!resp.url.is_empty() || resp.entries.is_some() || resp.client.is_some()) {
                             let _ = tx.send(Ok(ExtractedStream {
                                 url: resp.url,
                                 headers: resp.headers,
                                 filesize: resp.filesize,
                                 ext: resp.ext,
                                 entries: resp.entries,
+                                client: resp.client,
                             }));
                         } else {
                             let _ = tx.send(Err(if resp.error.is_empty() {
@@ -494,17 +630,29 @@ impl WarmYtDlpDaemon {
             trace::event("worker_exit", json!({ "code": exit_code, "replaced": newer.is_some() }));
             let mut map = pending_map.lock().await;
             let orphaned: Vec<u64> = map.keys().copied().filter(|id| newer.is_none_or(|g| *id < g)).collect();
-            for tx in orphaned.iter().filter_map(|id| map.remove(id)) {
-                let _ = tx.send(Err("Warm daemon exited".into()));
+            for waiter in orphaned.iter().filter_map(|id| map.remove(id)) {
+                let _ = waiter.reply.send(Err("Warm daemon exited".into()));
             }
         });
 
-        match tokio::time::timeout(std::time::Duration::from_secs(8), ready_rx).await {
+        match tokio::time::timeout(Duration::from_secs(8), ready_rx).await {
             Ok(Ok(())) => {}
             _ => {
                 return Err("Warm daemon failed to initialize in time".into());
             }
         }
+        // Python runs anyway now, so it may tell how the current yt-dlp introduces itself. Nobody waits for it.
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (waiter, on_reply, _) = Waiter::new();
+        self.pending.lock().await.insert(id, waiter);
+        let _ = stdin.write_all(format!("{}
+", json!({ "cmd": "client_config", "id": id })).as_bytes()).await;
+        let arch6 = self.arch6.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(ExtractedStream { client: Some(found), .. })) = on_reply.await {
+                arch6.update_config(&found);
+            }
+        });
         *guard = Some(RunningWorker {
             generation,
             stdin,
@@ -516,7 +664,7 @@ impl WarmYtDlpDaemon {
     /// Gracefully stop the warm Python worker process (used on app exit / tray quit).
     pub async fn shutdown(&self) {
         let worker_opt = match tokio::time::timeout(
-            std::time::Duration::from_millis(400),
+            Duration::from_millis(400),
             self.worker.lock(),
         )
         .await
@@ -526,7 +674,7 @@ impl WarmYtDlpDaemon {
         };
         if let Some(mut w) = worker_opt {
             let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(250),
+                Duration::from_millis(250),
                 async {
                     let _ = w.stdin.write_all(b"{\"cmd\":\"quit\"}\n").await;
                     let _ = w.stdin.flush().await;
@@ -536,8 +684,8 @@ impl WarmYtDlpDaemon {
             let _ = w.child.kill().await;
         }
         let mut map = self.pending.lock().await;
-        for (_, tx) in map.drain() {
-            let _ = tx.send(Err("Daemon shut down".into()));
+        for (_, waiter) in map.drain() {
+            let _ = waiter.reply.send(Err("Daemon shut down".into()));
         }
     }
 
@@ -546,6 +694,7 @@ impl WarmYtDlpDaemon {
         &self,
         page_url: &str,
         fast: bool,
+        prefer_aac: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<ExtractedStream, String> {
         // Fast and full profile share this RPC, so it must fit a cold QuickJS solve (~20s)
@@ -553,25 +702,29 @@ impl WarmYtDlpDaemon {
             "cmd": "extract",
             "url": page_url,
             "fast": fast,
+            "aac": prefer_aac,
             "qjs": js_runtime::installed().await.map(|p| p.to_string_lossy().to_string()),
-        }), 45, cancel)
+        }), 45, cancel, |_, _| {})
         .await
     }
 
     /// yt-dlp search such as `ytsearch8:query`, without starting a process for every track.
     pub async fn search(&self, query: &str) -> Result<Vec<serde_json::Value>, String> {
-        let found = self.send_rpc(serde_json::json!({ "cmd": "search", "url": query }), 20, None).await?;
+        let found = self.send_rpc(serde_json::json!({ "cmd": "search", "url": query }), 20, None, |_, _| {}).await?;
         Ok(found.entries.unwrap_or_default())
     }
 
     /// Download directly inside the warm in-RAM `yt_dlp` daemon (~1.2s, 0 spawns, 0 %TEMP% unpack!).
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_in_daemon(
         &self,
         page_url: &str,
         dest_path: &Path,
         fast: bool,
+        prefer_aac: bool,
         qjs: Option<&Path>,
         cancel: Option<&AtomicBool>,
+        on_progress: impl Fn(f32, f32),
     ) -> Result<(), String> {
         // Own file per attempt: a timed-out download may still write for a moment.
         // Never ".part": yt-dlp drops that ending from a finished file, which then counts as missing.
@@ -583,11 +736,13 @@ impl WarmYtDlpDaemon {
                     "url": page_url,
                     "dest": part.to_string_lossy().to_string(),
                     "fast": fast,
+                    "aac": prefer_aac,
                     "qjs": qjs.map(|p| p.to_string_lossy()),
                 }),
                 // The full profile may spend ~20s on a cold QuickJS solve before downloading
                 if fast { 45 } else { 70 },
                 cancel,
+                on_progress,
             )
             .await;
         if let Err(e) = res {
@@ -602,13 +757,14 @@ impl WarmYtDlpDaemon {
         mut payload: serde_json::Value,
         timeout_secs: u64,
         cancel: Option<&AtomicBool>,
+        on_progress: impl Fn(f32, f32),
     ) -> Result<ExtractedStream, String> {
         self.ensure_worker_spawned().await?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         payload["id"] = json!(id);
         payload["timeout"] = json!(timeout_secs);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let (waiter, rx, mut progress) = Waiter::new();
+        self.pending.lock().await.insert(id, waiter);
 
         if let Err(e) = self.write_to_worker(&payload).await {
             self.pending.lock().await.remove(&id);
@@ -616,12 +772,20 @@ impl WarmYtDlpDaemon {
         }
 
         let never = AtomicBool::new(false);
+        let report = async {
+            while progress.changed().await.is_ok() {
+                let (percent, mbps) = *progress.borrow_and_update();
+                on_progress(percent, mbps);
+            }
+            std::future::pending::<()>().await // the answer is on its way
+        };
         let gave_up = tokio::select! {
-            r = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx) => match r {
+            r = tokio::time::timeout(Duration::from_secs(timeout_secs), rx) => match r {
                 Ok(Ok(reply)) => return reply,
                 _ => "Warm daemon RPC timed out",
             },
             _ = cancelled(cancel.unwrap_or(&never)) => "Cancelled",
+            _ = report => unreachable!(),
         };
         // Only drop this request; the worker also serves other tracks
         self.pending.lock().await.remove(&id);
@@ -647,11 +811,17 @@ impl WarmYtDlpDaemon {
     /// 1. Arch 6 (Zero-Python VISIONOS in pure Rust + &range= streaming, ~0.24s!)
     /// 2. Tuned Arch 5 (Warm daemon extract with -tv_samsung + &range= streaming)
     /// 3. Arch 4 (In-daemon yt_dlp download, 0 spawns)
+    ///
+    /// Arch 6 always comes first, because its refusal takes only ~0.1 s. A Python method that YouTube keeps
+    /// refusing is left out for a minute.
+    ///
+    /// `prefer_aac`: take YouTube's AAC instead of Opus, for an M4A that is not encoded again.
     pub async fn fast_download_audio<F>(
         &self,
         http: &Client,
         page_url: &str,
         dest_path: &Path,
+        prefer_aac: bool,
         cancel: Arc<AtomicBool>,
         on_progress: F,
     ) -> Result<(), String>
@@ -662,6 +832,9 @@ impl WarmYtDlpDaemon {
             trace::event("tier", json!({ "tier": tier, "ms": trace::ms(since), "error": error }));
         };
 
+        // Other sites may offer only a weak M4A next to better audio
+        let prefer_aac = prefer_aac && extract_youtube_video_id(page_url).is_some();
+
         // Tier 1: Arch 6 Zero-Python VISIONOS (YouTube / YT Music only — SoundCloud & other sites skip cleanly!)
         // The file server refuses some guest sessions with 403 for every file, while a new session on the
         // same connection works, so a refused transfer is retried with a new session. Other transfer
@@ -669,7 +842,7 @@ impl WarmYtDlpDaemon {
         for attempt in 0..3 {
             let t = Instant::now();
             let a6 = tokio::select! {
-                res = self.arch6.extract_visionos(http, page_url) => res,
+                res = self.arch6.extract_visionos(http, page_url, prefer_aac) => res,
                 _ = cancelled(&cancel) => return Err("Cancelled".into()),
             };
             step("a_extract", t, a6.as_ref().err());
@@ -682,7 +855,7 @@ impl WarmYtDlpDaemon {
             let source = RangeSource {
                 url: &a6.url,
                 content_length: a6.content_length,
-                user_agent: UA_VISIONOS,
+                user_agent: &a6.user_agent,
                 extra_headers: &HashMap::new(),
             };
             let res = download_query_range_streaming(http, source, dest_path, &cancel, &on_progress).await;
@@ -702,51 +875,70 @@ impl WarmYtDlpDaemon {
             return Err("Cancelled".into());
         }
 
+        // Only YouTube refuses a whole method; other pages fail for their own reasons
+        let is_youtube = extract_youtube_video_id(page_url).is_some();
+        let may_try = |tier: usize, name: &str| {
+            let attempt = if is_youtube { self.tiers[tier].may_try() } else { Some(Attempt { is_probe: false }) };
+            if attempt.is_none() {
+                trace::event("tier_skipped", json!({ "tier": name }));
+            }
+            attempt
+        };
+        let record = |tier: usize, attempt: Attempt, outcome: Outcome| {
+            if is_youtube {
+                self.tiers[tier].record(attempt, outcome);
+            }
+        };
+
         // Tier 2: Tuned Arch 5 (Warm daemon extract + &range= streaming)
-        let t = Instant::now();
-        let stream = self.extract_direct_stream(page_url, true, Some(&cancel)).await;
-        step("b_extract", t, stream.as_ref().err());
-        if let Ok(stream) = stream {
+        if let Some(attempt) = may_try(0, "b") {
             let t = Instant::now();
-            let user_agent = stream.headers.get("User-Agent").or_else(|| stream.headers.get("user-agent"));
-            let source = RangeSource {
-                url: &stream.url,
-                content_length: stream.filesize,
-                user_agent: user_agent.map_or(UA_VISIONOS, String::as_str),
-                extra_headers: &stream.headers,
+            let stream = self.extract_direct_stream(page_url, true, prefer_aac, Some(&cancel)).await;
+            step("b_extract", t, stream.as_ref().err());
+            let res = match stream {
+                Ok(stream) => {
+                    let t = Instant::now();
+                    let user_agent = stream.headers.get("User-Agent").or_else(|| stream.headers.get("user-agent"));
+                    let source = RangeSource {
+                        url: &stream.url,
+                        content_length: stream.filesize,
+                        user_agent: user_agent.map_or(UA_VISIONOS, String::as_str),
+                        extra_headers: &stream.headers,
+                    };
+                    let res = download_query_range_streaming(http, source, dest_path, &cancel, &on_progress).await;
+                    step("b_transfer", t, res.as_ref().err());
+                    res
+                }
+                Err(e) => Err(e),
             };
-            let res = download_query_range_streaming(http, source, dest_path, &cancel, &on_progress).await;
-            step("b_transfer", t, res.as_ref().err());
+            record(0, attempt, Outcome::of(&res));
             if res.is_ok() {
                 return Ok(());
             }
             let _ = tokio::fs::remove_file(dest_path).await;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
         }
 
-        // Tier 3: Instant Arch 4 fallback inside the SAME warm daemon (~1.2s, 0 spawns!)
-        let t = Instant::now();
-        let res = self.download_in_daemon(page_url, dest_path, true, None, Some(&cancel)).await;
-        step("c_fast", t, res.as_ref().err());
-        if res.is_ok() {
-            on_progress(100.0, 0.0);
-            return Ok(());
+        // Tier 3: Instant Arch 4 fallback inside the SAME warm daemon (~1.2s, 0 spawns!), then with a JS runtime
+        for (tier, name) in [(1, "c_fast"), (2, "c_full")] {
+            let Some(attempt) = may_try(tier, name) else { continue };
+            let is_fast = tier == 1;
+            let qjs = if is_fast { None } else { js_runtime::for_full_profile(http, page_url).await };
+            let t = Instant::now();
+            let res = self.download_in_daemon(page_url, dest_path, is_fast, prefer_aac, qjs.as_deref(), Some(&cancel), &on_progress).await;
+            step(name, t, res.as_ref().err());
+            record(tier, attempt, Outcome::of(&res));
+            if res.is_ok() {
+                on_progress(100.0, 0.0);
+                return Ok(());
+            }
+            let _ = tokio::fs::remove_file(dest_path).await;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
         }
-        let _ = tokio::fs::remove_file(dest_path).await;
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
-        }
-        let qjs = js_runtime::for_full_profile(http, page_url).await;
-        let t = Instant::now();
-        let res = self.download_in_daemon(page_url, dest_path, false, qjs.as_deref(), Some(&cancel)).await;
-        step("c_full", t, res.as_ref().err());
-        if res.is_ok() {
-            on_progress(100.0, 0.0);
-            return Ok(());
-        }
-        let _ = tokio::fs::remove_file(dest_path).await;
         Err("Arch 6 / Warm daemon failed".into())
     }
 }
@@ -754,6 +946,105 @@ impl WarmYtDlpDaemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_refused_method_is_left_out_and_tried_again_by_one_track() {
+        let refused: Result<(), String> = Err("HTTP Error 403: Forbidden".into());
+        assert_eq!(Outcome::of(&refused), Outcome::Refused);
+        assert_eq!(Outcome::of::<()>(&Err("Video unavailable".into())), Outcome::Unclear);
+        assert_eq!(Outcome::of::<()>(&Err("Cancelled".into())), Outcome::Unclear);
+        assert_eq!(Outcome::of(&Ok(())), Outcome::Worked);
+
+        let tier = TierHealth::default();
+        let try_once = |outcome| tier.record(tier.may_try().expect("not paused"), outcome);
+        for outcome in [Outcome::Refused, Outcome::Refused, Outcome::Unclear, Outcome::Worked, Outcome::Refused, Outcome::Refused] {
+            try_once(outcome);
+        }
+        let late = tier.may_try().unwrap();
+        try_once(Outcome::Refused);
+        assert!(tier.may_try().is_none(), "three in a row");
+        tier.record(late, Outcome::Unclear);
+        assert!(tier.may_try().is_none(), "only the probe can end a pause without a clear result");
+
+        let pause_is_over = || tier.0.lock().unwrap().paused_until = Some(Instant::now());
+        pause_is_over();
+        let probe = tier.may_try().unwrap();
+        assert!(probe.is_probe && tier.may_try().is_none(), "one track at a time");
+        tier.record(probe, Outcome::Refused);
+        assert!(tier.may_try().is_none());
+
+        pause_is_over();
+        try_once(Outcome::Unclear);
+        try_once(Outcome::Worked);
+        assert!(!tier.may_try().unwrap().is_probe && !tier.may_try().unwrap().is_probe, "open for everybody again");
+    }
+
+    #[test]
+    fn test_a_method_that_mostly_fails_is_paused_too() {
+        let tier = TierHealth::default();
+        let mut results = [true, true, false, true, true, false, true].into_iter();
+        while let Some(refused) = results.next() {
+            tier.record(tier.may_try().expect("fewer than five"), if refused { Outcome::Refused } else { Outcome::Worked });
+        }
+        assert!(tier.may_try().is_none());
+    }
+
+    #[test]
+    fn test_progress_lines_differ_from_answers() {
+        let line: WorkerResponse = serde_json::from_str(r#"{"id": 7, "progress": 42.5, "speed": 2097152}"#).unwrap();
+        assert_eq!((line.id, line.progress, line.speed), (7, Some(42.5), 2_097_152.0));
+        let line: WorkerResponse = serde_json::from_str(r#"{"id": 7, "ok": false, "error": "x"}"#).unwrap();
+        assert_eq!((line.progress, line.ok), (None, false));
+    }
+
+    /// Needs Python with yt_dlp, but no internet.
+    #[tokio::test]
+    #[ignore]
+    async fn test_worker_reports_progress_while_a_search_goes_on() {
+        use tokio::io::AsyncReadExt;
+        // 3 s for 3 MB
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.mp3", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 3000000\r\nConnection: close\r\n\r\n").await;
+                    for _ in 0..30 {
+                        if stream.write_all(&[1; 100_000]).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(WarmYtDlpDaemon::new());
+        // More slow downloads than threads of the old common pool
+        let downloads: Vec<_> = (0..6)
+            .map(|i| {
+                let (daemon, url, dest) = (daemon.clone(), url.clone(), dir.path().join(format!("{i}.raw")));
+                tokio::spawn(async move {
+                    let seen = std::sync::Mutex::new(Vec::new());
+                    daemon.download_in_daemon(&url, &dest, true, false, None, None, |pct, _| seen.lock().unwrap().push(pct)).await.unwrap();
+                    seen.into_inner().unwrap()
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let started = Instant::now();
+        // Refused at once, but only a free thread can say so
+        assert!(daemon.extract_direct_stream("http://127.0.0.1:1/x", false, false, None).await.is_err());
+        assert!(!downloads.iter().any(|d| d.is_finished()), "answered after {:?}", started.elapsed());
+        for download in downloads {
+            let seen = download.await.unwrap();
+            assert!(seen.len() >= 3 && seen.is_sorted() && seen.iter().any(|p| (20.0..80.0).contains(p)), "{seen:?}");
+        }
+        let found = daemon.send_rpc(json!({ "cmd": "client_config" }), 20, None, |_, _| {}).await.unwrap().client.unwrap();
+        assert_eq!((&found["client"]["clientName"], &found["number"]), (&json!("VISIONOS"), &json!(101)));
+        daemon.shutdown().await;
+    }
 
     #[tokio::test]
     #[ignore]
@@ -769,7 +1060,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("a.raw");
         let daemon = WarmYtDlpDaemon::new();
-        daemon.download_in_daemon(&format!("{base}/a.mp3"), &dest, true, None, None).await.unwrap();
+        daemon.download_in_daemon(&format!("{base}/a.mp3"), &dest, true, false, None, None, |_, _| {}).await.unwrap();
         daemon.shutdown().await;
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 50_000);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -803,7 +1094,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("phazmo_live_arch5_test.raw");
         let t1 = std::time::Instant::now();
         daemon
-            .fast_download_audio(&http, &matched, &tmp, Arc::new(AtomicBool::new(false)), |_, _| {})
+            .fast_download_audio(&http, &matched, &tmp, false, Arc::new(AtomicBool::new(false)), |_, _| {})
             .await
             .expect("fast_download_audio failed");
         let sz = std::fs::metadata(&tmp).unwrap().len();

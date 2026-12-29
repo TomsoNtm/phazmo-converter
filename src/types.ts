@@ -93,6 +93,8 @@ export interface AppConfig {
   createPlaylistSubfolder: boolean;
   concurrency: number;
   oauthToken: string;
+  acoustidUserKey?: string;
+  djTools?: boolean;
   cachedClientId?: string;
   normalizeAudio: boolean;
   filenameTemplate: string;
@@ -158,6 +160,8 @@ export interface LibraryTrack {
   trackNumber?: number;
   bpm?: number;
   initialKey?: string;
+  /** Its comment has a page link, so the sound comes from a (nearly always lossy) stream. */
+  fromStream?: boolean;
 }
 
 export interface LibraryFolder {
@@ -186,6 +190,41 @@ export interface AudioQualityReport {
   spectrogramDataUrl?: string;
 }
 
+/** Answer of `compute_spectral_waveform`: levels from 0 to 1, one per bin. */
+export interface SpectralWave {
+  low: number[];
+  mid: number[];
+  high: number[];
+  rms: number[];
+  peak: number[];
+  durationSec: number;
+}
+
+/** A hot cue as Rekordbox reads it; `num` 0-3 is cue A-D. */
+export interface HotCue {
+  name: string;
+  startSec: number;
+  num: number;
+}
+
+/** Answer of `analyze_track_structure` */
+export interface TrackStructure {
+  bpm?: number | null;
+  initialKey?: string | null;
+  firstBeatSec?: number | null;
+  beatTimesSec: number[];
+  autoCues: HotCue[];
+}
+
+/** Answer of `quick_audio_metrics` */
+export interface AudioMetrics {
+  cutoffKhz: number;
+  integratedLufs?: number | null;
+  truePeakDb?: number | null;
+  tier: string;
+  badge: string;
+}
+
 export interface CoreDepsInfo {
   ffmpegVersion?: string;
   ytdlpVersion?: string;
@@ -205,6 +244,11 @@ export interface EditableFileTags {
   artist: string;
   album: string;
   year?: number;
+  genre: string;
+  /** The user's own part of the comment tag */
+  comment: string;
+  /** Page the file came from. It shares the comment tag and always stays. */
+  sourceLink?: string;
   bpm?: number;
   /** Shown form, for example "8A (Am)" */
   initialKey?: string;
@@ -257,6 +301,8 @@ export interface BgQueueItem {
   ytCookiesBrowser: string;
   sponsorblockEnabled: boolean;
   embedWavMarkers: boolean;
+  /** Set on the deck, in the time of the untrimmed recording; saved for the file when it is done. */
+  hotCues?: HotCue[];
   status: "queued" | "running" | "done" | "error" | "canceled";
   progress: number;
   speedMbps: number;

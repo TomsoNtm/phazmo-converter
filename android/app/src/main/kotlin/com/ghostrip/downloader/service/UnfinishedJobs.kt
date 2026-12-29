@@ -14,22 +14,22 @@ internal data class UnfinishedJob(
     val savedIds: List<String>,
     val isBeam: Boolean,
 ) {
-    fun toFailedJob(stage: String) = DownloadJobUi(
+    fun toPausedJob(stage: String, detail: String? = null) = DownloadJobUi(
         id = id,
         url = url,
         title = title,
         format = format,
         stage = stage,
         progress = 0f,
-        status = JobStatus.ERROR,
+        status = JobStatus.PAUSED,
+        detail = detail,
         savedIds = savedIds,
         canRetry = true,
         isBeam = isBeam,
-        wasInterrupted = true,
     )
 
     companion object {
-        fun of(jobs: List<DownloadJobUi>): List<UnfinishedJob> = jobs.filter { it.isActive || it.wasInterrupted }
+        fun of(jobs: List<DownloadJobUi>): List<UnfinishedJob> = jobs.filter { it.isPending || it.status == JobStatus.PAUSED }
             .map { UnfinishedJob(it.id, it.url, it.title, it.format, it.savedIds, it.isBeam) }
 
         fun encode(jobs: List<UnfinishedJob>): String = JSONArray(
@@ -65,5 +65,5 @@ internal data class UnfinishedJob(
 /** True when the same link is already waiting or downloading, e.g. shared again while it is on the main screen. */
 internal fun List<DownloadJobUi>.hasActive(url: String, format: AudioFormat): Boolean {
     fun link(text: String) = UrlResolver.extractUrl(text) ?: text
-    return any { it.isActive && it.format == format && link(it.url) == link(url) }
+    return any { it.isPending && it.format == format && link(it.url) == link(url) }
 }

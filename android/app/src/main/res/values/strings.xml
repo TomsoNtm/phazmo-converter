@@ -27,6 +27,12 @@
     <string name="btn_clear">Clear</string>
     <string name="btn_cancel">Cancel</string>
     <string name="btn_listen">Listen</string>
+    <string name="btn_resume">Resume</string>
+    <string name="btn_resume_all">Resume all</string>
+    <string name="cd_play_pause">Play or pause</string>
+    <string name="cd_previous">Previous track</string>
+    <string name="cd_next">Next track</string>
+    <string name="cd_close_player">Close player</string>
     <string name="empty_title">Paste a link or Share → Phazmo</string>
     <string name="empty_subtitle">Spotify · SoundCloud · YouTube · 1000+ sites</string>
 
@@ -80,7 +86,22 @@
     <string name="stage_done">Done</string>
     <string name="stage_cancelled">Cancelled</string>
     <string name="stage_error">Error</string>
-    <string name="error_collection_link">Playlist and album links are not supported on Android yet. Share a single track.</string>
+    <string name="stage_paused">Paused</string>
+    <string name="stage_waiting_network">Waiting for the network…</string>
+    <string name="stage_reading_list">Reading the track list…</string>
+    <string name="stage_matching_item">Matching %1$d of %2$d…</string>
+    <string name="stage_downloading_item">Downloading %1$d of %2$d</string>
+    <string name="paused_time_limit">Android\'s daily limit for background work is used up. Open Phazmo and tap Resume all.</string>
+    <string name="paused_no_network">No connection. Tap Resume all when you are online again.</string>
+    <string name="paused_not_allowed">Android did not allow the download to start in the background. Open Phazmo and tap Resume all.</string>
+    <string name="paused_interrupted">Phazmo was closed before this finished.</string>
+    <string name="notif_paused_title">Downloads paused</string>
+    <string name="saved_not_found">No safe match for %1$d</string>
+    <string name="list_cut">Only the first %1$d of %2$d tracks could be read</string>
+    <string name="list_maybe_cut">Only the first %1$d tracks could be read, the list may be longer</string>
+    <string name="error_collection_empty">This Spotify list has no songs to download</string>
+    <string name="error_collection_no_match">No safe match on YouTube for any song of this list</string>
+    <string name="error_collection_link">This kind of link is not supported on Android yet. Share a single track, or a Spotify album or playlist.</string>
     <string name="saved_single">Saved: %1$s</string>
     <string name="saved_multiple">Saved %1$d files</string>
     <string name="ytdlp_updated">yt-dlp updated</string>
@@ -119,7 +140,6 @@
     <string name="error_unavailable">This track was removed or is not available</string>
     <string name="error_unsupported">This link is not supported</string>
     <string name="error_outdated">The engine could not read this page. An update may help.</string>
-    <string name="error_time_limit">Android stopped the download after its daily time limit. Open Phazmo and tap Retry.</string>
 
     <!-- Receive from PC (Beam) -->
     <string name="beam_title">Receive from PC</string>

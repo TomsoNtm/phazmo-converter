@@ -1,0 +1,27 @@
+/* Lies exactly over the left panel, next to it, so nothing here can change its layout or its scrollbar */
+.deck-fx {
+  position: absolute;
+  z-index: 5;
+  overflow: hidden;
+  border-radius: 12px;
+  pointer-events: none;
+}
+.deck-fx.hidden { display: none; }
+.deck-fx * { animation: none !important; transition: none !important; }
+.deck-fx-canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 7; }
+.deck-fx-disc { position: absolute; }
+/* The view that leaves, a copy without behaviour */
+.deck-fx .deck-fx-ghost { position: absolute; margin: 0; }
+.deck-fx-ghost .tracklist { overflow: hidden; }
+.deck-fx-ghost .track-item-wrap { content-visibility: visible; }
+.deck-fx-ghost .ascii-cd-3d { visibility: hidden; }
+/* The glow behind the header goes first, or it lies over the spinning characters */
+.deck-fx-ghost .preview-header::before { animation: deck-fx-glow-out 70ms ease-out forwards; }
+@keyframes deck-fx-glow-out { to { opacity: 0; } }
+.deck-fx-readout { position: absolute; white-space: pre; }
+.deck-left.is-morphing #deck-range-readout { visibility: hidden; }
+.meta-editor { transition: border-color 0.25s; }
+.deck-fx .meta-editor, .deck-left.is-morphing .meta-editor { border-color: transparent; }
+.deck-fx .trim-bar .vol-slider { width: 44px; } /* As #trim-vol, a copy has no id */
+/* The scrollbar keeps its place, but it is not seen before the list */
+.deck-left.is-morphing::-webkit-scrollbar-thumb, .deck-left.is-morphing .tracklist::-webkit-scrollbar-thumb { background: transparent; }

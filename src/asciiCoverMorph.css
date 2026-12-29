@@ -1,0 +1,10 @@
+/* Lies exactly over the cover: its frame is the containing block and cuts the corners */
+.ascii-cover-morph {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: none;
+  pointer-events: none;
+}
+.ascii-cover-morph.is-running { display: block; }

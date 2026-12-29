@@ -62,8 +62,11 @@ export function duplicateGroups(tracks: LibraryTrack[]): Map<string, string> {
 }
 
 const QUALITY_ORDER = ["mp3", "opus", "m4a", "wav", "flac"];
-const byQuality = (a: LibraryTrack, b: LibraryTrack) =>
-  QUALITY_ORDER.indexOf(b.ext.toLowerCase()) - QUALITY_ORDER.indexOf(a.ext.toLowerCase()) || b.sizeBytes - a.sizeBytes;
+const isLossless = (t: LibraryTrack) => /^(wav|flac)$/i.test(t.ext);
+
+/** A lossless file made from a stream has the sound of that stream, so M4A and OPUS copies of it are better. */
+const qualityOf = (t: LibraryTrack) => (t.fromStream && isLossless(t) ? 0.5 : QUALITY_ORDER.indexOf(t.ext.toLowerCase()));
+const byQuality = (a: LibraryTrack, b: LibraryTrack) => qualityOf(b) - qualityOf(a) || b.sizeBytes - a.sizeBytes;
 
 /** Copies made on purpose with Trim or Normalize are never marked for deletion automatically. */
 const isPhazmoCopy = (it: LibraryTrack) => /\((trimmed|-14 LUFS)( \d+)?\)\.[^.]+$/i.test(it.filename);
@@ -75,7 +78,12 @@ export function lowerQualityDuplicates(tracks: LibraryTrack[], dupGroups: Map<st
     const key = dupGroups.get(it.path);
     if (key) groups.set(key, [...(groups.get(key) ?? []), it]);
   }
-  return [...groups.values()].flatMap((items) => items.sort(byQuality).slice(1).filter((it) => !isPhazmoCopy(it)).map((it) => it.path));
+  return [...groups.values()].flatMap((items) => {
+    const [best, ...rest] = items.sort(byQuality);
+    // Phazmo leaves WAV files without tags, so a WAV may be made from the same stream as its M4A or OPUS copy: keep both
+    const isUnsure = (it: LibraryTrack) => best.ext.toLowerCase() === "wav" && it.fromStream && /^(m4a|opus)$/i.test(it.ext);
+    return rest.filter((it) => !isPhazmoCopy(it) && !isUnsure(it)).map((it) => it.path);
+  });
 }
 
 /** Ascending by a number; tracks without a value (Infinity) go last. */

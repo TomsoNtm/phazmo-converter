@@ -831,6 +831,14 @@ async fn start_file_drag(window: tauri::WebviewWindow, path: String) -> Result<(
     rx.await.map_err(|e| e.to_string())?
 }
 
+/// Whether this is the portable `.exe`. Only a build with the `portable` feature says so; until the
+/// project defines that feature the answer is always no.
+#[tauri::command]
+#[allow(unexpected_cfgs)]
+fn is_portable_build() -> bool {
+    cfg!(feature = "portable")
+}
+
 #[tauri::command]
 async fn analyze_bpm_key(
     state: State<'_, AppState>,
@@ -1184,6 +1192,7 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            app.state::<AppState>().beam.connect_window(app.handle().clone());
             // Prune temp audio cache off the main thread so window startup is instant
             tauri::async_runtime::spawn_blocking(|| {
                 prune_audio_cache_lru(&temp_files::temp_dir());
@@ -1269,6 +1278,9 @@ pub fn run() {
             get_storage_notices,
             fetch_waveform,
             compute_waveform_peaks,
+            crate::downloader::waveform::compute_spectral_waveform,
+            crate::downloader::analysis::analyze_track_structure,
+            crate::downloader::quality::quick_audio_metrics,
             preview::load_audio_preview,
             preview::discard_preview_cache,
             library::list_library,
@@ -1282,6 +1294,9 @@ pub fn run() {
             read_source_link,
             read_audio_source,
             library::get_library_track,
+            library::read_lyrics,
+            library::fetch_lyrics,
+            library::move_lyrics_files,
             file_edit::replace_library_audio,
             confirm_match,
             clear_matches,
@@ -1324,6 +1339,7 @@ pub fn run() {
             stage_dropped_local_file,
             library::find_local_file_in_library,
             check_app_update,
+            is_portable_build,
             open_external_url,
             open_folder,
         ])

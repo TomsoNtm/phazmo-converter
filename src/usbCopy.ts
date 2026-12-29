@@ -14,6 +14,8 @@ interface UsbEstimate {
   files: number;
   opusFiles: number;
   missingFiles: number;
+  /** For example "FAT32"; null when Windows does not tell */
+  fileSystem: string | null;
 }
 
 interface UsbProgress {
@@ -56,6 +58,7 @@ const opusRow = $<HTMLDivElement>("usb-opus-row");
 const opusLabel = $<HTMLSpanElement>("usb-opus-label");
 const opusTo = $<HTMLSelectElement>("usb-opus-to");
 const space = $<HTMLDivElement>("usb-space");
+const fsNote = $<HTMLParagraphElement>("usb-fs-note");
 const progress = $<HTMLDivElement>("usb-progress");
 const progressText = $<HTMLDivElement>("usb-progress-text");
 const progressFill = $<HTMLDivElement>("usb-progress-fill");
@@ -94,6 +97,7 @@ function syncCopying() {
 async function updateSpace() {
   const seq = ++estimateSeq;
   space.classList.remove("is-error");
+  fsNote.classList.add("hidden");
   btnCopy.disabled = true;
   if (!dest.value) {
     space.textContent = "Choose a folder on the drive.";
@@ -108,6 +112,9 @@ async function updateSpace() {
     if (est.missingFiles > 0) parts.push(`${files(est.missingFiles)} no longer there`);
     space.textContent = parts.join(" · ");
     space.classList.toggle("is-error", !est.fits);
+    const isOther = est.fileSystem !== null && !/^FAT/i.test(est.fileSystem);
+    fsNote.classList.toggle("hidden", !isOther);
+    if (isOther) fsNote.textContent = `This drive uses ${est.fileSystem}. Older CDJs and other players read only FAT32, so check yours before a gig.`;
     btnCopy.disabled = !est.fits || est.files === 0;
   } catch (err) {
     if (seq !== estimateSeq) return;
@@ -116,11 +123,12 @@ async function updateSpace() {
   }
 }
 
-function openUsbCopy() {
+/** `set` is a ready order of tracks; without it the tracks come from the Library list. */
+export function openUsbCopy(set?: LibraryTrack[]) {
   if (!copying) {
-    tracks = host.targets();
+    tracks = set ?? host.targets();
     if (tracks.length === 0) return;
-    sub.textContent = `${host.scopeLabel(tracks.length)}, in the order on screen`;
+    sub.textContent = set ? `${files(set.length)}, in the order of the set` : `${host.scopeLabel(tracks.length)}, in the order on screen`;
     folder.value = host.folderName();
     dest.value = localStorage.getItem(DEST_KEY) ?? "";
     const opus = tracks.filter(isOpus).length;
@@ -161,7 +169,7 @@ async function copy() {
 
 export async function bindUsbCopy(usbHost: UsbHost) {
   host = usbHost;
-  $<HTMLButtonElement>("btn-bulk-usb").addEventListener("click", openUsbCopy);
+  $<HTMLButtonElement>("btn-bulk-usb").addEventListener("click", () => openUsbCopy());
   $<HTMLButtonElement>("btn-usb-close").addEventListener("click", closeUsbCopy);
   modal.addEventListener("click", (e) => { if (e.target === modal) closeUsbCopy(); });
   btnCancel.addEventListener("click", () => {

@@ -249,6 +249,12 @@ pub struct AppConfig {
     /// Measure BPM and key of new files when the queue is done.
     #[serde(default)]
     pub analyze_after_download: bool,
+    /// Optional personal AcoustID user key (required for AcoustID audio lookups from 2027-01-01).
+    #[serde(default)]
+    pub acoustid_user_key: String,
+    /// Show the tools for DJs in the interface.
+    #[serde(default)]
+    pub dj_tools: bool,
 }
 
 impl Default for AppConfig {
@@ -290,6 +296,8 @@ impl Default for AppConfig {
             key_tag: KeyTag::default(),
             bpm_range: default_bpm_range(),
             analyze_after_download: false,
+            acoustid_user_key: String::new(),
+            dj_tools: false,
         }
     }
 }
@@ -393,4 +401,7 @@ pub struct LibraryTrack {
     pub bpm: Option<f64>,
     #[serde(default)]
     pub initial_key: Option<String>,
+    /// The comment tag has a page link, so the sound comes from a (nearly always lossy) stream.
+    #[serde(default)]
+    pub from_stream: bool,
 }

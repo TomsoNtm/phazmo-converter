@@ -1,4 +1,4 @@
-use crate::downloader::ffmpeg::{background_ffmpeg, decode_mono};
+use crate::downloader::ffmpeg::{background_ffmpeg, decode_mono, detect_ffmpeg};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::path::Path;
@@ -328,9 +328,61 @@ pub async fn analyze_audio_file(
     })
 }
 
+/// The measured numbers without the picture, for the small label next to a track.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickAudioMetrics {
+    pub cutoff_khz: f64,
+    pub integrated_lufs: Option<f64>,
+    pub true_peak_db: Option<f64>,
+    pub tier: String,
+    pub badge: String,
+}
+
+impl From<AudioQualityReport> for QuickAudioMetrics {
+    fn from(report: AudioQualityReport) -> Self {
+        // FFmpeg gives one decimal; a plain cast would turn -9.4 into -9.399999618530273
+        let tenths = |v: f32| (v as f64 * 10.0).round() / 10.0;
+        Self {
+            cutoff_khz: tenths(report.cutoff_khz),
+            integrated_lufs: report.integrated_lufs.map(tenths),
+            true_peak_db: report.true_peak_db.map(tenths),
+            tier: report.tier,
+            badge: report.badge,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn quick_audio_metrics(path: String) -> Result<QuickAudioMetrics, String> {
+    let ff = detect_ffmpeg().await.path.ok_or("FFmpeg is required for spectrum analysis.")?;
+    analyze_audio_file(&ff, Path::new(&path), false).await.map(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_metrics_have_clean_numbers() {
+        let report = AudioQualityReport {
+            cutoff_khz: 20.0,
+            tier: "hq".into(),
+            badge: "TRUE HQ (~20 kHz)".into(),
+            bitrate_kbps: 320,
+            sample_rate_hz: 44100,
+            duration_sec: 60.0,
+            integrated_lufs: Some(-9.4),
+            true_peak_db: None,
+            spectrogram_data_url: None,
+        };
+        assert_eq!(
+            serde_json::to_value(QuickAudioMetrics::from(report)).unwrap(),
+            serde_json::json!({
+                "cutoffKhz": 20.0, "integratedLufs": -9.4, "truePeakDb": null, "tier": "hq", "badge": "TRUE HQ (~20 kHz)"
+            })
+        );
+    }
 
     fn synth_signal(freqs: &[f32], sr: f32, secs: f32) -> Vec<f32> {
         let n = (sr * secs) as usize;
