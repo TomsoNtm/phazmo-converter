@@ -15,6 +15,9 @@
 .deck-fx-ghost .tracklist { overflow: hidden; }
 .deck-fx-ghost .track-item-wrap { content-visibility: visible; }
 .deck-fx-ghost .ascii-cd-3d { visibility: hidden; }
+/* The glow behind the header goes first, or it lies over the spinning characters */
+.deck-fx-ghost .preview-header::before { animation: deck-fx-glow-out 70ms ease-out forwards; }
+@keyframes deck-fx-glow-out { to { opacity: 0; } }
 .deck-fx-readout { position: absolute; white-space: pre; }
 .deck-left.is-morphing #deck-range-readout { visibility: hidden; }
 .meta-editor { transition: border-color 0.25s; }

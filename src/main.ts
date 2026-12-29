@@ -612,7 +612,7 @@ const deckEdits = (): TrimEdits => ({
 });
 
 /** Shows one track of the playlist on the deck, or the list again. */
-function openPlaylistTrack(idx: number | null) {
+function openPlaylistTrack(idx: number | null, isInstant = false) {
   saveActivePlaylistEdits();
   if (exportSuccessTimer !== null) { clearTimeout(exportSuccessTimer); exportSuccessTimer = null; }
   exportErrorEl.classList.add("hidden");
@@ -622,7 +622,7 @@ function openPlaylistTrack(idx: number | null) {
   const shown = idx !== null ? [resolved?.tracks[idx]] : resolved?.tracks ?? [];
   isDownloading = shown.some((t) => t && isTrackActive(t));
   exportButtonState = "idle";
-  renderPreview();
+  renderPreview(isInstant);
 }
 
 const isTrackActive = (t: TrackInfo): boolean =>
@@ -2403,11 +2403,11 @@ const swapDeck = initDeckTransition(initAsciiCoverMorph(), () => waveformBars);
 /** What the deck shows: a new link or another track of the playlist moves in, a new setting does not. */
 let shownDeck: ResolveResult | TrackInfo | null = null;
 
-function renderPreview() {
+function renderPreview(isInstant = false) {
   const next = getActiveDeckTrack() ?? resolved;
   if (next === shownDeck) return drawPreview();
   shownDeck = next;
-  swapDeck(drawPreview);
+  swapDeck(drawPreview, isInstant);
 }
 
 function drawPreview() {
@@ -5766,7 +5766,7 @@ function batchScopeLabel(count: number): string {
   btnBackPlaylist.addEventListener("click", () => openPlaylistTrack(null));
   const stepPlaylistTrack = (delta: number) => {
     const next = visiblePlIndices[visiblePlIndices.indexOf(inspectingPlaylistIdx ?? -1) + delta];
-    if (next !== undefined) openPlaylistTrack(next);
+    if (next !== undefined) openPlaylistTrack(next, true); // Clicking through the list must not wait for the transition
   };
   btnPrevTrack.addEventListener("click", () => stepPlaylistTrack(-1));
   btnNextTrack.addEventListener("click", () => stepPlaylistTrack(1));

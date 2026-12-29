@@ -13,6 +13,8 @@ const DURATION_MS = 950;
 const LAUNCH_SPEED = 11;
 /** The cover sharpens a bit slower than alone, in the tempo of this transition. */
 const COVER_PACE = 1.25;
+/** The glow behind the new header comes when the characters settle there, as a part of the time. */
+const GLOW_AT = 0.7;
 /** The big disc in flight: how flat it lies, and the distance of its grooves. */
 const FLAT = 0.84;
 const GROOVE = 31;
@@ -117,8 +119,8 @@ function fade(item: Item, shown: number) {
   item.el.style.setProperty("opacity", String(next * item.base), "important");
 }
 
-/** `swap` draws the new deck; it runs at once, only the picture catches up with it. */
-export function initDeckTransition(cover: CoverMorph, waveform: () => number[]): (swap: () => void) => void {
+/** `swap` draws the new deck; it runs at once, only the picture catches up with it, or nothing moves with `isInstant`. */
+export function initDeckTransition(cover: CoverMorph, waveform: () => number[]): (swap: () => void, isInstant?: boolean) => void {
   const left = $<HTMLElement>("deck-left");
   const idleStage = $<HTMLDivElement>("idle-stage");
   const section = $<HTMLDivElement>("preview-section");
@@ -400,6 +402,7 @@ export function initDeckTransition(cover: CoverMorph, waveform: () => number[]):
 
     for (const item of from.items) fade(item, 1 - smooth((p - item.at + 0.05) / 0.09));
     for (const item of to.items) fade(item, smooth((p - item.at) / 0.12));
+    section.style.setProperty("--header-glow", smooth((p - GLOW_AT) / (1 - GLOW_AT)).toFixed(2));
     for (const cell of from.cells) {
       if (p < cell.at) putLoose(cell, cell.char, p > cell.at - 0.03 ? CREAM : cell.color, cell.alpha * (cell.item ? 1 - cell.item.shown : 1));
     }
@@ -459,6 +462,7 @@ export function initDeckTransition(cover: CoverMorph, waveform: () => number[]):
   /** Everything that a transition changed on the page goes back, at any moment of it. */
   const clearStage = () => {
     run?.to.items.forEach(({ el }) => el.style.removeProperty("opacity"));
+    section.style.removeProperty("--header-glow");
     run = null;
   };
   const finish = () => {
@@ -495,8 +499,8 @@ export function initDeckTransition(cover: CoverMorph, waveform: () => number[]):
   };
 
   // Windows' "no animations" setting is not asked on purpose, like for the CD of the empty deck
-  return (swap) => {
-    const oldRoot = document.hidden ? null : shownView();
+  return (swap, isInstant = false) => {
+    const oldRoot = document.hidden || isInstant ? null : shownView();
     if (!oldRoot) {
       if (run) finish();
       swap();

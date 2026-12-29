@@ -1955,10 +1955,13 @@ body.has-lib-bulk.has-docked-player .toast-stack { bottom: 142px; }
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 /* Adaptive Cover-Art Chromatic Aura (--art-glow) */
-body:not(.solid-mode) .preview-header {
+body:not(.solid-mode) .preview-header { position: relative; isolation: isolate; }
+/* Its own layer, so the deck transition can hide it apart from the header */
+body:not(.solid-mode) .preview-header::before {
+  content: ""; position: absolute; inset: 0; z-index: -1;
   background: radial-gradient(circle at 12% 50%, var(--art-glow, transparent) 0%, transparent 62%);
   border-radius: 10px;
-  transition: background 0.55s ease;
+  opacity: var(--header-glow, 1);
 }
 body:not(.solid-mode) .docked-player {
   box-shadow: 0 -1px 0 var(--art-glow, rgba(255, 255, 255, 0.08)), var(--bevel);
