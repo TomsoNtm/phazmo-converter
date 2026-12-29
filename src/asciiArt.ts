@@ -8,7 +8,7 @@ const AMBER: Rgb = [231, 138, 83];
 const CREAM: Rgb = [255, 232, 214];
 const COLORS = [TEAL, AMBER, CREAM];
 
-const MONO = `"Cascadia Mono", "Consolas", monospace`;
+export const MONO = `"Cascadia Mono", "Consolas", monospace`;
 
 interface GridLayout { cols: number; rows: number; cellW: number; cellH: number; left: number; top: number; font: string }
 
@@ -239,12 +239,18 @@ interface AsciiArtHost {
 
 let isWindowShown = true;
 let isStageShown = true;
+let isBoosted = false;
 let start = () => {};
 
 /** The Library and Settings tabs have no moving picture, and the pattern behind them stands still. */
 export function setAsciiStage(shown: boolean) {
   isStageShown = shown;
   start();
+}
+
+/** The CD of the empty deck spins up while a link loads, and slows down by itself after it. */
+export function boostSpin(on: boolean) {
+  isBoosted = on;
 }
 
 /** Nothing moves while the window is minimized or in the tray. */
@@ -286,7 +292,7 @@ export function startAsciiArt(host: AsciiArtHost) {
     lastMs = now;
     const isPlaying = host.isPlaying();
     const isDownloading = host.isDownloading();
-    const targetSpeed = isDownloading ? 2.6 : isPlaying ? 1.15 : 0.42;
+    const targetSpeed = isBoosted ? 7 : isDownloading ? 2.6 : isPlaying ? 1.15 : 0.42;
     speed += (targetSpeed - speed) * (1 - Math.pow(0.94, dt * 60));
     spin += speed * dt;
 
