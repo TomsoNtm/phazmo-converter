@@ -20,13 +20,11 @@
     <string name="cd_paste">Wklej</string>
     <string name="cd_clear">Wyczyść</string>
     <string name="export_target">FORMAT EKSPORTU</string>
-    <string name="spotify_ready">GOTOWE NA SPOTIFY</string>
     <string name="btn_export_audio">POBIERZ AUDIO</string>
     <string name="queue_header">KOLEJKA · %1$d</string>
     <string name="recent_header">OSTATNIO POBRANE</string>
     <string name="btn_clear">Wyczyść</string>
     <string name="btn_cancel">Anuluj</string>
-    <string name="btn_listen">Odsłuchaj</string>
     <string name="btn_resume">Wznów</string>
     <string name="btn_resume_all">Wznów wszystko</string>
     <string name="cd_play_pause">Odtwórz lub wstrzymaj</string>
@@ -48,7 +46,6 @@
     <!-- Library Screen -->
     <string name="library_empty_title">Brak pobranych utworów</string>
     <string name="library_empty_subtitle">Pliki zapisane w %1$s pojawią się tutaj.</string>
-    <string name="library_count">%1$d utworów w %2$s</string>
     <string name="library_refresh">Odśwież</string>
     <string name="no_audio_player">Brak odtwarzacza audio na urządzeniu</string>
     <string name="chooser_listen">Odsłuchaj w…</string>
@@ -62,7 +59,6 @@
     <string name="settings_filename_title">NAZWA PLIKU</string>
     <string name="settings_filename_hint">Tagi: {artist}, {title}, {album}</string>
     <string name="settings_engine_title">SILNIK (YT-DLP I FFMPEG)</string>
-    <string name="settings_update_ytdlp">Aktualizuj yt-dlp</string>
     <string name="settings_updating">Sprawdzanie aktualizacji…</string>
 
     <!-- Share BottomSheet -->
@@ -73,10 +69,10 @@
     <!-- Service & Notifications -->
     <string name="notif_channel_progress">Aktywne pobieranie</string>
     <string name="notif_channel_done">Zakończone pobierania</string>
+    <string name="notif_channel_playback">Odtwarzanie</string>
     <string name="notif_downloading_title">Pobieranie audio…</string>
     <string name="notif_done_single_title">Pobrano utwór</string>
     <string name="notif_done_batch_title">Zakończono kolejkę</string>
-    <string name="notif_done_batch_text">Zapisano %1$d utworów w %2$s</string>
 
     <!-- Stages -->
     <string name="stage_queued">W kolejce…</string>
@@ -102,8 +98,8 @@
     <string name="error_collection_empty">Ta lista Spotify nie ma utworów do pobrania</string>
     <string name="error_collection_no_match">Żadnego utworu z tej listy nie udało się pewnie dopasować na YouTube</string>
     <string name="error_collection_link">Tego rodzaju linku nie da się jeszcze pobrać na Androidzie. Udostępnij pojedynczy utwór albo album lub playlistę ze Spotify.</string>
-    <string name="saved_single">Zapisano: %1$s</string>
-    <string name="saved_multiple">Zapisano %1$d plików</string>
+    <string name="saved_single">✓ Zapisano · %1$s</string>
+    <string name="saved_one">✓ Zapisano</string>
     <string name="ytdlp_updated">yt-dlp zaktualizowany</string>
     <string name="ytdlp_up_to_date">yt-dlp jest już aktualny</string>
     <string name="ytdlp_update_failed">Nie udało się sprawdzić aktualizacji</string>
@@ -113,7 +109,6 @@
     <string name="btn_update_retry">Zaktualizuj silnik i ponów</string>
     <string name="btn_search_youtube">Szukaj na YouTube</string>
     <string name="engine_version">yt-dlp %1$s</string>
-    <string name="engine_version_age">yt-dlp %1$s, wiek w dniach: %2$d</string>
     <string name="engine_version_old">YouTube często przestaje działać ze starą wersją.</string>
     <string name="engine_restore">Użyj wersji wbudowanej</string>
     <string name="ytdlp_restored">Przywrócono wbudowany yt-dlp</string>
@@ -144,15 +139,114 @@
     <!-- Receive from PC (Beam) -->
     <string name="beam_title">Odbierz z PC</string>
     <string name="beam_badge">BEAM</string>
-    <string name="beam_hint">Uruchom Beam w Phazmo na PC i wklej adres albo zeskanuj kod QR i udostępnij go do Phazmo.</string>
+    <string name="beam_hint">Otwórz Beam w Phazmo na PC i zeskanuj kod QR. Możesz też wpisać adres.</string>
+    <string name="beam_scan">Zeskanuj kod QR</string>
+    <string name="beam_scan_title">Zeskanuj kod z komputera</string>
+    <string name="beam_scan_aim">Skieruj aparat na kod w oknie Beam</string>
+    <string name="beam_scan_wrong">To nie jest kod Phazmo Beam</string>
+    <string name="beam_camera_denied">Phazmo nie ma dostępu do aparatu. Zezwól na niego w ustawieniach Androida albo wpisz adres.</string>
+    <string name="beam_camera_failed">Aparat się nie uruchomił. Wpisz adres ręcznie.</string>
+    <string name="cd_close_scanner">Zamknij skaner</string>
     <string name="beam_address">http://192.168.…</string>
     <string name="beam_pin">6-cyfrowy PIN</string>
     <string name="beam_connect">Połącz</string>
     <string name="beam_connecting">Łączenie…</string>
-    <string name="beam_summary">Utwory: %1$d, %2$s</string>
-    <string name="beam_skip_hint">Utwory, które już są w telefonie, zostaną pominięte.</string>
-    <string name="beam_save_all">Zapisz wszystko</string>
+    <string name="beam_receive">Odbierz</string>
+    <string name="beam_receive_count">Odbierz (%1$d)</string>
+    <string name="beam_select_all">Zaznacz wszystko</string>
+    <string name="beam_select_none">Odznacz wszystko</string>
+    <string name="beam_selected">%1$d z %2$d · %3$s</string>
+    <string name="beam_on_phone">Już w telefonie</string>
+    <string name="beam_all_on_phone">Wszystkie te utwory są już w telefonie.</string>
+    <string name="beam_not_audio">To nie jest plik audio</string>
     <string name="beam_error_address">To nie jest adres Phazmo Beam w Twojej sieci Wi-Fi</string>
     <string name="beam_error_pin">Zły PIN. Sprawdź kod na PC.</string>
     <string name="beam_error_unreachable">Brak połączenia z PC. Zostaw Beam otwarty i użyj tej samej sieci Wi-Fi.</string>
+
+    <!-- Plurals -->
+    <plurals name="library_count">
+        <item quantity="one">%1$d utwór w %2$s</item>
+        <item quantity="few">%1$d utwory w %2$s</item>
+        <item quantity="many">%1$d utworów w %2$s</item>
+        <item quantity="other">%1$d utworu w %2$s</item>
+    </plurals>
+    <plurals name="engine_age">
+        <item quantity="one">wersja sprzed %1$d dnia</item>
+        <item quantity="few">wersja sprzed %1$d dni</item>
+        <item quantity="many">wersja sprzed %1$d dni</item>
+        <item quantity="other">wersja sprzed %1$d dnia</item>
+    </plurals>
+    <plurals name="saved_multiple">
+        <item quantity="one">Zapisano %1$d plik</item>
+        <item quantity="few">Zapisano %1$d pliki</item>
+        <item quantity="many">Zapisano %1$d plików</item>
+        <item quantity="other">Zapisano %1$d pliku</item>
+    </plurals>
+    <plurals name="notif_done_batch_text">
+        <item quantity="one">Zapisano %1$d utwór w %2$s</item>
+        <item quantity="few">Zapisano %1$d utwory w %2$s</item>
+        <item quantity="many">Zapisano %1$d utworów w %2$s</item>
+        <item quantity="other">Zapisano %1$d utworu w %2$s</item>
+    </plurals>
+
+    <!-- Formats -->
+    <string name="format_mp3_hint">Działa wszędzie</string>
+    <string name="format_m4a_hint">Bez konwersji</string>
+    <string name="format_flac_hint">Bezstratny</string>
+    <string name="format_opus_hint">Oryginalny strumień</string>
+
+    <!-- Player -->
+    <string name="now_playing">TERAZ ODTWARZANE</string>
+    <string name="cd_close_now_playing">Zwiń odtwarzacz</string>
+    <string name="cd_open_now_playing">Otwórz pełny odtwarzacz</string>
+    <string name="cd_share">Udostępnij</string>
+    <string name="cd_shuffle">Losowa kolejność</string>
+    <string name="cd_repeat_off">Powtarzanie: wyłączone</string>
+    <string name="cd_repeat_all">Powtarzanie: wszystkie utwory</string>
+    <string name="cd_repeat_one">Powtarzanie: ten utwór</string>
+    <string name="cd_seek">Pozycja w utworze</string>
+    <string name="cd_on">Włączone</string>
+    <string name="cd_off">Wyłączone</string>
+    <string name="cd_play">Odtwórz</string>
+    <string name="cd_pause">Wstrzymaj</string>
+
+    <!-- Library actions -->
+    <string name="library_search">Szukaj tytułu lub artysty</string>
+    <string name="library_no_results">Nic nie pasuje do wyszukiwania</string>
+    <string name="cd_track_menu">Menu utworu</string>
+    <string name="track_share">Udostępnij</string>
+    <string name="track_open_with">Otwórz w innej aplikacji</string>
+    <string name="track_delete">Usuń</string>
+    <string name="delete_title">Usunąć ten utwór?</string>
+    <string name="delete_text">„%1$s” zniknie z telefonu na zawsze.</string>
+    <string name="delete_failed">Nie udało się usunąć pliku</string>
+    <string name="share_failed">Nie udało się udostępnić pliku</string>
+
+    <!-- Engine, Beam and version labels -->
+    <string name="engine_age_today">wersja z dzisiaj</string>
+    <string name="cd_engine_status">Silnik pobierania</string>
+    <string name="beam_subtitle">Phazmo Beam · ta sama sieć Wi-Fi</string>
+    <string name="beam_address_label">ADRES Z KOMPUTERA</string>
+    <string name="beam_pin_label">PIN</string>
+    <string name="app_version">PHAZMO v%1$s</string>
+
+    <!-- Lyrics -->
+    <string name="lyrics">Słowa</string>
+    <string name="lyrics_searching">Szukam słów…</string>
+    <string name="lyrics_none">Brak słów</string>
+    <string name="lyrics_retry">Brak odpowiedzi · Ponów</string>
+    <string name="settings_lyrics_title">SŁOWA W ODTWARZACZU</string>
+    <string name="settings_lyrics_hint">Pokazują się, gdy ma je lrclib.net. Trafia tam wykonawca i tytuł utworu.</string>
+
+    <!-- Update of the app -->
+    <string name="update_check">Sprawdź aktualizację aplikacji</string>
+    <string name="update_title">Dostępna aktualizacja Phazmo v%1$s</string>
+    <string name="update_no_notes">Nowa wersja Phazmo jest gotowa do pobrania z GitHuba.</string>
+    <string name="update_hint">Plik APK pobierze przeglądarka. Otwórz go po pobraniu, aby zainstalować aktualizację.</string>
+    <string name="update_download">Pobierz aktualizację</string>
+    <string name="update_later">Później</string>
+    <string name="update_skip">Pomiń tę wersję</string>
+    <string name="update_none">Masz najnowszą wersję Phazmo</string>
+    <string name="update_failed">Nie udało się sprawdzić aktualizacji. Sprawdź połączenie.</string>
+    <string name="update_no_browser">Brak przeglądarki na urządzeniu</string>
 </resources>

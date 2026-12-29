@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { beatGrid, checkSpectral, endAfterBars, levelBetween, nearestBeat, silhouette, snapToBeat, withoutSilence } from "../src/waveform.ts";
+import { beatGrid, checkSpectral, endAfterBars, hotCueAt, levelBetween, nearestBeat, silhouette, snapToBeat, withoutSilence } from "../src/waveform.ts";
 
 test("silence at both ends is cut with a short margin", () => {
   const bars = [0, 2, 50, 80, 6, 40, 3, 0, 0, 0];
@@ -49,15 +49,25 @@ test("snap and bar lengths follow the grid", () => {
 });
 
 test("the silhouette keeps the shape of the track", () => {
-  assert.deepEqual(silhouette({ bars: [], spectral: null }, 28), []);
+  assert.deepEqual(silhouette({ bars: [], spectral: null }, 32), []);
   const plain = silhouette({ bars: [10, 10, 100, 100], spectral: null }, 2);
   assert.ok(plain[0].level < plain[1].level && plain[1].level <= 1);
   assert.equal(plain[0].bands, null);
   // Fewer bins than bars, and silence, still give every bar
-  assert.equal(silhouette({ bars: [50, 60], spectral: null }, 28).length, 28);
-  assert.ok(silhouette({ bars: [0, 0, 0], spectral: null }, 28).every((b) => b.level > 0 && b.level < 0.2));
+  assert.equal(silhouette({ bars: [50, 60], spectral: null }, 32).length, 32);
+  assert.ok(silhouette({ bars: [0, 0, 0], spectral: null }, 32).every((b) => b.level > 0 && b.level < 0.2));
   const spectral = { low: [1, 0], mid: [1, 0], high: [2, 0], rms: [0.5, 0], peak: [1, 0], durationSec: 2 };
   const [loud, silent] = silhouette({ bars: [], spectral }, 2);
   assert.deepEqual(loud.bands, { low: 0.25, mid: 0.25, high: 0.5 });
   assert.equal(silent.bands, null);
+});
+
+test("a click on the flag of a hot cue finds it", () => {
+  const cues = [{ name: "A", startSec: 20, num: 0 }, { name: "B", startSec: 21, num: 1 }, { name: "C", startSec: 100, num: 2 }];
+  const at = (x: number, y: number, view = { start: 0, end: 100, total: 100 }) => hotCueAt({ width: 500, height: 100 }, cues, view, x, y)?.num;
+  assert.equal(at(102, 80), 0);
+  assert.equal(at(110, 80), 1); // Drawn later, so it lies on top
+  assert.equal(at(102, 60), undefined); // The line alone is not a button
+  assert.equal(at(495, 80), 2); // At the end the flag stands on the left side of the line
+  assert.equal(at(102, 80, { start: 50, end: 100, total: 100 }), undefined);
 });

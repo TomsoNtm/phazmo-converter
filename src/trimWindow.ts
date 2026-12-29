@@ -30,10 +30,10 @@ const btnPlay = $<HTMLButtonElement>("btn-lt-play");
 const iconPlay = $<SVGElement>("lt-icon-play");
 const iconPause = $<SVGElement>("lt-icon-pause");
 const playhead = $<HTMLSpanElement>("lt-playhead");
-const hint = $<HTMLSpanElement>("lt-hint");
 const fadeIn = $<HTMLSelectElement>("lt-fade-in");
 const fadeOut = $<HTMLSelectElement>("lt-fade-out");
 const btnLoop = $<HTMLButtonElement>("btn-lt-loop");
+const btnReset = $<HTMLButtonElement>("btn-lt-reset");
 const waveWrap = $<HTMLDivElement>("lt-wave-wrap");
 const waveCanvas = $<HTMLCanvasElement>("lt-wave-canvas");
 const handleStart = $<HTMLDivElement>("lt-handle-start");
@@ -108,7 +108,9 @@ function draw() {
   if (!endLabel.querySelector("input")) setText(endLabel, formatMs(end));
   setText(playhead, formatMs(now));
   setText(clipDuration, `Clip: ${formatMs(Math.max(0, end - start))}`);
-  hint.classList.toggle("hidden", isTrimmed(start, end, dur));
+  const trimmed = isTrimmed(start, end, dur);
+  clipDuration.classList.toggle("hidden", !trimmed);
+  btnReset.classList.toggle("is-off", !trimmed && fadeIn.value === "0" && fadeOut.value === "0");
 }
 
 /** Loudness at the current place, with the fades. */
@@ -156,7 +158,7 @@ export async function openTrimWindow(item: LibraryTrack) {
   stopAudio();
   openPath = item.path;
   title.textContent = item.title;
-  sub.textContent = `${item.filename} · preserves tags & cover art`;
+  sub.textContent = item.filename;
   fadeIn.value = "0";
   fadeOut.value = "0";
   syncCustomSelects();
@@ -315,6 +317,8 @@ export function bindTrimWindow(h: TrimHost) {
   $<HTMLButtonElement>("btn-lt-close").addEventListener("click", closeTrimWindow);
   $<HTMLButtonElement>("btn-lt-cancel").addEventListener("click", closeTrimWindow);
   modal.addEventListener("click", (e) => { if (e.target === modal) closeTrimWindow(); });
+  // The window opens a bit smaller, so the picture gets its real size at the end
+  modal.addEventListener("transitionend", (e) => { if (e.target === modal.firstElementChild) draw(); });
   btnPlay.addEventListener("click", async () => {
     if (!audio) return;
     if (audio.paused) {
@@ -337,7 +341,7 @@ export function bindTrimWindow(h: TrimHost) {
     if (audio) audio.currentTime = start;
     draw();
   });
-  $<HTMLButtonElement>("btn-lt-reset").addEventListener("click", () => {
+  btnReset.addEventListener("click", () => {
     start = 0;
     end = total;
     fadeIn.value = "0";

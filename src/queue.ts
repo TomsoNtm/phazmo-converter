@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
+import { CLOSE_ICON } from "./icons";
+import { flip } from "./motion";
 import { errorReason, foldText, formatBytes, formatDuration, formatElapsedShort } from "./text";
 import type {
   BgQueueItem, DownloadProgressEvent, LibraryTrack, PlaylistEntry, QueueBatch, QueueHold, SourceCandidate, SourceMatch, TrackInfo,
@@ -93,7 +95,7 @@ const queueSummaries = $<HTMLDivElement>("queue-summaries");
 export const openQueueDrawer = () => {
   queueBackdrop.classList.remove("hidden");
   queueDrawer.classList.remove("hidden");
-  renderQueueDrawer();
+  renderQueueDrawer(true);
   startUsage();
 };
 export const closeQueueDrawer = () => {
@@ -123,13 +125,30 @@ const queueGroups: Record<QueueGroup, ReturnType<typeof createGroup>> = {
   done: createGroup(true),
 };
 const doneGroup = queueGroups.done.el as HTMLDetailsElement;
+
+/** Saved a moment ago: the bar still runs to 100% before the card moves to its new group. */
+const settling = new Set<string>();
+const SETTLE_MS = 240;
+const shownGroupOf = (it: BgQueueItem): QueueGroup => (settling.has(it.id) ? "running" : groupOf(it));
+
+function settleCard(item: BgQueueItem, refs: QueueCardRefs) {
+  settling.add(item.id);
+  window.setTimeout(async () => {
+    const isFolded = groupOf(item) === "done" && !(isDoneOpen ?? queue.items.every((it) => groupOf(it) === "done"));
+    if (isFolded) await refs.card.animate({ opacity: [1, 0] }, { duration: 120, fill: "forwards" }).finished.then((a) => a.cancel());
+    settling.delete(item.id);
+    refs.group = undefined;
+    refs.sig = "";
+    flip(queueList, ".queue-item, .queue-group-head", renderQueueDrawer, 240);
+  }, SETTLE_MS);
+}
 /** Set by a click on the heading; until then the group is open when there is nothing else to see. */
 let isDoneOpen: boolean | null = null;
 queueGroups.done.head.addEventListener("click", () => { isDoneOpen = !doneGroup.open; });
 
 function renderGroupHeads() {
   const counts: Record<QueueGroup, number> = { running: 0, waiting: 0, attention: 0, done: 0 };
-  queue.items.forEach((it) => { if (matchesQueueFilter(it)) counts[groupOf(it)]++; });
+  queue.items.forEach((it) => { if (matchesQueueFilter(it)) counts[shownGroupOf(it)]++; });
   const names: Record<QueueGroup, string> = { running: "NOW", waiting: "NEXT", attention: "NEEDS A LOOK", done: "READY" };
   for (const group of Object.keys(queueGroups) as QueueGroup[]) {
     const { el, head } = queueGroups[group];
@@ -384,7 +403,8 @@ function renderQueuePill(activeCount: number) {
   queuePillFill.style.width = `${Math.min(100, (done / current.length) * 100).toFixed(1)}%`;
 }
 
-export function renderQueueDrawer() {
+/** `isOpening`: what was saved behind a closed drawer goes to its place at once. */
+export function renderQueueDrawer(isOpening = false) {
   const activeCount = queue.items.filter((it) => it.status === "queued" || it.status === "running").length;
   queueBadge.textContent = String(queue.unresumed.length);
   renderQueuePill(activeCount);
@@ -484,7 +504,8 @@ export function renderQueueDrawer() {
     if (refs.sig === sig) return;
     refs.sig = sig;
 
-    const group = groupOf(item);
+    if (refs.group === "running" && item.status === "done" && !isOpening && !settling.has(item.id)) settleCard(item, refs);
+    const group = shownGroupOf(item);
     if (refs.group !== group) {
       refs.group = group;
       queueGroups[group].el.appendChild(refs.card);
@@ -583,7 +604,7 @@ function renderBatchSummaries() {
     );
     text.append(title, sub);
     const close = document.createElement("button");
-    close.type = "button"; close.className = "win-btn"; close.title = "Close"; close.textContent = "×";
+    close.type = "button"; close.className = "win-btn"; close.title = "Close"; close.innerHTML = CLOSE_ICON;
     close.addEventListener("click", () => {
       batch.closed = true;
       if (queue.filter?.batchId === batch.id) queue.filter = null;

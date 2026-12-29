@@ -115,7 +115,6 @@ function fade(item: Item, shown: number) {
   const next = Math.round(clamp01(shown) * 100) / 100;
   if (item.shown === next) return;
   item.shown = next;
-  // Stronger than the pop-up animation of the waveform
   item.el.style.setProperty("opacity", String(next * item.base), "important");
 }
 

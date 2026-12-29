@@ -1,7 +1,12 @@
 package com.ghostrip.downloader.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,10 +18,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -29,6 +38,7 @@ import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.FgNormal
+import com.ghostrip.downloader.ui.theme.JetBrainsMono
 import com.ghostrip.downloader.ui.theme.PanelDark
 import com.ghostrip.downloader.ui.theme.RecessedDark
 
@@ -47,15 +57,35 @@ internal fun Panel(
     )
 }
 
+/** The last value that was not null, for a part of the screen that still has to show it while it goes away. */
+@Composable
+internal fun <T : Any> rememberLast(value: T?): T? {
+    val last = remember { mutableStateOf(value) }
+    if (value != null) last.value = value
+    return last.value
+}
+
+/** A button gives way a little under the finger. */
+@Composable
+internal fun Modifier.pressScale(interactionSource: InteractionSource): Modifier {
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale = animateFloatAsState(if (isPressed) 0.96f else 1f, tween(100), label = "press")
+    return graphicsLayer {
+        scaleX = scale.value
+        scaleY = scale.value
+    }
+}
+
 /** Small header in capitals above a list or a group of settings. */
 @Composable
-internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
+internal fun SectionLabel(text: String, modifier: Modifier = Modifier, color: Color = FgMuted) {
     Text(
         text = text,
-        color = FgMuted,
-        fontSize = 10.sp,
-        fontFamily = FontFamily.Monospace,
-        letterSpacing = 1.2.sp,
+        color = color,
+        fontSize = 12.sp,
+        fontFamily = JetBrainsMono,
+        fontWeight = FontWeight.ExtraBold,
+        letterSpacing = 0.8.sp,
         modifier = modifier,
     )
 }
@@ -80,12 +110,18 @@ internal fun FormatPicker(selected: AudioFormat, onSelect: (AudioFormat) -> Unit
     }
 }
 
+private const val FORMAT_MS = 120
+
 @Composable
 private fun FormatCard(format: AudioFormat, selected: Boolean, onClick: () -> Unit, textGap: Dp, modifier: Modifier) {
+    val background by animateColorAsState(if (selected) AccentOrangeSoft else RecessedDark, tween(FORMAT_MS), label = "formatBackground")
+    val border by animateColorAsState(if (selected) AccentOrange else BorderSubtle, tween(FORMAT_MS), label = "formatBorder")
+    val titleColor by animateColorAsState(if (selected) AccentOrange else FgBright, tween(FORMAT_MS), label = "formatTitle")
+    val subtitleColor by animateColorAsState(if (selected) FgNormal else FgMuted, tween(FORMAT_MS), label = "formatSubtitle")
     Surface(
-        color = if (selected) AccentOrangeSoft else RecessedDark,
+        color = background,
         shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, if (selected) AccentOrange else BorderSubtle),
+        border = BorderStroke(1.dp, border),
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick),
@@ -93,17 +129,17 @@ private fun FormatCard(format: AudioFormat, selected: Boolean, onClick: () -> Un
         Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
             Text(
                 text = format.title,
-                color = if (selected) AccentOrange else FgBright,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                color = titleColor,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = JetBrainsMono,
                 maxLines = 1,
             )
             Spacer(Modifier.height(textGap))
             Text(
-                text = format.subtitle,
-                color = if (selected) FgNormal else FgMuted,
-                fontSize = 10.sp,
+                text = stringResource(format.subtitle),
+                color = subtitleColor,
+                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

@@ -45,6 +45,8 @@ data class DownloadJobUi(
     val detail: String? = null,
     val savedUri: Uri? = null,
     val savedMime: String? = null,
+    /** Size of the file when the job has saved just one, otherwise 0. */
+    val savedBytes: Long = 0L,
     /** yt-dlp archive ids of the tracks that are already saved, so Retry only gets the missing ones. */
     val savedIds: List<String> = emptyList(),
     val canRetry: Boolean = false,
@@ -52,6 +54,8 @@ data class DownloadJobUi(
     /** Set when no safe match was found: what to look for on YouTube by hand. */
     val searchQuery: String? = null,
     val isBeam: Boolean = false,
+    /** The files picked from the list of the PC, see BeamFile.downloadPath; null means all of them. */
+    val beamPaths: List<String>? = null,
 ) {
     val isActive: Boolean get() = status == JobStatus.RUNNING || status == JobStatus.QUEUED
 
@@ -190,13 +194,20 @@ object DownloadCoordinator {
     }
 
     /** A link that could not be started now stays in the list as a paused job, so it is not lost. */
-    fun keepForLater(context: Context, url: String, format: AudioFormat, jobId: String?, reason: String) {
+    fun keepForLater(
+        context: Context,
+        url: String,
+        format: AudioFormat,
+        jobId: String?,
+        beamPaths: List<String>?,
+        reason: String,
+    ) {
         restoreUnfinishedJobs(context.applicationContext)
         val stage = context.getString(R.string.stage_paused)
         val known = jobId?.let(::findJob)
         if (known?.isPending == true) return
         val job = known?.copy(status = JobStatus.PAUSED, stage = stage, detail = reason, progress = 0f, canRetry = true)
-            ?: UnfinishedJob(UUID.randomUUID().toString(), url, url, format, emptyList(), BeamClient.parseAddress(url) != null)
+            ?: UnfinishedJob(UUID.randomUUID().toString(), url, url, format, emptyList(), BeamClient.parseAddress(url) != null, beamPaths)
                 .toPausedJob(stage, reason)
         if (known != null) updateJob(known.id) { job } else addJob(job)
     }

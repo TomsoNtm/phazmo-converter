@@ -20,8 +20,8 @@ android {
     applicationId = "com.phazmo.downloader"
     minSdk = 24
     targetSdk = 35
-    versionCode = 5
-    versionName = "0.7.0"
+    versionCode = 6
+    versionName = "0.7.2"
   }
 
   splits {
@@ -65,7 +65,7 @@ android {
   buildFeatures {
     compose = true
     aidl = false
-    buildConfig = false
+    buildConfig = true
     shaders = false
   }
 
@@ -99,6 +99,12 @@ dependencies {
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.core)
+
+  // The QR code of Beam. Read on the phone itself: the scanner of Google Play would need the internet and Google services
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.lifecycle)
+  implementation(libs.androidx.camera.view)
+  implementation(libs.zxing.core)
 
   implementation(libs.youtubedl.android.library)
   implementation(libs.youtubedl.android.ffmpeg)

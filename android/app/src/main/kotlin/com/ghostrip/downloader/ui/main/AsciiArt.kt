@@ -28,7 +28,9 @@ import kotlin.math.sin
 
 /** Characters only change now and then, so both pictures are drawn less often than the screen refreshes. */
 private const val CD_FRAME_MS = 32L
-private const val BACKDROP_LOOP_MS = 10_000
+
+/** After this time all waves of the backdrop are back where they started. */
+private const val BACKDROP_LOOP_MS = 167_552
 private const val BACKDROP_FRAMES = BACKDROP_LOOP_MS / 50
 
 private fun asciiPaint(alpha: Int, red: Int, green: Int, blue: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -164,16 +166,11 @@ internal fun SpinningAsciiCd(modifier: Modifier = Modifier) {
     }
 }
 
-/** Brightness from 0 to 1 of one character behind the screen. */
-internal fun backdropLight(col: Int, row: Int, phase: Float): Float {
-    val wave = sin(col * 0.32f + row * 0.22f - phase) + sin(col * 0.14f - row * 0.27f + phase * 0.7f)
-    return ((wave + 2f) * 0.25f).coerceIn(0f, 1f)
-}
+private const val BACKDROP_RAMP = ".·:-=+*"
+private const val BACKDROP_CELL_X = 16
+private const val BACKDROP_CELL_Y = 18
 
-private const val BACKDROP_RAMP = ".:-+="
-
-internal fun backdropChar(light: Float): Char = BACKDROP_RAMP[(light * (BACKDROP_RAMP.length - 1)).toInt()]
-
+/** The ribbons of characters behind the window of the desktop app (drawAmbient in src/asciiArt.ts), in its colours and pace. */
 @Composable
 internal fun SubtleAsciiBackdrop(modifier: Modifier = Modifier) {
     val position = rememberInfiniteTransition(label = "bgAscii").animateFloat(
@@ -184,22 +181,33 @@ internal fun SubtleAsciiBackdrop(modifier: Modifier = Modifier) {
     )
     // Read only while drawing: a new frame redraws the picture and does not run the composables again
     val frame by remember { derivedStateOf { position.value.toInt() } }
-    val neutralPaint = remember { asciiPaint(18, 201, 201, 206).apply { textSize = 24f } }
-    val amberPaint = remember { asciiPaint(34, 231, 138, 83).apply { textSize = 24f } }
+    val tealPaint = remember { asciiPaint(255, 95, 135, 135).apply { textAlign = Paint.Align.CENTER } }
+    val amberPaint = remember { asciiPaint(255, 231, 138, 83).apply { textAlign = Paint.Align.CENTER } }
 
     Canvas(modifier = modifier) {
-        val phase = frame * (2.0 * PI).toFloat() / BACKDROP_FRAMES
-        val cell = 28.dp.toPx()
-        val cols = (size.width / cell).toInt() + 1
-        val rows = (size.height / cell).toInt() + 1
+        val time = frame * (BACKDROP_LOOP_MS / BACKDROP_FRAMES) * 0.00075f
+        val cellX = BACKDROP_CELL_X.dp.toPx()
+        val cellY = BACKDROP_CELL_Y.dp.toPx()
+        val cols = (size.width / cellX).toInt() + 1
+        val rows = (size.height / cellY).toInt() + 1
+        tealPaint.textSize = 11.dp.toPx()
+        amberPaint.textSize = 11.dp.toPx()
         val canvas = drawContext.canvas.nativeCanvas
         val char = CharArray(1)
         for (row in 0 until rows) {
+            val y = row.toFloat() / rows
+            val wobble = cos(y * 3.4f + time * 0.6f)
+            // Stronger towards the bottom
+            val fade = 0.35f + y * 0.65f
             for (col in 0 until cols) {
-                val light = backdropLight(col, row, phase)
-                char[0] = backdropChar(light)
-                val paint = if (light > 0.84f) amberPaint else neutralPaint
-                canvas.drawText(char, 0, 1, (col + 0.3f) * cell, (row + 0.7f) * cell, paint)
+                val x = col.toFloat() / cols
+                val ribbon = sin(x * 5.2f - time * 1.15f + wobble)
+                val light = ((ribbon + cos(x * 3.1f + y * 4.2f + time * 0.8f)) * 0.25f + 0.5f - 0.42f) / 0.58f
+                if (light < 0f) continue
+                char[0] = BACKDROP_RAMP[(light * BACKDROP_RAMP.length).toInt().coerceAtMost(BACKDROP_RAMP.length - 1)]
+                val paint = if (ribbon > 0.25f) amberPaint else tealPaint
+                paint.alpha = (255 * (0.04f + light * 0.13f) * fade).toInt()
+                canvas.drawText(char, 0, 1, (col + 0.5f) * cellX, (row + 0.7f) * cellY, paint)
             }
         }
     }

@@ -20,7 +20,7 @@ class NetworkRetryTest {
     private var saved = 0
     private var waits = 0
 
-    private fun track(name: String) = SavedTrack(name, null, "audio/mpeg", "Music/Phazmo", false)
+    private fun track(name: String) = SavedTrack(name, null, "audio/mpeg", "Music/Phazmo", false, 0)
 
     private fun tracks(vararg names: String) = DownloadOutcome(names.map { saved++; track(it) })
 

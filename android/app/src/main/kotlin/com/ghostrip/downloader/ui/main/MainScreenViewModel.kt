@@ -2,18 +2,28 @@ package com.ghostrip.downloader.ui.main
 
 import android.app.Application
 import android.content.Intent
+import android.content.IntentSender
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.AppUpdate
+import com.ghostrip.downloader.data.DeleteResult
 import com.ghostrip.downloader.data.LibraryTrackItem
+import com.ghostrip.downloader.data.TrackFiles
+import com.ghostrip.downloader.data.isNewerVersion
+import com.ghostrip.downloader.data.openInBrowser
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamCancelSignal
 import com.ghostrip.downloader.engine.BeamClient
+import com.ghostrip.downloader.engine.BeamFile
 import com.ghostrip.downloader.engine.BeamPinException
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.NotBeamException
@@ -22,6 +32,7 @@ import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.DownloadService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -29,7 +40,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONException
 import java.io.IOException
+
+private const val UPDATE_CHECK_EVERY_MS = 24 * 60 * 60 * 1_000L
+private const val UPDATE_CHECK_DELAY_MS = 1_800L // after the start animation
 
 enum class AppTab { DOWNLOADER, LIBRARY, SETTINGS }
 
@@ -45,10 +61,19 @@ data class BeamUiState(
     val needsPin: Boolean = false,
     val loading: Boolean = false,
     @param:StringRes val error: Int? = null,
-    /** Null until the PC has answered. */
-    val trackCount: Int? = null,
-    val totalBytes: Long = 0,
-)
+    /** The PC that sent [files]. */
+    val source: BeamAddress? = null,
+    /** What the PC offers; null until it has answered. */
+    val files: List<BeamListItem>? = null,
+    /** The picked files, by [BeamFile.downloadPath]. */
+    val chosen: Set<String> = emptySet(),
+) {
+    val choosable: List<BeamListItem> get() = files.orEmpty().filter { it.canChoose }
+}
+
+data class BeamListItem(val file: BeamFile, val isOnPhone: Boolean) {
+    val canChoose: Boolean get() = !isOnPhone && file.filename != null
+}
 
 data class MainUiState(
     val activeTab: AppTab = AppTab.DOWNLOADER,
@@ -57,10 +82,13 @@ data class MainUiState(
     val defaultFormat: AudioFormat = AudioFormat.MP3,
     val filenameTemplate: String = AppPrefs.DEFAULT_FILENAME_TEMPLATE,
     val customFolderLabel: String? = null,
+    val showLyrics: Boolean = false,
     val clipboardSuggestion: ClipboardSuggestion? = null,
     val showEngineDialog: Boolean = false,
     val engineVersion: EngineVersion? = null,
     val beam: BeamUiState? = null,
+    val appUpdate: AppUpdate? = null,
+    val checkingAppUpdate: Boolean = false,
     val customFolderAvailable: Boolean = true,
     val engineReady: Boolean = false,
     val engineInitError: String? = null,
@@ -74,6 +102,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     private val appContext = application.applicationContext
     private val prefs = AppPrefs(appContext)
     private var lastDismissedClipboardUrl: String? = null
+    internal val player = InAppPlayer.get(appContext)
+
     /** The question to the PC that is waiting for an answer. */
     private var beamCheck: BeamCancelSignal? = null
 
@@ -84,6 +114,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
             defaultFormat = prefs.getDefaultFormat(),
             filenameTemplate = prefs.getFilenameTemplate(),
             customFolderLabel = prefs.getCustomFolderLabel(),
+            showLyrics = prefs.getShowLyrics(),
         ),
     )
 
@@ -113,9 +144,71 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     init {
         DownloadCoordinator.warmUp(appContext)
+        checkAppUpdateQuietly()
+    }
+
+    /** At most once a day, and without a word when there is no connection or nothing new. */
+    private fun checkAppUpdateQuietly() {
+        // A clock that was set back must not stop the checks
+        if (System.currentTimeMillis() - prefs.getUpdateCheckedAt() in 0 until UPDATE_CHECK_EVERY_MS) return
+        viewModelScope.launch {
+            delay(UPDATE_CHECK_DELAY_MS)
+            val latest = fetchLatestRelease() ?: return@launch
+            prefs.setUpdateCheckedAt(System.currentTimeMillis())
+            if (latest.tag != prefs.getSkippedUpdate()) offerIfNewer(latest)
+        }
+    }
+
+    /** The button in Settings: always answers, and shows a skipped version too. */
+    fun checkAppUpdate() {
+        if (localState.value.checkingAppUpdate) return
+        localState.update { it.copy(checkingAppUpdate = true) }
+        viewModelScope.launch {
+            val latest = fetchLatestRelease()
+            localState.update { it.copy(checkingAppUpdate = false) }
+            when {
+                latest == null -> toast(R.string.update_failed)
+                !offerIfNewer(latest) -> toast(R.string.update_none)
+            }
+        }
+    }
+
+    private suspend fun fetchLatestRelease(): AppUpdate? = withContext(Dispatchers.IO) {
+        try {
+            AppUpdate.fetchLatest(isArm64 = "arm64-v8a" in Build.SUPPORTED_ABIS)
+        } catch (_: IOException) {
+            null
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    private fun offerIfNewer(latest: AppUpdate): Boolean {
+        val isNewer = isNewerVersion(latest.tag, BuildConfig.VERSION_NAME)
+        if (isNewer) localState.update { it.copy(appUpdate = latest) }
+        return isNewer
+    }
+
+    fun closeAppUpdate() {
+        localState.update { it.copy(appUpdate = null) }
+    }
+
+    fun skipAppUpdate() {
+        localState.value.appUpdate?.let { prefs.setSkippedUpdate(it.tag) }
+        closeAppUpdate()
+    }
+
+    /**
+     * The browser downloads the APK and Android installs it. This way Phazmo does not need
+     * the permission to install apps.
+     */
+    fun downloadAppUpdate() {
+        val update = localState.value.appUpdate ?: return
+        if (openInBrowser(appContext, update.url)) closeAppUpdate() else toast(R.string.update_no_browser)
     }
 
     fun onTabSelect(tab: AppTab) {
+        DownloadCoordinator.clearBanner()
         localState.update { it.copy(activeTab = tab) }
         if (tab == AppTab.LIBRARY) {
             DownloadCoordinator.refreshLibrary(appContext)
@@ -141,6 +234,11 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         if (template.isNotBlank()) {
             prefs.setFilenameTemplate(template)
         }
+    }
+
+    fun onShowLyricsChange(show: Boolean) {
+        prefs.setShowLyrics(show)
+        localState.update { it.copy(showLyrics = show) }
     }
 
     fun onCustomFolderSelected(treeUri: Uri) {
@@ -182,6 +280,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setEngineDialogVisible(visible: Boolean) {
+        // The answer to the last check belongs to the place where it was asked for
+        DownloadCoordinator.clearBanner()
         localState.update { it.copy(showEngineDialog = visible) }
     }
 
@@ -198,6 +298,61 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         DownloadCoordinator.clearBanner()
         DownloadService.enqueue(appContext, raw, current.selectedFormat)
     }
+
+    /** Plays a track; the other ones of the list it was picked from follow. */
+    internal fun play(track: LibraryTrackItem, list: List<LibraryTrackItem>) {
+        val items = list.map { PlayerItem(it.uri, it.displayName, it.mimeType, it.sizeBytes) }
+        player.play(items, list.indexOf(track).coerceAtLeast(0), ::openInOtherApp)
+    }
+
+    /** Plays the file of a finished job, as a part of the library when it is there. */
+    internal fun playSaved(uri: Uri, mimeType: String?) {
+        val library = uiState.value.libraryTracks
+        val track = library.firstOrNull { it.uri == uri }
+        if (track != null) {
+            play(track, library)
+        } else {
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "Audio"
+            player.play(listOf(PlayerItem(uri, name, mimeType, 0L)), 0, ::openInOtherApp)
+        }
+    }
+
+    private fun openInOtherApp(item: PlayerItem) = openInOtherApp(item.uri, item.mimeType)
+
+    internal fun openInOtherApp(uri: Uri, mimeType: String?) {
+        viewModelScope.launch {
+            if (!TrackFiles.openInOtherApp(appContext, uri, mimeType)) toast(R.string.no_audio_player)
+        }
+    }
+
+    internal fun share(uri: Uri, mimeType: String?) {
+        viewModelScope.launch {
+            if (!TrackFiles.share(appContext, uri, mimeType)) toast(R.string.share_failed)
+        }
+    }
+
+    /** [askUser] shows the question Android asks before it lets the app delete a file it did not save itself. */
+    internal fun deleteTrack(track: LibraryTrackItem, askUser: (IntentSender) -> Unit) {
+        viewModelScope.launch {
+            when (val result = TrackFiles.delete(appContext, track.uri)) {
+                DeleteResult.Deleted -> onTrackDeleted(track)
+                DeleteResult.Failed -> toast(R.string.delete_failed)
+                is DeleteResult.NeedsConsent -> askUser(result.question)
+            }
+        }
+    }
+
+    /** The user said yes. From Android 11 on the system has then deleted the file by itself. */
+    internal fun onDeleteAllowed(track: LibraryTrackItem) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) onTrackDeleted(track) else deleteTrack(track) { toast(R.string.delete_failed) }
+    }
+
+    private fun onTrackDeleted(track: LibraryTrackItem) {
+        player.forget(track.uri)
+        refreshLibrary()
+    }
+
+    private fun toast(@StringRes text: Int) = Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
 
     fun cancelJob(jobId: String) {
         DownloadService.cancel(appContext, jobId)
@@ -232,12 +387,21 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         updateBeam { it.copy(pin = value.filter(Char::isDigit).take(6), error = null) }
     }
 
+    fun onBeamScanStarted() {
+        updateBeam { it.copy(error = null) }
+    }
+
+    /** The code could not be scanned, so the address has to be typed. */
+    fun onBeamScanFailed(@StringRes reason: Int) {
+        updateBeam { it.copy(error = reason) }
+    }
+
     fun closeBeam() {
         cancelBeamCheck()
         localState.update { it.copy(beam = null) }
     }
 
-    /** Reads the track list, so the user sees how much there is before anything is saved. */
+    /** Reads the track list, so the user can pick from it before anything is saved. */
     fun checkBeam() {
         val beam = localState.value.beam ?: return
         if (beam.loading) return
@@ -257,7 +421,12 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch(Dispatchers.IO) {
             val answer = try {
                 val files = BeamClient.fetchManifest(address, signal)
-                asked.copy(loading = false, trackCount = files.size, totalBytes = files.sumOf { it.sizeBytes })
+                val saved = BeamClient.namesBySize(prefs.loadLibraryTracks())
+                val items = files.map { file ->
+                    BeamListItem(file, isOnPhone = file.filename?.let { BeamClient.isAlreadySaved(it, file.sizeBytes, saved) } == true)
+                }
+                val answered = asked.copy(loading = false, source = address, files = items)
+                answered.copy(chosen = answered.choosable.mapTo(mutableSetOf()) { it.file.downloadPath })
             } catch (_: BeamPinException) {
                 asked.copy(loading = false, needsPin = true, pin = "", address = address.copy(pin = null).url, error = R.string.beam_error_pin)
             } catch (_: NotBeamException) {
@@ -270,10 +439,26 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun toggleBeamFile(path: String) {
+        updateBeam { it.copy(chosen = if (path in it.chosen) it.chosen - path else it.chosen + path) }
+    }
+
+    /** Picks everything, or nothing when everything is picked already. */
+    fun toggleAllBeamFiles() {
+        updateBeam { beam ->
+            val all = beam.choosable.mapTo(mutableSetOf()) { it.file.downloadPath }
+            beam.copy(chosen = if (beam.chosen.size == all.size) emptySet() else all)
+        }
+    }
+
     fun acceptBeam() {
-        val address = localState.value.beam?.let(::beamAddress) ?: return
+        val beam = localState.value.beam ?: return
+        val address = beamAddress(beam) ?: return
+        // In the order of the PC
+        val paths = beam.choosable.map { it.file.downloadPath }.filter { it in beam.chosen }
+        if (paths.isEmpty()) return
         closeBeam()
-        DownloadService.enqueue(appContext, address.url, localState.value.selectedFormat)
+        DownloadService.enqueue(appContext, address.url, localState.value.selectedFormat, paths)
     }
 
     private fun cancelBeamCheck() {
@@ -281,7 +466,11 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         beamCheck = null
     }
 
-    override fun onCleared() = cancelBeamCheck()
+    override fun onCleared() {
+        // Music that plays goes on without the screen; the notification controls it
+        if (!player.isPlaying) player.stop()
+        cancelBeamCheck()
+    }
 
     private fun beamAddress(beam: BeamUiState): BeamAddress? {
         val address = BeamClient.parseAddress(beam.address) ?: return null

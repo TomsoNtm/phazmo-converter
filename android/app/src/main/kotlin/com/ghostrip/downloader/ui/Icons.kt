@@ -4,16 +4,38 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.materialIcon
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 
 /**
  * The few Material icons that are not in material-icons-core. The library with all of them
  * (material-icons-extended) would add 4 MB to the APK and 22 MB of code.
+ * The icons of the player are drawn here too, heavier and rounder than the Material ones, to match the ghost.
  */
 private fun roundedIcon(pathData: String): Lazy<ImageVector> = lazy(LazyThreadSafetyMode.NONE) {
     materialIcon(name = "Rounded") {
         addPath(pathData = addPathNodes(pathData), fill = SolidColor(Color.Black))
+    }
+}
+
+/** One line of an icon with round ends and corners. [isFilled] also fills the shape it goes round. */
+private class Line(val pathData: String, val width: Float, val isFilled: Boolean = false)
+
+private fun lineIcon(vararg lines: Line): Lazy<ImageVector> = lazy(LazyThreadSafetyMode.NONE) {
+    materialIcon(name = "Line") {
+        val black = SolidColor(Color.Black)
+        lines.fold(this) { icon, it ->
+            icon.addPath(
+                pathData = addPathNodes(it.pathData),
+                fill = if (it.isFilled) black else null,
+                stroke = black,
+                strokeLineWidth = it.width,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+        }
     }
 }
 
@@ -29,10 +51,18 @@ val Icons.Rounded.Download: ImageVector by roundedIcon(
     "s-0.45,-1,-1,-1H6c-0.55,0,-1,0.45,-1,1Z",
 )
 
-val Icons.Rounded.FolderOpen: ImageVector by roundedIcon(
-    "M20,6h-8l-1.41,-1.41C10.21,4.21,9.7,4,9.17,4L4,4c-1.1,0,-1.99,0.9,-1.99,2L2,18c0,1.1,0.9,2,2,2h16c1.1,0,2,-0.9,2,-2L22,8" +
-    "c0,-1.1,-0.9,-2,-2,-2ZM19,18L5,18c-0.55,0,-1,-0.45,-1,-1L4,9c0,-0.55,0.45,-1,1,-1h14c0.55,0,1,0.45,1,1v8c0,0.55,-0.45,1,-1,1Z",
+/** The outlined pair of an icon belongs to a tab that is not open. */
+val Icons.Outlined.Download: ImageVector by roundedIcon(
+    "M19,9h-4V3H9v6H5l7,7l7,-7ZM11,11V5h2v6h1.17L12,13.17L9.83,11H11ZM5,18h14v2H5Z",
 )
+
+val Icons.Outlined.LibraryMusic: ImageVector by roundedIcon(
+    "M20,2H8c-1.1,0,-2,0.9,-2,2v12c0,1.1,0.9,2,2,2h12c1.1,0,2,-0.9,2,-2V4c0,-1.1,-0.9,-2,-2,-2ZM20,16H8V4h12V16Z" +
+        "M12.5,15c1.38,0,2.5,-1.12,2.5,-2.5V7h3V5h-4v5.51c-0.42,-0.32,-0.93,-0.51,-1.5,-0.51c-1.38,0,-2.5,1.12,-2.5,2.5" +
+        "S11.12,15,12.5,15ZM4,6H2v14c0,1.1,0.9,2,2,2h14v-2H4V6Z",
+)
+
+val Icons.Rounded.FolderOpen: ImageVector by lineIcon(Line("M4.5,6.5h5l2,2h8v9.5h-15Z", 3f, isFilled = true))
 
 val Icons.Rounded.LibraryMusic: ImageVector by roundedIcon(
     "M20,2L8,2c-1.1,0,-2,0.9,-2,2v12c0,1.1,0.9,2,2,2h12c1.1,0,2,-0.9,2,-2L22,4c0,-1.1,-0.9,-2,-2,-2ZM17,7h-2v5.37" +
@@ -46,17 +76,58 @@ val Icons.Rounded.MusicNote: ImageVector by roundedIcon(
     "c1.96,-0.31,3.35,-2.11,3.35,-4.1V7h2c1.1,0,2,-0.9,2,-2s-0.9,-2,-2,-2h-2c-1.1,0,-2,0.9,-2,2Z",
 )
 
-val Icons.Rounded.Pause: ImageVector by roundedIcon(
-    "M8,19c1.1,0,2,-0.9,2,-2L10,7c0,-1.1,-0.9,-2,-2,-2s-2,0.9,-2,2v10c0,1.1,0.9,2,2,2ZM14,7v10c0,1.1,0.9,2,2,2s2,-0.9,2,-2L18,7" +
-    "c0,-1.1,-0.9,-2,-2,-2s-2,0.9,-2,2Z",
+val Icons.Rounded.Lyrics: ImageVector by lineIcon(Line("M4,6.5h16M4,12h11M4,17.5h7", 2.5f))
+
+val Icons.Rounded.PlayArrow: ImageVector by lineIcon(Line("M8.5,5.75L19,12L8.5,18.25Z", 3.5f, isFilled = true))
+
+val Icons.Rounded.Pause: ImageVector by lineIcon(
+    Line("M7.25,6.25h1.75v11.5h-1.75ZM15,6.25h1.75v11.5h-1.75Z", 3.5f, isFilled = true),
 )
 
-val Icons.Rounded.SkipNext: ImageVector by roundedIcon(
-    "M7.58,16.89l5.77,-4.07c0.56,-0.4,0.56,-1.24,0,-1.63L7.58,7.11C6.91,6.65,6,7.12,6,7.93v8.14c0,0.81,0.91,1.28,1.58,0.82Z" +
-    "M16,7v10c0,0.55,0.45,1,1,1s1,-0.45,1,-1V7c0,-0.55,-0.45,-1,-1,-1s-1,0.45,-1,1Z",
+val Icons.Rounded.SkipNext: ImageVector by lineIcon(
+    Line("M5.25,6.75L13.5,12L5.25,17.25Z", 3f, isFilled = true),
+    Line("M18.75,6.5V17.5", 3.5f),
 )
 
-val Icons.Rounded.SkipPrevious: ImageVector by roundedIcon(
-    "M7,6c0.55,0,1,0.45,1,1v10c0,0.55,-0.45,1,-1,1s-1,-0.45,-1,-1V7c0,-0.55,0.45,-1,1,-1ZM10.42,12.82l5.77,4.07" +
-    "c0.66,0.47,1.58,-0.01,1.58,-0.82V7.93c0,-0.81,-0.91,-1.28,-1.58,-0.82l-5.77,4.07c-0.57,0.4,-0.57,1.24,0,1.64Z",
+val Icons.Rounded.SkipPrevious: ImageVector by lineIcon(
+    Line("M18.75,6.75L10.5,12L18.75,17.25Z", 3f, isFilled = true),
+    Line("M5.25,6.5V17.5", 3.5f),
+)
+
+val Icons.Rounded.Shuffle: ImageVector by lineIcon(
+    Line(
+        "M3.5,7h2.6c1.7,0,3.2,0.9,4.2,2.3l3.4,5.4c1,1.4,2.5,2.3,4.2,2.3H20M3.5,17h2.6c1.7,0,3.2,-0.9,4.2,-2.3l3.4,-5.4" +
+            "c1,-1.4,2.5,-2.3,4.2,-2.3H20M17.75,4.25L20.5,7L17.75,9.75M17.75,14.25L20.5,17L17.75,19.75",
+        2.5f,
+    ),
+)
+
+private val repeatArrows = Line(
+    "M4,11V9.5a3.5,3.5,0,0,1,3.5,-3.5H19M16.5,3.25L19.25,6L16.5,8.75M20,13v1.5a3.5,3.5,0,0,1,-3.5,3.5H5M7.5,15.25L4.75,18L7.5,20.75",
+    2.5f,
+)
+
+val Icons.Rounded.Repeat: ImageVector by lineIcon(repeatArrows)
+
+val Icons.Rounded.RepeatOne: ImageVector by lineIcon(repeatArrows, Line("M11.1,10.6L12.5,9.9V14.1", 2f))
+
+val Icons.Rounded.Close: ImageVector by lineIcon(Line("M6.5,6.5L17.5,17.5M17.5,6.5L6.5,17.5", 3f))
+
+val Icons.Rounded.ChevronDown: ImageVector by lineIcon(Line("M6.5,9.5L12,15L17.5,9.5", 3f))
+
+/** A computer with a phone next to it. */
+val Icons.Rounded.Devices: ImageVector by roundedIcon(
+    "M4,6h18V4H4c-1.1,0,-2,0.9,-2,2v11H0v3h14v-3H4V6ZM23,8h-6c-0.55,0,-1,0.45,-1,1v10c0,0.55,0.45,1,1,1h6" +
+    "c0.55,0,1,-0.45,1,-1V9c0,-0.55,-0.45,-1,-1,-1ZM22,17h-4v-7h4v7Z",
+)
+
+/** Four corners round a QR code. */
+val Icons.Rounded.ScanCode: ImageVector by lineIcon(
+    Line(
+        "M4,8V5.5a1.5,1.5,0,0,1,1.5,-1.5H8M16,4h2.5a1.5,1.5,0,0,1,1.5,1.5V8M20,16v2.5a1.5,1.5,0,0,1,-1.5,1.5H16" +
+            "M8,20H5.5a1.5,1.5,0,0,1,-1.5,-1.5V16",
+        2.2f,
+    ),
+    Line("M8.6,8.6h1.8v1.8h-1.8ZM13.6,8.6h1.8v1.8h-1.8ZM8.6,13.6h1.8v1.8h-1.8Z", 1.2f, isFilled = true),
+    Line("M14.5,14.5h0.01", 2.6f),
 )

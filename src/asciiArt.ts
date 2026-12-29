@@ -1,6 +1,8 @@
 /** The moving ASCII art: the ambient pattern behind the window, the CD of the empty deck and the equalizer strip. */
 import { fitCanvas, type SharpCanvas } from "./canvas";
 import { $ } from "./dom";
+import { SpectrumMeter, type Spectrum } from "./spectrum";
+import { barSlots } from "./waveform";
 
 type Rgb = readonly [number, number, number];
 const TEAL: Rgb = [95, 135, 135];
@@ -250,49 +252,55 @@ export function drawDisc(target = discCanvas, partOf?: (point: number) => boolea
 }
 
 const eqCanvas = $<HTMLCanvasElement>("mini-eq-canvas");
-const EQ_BARS = 28;
-const eqLevels = new Float32Array(EQ_BARS).fill(0.05);
+const eqStrip = $<HTMLDivElement>("mini-cd-strip");
+const meter = new SpectrumMeter();
+/** Bars that light up with the bass drum. */
+const KICK_BARS = 7;
+let eqMs = 0;
 let eqShown = "";
 
 /** False when the bars rest or cannot be seen, so nothing has to be drawn. */
-function drawEqualizer(now: number, isDownloading: boolean, isPlaying: boolean, spectrum: Uint8Array | null): boolean {
+function drawEqualizer(now: number, isDownloading: boolean, isPlaying: boolean, spectrum: Spectrum | null): boolean {
   const canvas = fitCanvas(eqCanvas);
   if (!canvas) return false;
   const { ctx, w, h, dpr } = canvas;
-  const isLive = spectrum !== null && spectrum.some((v) => v > 2);
-  const gap = Math.max(2, Math.round(2.5 * dpr));
-  const barW = Math.max(2, (w - gap * (EQ_BARS - 1)) / EQ_BARS);
+  const dt = Math.min(0.1, Math.max(0, now - eqMs) / 1000);
+  eqMs = now;
+  if (isDownloading && !isPlaying) meter.follow((i) => 0.22 + 0.58 * (0.5 + 0.5 * Math.sin(now * 0.009 - i * 0.35)), dt);
+  else meter.update(spectrum, dt);
+  const { levels, peaks, kick } = meter;
+  const isMoving = isDownloading || isPlaying || meter.isMoving;
 
-  const heights = eqLevels.map((level, i) => {
-    let target = 0.06;
-    if (isDownloading) {
-      target = 0.22 + 0.58 * (0.5 + 0.5 * Math.sin(now * 0.009 - i * 0.35));
-    } else if (isPlaying && isLive) {
-      const bin = Math.min(spectrum.length - 1, Math.floor((i / EQ_BARS) * (spectrum.length * 0.88)));
-      target = Math.pow(spectrum[bin] / 255, 0.9);
-    } else if (isPlaying) {
-      target = 0.16 + 0.48 * (0.5 + 0.5 * Math.sin(now * 0.008 + i * 0.55));
-    }
-    eqLevels[i] = level + (target - level) * (target > level ? 0.45 : 0.16);
-    return Math.max(2 * dpr, eqLevels[i] * h);
-  });
-  const isMoving = isDownloading || isPlaying;
-  const picture = `${w}x${h} ${isMoving} ${Array.from(heights, (bar) => bar.toFixed(1)).join()}`;
+  // Lamps of 3 px with 1 px between them, over a floor line
+  const line = Math.max(1, Math.round(dpr));
+  const lamp = Math.round(3 * dpr) + line;
+  const cap = Math.round(2 * dpr);
+  const floor = h - 2 * line;
+  const lamps = Math.max(1, Math.floor((floor - cap) / lamp));
+  const lit = Array.from(levels, (level) => Math.round(level * lamps));
+  const caps = Array.from(peaks, (peak, i) => (peak > 0 ? Math.max(lit[i] * lamp, Math.round(peak * lamps * lamp)) : 0));
+  const picture = `${w}x${h} ${lit.join()} ${caps.join()} ${kick.toFixed(2)}`;
   if (picture === eqShown) return isMoving;
   eqShown = picture;
 
   ctx.clearRect(0, 0, w, h);
-  if (isMoving) {
-    const gradient = ctx.createLinearGradient(0, h, 0, 0);
-    gradient.addColorStop(0, "#5f8787");
-    gradient.addColorStop(0.62, "#5f8787");
-    gradient.addColorStop(0.85, "#e78a53");
-    gradient.addColorStop(1, "#ffb07c");
-    ctx.fillStyle = gradient;
-  } else {
-    ctx.fillStyle = "rgba(95, 135, 135, 0.32)";
-  }
-  heights.forEach((bar, i) => ctx.fillRect(i * (barW + gap), h - bar, barW, bar));
+  const slots = barSlots(w, dpr, levels.length);
+  const gradient = ctx.createLinearGradient(0, floor, 0, floor - lamps * lamp);
+  gradient.addColorStop(0, "#5f8787");
+  gradient.addColorStop(0.25, "#5f8787");
+  gradient.addColorStop(0.6, "#e78a53");
+  gradient.addColorStop(0.85, "#e78a53");
+  gradient.addColorStop(0.9, "#ffb07c");
+  ctx.fillStyle = gradient;
+  slots.forEach(({ x, width }, i) => ctx.fillRect(x, floor - lit[i] * lamp, width, lit[i] * lamp));
+  ctx.fillStyle = `rgba(255, 232, 214, ${kick * 0.4})`;
+  slots.slice(0, KICK_BARS).forEach(({ x, width }, i) => ctx.fillRect(x, floor - lit[i] * lamp, width, lit[i] * lamp));
+  for (let i = 1; i <= lamps; i++) ctx.clearRect(0, floor - i * lamp, w, line);
+  ctx.fillStyle = "#ffe8d6";
+  slots.forEach(({ x, width }, i) => { if (caps[i] > 0) ctx.fillRect(x, floor - caps[i] - cap + line, width, cap); });
+  ctx.fillStyle = "rgba(95, 135, 135, 0.45)";
+  ctx.fillRect(0, h - line, w, line);
+  eqStrip.style.setProperty("--kick", kick.toFixed(2));
   return true;
 }
 
@@ -305,7 +313,7 @@ interface AsciiArtHost {
   isPlaying(): boolean;
   isDownloading(): boolean;
   /** Loudness per frequency of what plays now. */
-  spectrum(): Uint8Array | null;
+  spectrum(): Spectrum | null;
 }
 
 let isWindowShown = true;
@@ -333,7 +341,6 @@ export function setWindowShown(shown: boolean) {
 
 export function startAsciiArt(host: AsciiArtHost) {
   const idleStage = $<HTMLDivElement>("idle-stage");
-  const eqStrip = $<HTMLDivElement>("mini-cd-strip");
   let lastMs = 0;
   let ambientMs = -Infinity;
   let isRunning = false;

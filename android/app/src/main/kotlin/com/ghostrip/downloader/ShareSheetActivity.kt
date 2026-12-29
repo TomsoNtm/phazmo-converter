@@ -41,7 +41,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,9 +56,11 @@ import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.BorderSubtle
+import com.ghostrip.downloader.ui.theme.DialogDark
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
+import com.ghostrip.downloader.ui.theme.JetBrainsMono
 
 class ShareSheetActivity : ComponentActivity() {
     /** Starts the download that waited for the answer. After a refusal too: a folder chosen by the user works without it. */
@@ -148,7 +149,7 @@ private fun ShareBottomSheetContent(
         contentAlignment = Alignment.BottomCenter,
     ) {
         Surface(
-            color = Color(0xFF141418),
+            color = DialogDark,
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             border = BorderStroke(1.dp, BorderSubtle),
             modifier = Modifier
@@ -196,8 +197,8 @@ private fun ShareBottomSheetContent(
                         Text(
                             text = url,
                             color = FgMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            fontFamily = JetBrainsMono,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -230,7 +231,7 @@ private fun ShareBottomSheetContent(
                     Text(
                         text = stringResource(R.string.share_download_bg),
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }

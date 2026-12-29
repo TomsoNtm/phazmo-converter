@@ -1,8 +1,6 @@
 package com.ghostrip.downloader
 
 import android.Manifest
-import android.animation.AnimatorSet
-import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipboardManager
 import android.content.Context
@@ -10,26 +8,19 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.view.View
-import android.view.animation.PathInterpolator
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.ui.geometry.Rect
-import androidx.core.animation.doOnEnd
+import androidx.compose.ui.geometry.Offset
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.lifecycle.lifecycleScope
+import com.ghostrip.downloader.ui.main.BootSplashState
 import com.ghostrip.downloader.ui.main.MainScreen
 import com.ghostrip.downloader.ui.main.MainScreenViewModel
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** Only Android 9 and older ask before an app may save to the shared folders. */
 internal fun Context.needsStoragePermission(): Boolean =
@@ -41,34 +32,33 @@ class MainActivity : ComponentActivity() {
 
     private var lastClipTimestamp = -1L
 
-    @Volatile
-    private var headerLogoBounds: Rect? = null
-
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { /* User decision handled gracefully by system */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
-        var keepSplash = true
-        splashScreen.setKeepOnScreenCondition { keepSplash }
-        splashScreen.setOnExitAnimationListener { splashView ->
-            val iconView = runCatching { splashView.iconView }.getOrNull()
-            if (iconView == null || iconView.width <= 0 || iconView.height <= 0) {
-                splashView.remove()
-            } else {
-                animateSplashDockToHeader(splashView.view, iconView) {
-                    splashView.remove()
+        val playStart = savedInstanceState == null && !startPlayed && !intent.hasExtra(EXTRA_BEAM_ADDRESS) && animationsEnabled()
+        startPlayed = true
+        val bootSplash = BootSplashState(playStart)
+        if (playStart) {
+            // The first frame below shows the same picture in the same place, so the splash screen can go at once
+            splashScreen.setOnExitAnimationListener { splash ->
+                val icon = runCatching { splash.iconView }.getOrNull()?.takeIf { it.width > 0 && it.height > 0 }
+                if (icon != null) {
+                    val at = IntArray(2).also(icon::getLocationInWindow)
+                    bootSplash.takeOver(
+                        center = Offset(at[0] + icon.width / 2f, at[1] + icon.height / 2f),
+                        iconStartedMs = splash.iconAnimationStartMillis,
+                    )
+                } else {
+                    bootSplash.skip() // The system showed no ghost, so there is nothing to go on from
                 }
+                splash.remove()
             }
         }
 
         super.onCreate(savedInstanceState)
-
-        lifecycleScope.launch {
-            delay(850L)
-            keepSplash = false
-        }
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -80,10 +70,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             GhostRipTheme {
-                MainScreen(
-                    viewModel = viewModel,
-                    onHeaderLogoBounds = { bounds -> headerLogoBounds = bounds },
-                )
+                MainScreen(viewModel = viewModel, bootSplash = bootSplash)
             }
         }
     }
@@ -134,81 +121,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun animateSplashDockToHeader(
-        rootView: View,
-        iconView: View,
-        onComplete: () -> Unit,
-    ) {
-        val density = resources.displayMetrics.density
-        val measured = headerLogoBounds
-
-        val targetCenterX: Float
-        val targetCenterY: Float
-        val targetWidthPx: Float
-        if (measured != null) {
-            targetCenterX = measured.center.x
-            targetCenterY = measured.center.y
-            targetWidthPx = measured.width
-        } else {
-            val statusBarTop = ViewCompat.getRootWindowInsets(rootView)
-                ?.getInsets(WindowInsetsCompat.Type.statusBars())
-                ?.top ?: (32f * density).toInt()
-            targetCenterX = 30f * density
-            targetCenterY = statusBarTop + 29f * density
-            targetWidthPx = 28f * density
-        }
-
-        val iconLoc = IntArray(2)
-        iconView.getLocationInWindow(iconLoc)
-        val iconCenterX = iconLoc[0] + iconView.width / 2f
-        val iconCenterY = iconLoc[1] + iconView.height / 2f
-
-        val dx = targetCenterX - iconCenterX
-        val dy = targetCenterY - iconCenterY
-
-        val visibleMascotPx = (iconView.width.coerceAtLeast(1) * (136f / 288f))
-        val targetScale = (targetWidthPx / visibleMascotPx).coerceIn(0.12f, 0.50f)
-
-        val studioEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
-
-        val bgDrawable = rootView.background?.mutate()
-        val bgFade = ValueAnimator.ofInt(255, 0).apply {
-            duration = 300L
-            interpolator = studioEase
-            addUpdateListener { anim ->
-                bgDrawable?.alpha = anim.animatedValue as Int
-            }
-        }
-
-        val moveX = ObjectAnimator.ofFloat(iconView, View.TRANSLATION_X, 0f, dx).apply {
-            duration = 420L
-            interpolator = studioEase
-        }
-        val moveY = ObjectAnimator.ofFloat(iconView, View.TRANSLATION_Y, 0f, dy).apply {
-            duration = 420L
-            interpolator = studioEase
-        }
-        val scaleX = ObjectAnimator.ofFloat(iconView, View.SCALE_X, 1f, targetScale).apply {
-            duration = 420L
-            interpolator = studioEase
-        }
-        val scaleY = ObjectAnimator.ofFloat(iconView, View.SCALE_Y, 1f, targetScale).apply {
-            duration = 420L
-            interpolator = studioEase
-        }
-        val iconFade = ObjectAnimator.ofFloat(iconView, View.ALPHA, 1f, 0f).apply {
-            startDelay = 340L
-            duration = 100L
-        }
-
-        AnimatorSet().apply {
-            playTogether(bgFade, moveX, moveY, scaleX, scaleY, iconFade)
-            doOnEnd { onComplete() }
-            start()
-        }
-    }
+    private fun animationsEnabled(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled()
 
     companion object {
+        /** The start animation plays once in the life of the process: not after a rotation, nor on the way back to the app. */
+        private var startPlayed = false
+
         const val EXTRA_BEAM_ADDRESS = "extra_beam_address"
     }
 }

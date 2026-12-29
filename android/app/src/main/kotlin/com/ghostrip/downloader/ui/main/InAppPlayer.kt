@@ -4,88 +4,92 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import android.os.Build
+import android.os.PowerManager
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.ghostrip.downloader.R
-import com.ghostrip.downloader.ui.Pause
-import com.ghostrip.downloader.ui.SkipNext
-import com.ghostrip.downloader.ui.SkipPrevious
-import com.ghostrip.downloader.ui.theme.AccentOnOrange
-import com.ghostrip.downloader.ui.theme.AccentOrange
-import com.ghostrip.downloader.ui.theme.BorderSubtle
-import com.ghostrip.downloader.ui.theme.FgBright
-import com.ghostrip.downloader.ui.theme.FgMuted
-import kotlinx.coroutines.delay
+import com.ghostrip.downloader.service.PlaybackSession
 
-internal data class PlayerItem(val uri: Uri, val label: String, val mimeType: String?)
+internal data class PlayerItem(val uri: Uri, val fileName: String, val mimeType: String?, val sizeBytes: Long)
 
-/** The tracks the player goes through, in the order of the list they were started from. It does not wrap around. */
-internal data class PlayQueue<T>(val items: List<T>, val index: Int = 0) {
-    val current: T get() = items[index]
-    val hasNext: Boolean get() = index < items.lastIndex
-    val hasPrevious: Boolean get() = index > 0
-
-    fun next(): PlayQueue<T>? = if (hasNext) copy(index = index + 1) else null
-
-    fun previous(): PlayQueue<T>? = if (hasPrevious) copy(index = index - 1) else null
-}
-
-/** Plays saved tracks one after another while the app is open. For the main thread only. */
+/** Plays saved tracks one after another, also in the background. One for the whole app; for the main thread only. */
 @Stable
-internal class InAppPlayer(private val context: Context) {
-    /** Null while nothing is loaded. */
-    var title by mutableStateOf<String?>(null)
+internal class InAppPlayer private constructor(private val context: Context) {
+    /** The track on the screen, null while nothing is loaded. */
+    var current by mutableStateOf<PlayerItem?>(null)
         private set
+
+    /** Stays true while the next track loads, so that the buttons do not pretend the music was paused. */
     var isPlaying by mutableStateOf(false)
         private set
-    var progress by mutableFloatStateOf(0f)
-        private set
-    private var queue by mutableStateOf<PlayQueue<PlayerItem>?>(null)
 
-    val hasQueue: Boolean get() = (queue?.items?.size ?: 0) > 1
+    /** The track that was asked for is still being read; [current] is the one before it. */
+    var isLoading by mutableStateOf(false)
+        private set
+
+    /** Where [current] came from: 1 after a step forward, -1 after a step back, 0 when it was picked from a list. */
+    var direction = 0
+        private set
+    var currentPositionMs by mutableLongStateOf(0L)
+        private set
+    var durationMs by mutableLongStateOf(0L)
+        private set
+    var queue by mutableStateOf<PlayQueue<PlayerItem>?>(null)
+        private set
+
+    /** Both stay for the next list that is started. */
+    var shuffle by mutableStateOf(false)
+        private set
+    var repeatMode by mutableStateOf(RepeatMode.OFF)
+        private set
+
     val hasNext: Boolean get() = queue?.hasNext == true
+    val hasPrevious: Boolean get() = queue?.hasPrevious == true
 
     private var player: MediaPlayer? = null
     private var isLoaded = false
     private var startWhenReady = true
     private var isListening = false
+
+    /** Paused by a call or another short sound; the music comes back after it. */
+    private var isInterrupted = false
+    private var volume = 1f
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val audioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+
+    /** The controls outside the app; told about every change below. */
+    val session = PlaybackSession(context, this)
+
+    /** Music plays or will come back by itself, so Android must not put the app to sleep. */
+    val holdsPlayback: Boolean get() = isPlaying || isInterrupted
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> pause()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (isPlaying) {
+                isInterrupted = true
+                pausePlayer()
+            }
+            // From Android 8 on the system turns the music down by itself
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> changeVolume(DUCKED_VOLUME)
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                changeVolume(1f)
+                if (isInterrupted) resume()
+            }
+        }
+    }
 
     /** Unplugged headphones must not send the music to the loudspeaker. */
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -95,8 +99,11 @@ internal class InAppPlayer(private val context: Context) {
     }
 
     /** [onFailure] is called when Android cannot play the track that was asked for. */
-    fun play(start: PlayQueue<PlayerItem>, onFailure: (PlayerItem) -> Unit) {
-        load(start) {
+    fun play(items: List<PlayerItem>, index: Int, onFailure: (PlayerItem) -> Unit) {
+        val inOrder = PlayQueue(items, index, repeatMode)
+        val start = if (shuffle) inOrder.shuffled() else inOrder
+        startWhenReady = true
+        load(start, direction = 0) {
             stop()
             onFailure(start.current)
         }
@@ -108,45 +115,90 @@ internal class InAppPlayer(private val context: Context) {
 
     /** Goes back to the start of the track first, as players do. */
     fun previous() {
-        val position = player?.takeIf { isLoaded }?.let { runCatching { it.currentPosition }.getOrNull() } ?: 0
+        updatePosition()
         val before = queue?.previous()
-        if (position > RESTART_AFTER_MS || before == null) {
-            player?.takeIf { isLoaded }?.let { runCatching { it.seekTo(0) } }
-            progress = 0f
+        if (currentPositionMs > RESTART_AFTER_MS || before == null) seekTo(0) else advance(before, forward = false)
+    }
+
+    /** Goes to the track before this one, wherever this one is. */
+    fun previousTrack() {
+        queue?.previous()?.let { advance(it, forward = false) }
+    }
+
+    fun toggleShuffle() {
+        shuffle = !shuffle
+        queue = queue?.let { if (shuffle) it.shuffled() else it.inListOrder() }
+    }
+
+    fun cycleRepeatMode() {
+        repeatMode = repeatMode.next()
+        queue = queue?.copy(repeatMode = repeatMode)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val mp = player?.takeIf { isLoaded } ?: return
+        val target = positionMs.coerceIn(0L, durationMs)
+        runCatching {
+            // The plain seekTo jumps to the closest key frame before the place
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) mp.seekTo(target, MediaPlayer.SEEK_CLOSEST) else mp.seekTo(target.toInt())
+        }
+        currentPositionMs = target
+        session.update()
+    }
+
+    /** The file is gone: stops when it is the one playing, otherwise only takes it off the queue. */
+    fun forget(uri: Uri) {
+        val queue = queue ?: return
+        if (queue.current.uri == uri) {
+            stop()
         } else {
-            advance(before, forward = false)
+            this.queue = queue.without(queue.items.indexOfFirst { it.uri == uri })
         }
     }
 
     /** A track nobody asked for by name is passed over when it cannot be played, but not without end. */
     private fun advance(to: PlayQueue<PlayerItem>, forward: Boolean, failed: Int = 0) {
-        load(to) {
+        if (failed == 0) startWhenReady = true
+        load(to, direction = if (forward) 1 else -1) {
             val following = if (forward) to.next() else to.previous()
             if (following != null && failed < MAX_BROKEN_IN_A_ROW) advance(following, forward, failed + 1) else stop()
         }
     }
 
-    private fun load(wanted: PlayQueue<PlayerItem>, onFailure: () -> Unit) {
-        // The bar with the last title stays until the new track is ready, so that it does not flicker
+    private fun load(wanted: PlayQueue<PlayerItem>, direction: Int, onFailure: () -> Unit) {
+        // The last track stays on the screen until the new one is ready, so that it does not flicker
         player?.release()
         isLoaded = false
-        isPlaying = false
-        startWhenReady = true
+        isLoading = true
+        isPlaying = startWhenReady
         queue = wanted
+        session.update()
         listenForUnplugging()
         val mp = MediaPlayer()
         player = mp
+        mp.setAudioAttributes(audioAttributes)
+        // The next track has to start with the screen off too
+        mp.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
         mp.setOnPreparedListener {
             isLoaded = true
-            title = wanted.current.label
-            progress = 0f
-            if (startWhenReady) it.start()
-            isPlaying = startWhenReady
+            isLoading = false
+            this.direction = direction
+            current = wanted.current
+            currentPositionMs = 0L
+            durationMs = it.duration.coerceAtLeast(0).toLong()
+            isPlaying = startWhenReady && startPlayer(it)
+            session.update()
         }
         mp.setOnCompletionListener {
-            isPlaying = false
-            progress = 0f
-            next()
+            currentPositionMs = 0L
+            val following = queue?.afterEnd()
+            if (following != null) {
+                advance(following, forward = true)
+            } else {
+                isPlaying = false
+                abandonFocus()
+                session.update()
+            }
         }
         mp.setOnErrorListener { _, _, _ ->
             val wasLoaded = isLoaded
@@ -173,21 +225,73 @@ internal class InAppPlayer(private val context: Context) {
         isListening = true
     }
 
-    private fun pause() {
-        startWhenReady = false
-        val mp = player?.takeIf { isLoaded && isPlaying } ?: return
-        runCatching { mp.pause() }
-        isPlaying = false
+    fun pause() {
+        isInterrupted = false
+        pausePlayer()
+        abandonFocus()
     }
 
-    fun togglePlaying() {
-        // Pressing play on a track that still loads would be an error for MediaPlayer
-        val mp = player?.takeIf { isLoaded } ?: return
-        runCatching { if (isPlaying) mp.pause() else mp.start() }
-        isPlaying = !isPlaying
+    private fun pausePlayer() {
+        startWhenReady = false
+        updatePosition()
+        if (isPlaying && isLoaded) runCatching { player?.pause() }
+        isPlaying = false
+        session.update()
+    }
+
+    fun resume() {
+        if (isPlaying || queue == null) return
+        startWhenReady = true
+        // Starting a track that still loads would be an error for MediaPlayer; it starts by itself when it is ready
+        isPlaying = isLoading || player?.let(::startPlayer) == true
+        session.update()
+    }
+
+    fun togglePlaying() = if (isPlaying) pause() else resume()
+
+    /** False when something more important, like a call, has the sound. */
+    private fun startPlayer(mp: MediaPlayer): Boolean {
+        isInterrupted = false
+        if (!requestFocus()) return false
+        mp.setVolume(volume, volume)
+        return runCatching { mp.start() }.isSuccess
+    }
+
+    private fun changeVolume(to: Float) {
+        volume = to
+        if (isLoaded) player?.setVolume(to, to)
+    }
+
+    private val focusRequest by lazy(LazyThreadSafetyMode.NONE) {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+    }
+
+    private fun requestFocus(): Boolean {
+        val answer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioManager.requestAudioFocus(focusRequest)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+        }
+        return answer == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonFocus() {
+        volume = 1f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusListener)
+        }
     }
 
     fun stop() {
+        isInterrupted = false
+        abandonFocus()
         if (isListening) {
             context.unregisterReceiver(noisyReceiver)
             isListening = false
@@ -195,107 +299,28 @@ internal class InAppPlayer(private val context: Context) {
         player?.release()
         player = null
         isLoaded = false
+        isLoading = false
         isPlaying = false
         queue = null
-        title = null
-        progress = 0f
+        current = null
+        currentPositionMs = 0L
+        durationMs = 0L
+        session.update()
     }
 
-    fun updateProgress() {
+    fun updatePosition() {
         val mp = player?.takeIf { isLoaded } ?: return
-        val duration = runCatching { mp.duration }.getOrDefault(0)
-        val position = runCatching { mp.currentPosition }.getOrDefault(0)
-        if (duration > 0) progress = (position.toFloat() / duration).coerceIn(0f, 1f)
+        currentPositionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(currentPositionMs)
     }
 
-    private companion object {
-        const val RESTART_AFTER_MS = 3_000
-        const val MAX_BROKEN_IN_A_ROW = 5
+    companion object {
+        private const val RESTART_AFTER_MS = 3_000L
+        private const val MAX_BROKEN_IN_A_ROW = 5
+        private const val DUCKED_VOLUME = 0.2f
+
+        private var instance: InAppPlayer? = null
+
+        fun get(context: Context): InAppPlayer =
+            instance ?: InAppPlayer(context.applicationContext).also { instance = it }
     }
-}
-
-@Composable
-internal fun MiniPlayer(player: InAppPlayer) {
-    val title = player.title ?: return
-
-    LaunchedEffect(player.isPlaying, title) {
-        while (player.isPlaying) {
-            player.updateProgress()
-            delay(250L)
-        }
-    }
-
-    HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(Color(0xF5141318)),
-    ) {
-        LinearProgressIndicator(
-            progress = { player.progress },
-            modifier = Modifier.fillMaxWidth().height(2.dp),
-            color = AccentOrange,
-            trackColor = Color(0xFF23222A),
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (player.hasQueue) {
-                SkipButton(Icons.Rounded.SkipPrevious, stringResource(R.string.cd_previous), true, player::previous)
-            }
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(AccentOrange)
-                    .clickable(onClick = player::togglePlaying),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (player.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = stringResource(R.string.cd_play_pause),
-                    tint = AccentOnOrange,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            if (player.hasQueue) {
-                SkipButton(Icons.Rounded.SkipNext, stringResource(R.string.cd_next), player.hasNext, player::next)
-            }
-            Text(
-                text = title,
-                color = FgBright,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.cd_close_player),
-                tint = FgMuted,
-                modifier = Modifier
-                    .size(20.dp)
-                    .clickable(onClick = player::stop),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SkipButton(icon: ImageVector, description: String, enabled: Boolean, onClick: () -> Unit) {
-    Icon(
-        imageVector = icon,
-        contentDescription = description,
-        tint = if (enabled) FgBright else FgMuted.copy(alpha = 0.4f),
-        modifier = Modifier
-            .size(28.dp)
-            .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(2.dp),
-    )
 }

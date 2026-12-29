@@ -21,6 +21,9 @@ const GROUPS: [string, [string[], string][]][] = [
     [["O"], "Set the end here"],
     [["Alt", "← →"], "Move the edge by 10 ms, with Shift 100 ms"],
     [["L"], "Loop the selection (Downloader)"],
+    [["Scroll"], "Zoom the waveform"],
+    [["Shift", "Scroll"], "Move the zoomed view"],
+    [["Double-click"], "Zoom out"],
   ]],
   ["Library", [
     [["Ctrl", "F"], "Search"],

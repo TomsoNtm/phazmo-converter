@@ -1,6 +1,7 @@
 package com.ghostrip.downloader.engine
 
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.LibraryTrackItem
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -155,6 +156,23 @@ object BeamClient {
         }
     }
 
+    /** A part of a file, both ends included. The PC does not count it as sent, the same as listening on its web page. */
+    fun readPart(address: BeamAddress, file: BeamFile, first: Long, last: Long): ByteArray =
+        request(address, "${file.downloadPath}&inline=1", BeamCancelSignal(), first, last = last).use { response ->
+            if (response.code != 206) throw BeamHttpException(response.code)
+            val part = ByteArray((last - first + 1).toInt())
+            var have = 0
+            while (have < part.size) {
+                val n = response.body.read(part, have, part.size - have)
+                if (n < 0) throw IOException("The PC closed the connection")
+                have += n
+            }
+            part
+        }
+
+    /** The files of the phone in the form [isAlreadySaved] reads. */
+    fun namesBySize(tracks: List<LibraryTrackItem>): Map<Long, List<String>> = tracks.groupBy({ it.sizeBytes }, { it.displayName })
+
     /** Downloads to [dest] and continues where it stopped when the Wi-Fi drops for a moment. */
     fun download(
         address: BeamAddress,
@@ -259,6 +277,7 @@ object BeamClient {
         signal: BeamCancelSignal,
         offset: Long = 0L,
         etag: String? = null,
+        last: Long? = null,
     ): Response {
         val socket = Socket()
         try {
@@ -267,7 +286,7 @@ object BeamClient {
             socket.soTimeout = READ_TIMEOUT_MS
             val head = buildString {
                 append("GET $path HTTP/1.1\r\nHost: ${address.host}:${address.port}\r\nConnection: close\r\n")
-                if (offset > 0) append("Range: bytes=$offset-\r\n")
+                if (offset > 0 || last != null) append("Range: bytes=$offset-${last ?: ""}\r\n")
                 // A file that was changed on the PC in the meantime comes whole, even when its size is the same
                 if (offset > 0 && etag != null) append("If-Range: $etag\r\n")
                 append("\r\n")

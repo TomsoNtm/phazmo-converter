@@ -6,6 +6,25 @@
     android:viewportWidth="288"
     android:viewportHeight="288">
 
+    <!-- Soft amber light behind the ghost, faded in by the animation; it ends inside the 192dp safe circle -->
+    <path
+        android:name="glow"
+        android:fillAlpha="0"
+        android:pathData="M144,48 A96,96 0 0,1 144,240 A96,96 0 0,1 144,48 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="144"
+                android:centerY="144"
+                android:gradientRadius="96"
+                android:type="radial">
+                <item android:color="#4DE78A53" android:offset="0.0" />
+                <item android:color="#40E78A53" android:offset="0.7" />
+                <item android:color="#14E78A53" android:offset="0.86" />
+                <item android:color="#00E78A53" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
     <!-- Clip everything to the exact GhostRip rounded squircle (136x136 centered inside 192dp safe circle) -->
     <group>
         <clip-path android:pathData="M108,76 L180,76 C197.7,76 212,90.3 212,108 L212,180 C212,197.7 197.7,212 180,212 L108,212 C90.3,212 76,197.7 76,180 L76,108 C76,90.3 90.3,76 108,76 Z" />
