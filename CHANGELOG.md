@@ -5,6 +5,24 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-29
+
+A major visual, motion, and playback polish across both **Phazmo Desktop** and **Phazmo Android**.
+
+### Desktop (Windows)
+- **Studio 2048-FFT Spectrum Analyzer**: replaced the flat 64-FFT strip with a 32-band logarithmic analyzer (`35 Hz–16 kHz`), LED segments, gravity peak-hold caps, sub-bass kick detector, and volume-independent scaling.
+- **Cleaner Deck Layout**: single-row format selector (`M4A | MP3 | FLAC | OPUS | WAV`) with active format description, taller flexible waveform on large screens, deduplicated time readouts, balanced trim bar (`Loop` icon next to volume), and `Make WAV Slice` gated under `DJ Tools`.
+- **Solid Signal Icons & Studio Motion**: unified chunky rounded SVG icons (`src/icons.ts`, no Unicode glyphs), toned-down `Ctrl+K` / `Queue` header buttons, centered header tabs with sliding pill indicator, smooth modal & Queue Drawer enter/exit (`Ctrl+K` instant `0 ms`), `Docked Player` / `Lyrics` / `Bulk Bar` slide-up, smooth toast exits, and subtle Hot Cue highlight.
+- **Library & Quick Trim Polish**: compact `26×26 px` row action icons with hover tooltips and clean title fade, plus clutter-free Quick Trim controls.
+
+### Android
+- **Full-Screen Now Playing & Unified Gesture**: drag the MiniPlayer up (or tap) to expand the cover art seamlessly into a full-screen player with seekbar, Shuffle/Repeat, directional track transitions, and synced lyrics (LRCLIB, optional in Settings).
+- **System Media Integration**: native `MediaSession`, `MediaStyle` playback notification, Dynamic Island / Live Alerts support, lockscreen & headset controls, and `AudioFocus` auto-pause.
+- **QR Code Scanner & Beam Picker**: scan Phazmo Desktop Beam QR codes offline without Google Play Services, pick individual songs with cover art, and skip tracks already on the phone.
+- **Faster Downloads**: bypasses slow YouTube JS challenge on Android (M4A ~7 s, MP3 320 ~12 s vs ~31 s previously).
+- **In-App Auto-Updater**: checks GitHub Releases silently (once per 24 h) plus a manual check button in Settings.
+- **Darkmatter Visual Overhaul**: desktop-matched graphite background and ASCII pattern, bundled bold JetBrains Mono & Inter fonts, Solid Signal transport icons, smooth "ghost flies home" splash screen, flagship top-line bottom nav indicator, and cover art in the download queue.
+
 ## [0.7.0] - 2026-12-29
 
 A major studio upgrade: 3-band spectral waveforms, synced lyrics, song search by name, DJ Set Architect & Rekordbox beatgrid/cues, Centrifuge ASCII deck transitions, Beam 2.0, tougher YouTube engine resilience, and Spotify playlists on Android.
