@@ -444,6 +444,8 @@ const selectEncodingSpeed = $<HTMLSelectElement>("select-encoding-speed");
 const selectYtCookies = $<HTMLSelectElement>("select-yt-cookies");
 const rowYtCookies = $<HTMLDivElement>("row-yt-cookies");
 const oauthInput = $<HTMLInputElement>("oauth-input");
+const acoustidKeyInput = $<HTMLInputElement>("acoustid-key-input");
+const btnGetAcoustidKey = $<HTMLButtonElement>("btn-get-acoustid-key");
 const btnClearArchive = $<HTMLButtonElement>("btn-clear-archive");
 const spekModal = $<HTMLDivElement>("spek-modal");
 const spekTitle = $<HTMLDivElement>("spek-title");
@@ -1594,6 +1596,7 @@ async function persistConfig() {
     createPlaylistSubfolder: chkSubfolder.checked,
     concurrency: Number(rangeConcurrency.value),
     oauthToken: oauthInput.value.trim(),
+    acoustidUserKey: acoustidKeyInput.value.trim(),
     normalizeAudio: chkNormalize.checked,
     filenameTemplate: templateInput.value.trim() || "{title}",
     flacCompression: Number(selectFlacLevel.value || 5),
@@ -4190,6 +4193,7 @@ async function init() {
   await listBrowsers();
   selectYtCookies.value = config.ytCookiesBrowser || "";
   oauthInput.value = config.oauthToken;
+  acoustidKeyInput.value = config.acoustidUserKey || "";
   syncFormatButtonsUI();
   enhanceCustomSelects();
   window.addEventListener("resize", placeToasts);
@@ -5317,6 +5321,12 @@ function batchScopeLabel(count: number): string {
   });
   selectYtCookies.addEventListener("change", persistConfig);
   oauthInput.addEventListener("change", persistConfig);
+  acoustidKeyInput.addEventListener("change", persistConfig);
+  btnGetAcoustidKey.addEventListener("click", () => {
+    invoke("open_external_url", { url: "https://acoustid.org/api-key" }).catch((err) => {
+      showToast(`Could not open browser: ${friendlyError(err).text}`, { type: "error" });
+    });
+  });
   // Manual time editing on START / END labels
   const bindDeckTime = (el: HTMLElement, which: "start" | "end") => bindTimeEdit(el, {
     get: () => (trackDurationSec > 0 ? (which === "start" ? trimStartSec : trimEndSec) : null),

@@ -93,6 +93,7 @@ export interface AppConfig {
   createPlaylistSubfolder: boolean;
   concurrency: number;
   oauthToken: string;
+  acoustidUserKey?: string;
   cachedClientId?: string;
   normalizeAudio: boolean;
   filenameTemplate: string;

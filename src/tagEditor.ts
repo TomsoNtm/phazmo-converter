@@ -238,13 +238,14 @@ export async function autoIdentify() {
   btnAutoId.disabled = true;
   btnAutoId.textContent = "Identifying…";
   try {
-    const id = await invoke<{ title: string; artist: string; album?: string; year?: number; source: string }>("identify_audio_track", { path });
+    const id = await invoke<{ title: string; artist: string; album?: string; year?: number; source: string; hint?: string }>("identify_audio_track", { path });
     if (currentPath !== path) return;
     title.value = id.title;
     artist.value = id.artist;
     if (id.album) album.value = id.album;
     if (id.year) year.value = String(id.year);
-    host.showToast(`Identified via ${id.source}: ${id.artist} — ${id.title}`, { type: "ok" });
+    const note = id.hint ? ` · ${id.hint}` : "";
+    host.showToast(`Identified via ${id.source}: ${id.artist} — ${id.title}${note}`, { type: "ok" });
   } catch (err) {
     host.showToast(`Auto-ID: ${friendlyError(err).text}`, { type: "error" });
   } finally {

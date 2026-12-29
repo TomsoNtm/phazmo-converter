@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::State;
 
+const ACOUSTID_APP_KEY: &str = "dka0Msy68w";
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentifiedTrack {
@@ -17,6 +19,15 @@ pub struct IdentifiedTrack {
     year: Option<u32>,
     artwork_url: Option<String>,
     source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+#[derive(Debug)]
+enum AcoustIdOutcome {
+    Found(IdentifiedTrack),
+    KeyError,
+    NoMatch,
 }
 
 #[tauri::command]
@@ -25,14 +36,31 @@ pub async fn identify_audio_track(state: State<'_, AppState>, path: String) -> R
     if !path.is_file() {
         return Err("Audio file not found.".into());
     }
+    let user_key = state.config.read().await.acoustid_user_key.trim().to_string();
     let file = path.clone();
     let (seconds, query) = tokio::task::spawn_blocking(move || length_and_query(&file)).await.map_err(|e| e.to_string())?;
-    if let Some(print) = fingerprint(&path).await {
-        if let Some(found) = ask_acoustid(&state.sc.http, &print, seconds).await {
-            return Ok(found);
+    let mut hint: Option<String> = None;
+    if user_key.is_empty() {
+        hint = Some("Add a free AcoustID key in Settings for audio fingerprinting.".into());
+    } else if let Some(print) = fingerprint(&path).await {
+        match ask_acoustid(&state.sc.http, &print, seconds, &user_key).await {
+            AcoustIdOutcome::Found(found) => return Ok(found),
+            AcoustIdOutcome::KeyError => {
+                hint = Some("AcoustID rejected your user key — check it in Settings.".into());
+            }
+            AcoustIdOutcome::NoMatch => {}
         }
     }
-    ask_itunes(&state.sc.http, &query, seconds).await
+    match ask_itunes(&state.sc.http, &query, seconds).await {
+        Ok(mut found) => {
+            found.hint = hint;
+            Ok(found)
+        }
+        Err(err) => match hint {
+            Some(h) => Err(format!("{err} {h}")),
+            None => Err(err),
+        },
+    }
 }
 
 /// Length in seconds, and `artist title` from the tags or else the file name.
@@ -78,15 +106,34 @@ pub async fn raw_fingerprint(ffmpeg: &str, path: &Path, seconds: Option<u32>) ->
     tokio::task::spawn_blocking(print).await.ok().flatten()
 }
 
-async fn ask_acoustid(http: &Client, fingerprint: &str, seconds: u64) -> Option<IdentifiedTrack> {
+async fn ask_acoustid(http: &Client, fingerprint: &str, seconds: u64, user_key: &str) -> AcoustIdOutcome {
+    let duration = seconds.max(30).to_string();
     let form = [
-        ("client", "cSpUJKpD"),
-        ("duration", &seconds.max(30).to_string()),
+        ("client", ACOUSTID_APP_KEY),
+        ("user", user_key),
+        ("duration", duration.as_str()),
         ("fingerprint", fingerprint),
         ("meta", "recordings releasegroups"),
     ];
     let request = http.post("https://api.acoustid.org/v2/lookup").form(&form).timeout(Duration::from_secs(6));
-    acoustid_track(&request.send().await.ok()?.json().await.ok()?)
+    let Ok(resp) = request.send().await else { return AcoustIdOutcome::NoMatch };
+    let Ok(body) = resp.json().await else { return AcoustIdOutcome::NoMatch };
+    parse_acoustid_response(&body)
+}
+
+fn parse_acoustid_response(answer: &Value) -> AcoustIdOutcome {
+    if answer["status"].as_str() == Some("error") {
+        let code = answer["error"]["code"].as_u64();
+        // 6 = invalid user key, 21 = user_key_required (enforced from 2027-01-01)
+        if matches!(code, Some(6 | 21)) {
+            return AcoustIdOutcome::KeyError;
+        }
+        return AcoustIdOutcome::NoMatch;
+    }
+    match acoustid_track(answer) {
+        Some(track) => AcoustIdOutcome::Found(track),
+        None => AcoustIdOutcome::NoMatch,
+    }
 }
 
 /// The best sure result that names a recording.
@@ -106,6 +153,7 @@ fn acoustid_track(answer: &Value) -> Option<IdentifiedTrack> {
         year: None,
         artwork_url: release["id"].as_str().map(|id| format!("https://coverartarchive.org/release-group/{id}/front-500")),
         source: "AcoustID Fingerprint".into(),
+        hint: None,
     };
     Some(track).filter(|t| !t.title.is_empty() && !t.artist.is_empty())
 }
@@ -142,6 +190,7 @@ fn itunes_track(answer: &Value, seconds: u64) -> Result<IdentifiedTrack, String>
         year: text("releaseDate").and_then(|d| d.get(..4)?.parse().ok()),
         artwork_url: text("artworkUrl100").map(|u| u.replace("100x100bb", "600x600bb")),
         source: "Smart Catalog Match".into(),
+        hint: None,
     })
 }
 
@@ -163,6 +212,22 @@ mod tests {
         assert_eq!(found.artwork_url.as_deref(), Some("https://coverartarchive.org/release-group/x1/front-500"));
         assert!(acoustid_track(&json!({ "results": [{ "score": 0.4, "recordings": [recording] }] })).is_none());
         assert!(acoustid_track(&json!({ "status": "error" })).is_none());
+    }
+
+    #[test]
+    fn test_acoustid_detects_missing_or_invalid_user_key() {
+        assert!(matches!(
+            parse_acoustid_response(&json!({ "status": "error", "error": { "code": 21, "message": "user key required" } })),
+            AcoustIdOutcome::KeyError
+        ));
+        assert!(matches!(
+            parse_acoustid_response(&json!({ "status": "error", "error": { "code": 6, "message": "invalid user API key" } })),
+            AcoustIdOutcome::KeyError
+        ));
+        assert!(matches!(
+            parse_acoustid_response(&json!({ "status": "error", "error": { "code": 5, "message": "internal error" } })),
+            AcoustIdOutcome::NoMatch
+        ));
     }
 
     #[test]

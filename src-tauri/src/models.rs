@@ -249,6 +249,9 @@ pub struct AppConfig {
     /// Measure BPM and key of new files when the queue is done.
     #[serde(default)]
     pub analyze_after_download: bool,
+    /// Optional personal AcoustID user key (required for AcoustID audio lookups from 2027-01-01).
+    #[serde(default)]
+    pub acoustid_user_key: String,
 }
 
 impl Default for AppConfig {
@@ -290,6 +293,7 @@ impl Default for AppConfig {
             key_tag: KeyTag::default(),
             bpm_range: default_bpm_range(),
             analyze_after_download: false,
+            acoustid_user_key: String::new(),
         }
     }
 }
