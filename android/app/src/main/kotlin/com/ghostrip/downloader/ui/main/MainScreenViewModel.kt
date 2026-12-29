@@ -90,8 +90,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     private val appContext = application.applicationContext
     private val prefs = AppPrefs(appContext)
     private var lastDismissedClipboardUrl: String? = null
-    /** Lives here, so that the music goes on when the screen is turned. */
-    internal val player = InAppPlayer(appContext)
+    internal val player = InAppPlayer.get(appContext)
 
     /** The question to the PC that is waiting for an answer. */
     private var beamCheck: BeamCancelSignal? = null
@@ -395,7 +394,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
-        player.stop()
+        // Music that plays goes on without the screen; the notification controls it
+        if (!player.isPlaying) player.stop()
         cancelBeamCheck()
     }
 

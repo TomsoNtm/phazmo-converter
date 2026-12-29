@@ -4,22 +4,26 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.ghostrip.downloader.service.PlaybackSession
 
 internal data class PlayerItem(val uri: Uri, val fileName: String, val mimeType: String?, val sizeBytes: Long)
 
-/** Plays saved tracks one after another while the app is open. For the main thread only. */
+/** Plays saved tracks one after another, also in the background. One for the whole app; for the main thread only. */
 @Stable
-internal class InAppPlayer(private val context: Context) {
+internal class InAppPlayer private constructor(private val context: Context) {
     /** The track on the screen, null while nothing is loaded. */
     var current by mutableStateOf<PlayerItem?>(null)
         private set
@@ -55,6 +59,37 @@ internal class InAppPlayer(private val context: Context) {
     private var isLoaded = false
     private var startWhenReady = true
     private var isListening = false
+
+    /** Paused by a call or another short sound; the music comes back after it. */
+    private var isInterrupted = false
+    private var volume = 1f
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val audioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+
+    /** The controls outside the app; told about every change below. */
+    val session = PlaybackSession(context, this)
+
+    /** Music plays or will come back by itself, so Android must not put the app to sleep. */
+    val holdsPlayback: Boolean get() = isPlaying || isInterrupted
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> pause()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> if (isPlaying) {
+                isInterrupted = true
+                pausePlayer()
+            }
+            // From Android 8 on the system turns the music down by itself
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> changeVolume(DUCKED_VOLUME)
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                changeVolume(1f)
+                if (isInterrupted) resume()
+            }
+        }
+    }
 
     /** Unplugged headphones must not send the music to the loudspeaker. */
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -108,6 +143,7 @@ internal class InAppPlayer(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) mp.seekTo(target, MediaPlayer.SEEK_CLOSEST) else mp.seekTo(target.toInt())
         }
         currentPositionMs = target
+        session.update()
     }
 
     /** The file is gone: stops when it is the one playing, otherwise only takes it off the queue. */
@@ -136,9 +172,13 @@ internal class InAppPlayer(private val context: Context) {
         isLoading = true
         isPlaying = startWhenReady
         queue = wanted
+        session.update()
         listenForUnplugging()
         val mp = MediaPlayer()
         player = mp
+        mp.setAudioAttributes(audioAttributes)
+        // The next track has to start with the screen off too
+        mp.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
         mp.setOnPreparedListener {
             isLoaded = true
             isLoading = false
@@ -146,13 +186,19 @@ internal class InAppPlayer(private val context: Context) {
             current = wanted.current
             currentPositionMs = 0L
             durationMs = it.duration.coerceAtLeast(0).toLong()
-            if (startWhenReady) it.start()
-            isPlaying = startWhenReady
+            isPlaying = startWhenReady && startPlayer(it)
+            session.update()
         }
         mp.setOnCompletionListener {
             currentPositionMs = 0L
             val following = queue?.afterEnd()
-            if (following != null) advance(following, forward = true) else isPlaying = false
+            if (following != null) {
+                advance(following, forward = true)
+            } else {
+                isPlaying = false
+                abandonFocus()
+                session.update()
+            }
         }
         mp.setOnErrorListener { _, _, _ ->
             val wasLoaded = isLoaded
@@ -179,27 +225,73 @@ internal class InAppPlayer(private val context: Context) {
         isListening = true
     }
 
-    private fun pause() {
-        startWhenReady = false
-        if (isLoading) isPlaying = false
-        val mp = player?.takeIf { isLoaded && isPlaying } ?: return
-        runCatching { mp.pause() }
-        isPlaying = false
+    fun pause() {
+        isInterrupted = false
+        pausePlayer()
+        abandonFocus()
     }
 
-    fun togglePlaying() {
-        if (isLoading) {
-            // Pressing play on a track that still loads would be an error for MediaPlayer
-            startWhenReady = !startWhenReady
-            isPlaying = startWhenReady
-            return
+    private fun pausePlayer() {
+        startWhenReady = false
+        updatePosition()
+        if (isPlaying && isLoaded) runCatching { player?.pause() }
+        isPlaying = false
+        session.update()
+    }
+
+    fun resume() {
+        if (isPlaying || queue == null) return
+        startWhenReady = true
+        // Starting a track that still loads would be an error for MediaPlayer; it starts by itself when it is ready
+        isPlaying = isLoading || player?.let(::startPlayer) == true
+        session.update()
+    }
+
+    fun togglePlaying() = if (isPlaying) pause() else resume()
+
+    /** False when something more important, like a call, has the sound. */
+    private fun startPlayer(mp: MediaPlayer): Boolean {
+        isInterrupted = false
+        if (!requestFocus()) return false
+        mp.setVolume(volume, volume)
+        return runCatching { mp.start() }.isSuccess
+    }
+
+    private fun changeVolume(to: Float) {
+        volume = to
+        if (isLoaded) player?.setVolume(to, to)
+    }
+
+    private val focusRequest by lazy(LazyThreadSafetyMode.NONE) {
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+    }
+
+    private fun requestFocus(): Boolean {
+        val answer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioManager.requestAudioFocus(focusRequest)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
         }
-        val mp = player?.takeIf { isLoaded } ?: return
-        runCatching { if (isPlaying) mp.pause() else mp.start() }
-        isPlaying = !isPlaying
+        return answer == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    private fun abandonFocus() {
+        volume = 1f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioManager.abandonAudioFocusRequest(focusRequest)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusListener)
+        }
     }
 
     fun stop() {
+        isInterrupted = false
+        abandonFocus()
         if (isListening) {
             context.unregisterReceiver(noisyReceiver)
             isListening = false
@@ -213,6 +305,7 @@ internal class InAppPlayer(private val context: Context) {
         current = null
         currentPositionMs = 0L
         durationMs = 0L
+        session.update()
     }
 
     fun updatePosition() {
@@ -220,8 +313,14 @@ internal class InAppPlayer(private val context: Context) {
         currentPositionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(currentPositionMs)
     }
 
-    private companion object {
-        const val RESTART_AFTER_MS = 3_000L
-        const val MAX_BROKEN_IN_A_ROW = 5
+    companion object {
+        private const val RESTART_AFTER_MS = 3_000L
+        private const val MAX_BROKEN_IN_A_ROW = 5
+        private const val DUCKED_VOLUME = 0.2f
+
+        private var instance: InAppPlayer? = null
+
+        fun get(context: Context): InAppPlayer =
+            instance ?: InAppPlayer(context.applicationContext).also { instance = it }
     }
 }

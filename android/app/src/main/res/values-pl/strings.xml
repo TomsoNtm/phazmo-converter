@@ -20,7 +20,6 @@
     <string name="cd_paste">Wklej</string>
     <string name="cd_clear">Wyczyść</string>
     <string name="export_target">FORMAT EKSPORTU</string>
-    <string name="spotify_ready">GOTOWE NA SPOTIFY</string>
     <string name="btn_export_audio">POBIERZ AUDIO</string>
     <string name="queue_header">KOLEJKA · %1$d</string>
     <string name="recent_header">OSTATNIO POBRANE</string>
@@ -70,6 +69,7 @@
     <!-- Service & Notifications -->
     <string name="notif_channel_progress">Aktywne pobieranie</string>
     <string name="notif_channel_done">Zakończone pobierania</string>
+    <string name="notif_channel_playback">Odtwarzanie</string>
     <string name="notif_downloading_title">Pobieranie audio…</string>
     <string name="notif_done_single_title">Pobrano utwór</string>
     <string name="notif_done_batch_title">Zakończono kolejkę</string>

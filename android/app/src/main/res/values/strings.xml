@@ -20,7 +20,6 @@
     <string name="cd_paste">Paste</string>
     <string name="cd_clear">Clear</string>
     <string name="export_target">EXPORT TARGET</string>
-    <string name="spotify_ready">SPOTIFY READY</string>
     <string name="btn_export_audio">DOWNLOAD AUDIO</string>
     <string name="queue_header">QUEUE · %1$d</string>
     <string name="recent_header">RECENT DOWNLOADS</string>
@@ -70,6 +69,7 @@
     <!-- Service & Notifications -->
     <string name="notif_channel_progress">Active Downloads</string>
     <string name="notif_channel_done">Completed Downloads</string>
+    <string name="notif_channel_playback">Playback</string>
     <string name="notif_downloading_title">Downloading audio…</string>
     <string name="notif_done_single_title">Download complete</string>
     <string name="notif_done_batch_title">Queue complete</string>

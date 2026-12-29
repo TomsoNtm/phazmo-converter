@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -25,6 +26,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -32,11 +34,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -73,6 +77,7 @@ import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -80,16 +85,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -106,6 +104,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -154,9 +153,7 @@ import com.ghostrip.downloader.ui.theme.TealSecondary
 import kotlinx.coroutines.delay
 
 private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} - {artist}")
-private val NAV_PILL_WIDTH = 52.dp
-private val NAV_PILL_HEIGHT = 30.dp
-private val NAV_ITEM_PADDING = 4.dp
+private val NAV_TILE_SHAPE = RoundedCornerShape(14.dp)
 private const val PROGRESS_MS = 200L
 private const val DONE_HOLD_MS = 300L
 private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
@@ -344,68 +341,58 @@ private fun TopBar(
 
 @Composable
 private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
-    // One pill for all tabs, which glides from one to another
-    val pillPlace = animateFloatAsState(
-        targetValue = activeTab.ordinal.toFloat(),
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 600f),
-        label = "navPill",
-    )
     HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xF0121215))
-            .clipToBounds()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .drawWithCache {
-                val pill = Size(NAV_PILL_WIDTH.toPx(), NAV_PILL_HEIGHT.toPx())
-                val corner = CornerRadius(10.dp.toPx())
-                val border = 1.dp.toPx()
-                val glowRadius = pill.width * 0.7f
-                val glow = Brush.radialGradient(
-                    listOf(AccentOrange.copy(alpha = 0.14f), AccentOrange.copy(alpha = 0f)),
-                    center = Offset(pill.width / 2f, pill.height / 2f),
-                    radius = glowRadius,
-                )
-                onDrawBehind {
-                    val tab = size.width / AppTab.entries.size
-                    translate(left = tab * (pillPlace.value + 0.5f) - pill.width / 2f, top = NAV_ITEM_PADDING.toPx()) {
-                        drawCircle(glow, glowRadius, Offset(pill.width / 2f, pill.height / 2f))
-                        drawRoundRect(AccentOrangeSoft, size = pill, cornerRadius = corner)
-                        drawRoundRect(
-                            color = AccentOrange.copy(alpha = 0.32f),
-                            topLeft = Offset(border / 2f, border / 2f),
-                            size = Size(pill.width - border, pill.height - border),
-                            cornerRadius = corner,
-                            style = Stroke(border),
-                        )
-                    }
-                }
-            },
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 6.dp, vertical = 4.dp),
     ) {
-        BottomNavItem(
-            icon = Icons.Rounded.Download,
-            label = stringResource(R.string.tab_downloader),
-            selected = activeTab == AppTab.DOWNLOADER,
-            onClick = { onSelect(AppTab.DOWNLOADER) },
-            modifier = Modifier.weight(1f),
-        )
-        BottomNavItem(
-            icon = Icons.Rounded.LibraryMusic,
-            label = stringResource(R.string.tab_library),
-            selected = activeTab == AppTab.LIBRARY,
-            onClick = { onSelect(AppTab.LIBRARY) },
-            modifier = Modifier.weight(1f),
-        )
-        BottomNavItem(
-            icon = Icons.Rounded.Settings,
-            label = stringResource(R.string.tab_settings),
-            selected = activeTab == AppTab.SETTINGS,
-            onClick = { onSelect(AppTab.SETTINGS) },
-            modifier = Modifier.weight(1f),
-        )
+        val tabWidth = maxWidth / AppTab.entries.size
+        // One tile for all tabs, which glides from one to another; a turned screen starts afresh
+        val tilePlace = key(tabWidth) {
+            animateDpAsState(
+                targetValue = tabWidth * activeTab.ordinal,
+                animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
+                label = "navTile",
+            )
+        }
+        Box(Modifier.matchParentSize()) {
+            Box(
+                Modifier
+                    .offset { IntOffset(tilePlace.value.roundToPx(), 0) }
+                    .width(tabWidth)
+                    .fillMaxHeight()
+                    .background(
+                        Brush.verticalGradient(listOf(AccentOrange.copy(alpha = 0.22f), AccentOrange.copy(alpha = 0.12f))),
+                        NAV_TILE_SHAPE,
+                    )
+                    .border(1.dp, AccentOrange.copy(alpha = 0.40f), NAV_TILE_SHAPE),
+            )
+        }
+        Row(Modifier.fillMaxWidth()) {
+            BottomNavItem(
+                icon = Icons.Rounded.Download,
+                label = stringResource(R.string.tab_downloader),
+                selected = activeTab == AppTab.DOWNLOADER,
+                onClick = { onSelect(AppTab.DOWNLOADER) },
+                modifier = Modifier.weight(1f),
+            )
+            BottomNavItem(
+                icon = Icons.Rounded.LibraryMusic,
+                label = stringResource(R.string.tab_library),
+                selected = activeTab == AppTab.LIBRARY,
+                onClick = { onSelect(AppTab.LIBRARY) },
+                modifier = Modifier.weight(1f),
+            )
+            BottomNavItem(
+                icon = Icons.Rounded.Settings,
+                label = stringResource(R.string.tab_settings),
+                selected = activeTab == AppTab.SETTINGS,
+                onClick = { onSelect(AppTab.SETTINGS) },
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -1075,21 +1062,7 @@ private fun ExportPanel(
 ) {
     Panel {
         Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SectionLabel(stringResource(R.string.export_target))
-                Text(
-                    text = stringResource(R.string.spotify_ready),
-                    color = TealSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = JetBrainsMono,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp,
-                )
-            }
+            SectionLabel(stringResource(R.string.export_target))
 
             Spacer(Modifier.height(8.dp))
 
@@ -1355,20 +1328,17 @@ private fun BottomNavItem(
     val tint by animateColorAsState(if (selected) AccentOrange else FgMuted, tween(160), label = "navTint")
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(NAV_TILE_SHAPE)
             .clickable(onClick = onClick)
-            .padding(vertical = NAV_ITEM_PADDING),
+            .padding(vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // The pill is drawn behind this box by the bar
-        Box(Modifier.size(NAV_PILL_WIDTH, NAV_PILL_HEIGHT), contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = tint,
-                modifier = Modifier.size(24.dp),
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(24.dp),
+        )
         Spacer(Modifier.height(3.dp))
         Text(
             text = label,
