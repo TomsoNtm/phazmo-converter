@@ -23,7 +23,17 @@ internal class InAppPlayer(private val context: Context) {
     /** The track on the screen, null while nothing is loaded. */
     var current by mutableStateOf<PlayerItem?>(null)
         private set
+
+    /** Stays true while the next track loads, so that the buttons do not pretend the music was paused. */
     var isPlaying by mutableStateOf(false)
+        private set
+
+    /** The track that was asked for is still being read; [current] is the one before it. */
+    var isLoading by mutableStateOf(false)
+        private set
+
+    /** Where [current] came from: 1 after a step forward, -1 after a step back, 0 when it was picked from a list. */
+    var direction = 0
         private set
     var currentPositionMs by mutableLongStateOf(0L)
         private set
@@ -39,6 +49,7 @@ internal class InAppPlayer(private val context: Context) {
         private set
 
     val hasNext: Boolean get() = queue?.hasNext == true
+    val hasPrevious: Boolean get() = queue?.hasPrevious == true
 
     private var player: MediaPlayer? = null
     private var isLoaded = false
@@ -56,7 +67,8 @@ internal class InAppPlayer(private val context: Context) {
     fun play(items: List<PlayerItem>, index: Int, onFailure: (PlayerItem) -> Unit) {
         val inOrder = PlayQueue(items, index, repeatMode)
         val start = if (shuffle) inOrder.shuffled() else inOrder
-        load(start) {
+        startWhenReady = true
+        load(start, direction = 0) {
             stop()
             onFailure(start.current)
         }
@@ -71,6 +83,11 @@ internal class InAppPlayer(private val context: Context) {
         updatePosition()
         val before = queue?.previous()
         if (currentPositionMs > RESTART_AFTER_MS || before == null) seekTo(0) else advance(before, forward = false)
+    }
+
+    /** Goes to the track before this one, wherever this one is. */
+    fun previousTrack() {
+        queue?.previous()?.let { advance(it, forward = false) }
     }
 
     fun toggleShuffle() {
@@ -105,24 +122,27 @@ internal class InAppPlayer(private val context: Context) {
 
     /** A track nobody asked for by name is passed over when it cannot be played, but not without end. */
     private fun advance(to: PlayQueue<PlayerItem>, forward: Boolean, failed: Int = 0) {
-        load(to) {
+        if (failed == 0) startWhenReady = true
+        load(to, direction = if (forward) 1 else -1) {
             val following = if (forward) to.next() else to.previous()
             if (following != null && failed < MAX_BROKEN_IN_A_ROW) advance(following, forward, failed + 1) else stop()
         }
     }
 
-    private fun load(wanted: PlayQueue<PlayerItem>, onFailure: () -> Unit) {
+    private fun load(wanted: PlayQueue<PlayerItem>, direction: Int, onFailure: () -> Unit) {
         // The last track stays on the screen until the new one is ready, so that it does not flicker
         player?.release()
         isLoaded = false
-        isPlaying = false
-        startWhenReady = true
+        isLoading = true
+        isPlaying = startWhenReady
         queue = wanted
         listenForUnplugging()
         val mp = MediaPlayer()
         player = mp
         mp.setOnPreparedListener {
             isLoaded = true
+            isLoading = false
+            this.direction = direction
             current = wanted.current
             currentPositionMs = 0L
             durationMs = it.duration.coerceAtLeast(0).toLong()
@@ -130,9 +150,9 @@ internal class InAppPlayer(private val context: Context) {
             isPlaying = startWhenReady
         }
         mp.setOnCompletionListener {
-            isPlaying = false
             currentPositionMs = 0L
-            queue?.afterEnd()?.let { following -> advance(following, forward = true) }
+            val following = queue?.afterEnd()
+            if (following != null) advance(following, forward = true) else isPlaying = false
         }
         mp.setOnErrorListener { _, _, _ ->
             val wasLoaded = isLoaded
@@ -161,13 +181,19 @@ internal class InAppPlayer(private val context: Context) {
 
     private fun pause() {
         startWhenReady = false
+        if (isLoading) isPlaying = false
         val mp = player?.takeIf { isLoaded && isPlaying } ?: return
         runCatching { mp.pause() }
         isPlaying = false
     }
 
     fun togglePlaying() {
-        // Pressing play on a track that still loads would be an error for MediaPlayer
+        if (isLoading) {
+            // Pressing play on a track that still loads would be an error for MediaPlayer
+            startWhenReady = !startWhenReady
+            isPlaying = startWhenReady
+            return
+        }
         val mp = player?.takeIf { isLoaded } ?: return
         runCatching { if (isPlaying) mp.pause() else mp.start() }
         isPlaying = !isPlaying
@@ -181,6 +207,7 @@ internal class InAppPlayer(private val context: Context) {
         player?.release()
         player = null
         isLoaded = false
+        isLoading = false
         isPlaying = false
         queue = null
         current = null

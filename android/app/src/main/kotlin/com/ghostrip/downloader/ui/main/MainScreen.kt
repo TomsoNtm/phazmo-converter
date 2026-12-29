@@ -5,9 +5,16 @@ import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -24,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,7 +48,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,13 +64,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -84,11 +99,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.formatMegabytes
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.JobStatus
+import com.ghostrip.downloader.ui.Close
 import com.ghostrip.downloader.ui.ContentPaste
 import com.ghostrip.downloader.ui.DarkmatterDialog
 import com.ghostrip.downloader.ui.Devices
@@ -98,6 +115,7 @@ import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.LibraryMusic
 import com.ghostrip.downloader.ui.Panel
 import com.ghostrip.downloader.ui.SectionLabel
+import com.ghostrip.downloader.ui.rememberLast
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.AccentOrangeSoft
@@ -118,13 +136,18 @@ import com.ghostrip.downloader.ui.theme.TealSecondary
 import kotlinx.coroutines.delay
 
 private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} - {artist}")
+private val NAV_PILL_WIDTH = 52.dp
+private val NAV_PILL_HEIGHT = 30.dp
+private val NAV_ITEM_PADDING = 4.dp
+private const val PROGRESS_MS = 200L
+private const val DONE_HOLD_MS = 300L
 private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
 
 @Composable
 internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashState) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val player = viewModel.player
-    var showNowPlaying by rememberSaveable { mutableStateOf(false) }
+    val playerSheet = rememberPlayerSheetState()
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -140,7 +163,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
     }
     // The next track that is started must not open the full player by itself
     LaunchedEffect(player.current == null) {
-        if (player.current == null) showNowPlaying = false
+        if (player.current == null) playerSheet.close()
     }
 
     Box(
@@ -148,7 +171,8 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
             .fillMaxSize()
             .background(BgDark),
     ) {
-        SubtleAsciiBackdrop(modifier = Modifier.fillMaxSize())
+        // The full player has its own; nobody would see this one below it
+        if (!playerSheet.coversScreen) SubtleAsciiBackdrop(modifier = Modifier.fillMaxSize())
 
         Column(
             modifier = Modifier
@@ -191,14 +215,13 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
                 }
             }
 
-            MiniPlayer(player, onOpen = { showNowPlaying = true })
+            MiniPlayer(player, playerSheet)
             BottomNavigation(activeTab = state.activeTab, onSelect = viewModel::onTabSelect)
         }
 
         NowPlayingSheet(
-            visible = showNowPlaying,
+            sheet = playerSheet,
             player = player,
-            onClose = { showNowPlaying = false },
             onShare = { viewModel.share(it.uri, it.mimeType) },
         )
 
@@ -267,12 +290,44 @@ private fun TopBar(
 
 @Composable
 private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
+    // One pill for all tabs, which glides from one to another
+    val pillPlace = animateFloatAsState(
+        targetValue = activeTab.ordinal.toFloat(),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 600f),
+        label = "navPill",
+    )
     HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xF0101014))
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .clipToBounds()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .drawWithCache {
+                val pill = Size(NAV_PILL_WIDTH.toPx(), NAV_PILL_HEIGHT.toPx())
+                val corner = CornerRadius(10.dp.toPx())
+                val border = 1.dp.toPx()
+                val glowRadius = pill.width * 0.7f
+                val glow = Brush.radialGradient(
+                    listOf(AccentOrange.copy(alpha = 0.14f), AccentOrange.copy(alpha = 0f)),
+                    center = Offset(pill.width / 2f, pill.height / 2f),
+                    radius = glowRadius,
+                )
+                onDrawBehind {
+                    val tab = size.width / AppTab.entries.size
+                    translate(left = tab * (pillPlace.value + 0.5f) - pill.width / 2f, top = NAV_ITEM_PADDING.toPx()) {
+                        drawCircle(glow, glowRadius, Offset(pill.width / 2f, pill.height / 2f))
+                        drawRoundRect(AccentOrangeSoft, size = pill, cornerRadius = corner)
+                        drawRoundRect(
+                            color = AccentOrange.copy(alpha = 0.32f),
+                            topLeft = Offset(border / 2f, border / 2f),
+                            size = Size(pill.width - border, pill.height - border),
+                            cornerRadius = corner,
+                            style = Stroke(border),
+                        )
+                    }
+                }
+            },
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -505,12 +560,19 @@ private fun DownloaderTab(
     val keyboard = LocalSoftwareKeyboardController.current
 
     Column(modifier = Modifier.fillMaxSize()) {
-        state.clipboardSuggestion?.let { suggestion ->
-            ClipboardBanner(
-                sourceKey = suggestion.sourceKey,
-                onAccept = viewModel::acceptClipboardSuggestion,
-                onDismiss = viewModel::dismissClipboardSuggestion,
-            )
+        val suggestion = rememberLast(state.clipboardSuggestion)
+        AnimatedVisibility(
+            visible = state.clipboardSuggestion != null,
+            enter = expandVertically(tween(ENTER_MS)) + fadeIn(tween(ENTER_MS)),
+            exit = shrinkVertically(tween(EXIT_MS)) + fadeOut(tween(EXIT_MS)),
+        ) {
+            if (suggestion != null) {
+                ClipboardBanner(
+                    sourceKey = suggestion.sourceKey,
+                    onAccept = viewModel::acceptClipboardSuggestion,
+                    onDismiss = viewModel::dismissClipboardSuggestion,
+                )
+            }
         }
 
         UrlBar(
@@ -541,23 +603,21 @@ private fun DownloaderTab(
         when {
             state.jobs.isNotEmpty() -> {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    // As high as its buttons, so that the cards do not jump when the first job ends
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    SectionLabel(stringResource(R.string.queue_header, state.jobs.size), Modifier.padding(vertical = 6.dp))
+                    SectionLabel(stringResource(R.string.queue_header, state.jobs.size))
                     Row {
                         if (state.jobs.any { it.status == JobStatus.PAUSED }) {
                             TextButton(
                                 onClick = viewModel::resumeAll,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             ) {
-                                Text(
-                                    text = stringResource(R.string.btn_resume_all),
-                                    color = AccentOrange,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
+                                SectionLabel(stringResource(R.string.btn_resume_all).uppercase(), color = AccentOrange)
                             }
                         }
                         if (state.jobs.any { !it.isPending }) {
@@ -565,7 +625,7 @@ private fun DownloaderTab(
                                 onClick = viewModel::clearFinishedJobs,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             ) {
-                                Text(stringResource(R.string.btn_clear), color = FgMuted, fontSize = 11.sp)
+                                SectionLabel(stringResource(R.string.btn_clear).uppercase(), color = FgNormal)
                             }
                         }
                     }
@@ -587,6 +647,7 @@ private fun DownloaderTab(
                                 }
                             },
                             onRetry = { updateEngine -> viewModel.retryJob(job, updateEngine) },
+                            modifier = Modifier.animateItem(),
                         )
                     }
                 }
@@ -600,7 +661,7 @@ private fun DownloaderTab(
                     contentPadding = PaddingValues(bottom = 10.dp),
                 ) {
                     items(state.libraryTracks.take(6), key = { it.id }) { track ->
-                        LibraryTrackCard(track, state.libraryTracks, viewModel)
+                        LibraryTrackCard(track, state.libraryTracks, viewModel, Modifier.animateItem())
                     }
                 }
             }
@@ -812,7 +873,7 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
                     imageVector = Icons.Rounded.ContentPaste,
                     contentDescription = stringResource(R.string.cd_paste),
                     tint = AccentOrange,
-                    modifier = Modifier.size(17.dp),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
@@ -875,7 +936,7 @@ private fun ExportPanel(
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                     contentDescription = null,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
@@ -923,7 +984,7 @@ private fun SettingsTab(
                             imageVector = Icons.Rounded.FolderOpen,
                             contentDescription = null,
                             tint = FgNormal,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 12.sp)
@@ -1075,30 +1136,37 @@ private fun BottomNavItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tint = if (selected) AccentOrange else FgMuted
+    val tint by animateColorAsState(if (selected) AccentOrange else FgMuted, tween(160), label = "navTint")
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .padding(vertical = NAV_ITEM_PADDING),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(20.dp),
-        )
-        Spacer(Modifier.height(2.dp))
+        // The pill is drawn behind this box by the bar
+        Box(Modifier.size(NAV_PILL_WIDTH, NAV_PILL_HEIGHT), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+        Spacer(Modifier.height(3.dp))
         Text(
             text = label,
             color = tint,
-            fontSize = 10.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
 }
 
+/**
+ * Set like the cards of the library: the title and what people read in Inter, below them one line of
+ * technical details in JetBrains Mono. A line never mixes the two.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadJobCard(
@@ -1107,6 +1175,7 @@ private fun DownloadJobCard(
     onCancel: () -> Unit,
     onListen: () -> Unit,
     onRetry: (updateEngine: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val isActive = job.isActive
@@ -1118,80 +1187,48 @@ private fun DownloadJobCard(
         JobStatus.CANCELLED -> FgMuted
     }
 
-    Panel(borderColor = if (isActive) BorderHighlight else BorderSubtle) {
+    Panel(modifier = modifier, borderColor = if (isActive) BorderHighlight else BorderSubtle) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = job.title,
-                    color = FgBright,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = job.title,
+                        color = FgBright,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (isActive && job.progress > 0f) job.stage else job.detail ?: job.stage,
+                        color = statusColor,
+                        fontSize = 12.sp,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = listOf(
+                            if (job.isBeam) stringResource(R.string.beam_badge) else job.format.badge,
+                            if (isActive && job.progress > 0f) "${(job.progress * 100).toInt()}%" else "",
+                            formatMegabytes(job.savedBytes),
+                        ).filter { it.isNotEmpty() }.joinToString(" · "),
+                        color = FgMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        style = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum"),
+                    )
+                }
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (job.isBeam) stringResource(R.string.beam_badge) else job.format.badge,
-                    color = AccentOrange,
-                    fontSize = 10.sp,
-                    fontFamily = JetBrainsMono,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-
-            Spacer(Modifier.height(6.dp))
-
-            if (isActive) {
-                if (job.progress > 0f) {
-                    LinearProgressIndicator(
-                        progress = { job.progress },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AccentOrange,
-                        trackColor = RecessedDark,
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AccentOrange,
-                        trackColor = RecessedDark,
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                val pctText = if (isActive && job.progress > 0f) {
-                    "${job.stage} ${(job.progress * 100).toInt()}%"
-                } else {
-                    job.detail ?: job.stage
-                }
-                Text(
-                    text = pctText,
-                    color = statusColor,
-                    fontSize = 12.sp,
-                    maxLines = 6,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-
                 if (job.isPending) {
                     TextButton(onClick = onCancel) {
-                        Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 12.sp)
+                        Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 } else if (job.savedUri != null) {
-                    Spacer(Modifier.width(8.dp))
                     PlayPauseButton(isPlaying, onListen)
                 }
             }
+
+            JobProgress(job)
 
             if (!job.isPending && (job.canRetry || job.searchQuery != null)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1218,5 +1255,34 @@ private fun DownloadJobCard(
 private fun JobTextButton(text: String, onClick: () -> Unit) {
     TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
         Text(text, color = AccentOrange, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Runs smoothly between the values, ends full and green, and only then folds away. */
+@Composable
+private fun JobProgress(job: DownloadJobUi) {
+    val isActive = job.isActive
+    val isDone = job.status == JobStatus.DONE
+    var isShown by remember { mutableStateOf(isActive) }
+    LaunchedEffect(isActive, isDone) {
+        if (isDone && isShown) delay(PROGRESS_MS + DONE_HOLD_MS)
+        isShown = isActive
+    }
+    val progress by animateFloatAsState(job.progress, tween(PROGRESS_MS.toInt()), label = "jobProgress")
+    val color by animateColorAsState(if (isDone) OkGreen else AccentOrange, tween(PROGRESS_MS.toInt()), label = "jobColor")
+
+    AnimatedVisibility(
+        visible = isShown,
+        enter = expandVertically(tween(ENTER_MS)) + fadeIn(tween(ENTER_MS)),
+        exit = shrinkVertically(tween(ENTER_MS)) + fadeOut(tween(ENTER_MS)),
+    ) {
+        val modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+        if (job.progress > 0f || !isActive) {
+            LinearProgressIndicator(progress = { progress }, modifier = modifier, color = color, trackColor = RecessedDark)
+        } else {
+            LinearProgressIndicator(modifier = modifier, color = color, trackColor = RecessedDark)
+        }
     }
 }

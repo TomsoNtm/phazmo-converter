@@ -99,6 +99,7 @@
     <string name="error_collection_no_match">Żadnego utworu z tej listy nie udało się pewnie dopasować na YouTube</string>
     <string name="error_collection_link">Tego rodzaju linku nie da się jeszcze pobrać na Androidzie. Udostępnij pojedynczy utwór albo album lub playlistę ze Spotify.</string>
     <string name="saved_single">✓ Zapisano · %1$s</string>
+    <string name="saved_one">✓ Zapisano</string>
     <string name="ytdlp_updated">yt-dlp zaktualizowany</string>
     <string name="ytdlp_up_to_date">yt-dlp jest już aktualny</string>
     <string name="ytdlp_update_failed">Nie udało się sprawdzić aktualizacji</string>

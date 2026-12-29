@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,10 +28,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
@@ -61,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ghostrip.downloader.R
@@ -69,11 +69,16 @@ import com.ghostrip.downloader.data.TrackInfo
 import com.ghostrip.downloader.data.TrackTags
 import com.ghostrip.downloader.data.fileLabel
 import com.ghostrip.downloader.data.matchesSearch
+import com.ghostrip.downloader.ui.Close
 import com.ghostrip.downloader.ui.DarkmatterDialog
 import com.ghostrip.downloader.ui.MusicNote
 import com.ghostrip.downloader.ui.Panel
 import com.ghostrip.downloader.ui.Pause
+import com.ghostrip.downloader.ui.PlayArrow
+import com.ghostrip.downloader.ui.pressScale
+import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
+import com.ghostrip.downloader.ui.theme.AccentOrangeSoft
 import com.ghostrip.downloader.ui.theme.BorderHighlight
 import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.DangerRed
@@ -165,7 +170,7 @@ internal fun LibraryTab(tracks: List<LibraryTrackItem>, folderLabel: String, vie
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 12.dp),
             ) {
-                items(shown, key = { it.id }) { track -> LibraryTrackCard(track, shown, viewModel) }
+                items(shown, key = { it.id }) { track -> LibraryTrackCard(track, shown, viewModel, Modifier.animateItem()) }
             }
         }
     }
@@ -231,14 +236,19 @@ private fun SearchField(query: String, onChange: (String) -> Unit) {
 
 /** A tap plays the track, followed by the other ones of [list]; a tap on the playing one pauses it. */
 @Composable
-internal fun LibraryTrackCard(track: LibraryTrackItem, list: List<LibraryTrackItem>, viewModel: MainScreenViewModel) {
+internal fun LibraryTrackCard(
+    track: LibraryTrackItem,
+    list: List<LibraryTrackItem>,
+    viewModel: MainScreenViewModel,
+    modifier: Modifier = Modifier,
+) {
     val player = viewModel.player
     val info = rememberTrackInfo(track.uri, track.sizeBytes, track.displayName)
     val isCurrent = player.current?.uri == track.uri
     val isPlaying = isCurrent && player.isPlaying
     val onClick = { if (isCurrent) player.togglePlaying() else viewModel.play(track, list) }
 
-    Panel(borderColor = if (isCurrent) AccentOrange else BorderSubtle) {
+    Panel(modifier = modifier, borderColor = if (isCurrent) AccentOrange else BorderSubtle) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -274,15 +284,50 @@ internal fun LibraryTrackCard(track: LibraryTrackItem, list: List<LibraryTrackIt
     }
 }
 
+/** The Play tile of a card, lit while its track plays. */
 @Composable
 internal fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
-        Icon(
-            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-            contentDescription = stringResource(if (isPlaying) R.string.cd_pause else R.string.cd_play),
-            tint = AccentOrange,
-            modifier = Modifier.size(24.dp),
-        )
+    PlayTile(
+        isPlaying = isPlaying,
+        onClick = onClick,
+        touchSize = 44.dp,
+        size = 36.dp,
+        corner = 10.dp,
+        iconSize = 20.dp,
+        background = if (isPlaying) AccentOrange else AccentOrangeSoft,
+        tint = if (isPlaying) AccentOnOrange else AccentOrange,
+    )
+}
+
+/** Play or Pause on a tile with the shape of the logo. */
+@Composable
+internal fun PlayTile(
+    isPlaying: Boolean,
+    onClick: () -> Unit,
+    touchSize: Dp,
+    size: Dp,
+    corner: Dp,
+    iconSize: Dp,
+    background: Color,
+    tint: Color,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    IconButton(onClick = onClick, interactionSource = interactionSource, modifier = Modifier.size(touchSize)) {
+        Box(
+            modifier = Modifier
+                .pressScale(interactionSource)
+                .size(size)
+                .clip(RoundedCornerShape(corner))
+                .background(background),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = stringResource(if (isPlaying) R.string.cd_pause else R.string.cd_play),
+                tint = tint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
     }
 }
 

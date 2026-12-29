@@ -49,11 +49,11 @@ internal fun rememberCover(uri: Uri, sizeBytes: Long, large: Boolean): State<Ima
 }
 
 @Composable
-internal fun TrackThumbnail(uri: Uri, sizeBytes: Long, size: Dp) {
+internal fun TrackThumbnail(uri: Uri, sizeBytes: Long, size: Dp, modifier: Modifier = Modifier) {
     val cover by rememberCover(uri, sizeBytes, large = false)
     val shape = RoundedCornerShape(8.dp)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(size)
             .clip(shape)
             .background(RecessedDark)

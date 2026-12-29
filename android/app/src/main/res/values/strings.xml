@@ -99,6 +99,7 @@
     <string name="error_collection_no_match">No safe match on YouTube for any song of this list</string>
     <string name="error_collection_link">This kind of link is not supported on Android yet. Share a single track, or a Spotify album or playlist.</string>
     <string name="saved_single">✓ Saved · %1$s</string>
+    <string name="saved_one">✓ Saved</string>
     <string name="ytdlp_updated">yt-dlp updated</string>
     <string name="ytdlp_up_to_date">yt-dlp is already up to date</string>
     <string name="ytdlp_update_failed">Could not check updates</string>

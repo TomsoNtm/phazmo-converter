@@ -45,6 +45,8 @@ data class DownloadJobUi(
     val detail: String? = null,
     val savedUri: Uri? = null,
     val savedMime: String? = null,
+    /** Size of the file when the job has saved just one, otherwise 0. */
+    val savedBytes: Long = 0L,
     /** yt-dlp archive ids of the tracks that are already saved, so Retry only gets the missing ones. */
     val savedIds: List<String> = emptyList(),
     val canRetry: Boolean = false,

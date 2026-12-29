@@ -19,7 +19,6 @@ import androidx.core.content.ContextCompat
 import com.ghostrip.downloader.MainActivity
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
-import com.ghostrip.downloader.data.formatMegabytes
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamClient
@@ -394,6 +393,7 @@ class DownloadService : Service() {
                     detail = summary,
                     savedUri = first?.uri,
                     savedMime = first?.mimeType,
+                    savedBytes = saved.singleOrNull()?.sizeBytes ?: 0L,
                     canRetry = outcome.failedCount > 0 || outcome.notFoundCount > 0,
                 )
                 else -> it
@@ -425,9 +425,9 @@ class DownloadService : Service() {
         parts += when {
             outcome.failedCount > 0 -> getString(R.string.saved_partly, saved.size, outcome.failedCount)
             saved.isEmpty() -> getString(R.string.saved_nothing_new)
-            // The title is already on the card; a Beam job is named after the computer instead
+            // The title and the size are already on the card; a Beam job is named after the computer instead
             saved.size == 1 && outcome.skippedCount == 0 ->
-                getString(R.string.saved_single, if (isBeam) saved.first().displayName else formatMegabytes(saved.first().sizeBytes))
+                if (isBeam) getString(R.string.saved_single, saved.first().displayName) else getString(R.string.saved_one)
             else -> resources.getQuantityString(R.plurals.saved_multiple, saved.size, saved.size)
         }
         if (outcome.skippedCount > 0) parts += getString(R.string.saved_skipped, outcome.skippedCount)
