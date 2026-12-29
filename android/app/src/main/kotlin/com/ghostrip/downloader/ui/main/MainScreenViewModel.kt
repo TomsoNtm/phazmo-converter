@@ -12,6 +12,7 @@ import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.data.LibraryTrackItem
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
+import com.ghostrip.downloader.engine.BeamCancelSignal
 import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.BeamPinException
 import com.ghostrip.downloader.engine.EngineVersion
@@ -73,6 +74,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     private val appContext = application.applicationContext
     private val prefs = AppPrefs(appContext)
     private var lastDismissedClipboardUrl: String? = null
+    /** The question to the PC that is waiting for an answer. */
+    private var beamCheck: BeamCancelSignal? = null
 
     /** What the screen itself decides; the rest of the state comes from [DownloadCoordinator]. */
     private val localState = MutableStateFlow(
@@ -204,6 +207,10 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         DownloadService.retry(appContext, job, updateEngine)
     }
 
+    fun resumeAll() {
+        DownloadService.resumeAll(appContext)
+    }
+
     /** Opens the dialog and, when the text already has an address with a PIN, asks the PC right away. */
     fun openBeam(sharedText: String = "") {
         val address = BeamClient.parseAddress(sharedText)
@@ -217,6 +224,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun onBeamAddressChange(value: String) {
+        cancelBeamCheck()
         updateBeam { BeamUiState(address = value, pin = it.pin, needsPin = it.needsPin) }
     }
 
@@ -225,6 +233,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun closeBeam() {
+        cancelBeamCheck()
         localState.update { it.copy(beam = null) }
     }
 
@@ -243,9 +252,11 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         }
         val asked = beam.copy(loading = true, error = null)
         updateBeam { asked }
+        val signal = BeamCancelSignal()
+        beamCheck = signal
         viewModelScope.launch(Dispatchers.IO) {
             val answer = try {
-                val files = BeamClient.fetchManifest(address)
+                val files = BeamClient.fetchManifest(address, signal)
                 asked.copy(loading = false, trackCount = files.size, totalBytes = files.sumOf { it.sizeBytes })
             } catch (_: BeamPinException) {
                 asked.copy(loading = false, needsPin = true, pin = "", address = address.copy(pin = null).url, error = R.string.beam_error_pin)
@@ -264,6 +275,13 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         closeBeam()
         DownloadService.enqueue(appContext, address.url, localState.value.selectedFormat)
     }
+
+    private fun cancelBeamCheck() {
+        beamCheck?.cancel()
+        beamCheck = null
+    }
+
+    override fun onCleared() = cancelBeamCheck()
 
     private fun beamAddress(beam: BeamUiState): BeamAddress? {
         val address = BeamClient.parseAddress(beam.address) ?: return null
