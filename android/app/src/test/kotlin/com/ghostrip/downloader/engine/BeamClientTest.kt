@@ -245,6 +245,30 @@ class BeamClientTest {
         }
     }
 
+    @Test
+    fun readsPartsOfAFileWithoutCountingItAsSent() {
+        val content = ByteArray(300_000) { (it % 251).toByte() }
+        val range = Regex("""Range: bytes=(\d+)-(\d+)""")
+        withServer({ head ->
+            val (first, last) = range.find(head)!!.destructured.toList().map(String::toInt)
+            val part = content.copyOfRange(first, last + 1)
+            Answer("HTTP/1.1 206 Partial Content\r\nContent-Length: ${part.size}", part)
+        }) { address, requests ->
+            val file = BeamFile("a.mp3", content.size.toLong(), "/file/0?token=123456")
+            val source = BeamMediaSource(file) { first, last -> BeamClient.readPart(address, file, first, last) }
+            val buffer = ByteArray(1_000)
+            // Within one block, over the end of it, and at the end of the file
+            assertEquals(1_000, source.readAt(500, buffer, 0, 1_000))
+            assertArrayEquals(content.copyOfRange(500, 1_500), buffer)
+            assertEquals(72, source.readAt(BeamMediaSource.BLOCK_BYTES - 72, buffer, 0, 1_000))
+            assertEquals(100, source.readAt(299_900, buffer, 0, 1_000))
+            assertArrayEquals(content.copyOfRange(299_900, 300_000), buffer.copyOf(100))
+            assertEquals(-1, source.readAt(300_000, buffer, 0, 1))
+            assertEquals(2, requests.size)
+            assertTrue(requests.all { it.startsWith("GET /file/0?token=123456&inline=1 ") })
+        }
+    }
+
     private class Answer(val head: String, val body: ByteArray)
 
     private fun withServer(answer: (String) -> Answer, block: (BeamAddress, List<String>) -> Unit) {

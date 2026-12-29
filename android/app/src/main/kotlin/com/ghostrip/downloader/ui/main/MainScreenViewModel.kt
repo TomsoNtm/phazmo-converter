@@ -51,6 +51,8 @@ data class BeamUiState(
     val needsPin: Boolean = false,
     val loading: Boolean = false,
     @param:StringRes val error: Int? = null,
+    /** The PC that sent [files]. */
+    val source: BeamAddress? = null,
     /** What the PC offers; null until it has answered. */
     val files: List<BeamListItem>? = null,
     /** The picked files, by [BeamFile.downloadPath]. */
@@ -351,7 +353,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
                 val items = files.map { file ->
                     BeamListItem(file, isOnPhone = file.filename?.let { BeamClient.isAlreadySaved(it, file.sizeBytes, saved) } == true)
                 }
-                val answered = asked.copy(loading = false, files = items)
+                val answered = asked.copy(loading = false, source = address, files = items)
                 answered.copy(chosen = answered.choosable.mapTo(mutableSetOf()) { it.file.downloadPath })
             } catch (_: BeamPinException) {
                 asked.copy(loading = false, needsPin = true, pin = "", address = address.copy(pin = null).url, error = R.string.beam_error_pin)

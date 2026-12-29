@@ -26,6 +26,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -116,6 +117,7 @@ import com.ghostrip.downloader.data.fileLabel
 import com.ghostrip.downloader.data.formatMegabytes
 import com.ghostrip.downloader.data.readableFileName
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadJobUi
@@ -531,36 +533,63 @@ private fun BeamFileList(beam: BeamUiState, files: List<BeamListItem>, onToggleF
                 choosable.size -> ToggleableState.On
                 else -> ToggleableState.Indeterminate
             }
-            BeamCheckRow(
-                state = state,
-                enabled = true,
-                onClick = onToggleAll,
-                title = stringResource(if (state == ToggleableState.On) R.string.beam_select_none else R.string.beam_select_all),
-                titleColor = AccentOrange,
-                subtitle = stringResource(
-                    R.string.beam_selected,
-                    beam.chosen.size,
-                    choosable.size,
-                    Formatter.formatShortFileSize(LocalContext.current, bytes),
-                ),
-            )
+            BeamCheckRow(state, enabled = true, onClick = onToggleAll) {
+                Text(
+                    text = stringResource(if (state == ToggleableState.On) R.string.beam_select_none else R.string.beam_select_all),
+                    color = AccentOrange,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.beam_selected,
+                        beam.chosen.size,
+                        choosable.size,
+                        Formatter.formatShortFileSize(LocalContext.current, bytes),
+                    ),
+                    color = FgMuted,
+                    fontSize = 12.sp,
+                )
+            }
         }
         Spacer(Modifier.height(8.dp))
         HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
         LazyColumn {
             items(files, key = { it.file.downloadPath }) { item ->
                 val path = item.file.downloadPath
-                val name = item.file.filename
-                BeamCheckRow(
-                    state = ToggleableState(path in beam.chosen),
-                    enabled = item.canChoose,
-                    onClick = { onToggleFile(path) },
-                    title = name?.let(::readableFileName) ?: stringResource(R.string.beam_not_audio),
-                    titleColor = if (item.canChoose) FgBright else FgMuted,
-                    subtitle = if (item.isOnPhone) stringResource(R.string.beam_on_phone) else fileLabel(name.orEmpty(), item.file.sizeBytes),
-                    subtitleColor = if (item.isOnPhone) OkGreen else FgMuted,
-                )
+                BeamFileRow(item, beam.source, isChosen = path in beam.chosen, onClick = { onToggleFile(path) })
             }
+        }
+    }
+}
+
+/** Looks like a track in the library: cover, title, artist, file. */
+@Composable
+private fun BeamFileRow(item: BeamListItem, source: BeamAddress?, isChosen: Boolean, onClick: () -> Unit) {
+    val name = item.file.filename
+    val preview = rememberBeamPreview(source, item.file)
+    val title = preview?.info?.title ?: name?.let(::readableFileName) ?: stringResource(R.string.beam_not_audio)
+    BeamCheckRow(
+        state = ToggleableState(isChosen),
+        enabled = item.canChoose,
+        onClick = onClick,
+        leading = { CoverTile(preview?.cover, 48.dp, Modifier.graphicsLayer { alpha = if (item.canChoose) 1f else 0.5f }) },
+    ) {
+        Text(
+            text = title,
+            color = if (item.canChoose) FgBright else FgMuted,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        preview?.info?.artist?.let {
+            Text(it, color = if (item.canChoose) FgNormal else FgMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (item.isOnPhone) {
+            Text(stringResource(R.string.beam_on_phone), color = OkGreen, fontSize = 12.sp, maxLines = 1)
+        } else {
+            Text(fileLabel(name.orEmpty(), item.file.sizeBytes), color = FgMuted, fontSize = 11.sp, fontFamily = JetBrainsMono, maxLines = 1)
         }
     }
 }
@@ -570,20 +599,25 @@ private fun BeamCheckRow(
     state: ToggleableState,
     enabled: Boolean,
     onClick: () -> Unit,
-    title: String,
-    titleColor: Color,
-    subtitle: String,
-    subtitleColor: Color = FgMuted,
+    leading: (@Composable () -> Unit)? = null,
+    texts: @Composable ColumnScope.() -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .triStateToggleable(state, enabled = enabled, role = Role.Checkbox, onClick = onClick)
-            .heightIn(min = 56.dp)
-            .padding(vertical = 8.dp),
+            // The same height with and without an artist, so the list does not jump while the tags come in
+            .heightIn(min = if (leading != null) 72.dp else 56.dp)
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (leading != null) {
+            leading()
+            Spacer(Modifier.width(12.dp))
+        }
+        Column(Modifier.weight(1f), content = texts)
+        Spacer(Modifier.width(12.dp))
         TriStateCheckbox(
             state = state,
             onClick = null,
@@ -596,11 +630,6 @@ private fun BeamCheckRow(
             ),
             modifier = Modifier.padding(horizontal = 4.dp),
         )
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, color = titleColor, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = subtitleColor, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
     }
 }
 

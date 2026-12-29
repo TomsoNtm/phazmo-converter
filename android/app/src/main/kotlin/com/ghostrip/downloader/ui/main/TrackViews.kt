@@ -23,8 +23,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ghostrip.downloader.data.TrackInfo
+import com.ghostrip.downloader.data.TrackPreview
 import com.ghostrip.downloader.data.TrackTags
 import com.ghostrip.downloader.data.trackInfo
+import com.ghostrip.downloader.engine.BeamAddress
+import com.ghostrip.downloader.engine.BeamFile
 import com.ghostrip.downloader.ui.MusicNote
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.BorderSubtle
@@ -46,6 +49,16 @@ internal fun rememberCover(uri: Uri, sizeBytes: Long, large: Boolean): State<Ima
     return produceState(TrackTags.cachedCover(uri, sizeBytes, large), uri, sizeBytes) {
         value = TrackTags.cover(context, uri, sizeBytes, large)
     }
+}
+
+/** The tags and cover of a file on the PC, read while its row is on the screen. */
+@Composable
+internal fun rememberBeamPreview(address: BeamAddress?, file: BeamFile): TrackPreview? {
+    if (address == null || file.filename == null) return null
+    val preview by produceState(TrackTags.cachedPreview(address, file), address, file) {
+        value = TrackTags.preview(address, file)
+    }
+    return preview
 }
 
 @Composable

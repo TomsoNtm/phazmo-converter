@@ -7,6 +7,10 @@ import android.net.Uri
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.ghostrip.downloader.engine.BeamAddress
+import com.ghostrip.downloader.engine.BeamClient
+import com.ghostrip.downloader.engine.BeamFile
+import com.ghostrip.downloader.engine.BeamMediaSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
@@ -14,6 +18,9 @@ import java.text.Normalizer
 
 /** What the screen shows for a saved file. */
 data class TrackInfo(val title: String, val artist: String?)
+
+/** The same with a small cover, for a file that is still on the PC. */
+class TrackPreview(val info: TrackInfo, val cover: ImageBitmap?)
 
 /** Reads the tags and covers of saved files and keeps them in memory, so that scrolling does not open the files again. */
 object TrackTags {
@@ -26,6 +33,7 @@ object TrackTags {
     private val infos = LruCache<String, TrackInfo>(2_000)
     private val thumbnails = LruCache<String, Cover>(64)
     private val covers = LruCache<String, Cover>(3)
+    private val previews = LruCache<String, TrackPreview>(100)
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val io = Dispatchers.IO.limitedParallelism(3)
@@ -35,17 +43,25 @@ object TrackTags {
 
     fun cachedInfo(uri: Uri, sizeBytes: Long): TrackInfo? = infos.get(key(uri, sizeBytes))
 
+    private fun previewKey(address: BeamAddress, file: BeamFile) = "${address.url}|${file.downloadPath}|${file.sizeBytes}"
+
+    fun cachedPreview(address: BeamAddress, file: BeamFile): TrackPreview? = previews.get(previewKey(address, file))
+
+    /** Null when the PC does not answer or the file cannot be read. */
+    suspend fun preview(address: BeamAddress, file: BeamFile): TrackPreview? {
+        val key = previewKey(address, file)
+        previews.get(key)?.let { return it }
+        return withContext(io) {
+            readTags({ it.setDataSource(BeamMediaSource(file) { first, last -> BeamClient.readPart(address, file, first, last) }) }) {
+                TrackPreview(it.trackInfo(file.filename.orEmpty()), it.embeddedPicture?.let { bytes -> decode(bytes, THUMBNAIL_PX) })
+            }?.also { previews.put(key, it) }
+        }
+    }
+
     suspend fun info(context: Context, uri: Uri, sizeBytes: Long, fileName: String): TrackInfo {
         cachedInfo(uri, sizeBytes)?.let { return it }
         return withContext(io) {
-            val tags = readFile(context, uri) {
-                trackInfo(
-                    title = it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE),
-                    artist = it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                        ?: it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
-                    fileName = fileName,
-                )
-            }
+            val tags = readFile(context, uri) { it.trackInfo(fileName) }
             tags?.also { infos.put(key(uri, sizeBytes), it) } ?: trackInfo(null, null, fileName)
         }
     }
@@ -65,10 +81,20 @@ object TrackTags {
 
     private fun cache(large: Boolean) = if (large) covers else thumbnails
 
-    private fun <T : Any> readFile(context: Context, uri: Uri, read: (MediaMetadataRetriever) -> T): T? = runCatching {
+    private fun MediaMetadataRetriever.trackInfo(fileName: String) = trackInfo(
+        title = extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE),
+        artist = extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+            ?: extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
+        fileName = fileName,
+    )
+
+    private fun <T : Any> readFile(context: Context, uri: Uri, read: (MediaMetadataRetriever) -> T): T? =
+        readTags({ it.setDataSource(context, uri) }, read)
+
+    private fun <T : Any> readTags(open: (MediaMetadataRetriever) -> Unit, read: (MediaMetadataRetriever) -> T): T? = runCatching {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(context, uri)
+            open(retriever)
             read(retriever)
         } finally {
             retriever.release()
