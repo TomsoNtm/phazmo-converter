@@ -16,7 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -29,6 +29,7 @@ import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.FgNormal
+import com.ghostrip.downloader.ui.theme.JetBrainsMono
 import com.ghostrip.downloader.ui.theme.PanelDark
 import com.ghostrip.downloader.ui.theme.RecessedDark
 
@@ -54,7 +55,7 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
         text = text,
         color = FgMuted,
         fontSize = 10.sp,
-        fontFamily = FontFamily.Monospace,
+        fontFamily = JetBrainsMono,
         letterSpacing = 1.2.sp,
         modifier = modifier,
     )
@@ -96,12 +97,12 @@ private fun FormatCard(format: AudioFormat, selected: Boolean, onClick: () -> Un
                 color = if (selected) AccentOrange else FgBright,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = JetBrainsMono,
                 maxLines = 1,
             )
             Spacer(Modifier.height(textGap))
             Text(
-                text = format.subtitle,
+                text = stringResource(format.subtitle),
                 color = if (selected) FgNormal else FgMuted,
                 fontSize = 10.sp,
                 maxLines = 1,

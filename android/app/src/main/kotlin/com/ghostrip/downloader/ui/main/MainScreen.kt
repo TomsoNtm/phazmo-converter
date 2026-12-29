@@ -1,14 +1,13 @@
 package com.ghostrip.downloader.ui.main
 
 import android.content.Intent
-import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.text.format.Formatter
-import android.util.LruCache
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -40,11 +39,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,28 +54,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -86,19 +83,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
-import com.ghostrip.downloader.data.LibraryTrackItem
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.JobStatus
 import com.ghostrip.downloader.ui.ContentPaste
+import com.ghostrip.downloader.ui.DarkmatterDialog
+import com.ghostrip.downloader.ui.Devices
 import com.ghostrip.downloader.ui.Download
 import com.ghostrip.downloader.ui.FolderOpen
 import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.LibraryMusic
-import com.ghostrip.downloader.ui.MusicNote
 import com.ghostrip.downloader.ui.Panel
 import com.ghostrip.downloader.ui.SectionLabel
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
@@ -107,28 +106,27 @@ import com.ghostrip.downloader.ui.theme.AccentOrangeSoft
 import com.ghostrip.downloader.ui.theme.BgDark
 import com.ghostrip.downloader.ui.theme.BorderHighlight
 import com.ghostrip.downloader.ui.theme.BorderSubtle
+import com.ghostrip.downloader.ui.theme.Cream
 import com.ghostrip.downloader.ui.theme.DangerRed
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.FgNormal
+import com.ghostrip.downloader.ui.theme.Inter
+import com.ghostrip.downloader.ui.theme.JetBrainsMono
 import com.ghostrip.downloader.ui.theme.OkGreen
 import com.ghostrip.downloader.ui.theme.PanelDark
 import com.ghostrip.downloader.ui.theme.RecessedDark
 import com.ghostrip.downloader.ui.theme.TealSecondary
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 
 private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} - {artist}")
 private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
-private val COVER_CACHE = LruCache<String, ImageBitmap>(48)
 
 @Composable
-fun MainScreen(
-    viewModel: MainScreenViewModel,
-    onHeaderLogoBounds: (Rect) -> Unit = {},
-) {
+internal fun MainScreen(viewModel: MainScreenViewModel, signalLock: SignalLockState) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val context = LocalContext.current
+    val player = viewModel.player
+    var showNowPlaying by rememberSaveable { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -136,34 +134,15 @@ fun MainScreen(
         if (uri != null) viewModel.onCustomFolderSelected(uri)
     }
 
-    val player = remember { InAppPlayer(context) }
-    DisposableEffect(Unit) {
-        onDispose { player.stop() }
-    }
-
-    fun openInOtherApp(item: PlayerItem) {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(item.uri, item.mimeType ?: "audio/*")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        runCatching {
-            context.startActivity(Intent.createChooser(intent, context.getString(R.string.chooser_listen)))
-        }.onFailure {
-            Toast.makeText(context, context.getString(R.string.no_audio_player), Toast.LENGTH_SHORT).show()
+    LaunchedEffect(player.isPlaying, player.current) {
+        while (player.isPlaying) {
+            player.updatePosition()
+            delay(250L)
         }
     }
-
-    fun openAudio(uri: Uri, mimeType: String?) {
-        // A track of the library is followed by the ones below it, any other file plays on its own
-        val index = state.libraryTracks.indexOfFirst { it.uri == uri }
-        val queue = if (index >= 0) {
-            val items = state.libraryTracks.map { PlayerItem(it.uri, it.displayName.substringBeforeLast('.'), it.mimeType) }
-            PlayQueue(items, index)
-        } else {
-            val label = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Audio"
-            PlayQueue(listOf(PlayerItem(uri, label, mimeType)))
-        }
-        player.play(queue, ::openInOtherApp)
+    // The next track that is started must not open the full player by itself
+    LaunchedEffect(player.current == null) {
+        if (player.current == null) showNowPlaying = false
     }
 
     Box(
@@ -184,27 +163,23 @@ fun MainScreen(
                 updating = state.updatingYtDlp,
                 hasError = state.engineInitError != null,
                 onEngineClick = { viewModel.setEngineDialogVisible(true) },
-                onHeaderLogoBounds = onHeaderLogoBounds,
+                signalLock = signalLock,
             )
+            HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
 
             // Tab content
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp),
             ) {
                 when (state.activeTab) {
-                    AppTab.DOWNLOADER -> DownloaderTab(
-                        state = state,
-                        viewModel = viewModel,
-                        onOpenAudio = ::openAudio,
-                    )
+                    AppTab.DOWNLOADER -> DownloaderTab(state = state, viewModel = viewModel)
                     AppTab.LIBRARY -> LibraryTab(
                         tracks = state.libraryTracks,
                         folderLabel = state.customFolderLabel?.takeIf { state.customFolderAvailable } ?: AppPrefs.DEFAULT_FOLDER,
-                        onRefresh = viewModel::refreshLibrary,
-                        onOpenAudio = ::openAudio,
+                        viewModel = viewModel,
                     )
                     AppTab.SETTINGS -> SettingsTab(
                         state = state,
@@ -217,9 +192,16 @@ fun MainScreen(
                 }
             }
 
-            MiniPlayer(player)
+            MiniPlayer(player, onOpen = { showNowPlaying = true })
             BottomNavigation(activeTab = state.activeTab, onSelect = viewModel::onTabSelect)
         }
+
+        NowPlayingSheet(
+            visible = showNowPlaying,
+            player = player,
+            onClose = { showNowPlaying = false },
+            onShare = { viewModel.share(it.uri, it.mimeType) },
+        )
 
         if (state.showEngineDialog) EngineDialog(state, viewModel)
 
@@ -233,6 +215,8 @@ fun MainScreen(
                 onClose = viewModel::closeBeam,
             )
         }
+
+        SignalLock(signalLock, Modifier.fillMaxSize())
     }
 }
 
@@ -242,13 +226,13 @@ private fun TopBar(
     updating: Boolean,
     hasError: Boolean,
     onEngineClick: () -> Unit,
-    onHeaderLogoBounds: (Rect) -> Unit,
+    signalLock: SignalLockState,
 ) {
     // Mascot, brand and one status badge that opens the engine dialog
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(start = 16.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -261,9 +245,10 @@ private fun TopBar(
                     .onGloballyPositioned { coords ->
                         val b = coords.boundsInWindow()
                         if (b.width > 0f && b.height > 0f) {
-                            onHeaderLogoBounds(b)
+                            signalLock.logoBounds = b
                         }
                     }
+                    .graphicsLayer { alpha = if (signalLock.isLocked) 1f else 0f }
                     .clip(RoundedCornerShape(7.dp)),
             )
             Spacer(Modifier.width(10.dp))
@@ -271,8 +256,8 @@ private fun TopBar(
                 text = stringResource(R.string.brand_upper),
                 color = FgBright,
                 fontSize = 15.sp,
-                fontWeight = FontWeight.ExtraBold,
-                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontFamily = JetBrainsMono,
                 letterSpacing = 2.sp,
             )
         }
@@ -281,6 +266,7 @@ private fun TopBar(
             ready = engineReady,
             updating = updating,
             hasError = hasError,
+            isLit = signalLock.isLocked,
             onClick = onEngineClick,
         )
     }
@@ -321,92 +307,60 @@ private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
     }
 }
 
+/** "yt-dlp 2026.12.12" */
+@Composable
+private fun engineName(version: EngineVersion?): String = version?.let { stringResource(R.string.engine_version, it.name) } ?: "yt-dlp"
+
+@Composable
+private fun engineAge(days: Int): String =
+    if (days == 0) stringResource(R.string.engine_age_today) else pluralStringResource(R.plurals.engine_age, days, days)
+
 /** Engine status, version and the yt-dlp update. */
 @Composable
 private fun EngineDialog(state: MainUiState, viewModel: MainScreenViewModel) {
-    AlertDialog(
-        onDismissRequest = { viewModel.setEngineDialogVisible(false) },
-        containerColor = Color(0xFF18181D),
-        title = {
+    DarkmatterDialog(
+        title = stringResource(R.string.engine_dialog_title),
+        onDismiss = { viewModel.setEngineDialogVisible(false) },
+        confirmText = stringResource(if (state.updatingYtDlp) R.string.settings_updating else R.string.engine_dialog_update),
+        confirmEnabled = state.engineReady && !state.updatingYtDlp,
+        onConfirm = viewModel::updateYtDlp,
+        dismissText = stringResource(R.string.engine_dialog_close),
+        stackButtons = true,
+    ) {
+        Column {
             Text(
-                text = stringResource(R.string.engine_dialog_title),
-                color = FgBright,
-                fontWeight = FontWeight.Bold,
+                text = when {
+                    state.engineInitError != null -> state.engineInitError
+                    state.engineReady -> stringResource(R.string.engine_dialog_ready)
+                    else -> stringResource(R.string.engine_dialog_loading)
+                },
+                color = if (state.engineInitError != null) DangerRed else FgNormal,
+                fontSize = 13.sp,
             )
-        },
-        text = {
-            Column {
-                Text(
-                    text = when {
-                        state.engineInitError != null -> state.engineInitError
-                        state.engineReady -> stringResource(R.string.engine_dialog_ready)
-                        else -> stringResource(R.string.engine_dialog_loading)
-                    },
-                    color = if (state.engineInitError != null) DangerRed else FgNormal,
-                    fontSize = 13.sp,
-                )
-                state.engineVersion?.let { version ->
-                    val age = version.ageDays
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = if (age != null) {
-                            stringResource(R.string.engine_version_age, version.name, age)
-                        } else {
-                            stringResource(R.string.engine_version, version.name)
-                        },
-                        color = FgBright,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    if (age != null && age > OLD_ENGINE_DAYS) {
-                        Text(
-                            text = stringResource(R.string.engine_version_old),
-                            color = AccentOrange,
-                            fontSize = 12.sp,
-                        )
-                    }
-                    if (version.isUpdated) {
-                        TextButton(
-                            enabled = !state.updatingYtDlp,
-                            onClick = viewModel::restoreBuiltInYtDlp,
-                            contentPadding = PaddingValues(0.dp),
-                        ) {
-                            Text(stringResource(R.string.engine_restore), color = FgMuted, fontSize = 12.sp)
-                        }
+            state.engineVersion?.let { version ->
+                val age = version.ageDays
+                Spacer(Modifier.height(12.dp))
+                Text(engineName(version), color = FgBright, fontSize = 13.sp, fontFamily = JetBrainsMono)
+                if (age != null) Text(engineAge(age), color = FgMuted, fontSize = 12.sp)
+                if (age != null && age > OLD_ENGINE_DAYS) {
+                    Text(stringResource(R.string.engine_version_old), color = AccentOrange, fontSize = 12.sp)
+                }
+                if (version.isUpdated) {
+                    TextButton(
+                        enabled = !state.updatingYtDlp,
+                        onClick = viewModel::restoreBuiltInYtDlp,
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text(stringResource(R.string.engine_restore), color = FgMuted, fontSize = 12.sp)
                     }
                 }
-                if (state.statusBanner != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = state.statusBanner,
-                        color = AccentOrange,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
             }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = state.engineReady && !state.updatingYtDlp,
-                onClick = { viewModel.updateYtDlp() },
-            ) {
-                Text(
-                    text = if (state.updatingYtDlp) {
-                        stringResource(R.string.settings_updating)
-                    } else {
-                        stringResource(R.string.engine_dialog_update)
-                    },
-                    color = AccentOrange,
-                )
+            state.statusBanner?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = AccentOrange, fontSize = 13.sp)
             }
-        },
-        dismissButton = {
-            TextButton(onClick = { viewModel.setEngineDialogVisible(false) }) {
-                Text(stringResource(R.string.engine_dialog_close), color = FgMuted)
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -419,65 +373,48 @@ private fun BeamDialog(
     onClose: () -> Unit,
 ) {
     val count = beam.trackCount
-    AlertDialog(
-        onDismissRequest = onClose,
-        containerColor = Color(0xFF18181D),
-        title = {
-            Text(text = stringResource(R.string.beam_title), color = FgBright, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column {
-                if (count != null) {
-                    Text(
-                        text = stringResource(
-                            R.string.beam_summary,
-                            count,
-                            Formatter.formatShortFileSize(LocalContext.current, beam.totalBytes),
-                        ),
-                        color = FgBright,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(stringResource(R.string.beam_skip_hint), color = FgNormal, fontSize = 13.sp)
-                } else {
-                    Text(stringResource(R.string.beam_hint), color = FgNormal, fontSize = 13.sp)
-                    Spacer(Modifier.height(10.dp))
-                    BeamTextField(beam.address, onAddressChange, stringResource(R.string.beam_address), KeyboardType.Uri)
-                    if (beam.needsPin) {
-                        Spacer(Modifier.height(8.dp))
-                        BeamTextField(beam.pin, onPinChange, stringResource(R.string.beam_pin), KeyboardType.Number)
-                    }
-                }
-                if (beam.error != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(stringResource(beam.error), color = DangerRed, fontSize = 12.sp)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = !beam.loading && count != 0 && beam.address.isNotBlank(),
-                onClick = if (count != null) onSaveAll else onCheck,
-            ) {
+    DarkmatterDialog(
+        title = stringResource(R.string.beam_title),
+        onDismiss = onClose,
+        confirmText = stringResource(
+            when {
+                beam.loading -> R.string.beam_connecting
+                count != null -> R.string.beam_save_all
+                else -> R.string.beam_connect
+            },
+        ),
+        confirmEnabled = !beam.loading && count != 0 && beam.address.isNotBlank(),
+        onConfirm = if (count != null) onSaveAll else onCheck,
+        dismissText = stringResource(R.string.btn_cancel),
+    ) {
+        Column {
+            if (count != null) {
+                val size = Formatter.formatShortFileSize(LocalContext.current, beam.totalBytes)
                 Text(
-                    text = stringResource(
-                        when {
-                            beam.loading -> R.string.beam_connecting
-                            count != null -> R.string.beam_save_all
-                            else -> R.string.beam_connect
-                        },
-                    ),
-                    color = AccentOrange,
+                    text = pluralStringResource(R.plurals.beam_summary, count, count, size),
+                    color = FgBright,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
+                Spacer(Modifier.height(4.dp))
+                Text(stringResource(R.string.beam_skip_hint), color = FgNormal, fontSize = 13.sp)
+            } else {
+                Text(stringResource(R.string.beam_hint), color = FgNormal, fontSize = 13.sp)
+                Spacer(Modifier.height(16.dp))
+                SectionLabel(stringResource(R.string.beam_address_label), Modifier.padding(bottom = 6.dp))
+                BeamTextField(beam.address, onAddressChange, stringResource(R.string.beam_address), KeyboardType.Uri)
+                if (beam.needsPin) {
+                    Spacer(Modifier.height(12.dp))
+                    SectionLabel(stringResource(R.string.beam_pin_label), Modifier.padding(bottom = 6.dp))
+                    BeamTextField(beam.pin, onPinChange, stringResource(R.string.beam_pin), KeyboardType.Number)
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onClose) {
-                Text(stringResource(R.string.btn_cancel), color = FgMuted)
+            if (beam.error != null) {
+                Spacer(Modifier.height(10.dp))
+                Text(stringResource(beam.error), color = DangerRed, fontSize = 12.sp)
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -485,7 +422,7 @@ private fun BeamTextField(value: String, onValueChange: (String) -> Unit, hint: 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(48.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(RecessedDark)
             .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
@@ -493,13 +430,13 @@ private fun BeamTextField(value: String, onValueChange: (String) -> Unit, hint: 
         contentAlignment = Alignment.CenterStart,
     ) {
         if (value.isEmpty()) {
-            Text(text = hint, color = FgMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text = hint, color = FgMuted, fontSize = 13.sp, fontFamily = JetBrainsMono, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
             singleLine = true,
-            textStyle = TextStyle(color = FgBright, fontSize = 12.sp, fontFamily = FontFamily.Monospace),
+            textStyle = TextStyle(color = FgBright, fontSize = 13.sp, fontFamily = JetBrainsMono),
             cursorBrush = SolidColor(AccentOrange),
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
             modifier = Modifier.fillMaxWidth(),
@@ -512,8 +449,14 @@ private fun EngineStatusDot(
     ready: Boolean,
     updating: Boolean,
     hasError: Boolean,
+    isLit: Boolean,
     onClick: () -> Unit,
 ) {
+    val light by animateFloatAsState(
+        targetValue = if (isLit) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium),
+        label = "engineLight",
+    )
     val dotColor = when {
         hasError -> DangerRed
         updating || !ready -> AccentOrange
@@ -522,9 +465,14 @@ private fun EngineStatusDot(
 
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(48.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(onClickLabel = stringResource(R.string.cd_engine_status), onClick = onClick)
+            .graphicsLayer {
+                alpha = light.coerceIn(0f, 1f)
+                scaleX = light
+                scaleY = light
+            },
         contentAlignment = Alignment.Center,
     ) {
         if (updating) {
@@ -557,9 +505,11 @@ private fun EngineStatusDot(
 private fun DownloaderTab(
     state: MainUiState,
     viewModel: MainScreenViewModel,
-    onOpenAudio: (Uri, String?) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+    val player = viewModel.player
+    val keyboard = LocalSoftwareKeyboardController.current
 
     Column(modifier = Modifier.fillMaxSize()) {
         state.clipboardSuggestion?.let { suggestion ->
@@ -567,16 +517,6 @@ private fun DownloaderTab(
                 sourceKey = suggestion.sourceKey,
                 onAccept = viewModel::acceptClipboardSuggestion,
                 onDismiss = viewModel::dismissClipboardSuggestion,
-            )
-        }
-
-        if (state.statusBanner != null) {
-            Text(
-                text = state.statusBanner,
-                color = AccentOrange,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(bottom = 6.dp),
             )
         }
 
@@ -590,26 +530,17 @@ private fun DownloaderTab(
             selectedFormat = state.selectedFormat,
             canDownload = state.urlInput.isNotBlank(),
             onFormatSelect = viewModel::onFormatSelect,
-            onDownload = viewModel::startDownload,
+            onDownload = {
+                // The keyboard would cover the card with the progress
+                focusManager.clearFocus()
+                keyboard?.hide()
+                viewModel.startDownload()
+            },
         )
 
         Spacer(Modifier.height(10.dp))
 
-        OutlinedButton(
-            onClick = { viewModel.openBeam() },
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, BorderSubtle),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(40.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.beam_title),
-                color = FgNormal,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
+        BeamRow(onClick = { viewModel.openBeam() })
 
         Spacer(Modifier.height(10.dp))
 
@@ -621,7 +552,7 @@ private fun DownloaderTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    SectionLabel(stringResource(R.string.queue_header, state.jobs.size))
+                    SectionLabel(stringResource(R.string.queue_header, state.jobs.size), Modifier.padding(vertical = 6.dp))
                     Row {
                         if (state.jobs.any { it.status == JobStatus.PAUSED }) {
                             TextButton(
@@ -656,7 +587,12 @@ private fun DownloaderTab(
                         DownloadJobCard(
                             job = job,
                             onCancel = { viewModel.cancelJob(job.id) },
-                            onListen = { job.savedUri?.let { uri -> onOpenAudio(uri, job.savedMime) } },
+                            isPlaying = player.isPlaying && job.savedUri != null && player.current?.uri == job.savedUri,
+                            onListen = {
+                                job.savedUri?.let { uri ->
+                                    if (player.current?.uri == uri) player.togglePlaying() else viewModel.playSaved(uri, job.savedMime)
+                                }
+                            },
                             onRetry = { updateEngine -> viewModel.retryJob(job, updateEngine) },
                         )
                     }
@@ -671,10 +607,7 @@ private fun DownloaderTab(
                     contentPadding = PaddingValues(bottom = 10.dp),
                 ) {
                     items(state.libraryTracks.take(6), key = { it.id }) { track ->
-                        LibraryTrackCard(
-                            track = track,
-                            onListen = { onOpenAudio(track.uri, track.mimeType) },
-                        )
+                        LibraryTrackCard(track, state.libraryTracks, viewModel)
                     }
                 }
             }
@@ -710,12 +643,58 @@ private fun DownloaderTab(
                             text = stringResource(R.string.empty_subtitle),
                             color = FgMuted,
                             fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = JetBrainsMono,
                             textAlign = TextAlign.Center,
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+/** Way to the files sent from the computer. */
+@Composable
+private fun BeamRow(onClick: () -> Unit) {
+    Panel(borderColor = TealSecondary.copy(alpha = 0.55f)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(TealSecondary.copy(alpha = 0.22f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Rounded.Devices, contentDescription = null, tint = Cream, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.beam_title),
+                    color = FgBright,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = stringResource(R.string.beam_subtitle),
+                    color = FgMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = FgMuted,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
@@ -763,7 +742,7 @@ private fun ClipboardBanner(sourceKey: String, onAccept: () -> Unit, onDismiss: 
             }
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(44.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
@@ -794,9 +773,9 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
     ) {
         Text(
             text = stringResource(R.string.url_prefix),
-            color = AccentOrange,
+            color = TealSecondary,
             fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = JetBrainsMono,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.sp,
         )
@@ -815,13 +794,15 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
                 value = url,
                 onValueChange = onChange,
                 singleLine = true,
-                textStyle = TextStyle(color = FgBright, fontSize = 13.sp),
+                textStyle = TextStyle(color = FgBright, fontSize = 13.sp, fontFamily = Inter),
                 cursorBrush = SolidColor(AccentOrange),
+                // The usual keyboard corrects a typed address and starts it with a capital letter
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
         if (url.isNotEmpty()) {
-            IconButton(onClick = { onChange("") }, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = { onChange("") }, modifier = Modifier.size(44.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = stringResource(R.string.cd_clear),
@@ -832,7 +813,7 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
         } else {
             IconButton(
                 onClick = onPaste,
-                modifier = Modifier.size(38.dp),
+                modifier = Modifier.size(44.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.ContentPaste,
@@ -864,7 +845,7 @@ private fun ExportPanel(
                     text = stringResource(R.string.spotify_ready),
                     color = TealSecondary,
                     fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.sp,
                 )
@@ -881,7 +862,7 @@ private fun ExportPanel(
                 enabled = canDownload,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .height(48.dp),
                 shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AccentOrange,
@@ -893,8 +874,8 @@ private fun ExportPanel(
                 Text(
                     text = stringResource(R.string.btn_export_audio),
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = JetBrainsMono,
                     letterSpacing = 1.2.sp,
                 )
                 Spacer(Modifier.width(6.dp))
@@ -908,83 +889,7 @@ private fun ExportPanel(
     }
 }
 
-@Composable
-private fun LibraryTab(
-    tracks: List<LibraryTrackItem>,
-    folderLabel: String,
-    onRefresh: () -> Unit,
-    onOpenAudio: (Uri, String?) -> Unit,
-) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = stringResource(R.string.library_count, tracks.size, folderLabel),
-                color = FgMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = stringResource(R.string.library_refresh),
-                    tint = FgNormal,
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-        }
-
-        if (tracks.isEmpty()) {
-            Panel(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(bottom = 10.dp),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        text = stringResource(R.string.library_empty_title),
-                        color = FgBright,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.library_empty_subtitle, folderLabel),
-                        color = FgMuted,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 12.dp),
-            ) {
-                items(tracks, key = { it.id }) { track ->
-                    LibraryTrackCard(
-                        track = track,
-                        onListen = { onOpenAudio(track.uri, track.mimeType) },
-                    )
-                }
-            }
-        }
-    }
-}
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsTab(
     state: MainUiState,
@@ -1014,29 +919,31 @@ private fun SettingsTab(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
+                    OutlinedButton(
                         onClick = onPickFolder,
                         shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AccentOrange,
-                            contentColor = AccentOnOrange,
-                        ),
+                        border = BorderStroke(1.dp, BorderHighlight),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        modifier = Modifier.height(44.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.FolderOpen,
                             contentDescription = null,
+                            tint = FgNormal,
                             modifier = Modifier.size(16.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.settings_folder_choose), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 12.sp)
                     }
                     if (state.customFolderLabel != null) {
                         OutlinedButton(
                             onClick = onResetFolder,
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                            modifier = Modifier.height(44.dp),
                         ) {
-                            Text(stringResource(R.string.settings_folder_reset), color = FgNormal, fontSize = 12.sp)
+                            Text(stringResource(R.string.settings_folder_reset), color = FgMuted, fontSize = 12.sp)
                         }
                     }
                 }
@@ -1074,16 +981,17 @@ private fun SettingsTab(
                         textStyle = TextStyle(
                             color = FgBright,
                             fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = JetBrainsMono,
                         ),
                         cursorBrush = SolidColor(AccentOrange),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     FILENAME_PRESETS.forEach { preset ->
                         val active = state.filenameTemplate.trim() == preset
@@ -1099,8 +1007,9 @@ private fun SettingsTab(
                                 text = preset,
                                 color = if (active) AccentOrange else FgMuted,
                                 fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                fontFamily = JetBrainsMono,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                             )
                         }
                     }
@@ -1110,7 +1019,7 @@ private fun SettingsTab(
                     text = stringResource(R.string.settings_filename_hint),
                     color = FgMuted,
                     fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                 )
             }
         }
@@ -1121,7 +1030,8 @@ private fun SettingsTab(
                 SectionLabel(stringResource(R.string.settings_engine_title))
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = state.statusBanner ?: if (state.engineReady) {
+                    // The engine dialog shows the answer itself when it is open over this tab
+                    text = state.statusBanner?.takeIf { !state.showEngineDialog } ?: if (state.engineReady) {
                         stringResource(R.string.engine_dialog_ready)
                     } else {
                         stringResource(R.string.engine_dialog_loading)
@@ -1135,12 +1045,13 @@ private fun SettingsTab(
                     enabled = state.engineReady && !state.updatingYtDlp,
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, AccentOrange.copy(alpha = 0.6f)),
+                    modifier = Modifier.height(44.dp),
                 ) {
                     Text(
                         text = if (state.updatingYtDlp) {
                             stringResource(R.string.settings_updating)
                         } else {
-                            stringResource(R.string.settings_update_ytdlp)
+                            stringResource(R.string.engine_dialog_update)
                         },
                         color = AccentOrange,
                         fontSize = 12.sp,
@@ -1149,6 +1060,17 @@ private fun SettingsTab(
                 }
             }
         }
+
+        Text(
+            text = "${stringResource(R.string.app_version, BuildConfig.VERSION_NAME)} · ${engineName(state.engineVersion)}",
+            color = FgMuted,
+            fontSize = 11.sp,
+            fontFamily = JetBrainsMono,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp),
+        )
     }
 }
 
@@ -1184,131 +1106,11 @@ private fun BottomNavItem(
     }
 }
 
-@Composable
-private fun LibraryTrackCard(
-    track: LibraryTrackItem,
-    onListen: () -> Unit,
-) {
-    val ext = track.displayName.substringAfterLast('.', "").uppercase()
-    val sizeMb = if (track.sizeBytes > 0) String.format("%.1f MB", track.sizeBytes / (1024f * 1024f)) else ""
-
-    Panel {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TrackCoverThumbnail(trackUri = track.uri)
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = track.displayName.substringBeforeLast('.', track.displayName),
-                    color = FgBright,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = listOf(ext, sizeMb).filter { it.isNotEmpty() }.joinToString(" · "),
-                    color = FgMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            ListenButton(onListen)
-        }
-    }
-}
-
-@Composable
-private fun ListenButton(onListen: () -> Unit) {
-    Button(
-        onClick = onListen,
-        shape = RoundedCornerShape(7.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = AccentOrangeSoft,
-            contentColor = AccentOrange,
-        ),
-        border = BorderStroke(1.dp, AccentOrange.copy(alpha = 0.65f)),
-        modifier = Modifier.height(32.dp),
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.PlayArrow,
-            contentDescription = null,
-            modifier = Modifier.size(15.dp),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text(
-            text = stringResource(R.string.btn_listen),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
-}
-
-@Composable
-private fun TrackCoverThumbnail(trackUri: Uri) {
-    val context = LocalContext.current
-    val key = trackUri.toString()
-    val cover by produceState<ImageBitmap?>(initialValue = COVER_CACHE.get(key), key1 = key) {
-        if (value != null) return@produceState
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val mmr = MediaMetadataRetriever()
-                try {
-                    mmr.setDataSource(context, trackUri)
-                    val bytes = mmr.embeddedPicture ?: return@runCatching null
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-                    var sample = 1
-                    while (maxDim / sample > 160) sample *= 2
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()?.also {
-                        COVER_CACHE.put(key, it)
-                    }
-                } finally {
-                    mmr.release()
-                }
-            }.getOrNull()
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .size(44.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(RecessedDark)
-            .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp)),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (cover != null) {
-            Image(
-                bitmap = cover!!,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = AccentOrange.copy(alpha = 0.7f),
-                modifier = Modifier.size(20.dp),
-            )
-        }
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadJobCard(
     job: DownloadJobUi,
+    isPlaying: Boolean,
     onCancel: () -> Unit,
     onListen: () -> Unit,
     onRetry: (updateEngine: Boolean) -> Unit,
@@ -1344,7 +1146,7 @@ private fun DownloadJobCard(
                     text = if (job.isBeam) stringResource(R.string.beam_badge) else job.format.badge,
                     color = AccentOrange,
                     fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = JetBrainsMono,
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -1394,7 +1196,7 @@ private fun DownloadJobCard(
                     }
                 } else if (job.savedUri != null) {
                     Spacer(Modifier.width(8.dp))
-                    ListenButton(onListen)
+                    PlayPauseButton(isPlaying, onListen)
                 }
             }
 

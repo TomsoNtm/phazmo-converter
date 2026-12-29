@@ -98,4 +98,13 @@
                 android:pathData="M157,145 C160.8,145 163.2,148.5 163.2,153 C163.2,157.5 160.8,161 157,161 C153.2,161 150.8,157.5 150.8,153 C150.8,148.5 153.2,145 157,145 Z" />
         </group>
     </group>
+
+    <!-- Signal ring, closed by the animation inside the 192dp safe circle; SignalLock.kt takes over from it -->
+    <path
+        android:name="ring"
+        android:pathData="M144,53 A91,91 0 0,1 144,235 A91,91 0 0,1 144,53"
+        android:strokeColor="#E78A53"
+        android:strokeLineCap="round"
+        android:strokeWidth="3"
+        android:trimPathEnd="0" />
 </vector>

@@ -2,14 +2,19 @@ package com.ghostrip.downloader.ui.main
 
 import android.app.Application
 import android.content.Intent
+import android.content.IntentSender
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.DeleteResult
 import com.ghostrip.downloader.data.LibraryTrackItem
+import com.ghostrip.downloader.data.TrackFiles
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamCancelSignal
@@ -74,6 +79,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     private val appContext = application.applicationContext
     private val prefs = AppPrefs(appContext)
     private var lastDismissedClipboardUrl: String? = null
+    /** Lives here, so that the music goes on when the screen is turned. */
+    internal val player = InAppPlayer(appContext)
+
     /** The question to the PC that is waiting for an answer. */
     private var beamCheck: BeamCancelSignal? = null
 
@@ -116,6 +124,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun onTabSelect(tab: AppTab) {
+        DownloadCoordinator.clearBanner()
         localState.update { it.copy(activeTab = tab) }
         if (tab == AppTab.LIBRARY) {
             DownloadCoordinator.refreshLibrary(appContext)
@@ -182,6 +191,8 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setEngineDialogVisible(visible: Boolean) {
+        // The answer to the last check belongs to the place where it was asked for
+        DownloadCoordinator.clearBanner()
         localState.update { it.copy(showEngineDialog = visible) }
     }
 
@@ -198,6 +209,61 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         DownloadCoordinator.clearBanner()
         DownloadService.enqueue(appContext, raw, current.selectedFormat)
     }
+
+    /** Plays a track; the other ones of the list it was picked from follow. */
+    internal fun play(track: LibraryTrackItem, list: List<LibraryTrackItem>) {
+        val items = list.map { PlayerItem(it.uri, it.displayName, it.mimeType, it.sizeBytes) }
+        player.play(items, list.indexOf(track).coerceAtLeast(0), ::openInOtherApp)
+    }
+
+    /** Plays the file of a finished job, as a part of the library when it is there. */
+    internal fun playSaved(uri: Uri, mimeType: String?) {
+        val library = uiState.value.libraryTracks
+        val track = library.firstOrNull { it.uri == uri }
+        if (track != null) {
+            play(track, library)
+        } else {
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "Audio"
+            player.play(listOf(PlayerItem(uri, name, mimeType, 0L)), 0, ::openInOtherApp)
+        }
+    }
+
+    private fun openInOtherApp(item: PlayerItem) = openInOtherApp(item.uri, item.mimeType)
+
+    internal fun openInOtherApp(uri: Uri, mimeType: String?) {
+        viewModelScope.launch {
+            if (!TrackFiles.openInOtherApp(appContext, uri, mimeType)) toast(R.string.no_audio_player)
+        }
+    }
+
+    internal fun share(uri: Uri, mimeType: String?) {
+        viewModelScope.launch {
+            if (!TrackFiles.share(appContext, uri, mimeType)) toast(R.string.share_failed)
+        }
+    }
+
+    /** [askUser] shows the question Android asks before it lets the app delete a file it did not save itself. */
+    internal fun deleteTrack(track: LibraryTrackItem, askUser: (IntentSender) -> Unit) {
+        viewModelScope.launch {
+            when (val result = TrackFiles.delete(appContext, track.uri)) {
+                DeleteResult.Deleted -> onTrackDeleted(track)
+                DeleteResult.Failed -> toast(R.string.delete_failed)
+                is DeleteResult.NeedsConsent -> askUser(result.question)
+            }
+        }
+    }
+
+    /** The user said yes. From Android 11 on the system has then deleted the file by itself. */
+    internal fun onDeleteAllowed(track: LibraryTrackItem) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) onTrackDeleted(track) else deleteTrack(track) { toast(R.string.delete_failed) }
+    }
+
+    private fun onTrackDeleted(track: LibraryTrackItem) {
+        player.forget(track.uri)
+        refreshLibrary()
+    }
+
+    private fun toast(@StringRes text: Int) = Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
 
     fun cancelJob(jobId: String) {
         DownloadService.cancel(appContext, jobId)
@@ -281,7 +347,10 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         beamCheck = null
     }
 
-    override fun onCleared() = cancelBeamCheck()
+    override fun onCleared() {
+        player.stop()
+        cancelBeamCheck()
+    }
 
     private fun beamAddress(beam: BeamUiState): BeamAddress? {
         val address = BeamClient.parseAddress(beam.address) ?: return null

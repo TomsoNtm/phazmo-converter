@@ -170,6 +170,9 @@ internal fun backdropLight(col: Int, row: Int, phase: Float): Float {
     return ((wave + 2f) * 0.25f).coerceIn(0f, 1f)
 }
 
+/** Distance between the characters behind the screen. */
+internal const val BACKDROP_CELL_DP = 28f
+
 private const val BACKDROP_RAMP = ".:-+="
 
 internal fun backdropChar(light: Float): Char = BACKDROP_RAMP[(light * (BACKDROP_RAMP.length - 1)).toInt()]
@@ -189,7 +192,7 @@ internal fun SubtleAsciiBackdrop(modifier: Modifier = Modifier) {
 
     Canvas(modifier = modifier) {
         val phase = frame * (2.0 * PI).toFloat() / BACKDROP_FRAMES
-        val cell = 28.dp.toPx()
+        val cell = BACKDROP_CELL_DP.dp.toPx()
         val cols = (size.width / cell).toInt() + 1
         val rows = (size.height / cell).toInt() + 1
         val canvas = drawContext.canvas.nativeCanvas

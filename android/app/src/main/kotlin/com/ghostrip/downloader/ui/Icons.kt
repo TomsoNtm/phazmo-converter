@@ -60,3 +60,20 @@ val Icons.Rounded.SkipPrevious: ImageVector by roundedIcon(
     "M7,6c0.55,0,1,0.45,1,1v10c0,0.55,-0.45,1,-1,1s-1,-0.45,-1,-1V7c0,-0.55,0.45,-1,1,-1ZM10.42,12.82l5.77,4.07" +
     "c0.66,0.47,1.58,-0.01,1.58,-0.82V7.93c0,-0.81,-0.91,-1.28,-1.58,-0.82l-5.77,4.07c-0.57,0.4,-0.57,1.24,0,1.64Z",
 )
+
+val Icons.Rounded.Shuffle: ImageVector by roundedIcon(
+    "M10.59,9.17L5.41,4L4,5.41l5.17,5.17l1.42,-1.41ZM14.5,4l2.04,2.04L4,18.59L5.41,20L17.96,7.46L20,9.5V4h-5.5Z" +
+    "M14.83,13.41l-1.41,1.41l3.13,3.13L14.5,20H20v-5.5l-2.04,2.04l-3.13,-3.13Z",
+)
+
+private const val REPEAT_ARROWS = "M7,7h10v3l4,-4l-4,-4v3H5v6h2V7ZM17,17H7v-3l-4,4l4,4v-3h12v-6h-2v4Z"
+
+val Icons.Rounded.Repeat: ImageVector by roundedIcon(REPEAT_ARROWS)
+
+val Icons.Rounded.RepeatOne: ImageVector by roundedIcon(REPEAT_ARROWS + "M13,15V9h-1l-2,1v1h1.5v4H13Z")
+
+/** A computer with a phone next to it. */
+val Icons.Rounded.Devices: ImageVector by roundedIcon(
+    "M4,6h18V4H4c-1.1,0,-2,0.9,-2,2v11H0v3h14v-3H4V6ZM23,8h-6c-0.55,0,-1,0.45,-1,1v10c0,0.55,0.45,1,1,1h6" +
+    "c0.55,0,1,-0.45,1,-1V9c0,-0.55,-0.45,-1,-1,-1ZM22,17h-4v-7h4v7Z",
+)

@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import com.ghostrip.downloader.MainActivity
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.formatMegabytes
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamClient
@@ -424,8 +425,10 @@ class DownloadService : Service() {
         parts += when {
             outcome.failedCount > 0 -> getString(R.string.saved_partly, saved.size, outcome.failedCount)
             saved.isEmpty() -> getString(R.string.saved_nothing_new)
-            saved.size == 1 && outcome.skippedCount == 0 -> getString(R.string.saved_single, saved.first().displayName)
-            else -> getString(R.string.saved_multiple, saved.size)
+            // The title is already on the card; a Beam job is named after the computer instead
+            saved.size == 1 && outcome.skippedCount == 0 ->
+                getString(R.string.saved_single, if (isBeam) saved.first().displayName else formatMegabytes(saved.first().sizeBytes))
+            else -> resources.getQuantityString(R.plurals.saved_multiple, saved.size, saved.size)
         }
         if (outcome.skippedCount > 0) parts += getString(R.string.saved_skipped, outcome.skippedCount)
         if (outcome.notFoundCount > 0) parts += getString(R.string.saved_not_found, outcome.notFoundCount)
@@ -532,7 +535,12 @@ class DownloadService : Service() {
         val text = when {
             snapshot.folderUnavailable -> getString(R.string.folder_unavailable, snapshot.folderName)
             isSingleTrack -> snapshot.singleTitle ?: snapshot.folderName
-            else -> getString(R.string.notif_done_batch_text, snapshot.completedFiles, snapshot.folderName)
+            else -> resources.getQuantityString(
+                R.plurals.notif_done_batch_text,
+                snapshot.completedFiles,
+                snapshot.completedFiles,
+                snapshot.folderName,
+            )
         }
 
         // Before Android 10 the saved file has a file:// URI, which must not leave the app

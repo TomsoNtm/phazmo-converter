@@ -3,8 +3,11 @@
     android:drawable="@drawable/ic_splash_ghost_vector">
     <target
         android:name="left_eye"
-        android:animation="@animator/blink_eye" />
+        android:animation="@animator/open_eye" />
     <target
         android:name="right_eye"
-        android:animation="@animator/blink_eye" />
+        android:animation="@animator/open_eye" />
+    <target
+        android:name="ring"
+        android:animation="@animator/close_ring" />
 </animated-vector>

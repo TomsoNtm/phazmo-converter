@@ -7,79 +7,37 @@ import android.content.IntentFilter
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import android.os.Build
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.ghostrip.downloader.R
-import com.ghostrip.downloader.ui.Pause
-import com.ghostrip.downloader.ui.SkipNext
-import com.ghostrip.downloader.ui.SkipPrevious
-import com.ghostrip.downloader.ui.theme.AccentOnOrange
-import com.ghostrip.downloader.ui.theme.AccentOrange
-import com.ghostrip.downloader.ui.theme.BorderSubtle
-import com.ghostrip.downloader.ui.theme.FgBright
-import com.ghostrip.downloader.ui.theme.FgMuted
-import kotlinx.coroutines.delay
 
-internal data class PlayerItem(val uri: Uri, val label: String, val mimeType: String?)
-
-/** The tracks the player goes through, in the order of the list they were started from. It does not wrap around. */
-internal data class PlayQueue<T>(val items: List<T>, val index: Int = 0) {
-    val current: T get() = items[index]
-    val hasNext: Boolean get() = index < items.lastIndex
-    val hasPrevious: Boolean get() = index > 0
-
-    fun next(): PlayQueue<T>? = if (hasNext) copy(index = index + 1) else null
-
-    fun previous(): PlayQueue<T>? = if (hasPrevious) copy(index = index - 1) else null
-}
+internal data class PlayerItem(val uri: Uri, val fileName: String, val mimeType: String?, val sizeBytes: Long)
 
 /** Plays saved tracks one after another while the app is open. For the main thread only. */
 @Stable
 internal class InAppPlayer(private val context: Context) {
-    /** Null while nothing is loaded. */
-    var title by mutableStateOf<String?>(null)
+    /** The track on the screen, null while nothing is loaded. */
+    var current by mutableStateOf<PlayerItem?>(null)
         private set
     var isPlaying by mutableStateOf(false)
         private set
-    var progress by mutableFloatStateOf(0f)
+    var currentPositionMs by mutableLongStateOf(0L)
         private set
-    private var queue by mutableStateOf<PlayQueue<PlayerItem>?>(null)
+    var durationMs by mutableLongStateOf(0L)
+        private set
+    var queue by mutableStateOf<PlayQueue<PlayerItem>?>(null)
+        private set
 
-    val hasQueue: Boolean get() = (queue?.items?.size ?: 0) > 1
+    /** Both stay for the next list that is started. */
+    var shuffle by mutableStateOf(false)
+        private set
+    var repeatMode by mutableStateOf(RepeatMode.OFF)
+        private set
+
     val hasNext: Boolean get() = queue?.hasNext == true
 
     private var player: MediaPlayer? = null
@@ -95,7 +53,9 @@ internal class InAppPlayer(private val context: Context) {
     }
 
     /** [onFailure] is called when Android cannot play the track that was asked for. */
-    fun play(start: PlayQueue<PlayerItem>, onFailure: (PlayerItem) -> Unit) {
+    fun play(items: List<PlayerItem>, index: Int, onFailure: (PlayerItem) -> Unit) {
+        val inOrder = PlayQueue(items, index, repeatMode)
+        val start = if (shuffle) inOrder.shuffled() else inOrder
         load(start) {
             stop()
             onFailure(start.current)
@@ -108,13 +68,38 @@ internal class InAppPlayer(private val context: Context) {
 
     /** Goes back to the start of the track first, as players do. */
     fun previous() {
-        val position = player?.takeIf { isLoaded }?.let { runCatching { it.currentPosition }.getOrNull() } ?: 0
+        updatePosition()
         val before = queue?.previous()
-        if (position > RESTART_AFTER_MS || before == null) {
-            player?.takeIf { isLoaded }?.let { runCatching { it.seekTo(0) } }
-            progress = 0f
+        if (currentPositionMs > RESTART_AFTER_MS || before == null) seekTo(0) else advance(before, forward = false)
+    }
+
+    fun toggleShuffle() {
+        shuffle = !shuffle
+        queue = queue?.let { if (shuffle) it.shuffled() else it.inListOrder() }
+    }
+
+    fun cycleRepeatMode() {
+        repeatMode = repeatMode.next()
+        queue = queue?.copy(repeatMode = repeatMode)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val mp = player?.takeIf { isLoaded } ?: return
+        val target = positionMs.coerceIn(0L, durationMs)
+        runCatching {
+            // The plain seekTo jumps to the closest key frame before the place
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) mp.seekTo(target, MediaPlayer.SEEK_CLOSEST) else mp.seekTo(target.toInt())
+        }
+        currentPositionMs = target
+    }
+
+    /** The file is gone: stops when it is the one playing, otherwise only takes it off the queue. */
+    fun forget(uri: Uri) {
+        val queue = queue ?: return
+        if (queue.current.uri == uri) {
+            stop()
         } else {
-            advance(before, forward = false)
+            this.queue = queue.without(queue.items.indexOfFirst { it.uri == uri })
         }
     }
 
@@ -127,7 +112,7 @@ internal class InAppPlayer(private val context: Context) {
     }
 
     private fun load(wanted: PlayQueue<PlayerItem>, onFailure: () -> Unit) {
-        // The bar with the last title stays until the new track is ready, so that it does not flicker
+        // The last track stays on the screen until the new one is ready, so that it does not flicker
         player?.release()
         isLoaded = false
         isPlaying = false
@@ -138,15 +123,16 @@ internal class InAppPlayer(private val context: Context) {
         player = mp
         mp.setOnPreparedListener {
             isLoaded = true
-            title = wanted.current.label
-            progress = 0f
+            current = wanted.current
+            currentPositionMs = 0L
+            durationMs = it.duration.coerceAtLeast(0).toLong()
             if (startWhenReady) it.start()
             isPlaying = startWhenReady
         }
         mp.setOnCompletionListener {
             isPlaying = false
-            progress = 0f
-            next()
+            currentPositionMs = 0L
+            queue?.afterEnd()?.let { following -> advance(following, forward = true) }
         }
         mp.setOnErrorListener { _, _, _ ->
             val wasLoaded = isLoaded
@@ -197,105 +183,18 @@ internal class InAppPlayer(private val context: Context) {
         isLoaded = false
         isPlaying = false
         queue = null
-        title = null
-        progress = 0f
+        current = null
+        currentPositionMs = 0L
+        durationMs = 0L
     }
 
-    fun updateProgress() {
+    fun updatePosition() {
         val mp = player?.takeIf { isLoaded } ?: return
-        val duration = runCatching { mp.duration }.getOrDefault(0)
-        val position = runCatching { mp.currentPosition }.getOrDefault(0)
-        if (duration > 0) progress = (position.toFloat() / duration).coerceIn(0f, 1f)
+        currentPositionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(currentPositionMs)
     }
 
     private companion object {
-        const val RESTART_AFTER_MS = 3_000
+        const val RESTART_AFTER_MS = 3_000L
         const val MAX_BROKEN_IN_A_ROW = 5
     }
-}
-
-@Composable
-internal fun MiniPlayer(player: InAppPlayer) {
-    val title = player.title ?: return
-
-    LaunchedEffect(player.isPlaying, title) {
-        while (player.isPlaying) {
-            player.updateProgress()
-            delay(250L)
-        }
-    }
-
-    HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(Color(0xF5141318)),
-    ) {
-        LinearProgressIndicator(
-            progress = { player.progress },
-            modifier = Modifier.fillMaxWidth().height(2.dp),
-            color = AccentOrange,
-            trackColor = Color(0xFF23222A),
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (player.hasQueue) {
-                SkipButton(Icons.Rounded.SkipPrevious, stringResource(R.string.cd_previous), true, player::previous)
-            }
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(AccentOrange)
-                    .clickable(onClick = player::togglePlaying),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (player.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = stringResource(R.string.cd_play_pause),
-                    tint = AccentOnOrange,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            if (player.hasQueue) {
-                SkipButton(Icons.Rounded.SkipNext, stringResource(R.string.cd_next), player.hasNext, player::next)
-            }
-            Text(
-                text = title,
-                color = FgBright,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.cd_close_player),
-                tint = FgMuted,
-                modifier = Modifier
-                    .size(20.dp)
-                    .clickable(onClick = player::stop),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SkipButton(icon: ImageVector, description: String, enabled: Boolean, onClick: () -> Unit) {
-    Icon(
-        imageVector = icon,
-        contentDescription = description,
-        tint = if (enabled) FgBright else FgMuted.copy(alpha = 0.4f),
-        modifier = Modifier
-            .size(28.dp)
-            .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(2.dp),
-    )
 }

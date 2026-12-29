@@ -32,6 +32,7 @@ data class SavedTrack(
     val folderName: String,
     /** The chosen folder could not be used, so the file went to the default one. */
     val folderUnavailable: Boolean,
+    val sizeBytes: Long,
 )
 
 data class DownloadOutcome(
@@ -579,6 +580,7 @@ class DownloaderEngine(private val appContext: Context) {
                     mimeType = mime,
                     folderName = prefs.getCustomFolderLabel() ?: AppPrefs.DEFAULT_FOLDER,
                     folderUnavailable = false,
+                    sizeBytes = sourceFile.length(),
                 )
             }
         }
@@ -608,7 +610,7 @@ class DownloaderEngine(private val appContext: Context) {
                 resolver.delete(uri, null, null)
                 throw t
             }
-            return SavedTrack(displayName, uri, mime, AppPrefs.DEFAULT_FOLDER, folderUnavailable)
+            return SavedTrack(displayName, uri, mime, AppPrefs.DEFAULT_FOLDER, folderUnavailable, sourceFile.length())
         } else {
             @Suppress("DEPRECATION")
             val musicDir = File(
@@ -623,7 +625,7 @@ class DownloaderEngine(private val appContext: Context) {
                 throw t
             }
             MediaScannerConnection.scanFile(appContext, arrayOf(dest.absolutePath), arrayOf(mime), null)
-            return SavedTrack(dest.name, Uri.fromFile(dest), mime, AppPrefs.DEFAULT_FOLDER, folderUnavailable)
+            return SavedTrack(dest.name, Uri.fromFile(dest), mime, AppPrefs.DEFAULT_FOLDER, folderUnavailable, sourceFile.length())
         }
     }
 

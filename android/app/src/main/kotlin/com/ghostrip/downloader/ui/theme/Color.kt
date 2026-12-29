@@ -11,10 +11,12 @@ val BorderHighlight = Color(0x2BFFFFFF)  // rgba(255, 255, 255, 0.17)
 
 val FgBright = Color(0xFFF4F4F6)
 val FgNormal = Color(0xFFC9C9CE)
-val FgMuted = Color(0xFF7C7C85)
+val FgMuted = Color(0xFF9696A0) // 4.5:1 or more on the panels
 val AccentOrange = Color(0xFFE78A53)
 val AccentOrangeSoft = Color(0x22E78A53)
 val AccentOnOrange = Color(0xFF121113)
 val TealSecondary = Color(0xFF5F8787)
 val OkGreen = Color(0xFF34D399)
+val DialogDark = Color(0xFF141418)
+val Cream = Color(0xFFEEE7D8)
 val DangerRed = Color(0xFFF87171)

@@ -26,7 +26,6 @@
     <string name="recent_header">RECENT DOWNLOADS</string>
     <string name="btn_clear">Clear</string>
     <string name="btn_cancel">Cancel</string>
-    <string name="btn_listen">Listen</string>
     <string name="btn_resume">Resume</string>
     <string name="btn_resume_all">Resume all</string>
     <string name="cd_play_pause">Play or pause</string>
@@ -48,7 +47,6 @@
     <!-- Library Screen -->
     <string name="library_empty_title">No downloaded tracks yet</string>
     <string name="library_empty_subtitle">Tracks saved to %1$s will appear here.</string>
-    <string name="library_count">%1$d tracks in %2$s</string>
     <string name="library_refresh">Refresh</string>
     <string name="no_audio_player">No audio player found on this device</string>
     <string name="chooser_listen">Listen with…</string>
@@ -62,7 +60,6 @@
     <string name="settings_filename_title">FILENAME FORMAT</string>
     <string name="settings_filename_hint">Tokens: {artist}, {title}, {album}</string>
     <string name="settings_engine_title">ENGINE (YT-DLP &amp; FFMPEG)</string>
-    <string name="settings_update_ytdlp">Update yt-dlp</string>
     <string name="settings_updating">Checking for updates…</string>
 
     <!-- Share BottomSheet -->
@@ -76,7 +73,6 @@
     <string name="notif_downloading_title">Downloading audio…</string>
     <string name="notif_done_single_title">Download complete</string>
     <string name="notif_done_batch_title">Queue complete</string>
-    <string name="notif_done_batch_text">Saved %1$d tracks to %2$s</string>
 
     <!-- Stages -->
     <string name="stage_queued">Queued…</string>
@@ -102,8 +98,7 @@
     <string name="error_collection_empty">This Spotify list has no songs to download</string>
     <string name="error_collection_no_match">No safe match on YouTube for any song of this list</string>
     <string name="error_collection_link">This kind of link is not supported on Android yet. Share a single track, or a Spotify album or playlist.</string>
-    <string name="saved_single">Saved: %1$s</string>
-    <string name="saved_multiple">Saved %1$d files</string>
+    <string name="saved_single">✓ Saved · %1$s</string>
     <string name="ytdlp_updated">yt-dlp updated</string>
     <string name="ytdlp_up_to_date">yt-dlp is already up to date</string>
     <string name="ytdlp_update_failed">Could not check updates</string>
@@ -113,7 +108,6 @@
     <string name="btn_update_retry">Update engine and retry</string>
     <string name="btn_search_youtube">Search on YouTube</string>
     <string name="engine_version">yt-dlp %1$s</string>
-    <string name="engine_version_age">yt-dlp %1$s, %2$d days old</string>
     <string name="engine_version_old">YouTube often stops working with an old version.</string>
     <string name="engine_restore">Use the built-in version</string>
     <string name="ytdlp_restored">Built-in yt-dlp restored</string>
@@ -149,10 +143,72 @@
     <string name="beam_pin">6 digit PIN</string>
     <string name="beam_connect">Connect</string>
     <string name="beam_connecting">Connecting…</string>
-    <string name="beam_summary">%1$d tracks, %2$s</string>
     <string name="beam_skip_hint">Tracks already on this phone are skipped.</string>
     <string name="beam_save_all">Save all</string>
     <string name="beam_error_address">This is not a Phazmo Beam address on your Wi-Fi</string>
     <string name="beam_error_pin">Wrong PIN. Check the one on the PC.</string>
     <string name="beam_error_unreachable">Cannot reach the PC. Keep Beam open and use the same Wi-Fi.</string>
+
+    <!-- Plurals -->
+    <plurals name="library_count">
+        <item quantity="one">%1$d track in %2$s</item>
+        <item quantity="other">%1$d tracks in %2$s</item>
+    </plurals>
+    <plurals name="engine_age">
+        <item quantity="one">%1$d day old</item>
+        <item quantity="other">%1$d days old</item>
+    </plurals>
+    <plurals name="saved_multiple">
+        <item quantity="one">Saved %1$d file</item>
+        <item quantity="other">Saved %1$d files</item>
+    </plurals>
+    <plurals name="notif_done_batch_text">
+        <item quantity="one">Saved %1$d track to %2$s</item>
+        <item quantity="other">Saved %1$d tracks to %2$s</item>
+    </plurals>
+    <plurals name="beam_summary">
+        <item quantity="one">%1$d track, %2$s</item>
+        <item quantity="other">%1$d tracks, %2$s</item>
+    </plurals>
+
+    <!-- Formats -->
+    <string name="format_mp3_hint">Plays everywhere</string>
+    <string name="format_m4a_hint">Spotify 1:1 remux</string>
+    <string name="format_flac_hint">Lossless archive</string>
+    <string name="format_opus_hint">Original stream</string>
+
+    <!-- Player -->
+    <string name="now_playing">NOW PLAYING</string>
+    <string name="cd_close_now_playing">Hide the full player</string>
+    <string name="cd_open_now_playing">Open the full player</string>
+    <string name="cd_share">Share</string>
+    <string name="cd_shuffle">Shuffle</string>
+    <string name="cd_repeat_off">Repeat: off</string>
+    <string name="cd_repeat_all">Repeat: all tracks</string>
+    <string name="cd_repeat_one">Repeat: this track</string>
+    <string name="cd_seek">Position in the track</string>
+    <string name="cd_on">On</string>
+    <string name="cd_off">Off</string>
+    <string name="cd_play">Play</string>
+    <string name="cd_pause">Pause</string>
+
+    <!-- Library actions -->
+    <string name="library_search">Search title or artist</string>
+    <string name="library_no_results">Nothing matches this search</string>
+    <string name="cd_track_menu">Track menu</string>
+    <string name="track_share">Share</string>
+    <string name="track_open_with">Open in another app</string>
+    <string name="track_delete">Delete</string>
+    <string name="delete_title">Delete this track?</string>
+    <string name="delete_text">“%1$s” will be removed from this phone for good.</string>
+    <string name="delete_failed">Could not delete this file</string>
+    <string name="share_failed">Could not share this file</string>
+
+    <!-- Engine, Beam and version labels -->
+    <string name="engine_age_today">released today</string>
+    <string name="cd_engine_status">Download engine</string>
+    <string name="beam_subtitle">Phazmo Beam · same Wi-Fi</string>
+    <string name="beam_address_label">ADDRESS FROM THE PC</string>
+    <string name="beam_pin_label">PIN</string>
+    <string name="app_version">PHAZMO v%1$s</string>
 </resources>

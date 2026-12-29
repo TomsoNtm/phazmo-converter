@@ -41,7 +41,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,6 +59,7 @@ import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
+import com.ghostrip.downloader.ui.theme.JetBrainsMono
 
 class ShareSheetActivity : ComponentActivity() {
     /** Starts the download that waited for the answer. After a refusal too: a folder chosen by the user works without it. */
@@ -197,7 +197,7 @@ private fun ShareBottomSheetContent(
                             text = url,
                             color = FgMuted,
                             fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = JetBrainsMono,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -230,7 +230,7 @@ private fun ShareBottomSheetContent(
                     Text(
                         text = stringResource(R.string.share_download_bg),
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }
