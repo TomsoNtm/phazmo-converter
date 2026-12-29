@@ -17,9 +17,9 @@ import androidx.activity.viewModels
 import androidx.compose.ui.geometry.Offset
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import com.ghostrip.downloader.ui.main.BootSplashState
 import com.ghostrip.downloader.ui.main.MainScreen
 import com.ghostrip.downloader.ui.main.MainScreenViewModel
-import com.ghostrip.downloader.ui.main.SignalLockState
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
 
 /** Only Android 9 and older ask before an app may save to the shared folders. */
@@ -40,17 +40,19 @@ class MainActivity : ComponentActivity() {
         val splashScreen = installSplashScreen()
         val playStart = savedInstanceState == null && !startPlayed && !intent.hasExtra(EXTRA_BEAM_ADDRESS) && animationsEnabled()
         startPlayed = true
-        val signalLock = SignalLockState(playStart)
+        val bootSplash = BootSplashState(playStart)
         if (playStart) {
             // The first frame below shows the same picture in the same place, so the splash screen can go at once
             splashScreen.setOnExitAnimationListener { splash ->
                 val icon = runCatching { splash.iconView }.getOrNull()?.takeIf { it.width > 0 && it.height > 0 }
                 if (icon != null) {
                     val at = IntArray(2).also(icon::getLocationInWindow)
-                    signalLock.takeOver(
+                    bootSplash.takeOver(
                         center = Offset(at[0] + icon.width / 2f, at[1] + icon.height / 2f),
-                        ringStartedMs = splash.iconAnimationStartMillis,
+                        iconStartedMs = splash.iconAnimationStartMillis,
                     )
+                } else {
+                    bootSplash.skip() // The system showed no ghost, so there is nothing to go on from
                 }
                 splash.remove()
             }
@@ -68,7 +70,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             GhostRipTheme {
-                MainScreen(viewModel = viewModel, signalLock = signalLock)
+                MainScreen(viewModel = viewModel, bootSplash = bootSplash)
             }
         }
     }

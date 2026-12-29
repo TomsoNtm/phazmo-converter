@@ -66,8 +66,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -123,7 +121,7 @@ private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} 
 private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
 
 @Composable
-internal fun MainScreen(viewModel: MainScreenViewModel, signalLock: SignalLockState) {
+internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashState) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val player = viewModel.player
     var showNowPlaying by rememberSaveable { mutableStateOf(false) }
@@ -150,11 +148,12 @@ internal fun MainScreen(viewModel: MainScreenViewModel, signalLock: SignalLockSt
             .fillMaxSize()
             .background(BgDark),
     ) {
-        SubtleAsciiBackdrop(modifier = Modifier.fillMaxSize())
+        SubtleAsciiBackdrop(modifier = Modifier.fillMaxSize().bootReveal(bootSplash))
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .bootReveal(bootSplash)
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
@@ -163,7 +162,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, signalLock: SignalLockSt
                 updating = state.updatingYtDlp,
                 hasError = state.engineInitError != null,
                 onEngineClick = { viewModel.setEngineDialogVisible(true) },
-                signalLock = signalLock,
+                isLit = bootSplash.isRevealing,
             )
             HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
 
@@ -216,7 +215,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, signalLock: SignalLockSt
             )
         }
 
-        SignalLock(signalLock, Modifier.fillMaxSize())
+        BootSplash(bootSplash, Modifier.fillMaxSize())
     }
 }
 
@@ -226,7 +225,7 @@ private fun TopBar(
     updating: Boolean,
     hasError: Boolean,
     onEngineClick: () -> Unit,
-    signalLock: SignalLockState,
+    isLit: Boolean,
 ) {
     // Mascot, brand and one status badge that opens the engine dialog
     Row(
@@ -242,13 +241,6 @@ private fun TopBar(
                 contentDescription = stringResource(R.string.app_name),
                 modifier = Modifier
                     .size(28.dp)
-                    .onGloballyPositioned { coords ->
-                        val b = coords.boundsInWindow()
-                        if (b.width > 0f && b.height > 0f) {
-                            signalLock.logoBounds = b
-                        }
-                    }
-                    .graphicsLayer { alpha = if (signalLock.isLocked) 1f else 0f }
                     .clip(RoundedCornerShape(7.dp)),
             )
             Spacer(Modifier.width(10.dp))
@@ -266,7 +258,7 @@ private fun TopBar(
             ready = engineReady,
             updating = updating,
             hasError = hasError,
-            isLit = signalLock.isLocked,
+            isLit = isLit,
             onClick = onEngineClick,
         )
     }

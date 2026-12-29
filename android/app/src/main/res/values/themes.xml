@@ -3,7 +3,7 @@
     <style name="Theme.Phazmo.Splash" parent="Theme.SplashScreen">
         <item name="windowSplashScreenBackground">#0D0C10</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/avd_splash_ghost</item>
-        <item name="windowSplashScreenAnimationDuration">360</item>
+        <item name="windowSplashScreenAnimationDuration">500</item>
         <item name="postSplashScreenTheme">@style/Theme.Phazmo</item>
     </style>
 

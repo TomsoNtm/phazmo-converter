@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Linear and 360 ms long: SignalLock.kt works out from the time how much of the ring is already closed -->
-<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android"
-    android:duration="360"
-    android:interpolator="@android:interpolator/linear"
-    android:propertyName="trimPathEnd"
-    android:valueFrom="0.0"
-    android:valueTo="1.0"
-    android:valueType="floatType" />
