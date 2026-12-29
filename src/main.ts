@@ -5,6 +5,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
 import { setAsciiStage, setWindowShown, startAsciiArt } from "./asciiArt";
 import { initAsciiCoverMorph } from "./asciiCoverMorph";
+import { initDeckTransition } from "./deckTransition";
 import { bindBeam, closeBeam, isBeamOpen } from "./beam";
 import { analyzeDownloaded, analyzeList, bindAnalyze, syncAnalyzeWithQueue } from "./analyze";
 import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOAST_MS, type BatchReport } from "./batchTags";
@@ -2398,7 +2399,18 @@ function syncWatched() {
   }
 }
 
+const swapDeck = initDeckTransition(initAsciiCoverMorph(), () => waveformBars);
+/** What the deck shows: a new link or another track of the playlist moves in, a new setting does not. */
+let shownDeck: ResolveResult | TrackInfo | null = null;
+
 function renderPreview() {
+  const next = getActiveDeckTrack() ?? resolved;
+  if (next === shownDeck) return drawPreview();
+  shownDeck = next;
+  swapDeck(drawPreview);
+}
+
+function drawPreview() {
   stopAndResetPreviewAudio();
   if (!resolved) {
     inspectingPlaylistIdx = null;
@@ -2952,11 +2964,12 @@ async function handleResolve(): Promise<boolean> {
         selectedTrackIndices.add(idx);
       }
     });
+    // Before the recent links change: they lie on the empty deck, which has to stand still until it leaves
+    renderPreview();
     if (multiUrls.length === 1) {
       const count = res.kind === "track" ? "" : `${res.tracks.length} tracks`;
       rememberSource({ url: multiUrls[0], title: res.title || res.tracks[0]?.title || multiUrls[0], sub: [res.artist, count].filter(Boolean).join(" · ") });
     }
-    renderPreview();
     return true;
   } catch (err) {
     if (mySeq !== resolveSeq) return false;
@@ -6702,5 +6715,4 @@ function batchScopeLabel(count: number): string {
   }
 }
 
-initAsciiCoverMorph();
 init();

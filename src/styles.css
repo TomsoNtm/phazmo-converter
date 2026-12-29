@@ -298,6 +298,7 @@ body.win-maximized .app-shell {
 
 /* 2-Column Studio Deck: left waveform/playlist expands smoothly, right panel stays crisp */
 .studio-deck {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: grid;

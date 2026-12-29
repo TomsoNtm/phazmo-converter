@@ -105,8 +105,16 @@ function drawLoose({ ctx, w, h }: SharpCanvas, n: number, cells: Cell[], elapsed
   ctx.globalAlpha = 1;
 }
 
+/** Lets the deck transition choose the moment when the new cover forms. */
+export interface CoverMorph {
+  /** The next cover waits, and a running effect ends. */
+  hold(): void;
+  /** Plays for the waiting cover, if there is one. `skipGather`: its characters have already flown there. `pace`: 2 is twice as slow. */
+  release(skipGather?: boolean, pace?: number): void;
+}
+
 /** Follows the deck by itself: the cover, its panel and the ANALYZE button only have to be in the page. */
-export function initAsciiCoverMorph() {
+export function initAsciiCoverMorph(): CoverMorph {
   const section = $<HTMLDivElement>("preview-section");
   const frameEl = $<HTMLDivElement>("preview-art-wrap");
   const art = $<HTMLImageElement>("preview-art");
@@ -118,6 +126,7 @@ export function initAsciiCoverMorph() {
 
   let seq = 0;
   let shownSrc = "";
+  let isHeld = false;
   let flash: Animation | undefined;
 
   const stop = () => {
@@ -128,7 +137,7 @@ export function initAsciiCoverMorph() {
   };
 
   // Windows' "no animations" setting is not asked on purpose, like for the CD of the empty deck
-  const play = () => {
+  const play = (skipGather = false, pace = 1) => {
     stop();
     const mySeq = seq;
     canvas.classList.add("is-running");
@@ -150,8 +159,8 @@ export function initAsciiCoverMorph() {
       const screen = fitCanvas(canvas);
       if (!screen) return stop();
       const { ctx, w, h } = screen;
-      startMs ||= now;
-      const elapsed = now - startMs;
+      startMs ||= now - (skipGather ? GATHER_MS * pace : 0);
+      const elapsed = (now - startMs) / pace;
       if (lockMs === Infinity && (isSettled || elapsed > MAX_WAIT_MS) && elapsed >= GATHER_MS) lockMs = elapsed;
       // Without a picture there is nothing to lock on, the characters only go away
       const sharpenMs = lockMs + (mosaic ? MOSAIC_MS : 0);
@@ -202,15 +211,29 @@ export function initAsciiCoverMorph() {
     draw(performance.now()); // Before the first paint, so the new cover does not blink
   };
 
-  const syncCover = () => {
+  const syncCover = (skipGather?: boolean, pace?: number) => {
+    if (isHeld) return;
     const src = section.classList.contains("hidden") ? "" : art.getAttribute("src") ?? "";
     if (src === shownSrc) return; // The deck sets the same cover again on every change of a setting
     shownSrc = src;
-    if (src) play();
+    if (src) play(skipGather, pace);
     else stop();
   };
-  const coverObserver = new MutationObserver(syncCover);
+  const coverObserver = new MutationObserver(() => syncCover());
   coverObserver.observe(section, { attributeFilter: ["class"] });
   coverObserver.observe(art, { attributeFilter: ["src"] });
   new MutationObserver(() => boostSpin(btnResolve.disabled)).observe(btnResolve, { attributeFilter: ["disabled"] });
+
+  return {
+    hold() {
+      isHeld = true;
+      shownSrc = "";
+      stop();
+    },
+    release(skipGather, pace) {
+      if (!isHeld) return;
+      isHeld = false;
+      syncCover(skipGather, pace);
+    },
+  };
 }
