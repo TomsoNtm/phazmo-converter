@@ -1,4 +1,5 @@
 use crate::trace;
+use crate::temp_files::create_scratch;
 use crate::universal::cancelled;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use reqwest::{Client, Response};
@@ -6,9 +7,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 pub const UA_VISIONOS: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
@@ -17,45 +19,153 @@ pub const AGE_RESTRICTED: &str = "confirm your age";
 /// YouTube's answer to a connection that downloaded too much (seen after about 950 tracks). The video itself is fine.
 pub const TRY_LATER: &str = "try again later";
 
+const YOUTUBE: &str = "https://www.youtube.com";
+
 #[derive(Debug, Clone)]
 pub struct Arch6Stream {
     pub url: String,
     pub content_length: u64,
     pub itag: u64,
     pub visitor: String,
+    /// The address only works for the program it was given to.
+    pub user_agent: String,
+}
+
+/// How this client introduces itself to YouTube.
+#[derive(Debug, Clone, PartialEq)]
+struct ClientConfig {
+    /// `INNERTUBE_CONTEXT.client`, without the guest session.
+    client: serde_json::Map<String, Value>,
+    number: u64,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        let client = json!({
+            "clientName": "VISIONOS",
+            "clientVersion": "1.02",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "userAgent": UA_VISIONOS,
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "hl": "en",
+        });
+        let Value::Object(client) = client else { unreachable!() };
+        Self { client, number: 101 }
+    }
+}
+
+impl ClientConfig {
+    fn text(&self, key: &str) -> &str {
+        self.client.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn version(&self) -> Vec<u64> {
+        self.text("clientVersion").split('.').map(|part| part.parse().unwrap_or(0)).collect()
+    }
+
+    /// `{"client": {...}, "number": 101}` as the Python worker reads it from yt-dlp. None when it is not usable,
+    /// or older than what Phazmo already has.
+    fn from_ytdlp(found: &Value) -> Option<Self> {
+        let config = Self { client: found["client"].as_object()?.clone(), number: found["number"].as_u64()? };
+        let is_header = |key| reqwest::header::HeaderValue::from_str(config.text(key)).is_ok_and(|v| !v.is_empty());
+        let is_complete = config.text("clientName") == "VISIONOS" && is_header("userAgent") && is_header("clientVersion");
+        (is_complete && config.version() >= Self::default().version()).then_some(config)
+    }
 }
 
 /// Zero-Python YouTube InnerTube Fast Path (Arch 6) using the JSLESS `VISIONOS` client
 /// with session-cached `visitorData` and `&range=start-end` dynamic chunking.
 pub struct Arch6Client {
+    base_url: String,
+    config: std::sync::RwLock<ClientConfig>,
     visitor_data: RwLock<Option<String>>,
+    /// Held while a new session is asked for; remembers when that last failed.
+    visitor_request: Mutex<Option<Instant>>,
+    /// YouTube asked for a break (HTTP 429 with Retry-After).
+    rest_until: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Default for Arch6Client {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Arch6Client {
     pub fn new() -> Self {
+        Self::with_base_url(YOUTUBE)
+    }
+
+    /// Another server instead of YouTube, for tests.
+    pub fn with_base_url(base_url: &str) -> Self {
         Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            config: Default::default(),
             visitor_data: RwLock::new(None),
+            visitor_request: Mutex::new(None),
+            rest_until: Default::default(),
+        }
+    }
+
+    fn config(&self) -> ClientConfig {
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// yt-dlp is refreshed every two weeks, so its description of the client may be newer than the built-in one.
+    pub fn update_config(&self, found: &Value) {
+        let config = ClientConfig::from_ytdlp(found);
+        trace::event("client_config", json!({ "version": config.as_ref().map(|c| c.text("clientVersion")) }));
+        if let Some(config) = config {
+            *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
         }
     }
 
     pub async fn get_or_fetch_visitor_data(&self, http: &Client) -> Option<String> {
-        if let Some(cached) = self.visitor_data.read().await.clone() {
-            if !cached.is_empty() {
-                return Some(cached);
-            }
+        let cached = || async { self.visitor_data.read().await.clone().filter(|v| !v.is_empty()) };
+        if let Some(visitor) = cached().await {
+            return Some(visitor);
         }
+        // Tracks that lost their session together wait here for one new session
+        let mut failed_at = self.visitor_request.lock().await;
+        if let Some(visitor) = cached().await {
+            return Some(visitor);
+        }
+        if failed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            return None;
+        }
+        let visitor = self.fetch_visitor_data(http).await;
+        *failed_at = visitor.is_none().then(Instant::now);
+        if visitor.is_some() {
+            *self.visitor_data.write().await = visitor.clone();
+        }
+        visitor
+    }
+
+    async fn fetch_visitor_data(&self, http: &Client) -> Option<String> {
+        static VISITOR_RE: OnceLock<regex::Regex> = OnceLock::new();
         let resp = http
-            .get("https://www.youtube.com/sw.js_data")
-            .header("User-Agent", UA_VISIONOS)
+            .get(format!("{}/sw.js_data", self.base_url))
+            .header("User-Agent", self.config().text("userAgent"))
             .timeout(Duration::from_secs(6))
             .send()
             .await
             .ok()?;
         let body = resp.text().await.ok()?;
-        let re = regex::Regex::new(r#""(Cg[a-zA-Z0-9_%-]+)""#).ok()?;
-        let vd = re.captures(&body)?.get(1)?.as_str().to_string();
-        *self.visitor_data.write().await = Some(vd.clone());
-        Some(vd)
+        let re = VISITOR_RE.get_or_init(|| regex::Regex::new(r#""(Cg[a-zA-Z0-9_%-]+)""#).unwrap());
+        Some(re.captures(&body)?.get(1)?.as_str().to_string())
+    }
+
+    /// Waits for the end of a break YouTube asked for. False when that would take too long.
+    async fn wait_for_rest(&self) -> bool {
+        let until = *self.rest_until.lock().unwrap_or_else(|e| e.into_inner());
+        let left = until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
+        if left > MAX_RETRY_WAIT {
+            return false;
+        }
+        tokio::time::sleep(left).await;
+        true
     }
 
     /// Drop a guest session that YouTube refuses. Only if it is still the current one, so parallel
@@ -81,30 +191,20 @@ impl Arch6Client {
 
         let mut last_err = String::new();
         for attempt in 0..3u8 {
-            if attempt > 0 {
-                // Back off politely on HTTP 429 rate-limiting; the refused visitorData is already gone
-                let delay_ms = if attempt == 1 { 2000 } else { 5000 };
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            // After HTTP 429 every track waits; the refused visitorData is already gone
+            if !self.wait_for_rest().await {
+                return Err("Arch6 HTTP 429 (YouTube asked for a longer break)".into());
             }
             let visitor = self
                 .get_or_fetch_visitor_data(http)
                 .await
                 .ok_or_else(|| "Failed to obtain visitorData".to_string())?;
 
+            let config = self.config();
+            let mut client = config.client.clone();
+            client.insert("visitorData".into(), json!(visitor));
             let payload = json!({
-                "context": {
-                    "client": {
-                        "clientName": "VISIONOS",
-                        "clientVersion": "1.02",
-                        "deviceMake": "Apple",
-                        "deviceModel": "RealityDevice17,1",
-                        "userAgent": UA_VISIONOS,
-                        "osName": "visionOS",
-                        "osVersion": "26.5.23O471",
-                        "hl": "en",
-                        "visitorData": visitor,
-                    }
-                },
+                "context": { "client": client },
                 "videoId": video_id,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
@@ -112,11 +212,11 @@ impl Arch6Client {
 
             let sent = Instant::now();
             let resp = http
-                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .post(format!("{}/youtubei/v1/player?prettyPrint=false", self.base_url))
                 .header("Content-Type", "application/json")
-                .header("User-Agent", UA_VISIONOS)
-                .header("X-YouTube-Client-Name", "101")
-                .header("X-YouTube-Client-Version", "1.02")
+                .header("User-Agent", config.text("userAgent"))
+                .header("X-YouTube-Client-Name", config.number.to_string())
+                .header("X-YouTube-Client-Version", config.text("clientVersion"))
                 .header("X-Goog-Visitor-Id", &visitor)
                 .json(&payload)
                 .timeout(Duration::from_secs(8))
@@ -128,12 +228,14 @@ impl Arch6Client {
                 })?;
 
             let code = resp.status().as_u16();
+            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
             if !resp.status().is_success() {
-                let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok());
                 trace::event("player", json!({ "ms": trace::ms(sent), "try": attempt, "http": code, "retry_after": retry_after }));
             }
             if code == 429 {
                 last_err = "Arch6 HTTP 429 (rate limited)".into();
+                let rest = rest_after_429(retry_after.as_deref(), attempt);
+                *self.rest_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + rest);
                 self.discard_visitor_data(&visitor).await;
                 continue;
             }
@@ -194,6 +296,7 @@ impl Arch6Client {
                 content_length,
                 itag,
                 visitor,
+                user_agent: config.text("userAgent").to_string(),
             });
         }
         Err(if last_err.is_empty() {
@@ -202,6 +305,15 @@ impl Arch6Client {
             last_err
         })
     }
+}
+
+/// A track waits this long at most for a break to end; with a longer one it goes on to the next method.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
+
+/// How long to leave YouTube alone after HTTP 429: as long as it asks for, but never more than a minute.
+fn rest_after_429(retry_after: Option<&str>, attempt: u8) -> Duration {
+    let asked = retry_after.and_then(|v| v.trim().parse::<u64>().ok());
+    Duration::from_secs(asked.map_or(if attempt == 0 { 2 } else { 5 }, |secs| secs.clamp(1, 60)))
 }
 
 /// Extract 11-char YouTube video ID from standard watch, music.youtube, youtu.be, or shorts URLs.
@@ -313,42 +425,114 @@ where
         }
     };
 
-    // Single-stream path (either < 2 MB or unknown content_length)
-    if ranges.len() <= 1 {
-        let resp = open_range(http, source, ranges.first().copied()).await?;
+    // Not a file of YouTube, or its length is unknown
+    if ranges.is_empty() {
+        let resp = open_range(http, source, None).await?;
         let total = resp.content_length().unwrap_or(content_length);
-        let file = tokio::fs::File::create(dest_path).await.map_err(|e| e.to_string())?;
-        if save_body(resp, file, |n| report(n, total)).await? < 4096 {
-            return Err("Downloaded stream was unexpectedly small".into());
+        let mut writer = file_writer(create_scratch(dest_path).await.map_err(|e| e.to_string())?);
+        let mut got = 0;
+        save_body(resp, &mut writer, &mut got, u64::MAX, &|n| report(n, total)).await?;
+        writer.flush().await.map_err(|e| e.to_string())?;
+        if got < 4096 {
+            return Err(TOO_SMALL.into());
         }
         on_progress(100.0, 0.0);
         return Ok(());
     }
 
-    let file = tokio::fs::File::create(dest_path).await.map_err(|e| e.to_string())?;
-    let _ = file.set_len(content_length).await;
+    let file = create_scratch(dest_path).await.map_err(|e| e.to_string())?;
+    let is_single = ranges.len() == 1;
+    if !is_single {
+        let _ = file.set_len(content_length).await;
+    }
     drop(file);
     let report = &report;
-    // The first failed range ends the whole transfer
-    stream::iter(ranges)
-        .map(|(start, end)| async move {
-            let resp = open_range(http, source, Some((start, end))).await?;
-            let mut file = tokio::fs::OpenOptions::new().write(true).open(dest_path).await.map_err(|e| e.to_string())?;
-            file.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| e.to_string())?;
-            let got = save_body(resp, file, |n| report(n, content_length)).await?;
-            if got != end - start + 1 {
-                return Err(format!("Truncated range {}-{}: got {} bytes", start, end, got));
-            }
-            Ok(())
-        })
+    // The first range that cannot be completed ends the whole transfer
+    let got: Vec<u64> = stream::iter(ranges)
+        .map(|range| async move { fetch_range(http, source, dest_path, range, is_single, &|n| report(n, content_length)).await })
         .buffer_unordered(4)
-        .try_collect::<()>()
+        .try_collect()
         .await?;
+    if got.iter().sum::<u64>() < 4096 {
+        return Err(TOO_SMALL.into());
+    }
     on_progress(100.0, 0.0);
     Ok(())
 }
 
-async fn open_range(http: &Client, source: &RangeSource<'_>, range: Option<(u64, u64)>) -> Result<Response, String> {
+const TOO_SMALL: &str = "Downloaded stream was unexpectedly small";
+/// How often the rest of one range is asked for again.
+const RANGE_RETRIES: u32 = 2;
+
+/// Why a part of a file did not arrive.
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    /// A broken connection or a busy server. A refusal (403, 410) stays a refusal.
+    passing: bool,
+}
+
+impl Failure {
+    fn passing(message: String) -> Self {
+        Self { message, passing: true }
+    }
+
+    fn lasting(message: String) -> Self {
+        Self { message, passing: false }
+    }
+}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        failure.message
+    }
+}
+
+fn file_writer(file: tokio::fs::File) -> tokio::io::BufWriter<tokio::fs::File> {
+    tokio::io::BufWriter::with_capacity(384 * 1024, file)
+}
+
+/// Writes one range to its place in the file and returns its size. When it breaks off, only what is missing is
+/// asked for again. `may_be_short`: the length of the file was only an estimate.
+async fn fetch_range(
+    http: &Client,
+    source: &RangeSource<'_>,
+    dest_path: &Path,
+    (start, end): (u64, u64),
+    may_be_short: bool,
+    on_chunk: &(impl Fn(usize) + Sync),
+) -> Result<u64, String> {
+    let mut file = tokio::fs::OpenOptions::new().write(true).open(dest_path).await.map_err(|e| e.to_string())?;
+    file.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| e.to_string())?;
+    let mut writer = file_writer(file);
+    let wanted = end - start + 1;
+    let mut got = 0;
+    let mut retries = 0;
+    loop {
+        let part = async {
+            let resp = open_range(http, source, Some((start + got, end))).await?;
+            let promised = resp.content_length();
+            let before = got;
+            save_body(resp, &mut writer, &mut got, wanted, on_chunk).await?;
+            Ok::<_, Failure>(may_be_short && promised == Some(got - before))
+        };
+        let failure = match part.await {
+            Ok(is_whole_file) if got == wanted || is_whole_file => break,
+            Ok(_) => Failure::passing(format!("Truncated range {}-{}: got {} bytes", start, end, got)),
+            Err(failure) => failure,
+        };
+        if !failure.passing || retries == RANGE_RETRIES {
+            return Err(failure.message);
+        }
+        retries += 1;
+        trace::event("range_retry", json!({ "try": retries, "got": got, "of": wanted, "error": failure.message }));
+        tokio::time::sleep(Duration::from_millis(250 * u64::from(retries))).await;
+    }
+    writer.flush().await.map_err(|e| e.to_string())?;
+    Ok(got)
+}
+
+async fn open_range(http: &Client, source: &RangeSource<'_>, range: Option<(u64, u64)>) -> Result<Response, Failure> {
     let url = match range {
         Some((start, end)) => {
             let sep = if source.url.contains('?') { '&' } else { '?' };
@@ -365,30 +549,41 @@ async fn open_range(http: &Client, source: &RangeSource<'_>, range: Option<(u64,
     // Only the connect/headers phase is capped at 6s; the body has its own stall timeouts
     let resp = tokio::time::timeout(Duration::from_secs(6), req.send())
         .await
-        .map_err(|_| "Arch6 GET connect/send timed out".to_string())?
-        .map_err(|e| format!("Arch6 GET failed: {}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("Arch6 CDN HTTP {}", resp.status().as_u16()));
+        .map_err(|_| Failure::passing("Arch6 GET connect/send timed out".into()))?
+        .map_err(|e| Failure::passing(format!("Arch6 GET failed: {}", e)))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let message = format!("Arch6 CDN HTTP {}", status.as_u16());
+        return Err(Failure { message, passing: status.is_server_error() });
     }
     Ok(resp)
 }
 
-/// Writes a response from the current position of `file` on and returns its size.
-async fn save_body(resp: Response, file: tokio::fs::File, on_chunk: impl Fn(usize)) -> Result<u64, String> {
-    let mut writer = tokio::io::BufWriter::with_capacity(384 * 1024, file);
+/// Writes a response and adds its size to `got`, also when it breaks off. Never more than `limit` in all, because
+/// the next range starts there.
+async fn save_body(
+    resp: Response,
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    got: &mut u64,
+    limit: u64,
+    on_chunk: &impl Fn(usize),
+) -> Result<(), Failure> {
     let mut body = resp.bytes_stream();
-    let mut done = 0;
+    let mut is_first = true;
     loop {
-        let limit = Duration::from_secs(if done == 0 { 5 } else { 8 });
-        let next = tokio::time::timeout(limit, body.next()).await.map_err(|_| "Arch6 stream chunk timed out".to_string())?;
-        let Some(chunk) = next else { break };
-        let chunk = chunk.map_err(|e| format!("Stream read failed: {}", e))?;
-        writer.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        done += chunk.len() as u64;
+        let patience = Duration::from_secs(if is_first { 5 } else { 8 });
+        let next = tokio::time::timeout(patience, body.next()).await;
+        let next = next.map_err(|_| Failure::passing("Arch6 stream chunk timed out".into()))?;
+        let Some(chunk) = next else { return Ok(()) };
+        let chunk = chunk.map_err(|e| Failure::passing(format!("Stream read failed: {}", e)))?;
+        if *got + chunk.len() as u64 > limit {
+            return Err(Failure::lasting("The server sent more than it was asked for".into()));
+        }
+        writer.write_all(&chunk).await.map_err(|e| Failure::lasting(e.to_string()))?;
+        *got += chunk.len() as u64;
+        is_first = false;
         on_chunk(chunk.len());
     }
-    writer.flush().await.map_err(|e| e.to_string())?;
-    Ok(done)
 }
 
 #[cfg(test)]
@@ -464,6 +659,238 @@ mod tests {
         assert_eq!(res, Err("Cancelled".into()));
         assert!(started.elapsed().as_secs() < 4, "both took {:?}", started.elapsed());
         std::fs::remove_file(&dest).expect("nothing keeps the file open");
+    }
+
+    /// Pretends to be YouTube: the answers are given in order, the last one again and again.
+    /// Also counts the requests by path and keeps the `range=` of every download.
+    struct FakeYouTube {
+        base: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct Answer {
+        status: &'static str,
+        headers: String,
+        body: Vec<u8>,
+        /// Closes the connection after this many bytes.
+        cut: Option<usize>,
+    }
+
+    fn answer(status: &'static str, headers: &str, body: impl Into<Vec<u8>>) -> Answer {
+        Answer { status, headers: headers.into(), body: body.into(), cut: None }
+    }
+
+    impl FakeYouTube {
+        /// `reply` gets the number of the request for its path, counted from 0, and the request line.
+        async fn start(reply: impl Fn(&str, usize, &str) -> Answer + Send + Sync + 'static) -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let (log, reply) = (seen.clone(), std::sync::Arc::new(reply));
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (log, reply) = (log.clone(), reply.clone());
+                    tokio::spawn(async move {
+                        let mut stream = BufReader::new(stream);
+                        let (mut line, mut request, mut length) = (String::new(), String::new(), 0);
+                        while stream.read_line(&mut line).await.unwrap_or(0) > 2 {
+                            if request.is_empty() {
+                                request = line.split(' ').nth(1).unwrap().to_string();
+                            }
+                            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap();
+                            }
+                            line.clear();
+                        }
+                        let _ = stream.read_exact(&mut vec![0; length]).await;
+                        let path = request.split('?').next().unwrap().to_string();
+                        let n = {
+                            let mut log = log.lock().unwrap();
+                            log.push(request.clone());
+                            log.iter().filter(|r| r.split('?').next() == Some(&path)).count() - 1
+                        };
+                        let Answer { status, headers, body, cut } = reply(&path, n, &request);
+                        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n", body.len());
+                        // Time for others to ask at the same moment
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&body[..cut.unwrap_or(body.len())]).await;
+                    });
+                }
+            });
+            Self { base, seen }
+        }
+
+        fn requests(&self, path: &str) -> Vec<String> {
+            self.seen.lock().unwrap().iter().filter(|r| r.starts_with(path)).cloned().collect()
+        }
+    }
+
+    const VIDEO: &str = "https://music.youtube.com/watch?v=1ai06SJMNA8";
+    const PLAYER: &str = "/youtubei/v1/player";
+
+    fn session(n: usize) -> Answer {
+        answer("200 OK", "", format!(r#")]}}' [["x","CgSession{n}%3D%3D"]]"#))
+    }
+
+    fn playable(url: &str, len: usize) -> Answer {
+        let format = json!({ "itag": 251, "mimeType": "audio/webm", "bitrate": 1, "url": url, "contentLength": len.to_string() });
+        let body = json!({ "playabilityStatus": { "status": "OK" }, "streamingData": { "adaptiveFormats": [format] } });
+        answer("200 OK", "", body.to_string())
+    }
+
+    fn part(body: &[u8], request: &str) -> Vec<u8> {
+        let (start, end) = request.split("range=").nth(1).unwrap().split_once('-').unwrap();
+        body[start.parse().unwrap()..=end.parse().unwrap()].to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_tracks_that_start_together_share_one_session() {
+        let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { playable("https://x", 1) } else { session(n) }).await;
+        let (client, http) = (Arch6Client::with_base_url(&yt.base), Client::new());
+        let all = futures::future::join_all((0..8).map(|_| client.extract_visionos(&http, VIDEO))).await;
+        assert!(all.iter().all(|r| r.as_ref().is_ok_and(|s| s.visitor == "CgSession0%3D%3D" && s.user_agent == UA_VISIONOS)));
+        assert_eq!(yt.requests("/sw.js_data").len(), 1);
+
+        // The same after a refusal of that session
+        futures::future::join_all((0..8).map(|_| async {
+            client.discard_visitor_data("CgSession0%3D%3D").await;
+            assert_eq!(client.get_or_fetch_visitor_data(&http).await.as_deref(), Some("CgSession1%3D%3D"));
+        }))
+        .await;
+        assert_eq!(yt.requests("/sw.js_data").len(), 2);
+
+        // Nor does everybody wait for its own answer of a server that gives none
+        let silent = FakeYouTube::start(|_, _, _| answer("403 Forbidden", "", "")).await;
+        let client = Arch6Client::with_base_url(&silent.base);
+        let all = futures::future::join_all((0..8).map(|_| client.get_or_fetch_visitor_data(&http))).await;
+        assert!(all.iter().all(Option::is_none));
+        assert_eq!(silent.requests("/sw.js_data").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_429_waits_as_long_as_asked_and_takes_a_new_session() {
+        let yt = FakeYouTube::start(|path, n, _| match (path, n) {
+            (PLAYER, 0) => answer("429 Too Many Requests", "Retry-After: 1\r\n", ""),
+            (PLAYER, _) => playable("https://x", 1),
+            _ => session(n),
+        })
+        .await;
+        let started = Instant::now();
+        let stream = Arch6Client::with_base_url(&yt.base).extract_visionos(&Client::new(), VIDEO).await.unwrap();
+        assert_eq!(stream.visitor, "CgSession1%3D%3D");
+        assert!((900..1900).contains(&started.elapsed().as_millis()), "{:?}", started.elapsed());
+
+        // A long break: this track and the next ones go on to another method at once
+        let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { answer("429 Too Many Requests", "Retry-After: 3600\r\n", "") } else { session(n) }).await;
+        let (client, http, started) = (Arch6Client::with_base_url(&yt.base), Client::new(), Instant::now());
+        for _ in 0..3 {
+            assert!(client.extract_visionos(&http, VIDEO).await.unwrap_err().contains("429"));
+        }
+        assert!(started.elapsed().as_secs() < 2);
+        assert_eq!(yt.requests(PLAYER).len(), 1);
+        assert_eq!(rest_after_429(Some("3600"), 0).as_secs(), 60);
+        assert_eq!([rest_after_429(None, 0), rest_after_429(Some("Wed, 21 Oct"), 1)].map(|d| d.as_secs()), [2, 5]);
+    }
+
+    #[tokio::test]
+    async fn test_refusals_keep_their_reason() {
+        let refuse = |status: &'static str, reason: &'static str| {
+            let body = json!({ "playabilityStatus": { "status": status, "reason": reason } }).to_string();
+            FakeYouTube::start(move |path, n, _| if path == PLAYER { answer("200 OK", "", body.clone()) } else { session(n) })
+        };
+        let http = Client::new();
+        for (status, reason, new_session) in [
+            ("ERROR", "This content isn't available, try again later.", false),
+            ("LOGIN_REQUIRED", "Sign in to confirm you're not a bot", true),
+            ("LOGIN_REQUIRED", "Sign in to confirm your age", false),
+        ] {
+            let yt = refuse(status, reason).await;
+            let client = Arch6Client::with_base_url(&yt.base);
+            let err = client.extract_visionos(&http, VIDEO).await.unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(client.visitor_data.read().await.is_none(), new_session, "{reason}");
+            assert_eq!(yt.requests(PLAYER).len(), 1, "asking again changes nothing");
+        }
+        assert!("This content isn't available, try again later.".contains(TRY_LATER));
+
+        let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { answer("403 Forbidden", "", "") } else { session(n) }).await;
+        assert_eq!(Arch6Client::with_base_url(&yt.base).extract_visionos(&http, VIDEO).await.unwrap_err(), "Arch6 HTTP 403");
+    }
+
+    #[tokio::test]
+    async fn test_only_the_missing_end_of_a_range_is_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let body: Vec<u8> = (0..4_000_000u64).map(|i| (i * 31 % 251) as u8).collect();
+        let file = body.clone();
+        // The first range breaks off after 700000 bytes, and only its rest is asked for
+        let yt = FakeYouTube::start(move |_, _, request| {
+            let data = part(&file, request);
+            match request.split("range=").nth(1).unwrap() {
+                "0-1999999" => Answer { cut: Some(700_000), ..answer("200 OK", "", data) },
+                _ => answer("200 OK", "", data),
+            }
+        })
+        .await;
+        fetch(&format!("{}/v?host=googlevideo.com", yt.base), 4_000_000, &dest, &AtomicBool::new(false)).await.unwrap();
+        assert!(std::fs::read(&dest).unwrap() == body);
+        let mut ranges: Vec<_> = yt.requests("/v").iter().map(|r| r.split("range=").nth(1).unwrap().to_string()).collect();
+        ranges.sort();
+        assert_eq!(ranges, ["0-1999999", "2000000-3999999", "700000-1999999"]);
+
+        // Busy (503): two more tries. Refused (403, 410): none.
+        for (status, tries) in [("503 Service Unavailable", 3), ("403 Forbidden", 1), ("410 Gone", 1)] {
+            let yt = FakeYouTube::start(move |_, _, _| answer(status, "", "")).await;
+            let err = fetch(&format!("{}/v?host=googlevideo.com", yt.base), 100_000, &dest, &AtomicBool::new(false)).await.unwrap_err();
+            assert!(err.contains(&status[..3]), "{err}");
+            assert_eq!(yt.requests("/v").len(), tries, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_file_shorter_than_estimated_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let yt = FakeYouTube::start(|_, _, _| answer("200 OK", "", vec![5; 90_000])).await;
+        fetch(&format!("{}/v?host=googlevideo.com", yt.base), 100_000, &dest, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!((std::fs::metadata(&dest).unwrap().len(), yt.requests("/v").len()), (90_000, 1));
+    }
+
+    /// The whole way of `fast_download_audio` without Python: a session whose files are refused is replaced.
+    #[tokio::test]
+    async fn test_refused_file_is_downloaded_with_a_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        let address = std::sync::Arc::new(OnceLock::<String>::new());
+        let own = address.clone();
+        let yt = FakeYouTube::start(move |path, n, request| match path {
+            PLAYER => playable(&format!("{}/v?host=googlevideo.com", own.get().unwrap()), 50_000),
+            "/v" if n == 0 => answer("403 Forbidden", "", ""),
+            "/v" => answer("200 OK", "", part(&[9; 50_000], request)),
+            _ => session(n),
+        })
+        .await;
+        address.set(yt.base.clone()).unwrap();
+        let mut daemon = crate::universal::daemon::WarmYtDlpDaemon::new();
+        daemon.arch6 = std::sync::Arc::new(Arch6Client::with_base_url(&yt.base));
+        daemon.fast_download_audio(&Client::new(), VIDEO, &dest, Default::default(), |_, _| {}).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), [9; 50_000]);
+        assert_eq!((yt.requests("/sw.js_data").len(), yt.requests("/v").len()), (2, 2));
+    }
+
+    #[test]
+    fn test_client_description_from_ytdlp() {
+        let found = |version: &str, name: &str| json!({ "number": 101, "client": {
+            "clientName": name, "clientVersion": version, "userAgent": "New Safari", "osName": "visionOS" } });
+        let client = Arch6Client::new();
+        for unusable in [json!(null), json!({}), found("1.01", "VISIONOS"), found("9", "WEB"), found("1.10\n", "VISIONOS")] {
+            client.update_config(&unusable);
+            assert_eq!(client.config(), ClientConfig::default(), "{unusable}");
+        }
+        client.update_config(&found("1.10", "VISIONOS"));
+        assert_eq!((client.config().text("clientVersion"), client.config().text("userAgent")), ("1.10", "New Safari"));
     }
 
     #[tokio::test]
