@@ -380,7 +380,7 @@ private fun TrackTexts(item: PlayerItem) {
             Text(
                 text = label,
                 color = FgNormal,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontFamily = JetBrainsMono,
                 modifier = Modifier
                     .clip(CircleShape)
@@ -427,7 +427,7 @@ private fun SeekBar(item: PlayerItem, player: InAppPlayer) {
             Canvas(Modifier.fillMaxWidth().height(6.dp)) {
                 val part = (state.value / state.valueRange.endInclusive).coerceIn(0f, 1f)
                 val y = size.height / 2f
-                drawLine(Color(0xFF2B2A32), Offset(0f, y), Offset(size.width, y), size.height, StrokeCap.Round)
+                drawLine(Color(0xFF2C2C31), Offset(0f, y), Offset(size.width, y), size.height, StrokeCap.Round)
                 drawLine(AccentOrange, Offset(0f, y), Offset(size.width * part, y), size.height, StrokeCap.Round)
             }
         },

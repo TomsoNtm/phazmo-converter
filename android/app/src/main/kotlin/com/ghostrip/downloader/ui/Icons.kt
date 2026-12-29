@@ -107,3 +107,14 @@ val Icons.Rounded.Devices: ImageVector by roundedIcon(
     "M4,6h18V4H4c-1.1,0,-2,0.9,-2,2v11H0v3h14v-3H4V6ZM23,8h-6c-0.55,0,-1,0.45,-1,1v10c0,0.55,0.45,1,1,1h6" +
     "c0.55,0,1,-0.45,1,-1V9c0,-0.55,-0.45,-1,-1,-1ZM22,17h-4v-7h4v7Z",
 )
+
+/** Four corners round a QR code. */
+val Icons.Rounded.ScanCode: ImageVector by lineIcon(
+    Line(
+        "M4,8V5.5a1.5,1.5,0,0,1,1.5,-1.5H8M16,4h2.5a1.5,1.5,0,0,1,1.5,1.5V8M20,16v2.5a1.5,1.5,0,0,1,-1.5,1.5H16" +
+            "M8,20H5.5a1.5,1.5,0,0,1,-1.5,-1.5V16",
+        2.2f,
+    ),
+    Line("M8.6,8.6h1.8v1.8h-1.8ZM13.6,8.6h1.8v1.8h-1.8ZM8.6,13.6h1.8v1.8h-1.8Z", 1.2f, isFilled = true),
+    Line("M14.5,14.5h0.01", 2.6f),
+)

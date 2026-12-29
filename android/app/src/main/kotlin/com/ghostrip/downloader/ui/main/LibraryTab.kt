@@ -105,7 +105,7 @@ internal fun LibraryTab(tracks: List<LibraryTrackItem>, folderLabel: String, vie
             Text(
                 text = pluralStringResource(R.plurals.library_count, tracks.size, tracks.size, folderLabel),
                 color = FgMuted,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontFamily = JetBrainsMono,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -151,7 +151,7 @@ internal fun LibraryTab(tracks: List<LibraryTrackItem>, folderLabel: String, vie
                     Text(
                         text = stringResource(R.string.library_empty_subtitle, folderLabel),
                         color = FgMuted,
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                         textAlign = TextAlign.Center,
                     )
                 }
@@ -159,7 +159,7 @@ internal fun LibraryTab(tracks: List<LibraryTrackItem>, folderLabel: String, vie
             shown.isEmpty() -> Text(
                 text = stringResource(R.string.library_no_results),
                 color = FgMuted,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -207,14 +207,14 @@ private fun SearchField(query: String, onChange: (String) -> Unit) {
             value = query,
             onValueChange = onChange,
             singleLine = true,
-            textStyle = TextStyle(color = FgBright, fontSize = 13.sp, fontFamily = Inter),
+            textStyle = TextStyle(color = FgBright, fontSize = 14.sp, fontFamily = Inter),
             cursorBrush = SolidColor(AccentOrange),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
             decorationBox = { field ->
                 Box(contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) {
-                        Text(stringResource(R.string.library_search), color = FgMuted, fontSize = 13.sp, maxLines = 1)
+                        Text(stringResource(R.string.library_search), color = FgMuted, fontSize = 14.sp, maxLines = 1)
                     }
                     field()
                 }
@@ -262,18 +262,18 @@ internal fun LibraryTrackCard(
                 Text(
                     text = info.title,
                     color = if (isCurrent) AccentOrange else FgBright,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 info.artist?.let {
-                    Text(text = it, color = FgNormal, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(text = it, color = FgNormal, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Text(
                     text = fileLabel(track.displayName, track.sizeBytes),
                     color = FgMuted,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontFamily = JetBrainsMono,
                     maxLines = 1,
                 )
@@ -382,7 +382,7 @@ private fun TrackMenu(track: LibraryTrackItem, info: TrackInfo, viewModel: MainS
             },
             dismissText = stringResource(R.string.btn_cancel),
         ) {
-            Text(stringResource(R.string.delete_text, info.title), color = FgNormal, fontSize = 13.sp)
+            Text(stringResource(R.string.delete_text, info.title), color = FgNormal, fontSize = 14.sp)
         }
     }
 }
@@ -390,7 +390,7 @@ private fun TrackMenu(track: LibraryTrackItem, info: TrackInfo, viewModel: MainS
 @Composable
 private fun MenuItem(text: String, icon: ImageVector, color: Color, onClick: () -> Unit) {
     DropdownMenuItem(
-        text = { Text(text, color = color, fontSize = 13.sp) },
+        text = { Text(text, color = color, fontSize = 14.sp) },
         leadingIcon = { Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(18.dp)) },
         onClick = onClick,
     )

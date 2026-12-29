@@ -298,6 +298,15 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         updateBeam { it.copy(pin = value.filter(Char::isDigit).take(6), error = null) }
     }
 
+    fun onBeamScanStarted() {
+        updateBeam { it.copy(error = null) }
+    }
+
+    /** The code could not be scanned, so the address has to be typed. */
+    fun onBeamScanFailed(@StringRes reason: Int) {
+        updateBeam { it.copy(error = reason) }
+    }
+
     fun closeBeam() {
         cancelBeamCheck()
         localState.update { it.copy(beam = null) }

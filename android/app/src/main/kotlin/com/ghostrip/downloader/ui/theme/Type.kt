@@ -22,10 +22,10 @@ val JetBrainsMono = FontFamily(
     Font(R.font.jetbrains_mono_semibold, FontWeight.SemiBold),
 )
 
-/** Every text starts from this style; the size and weight are set where the text is used. */
+/** Every text starts from this style; the size and weight are set where the text is used. Light text on dark looks thin, so Medium. */
 private val Base = TextStyle(
     fontFamily = Inter,
-    fontWeight = FontWeight.Normal,
+    fontWeight = FontWeight.Medium,
     fontSize = 14.sp,
     lineHeight = 1.4.em,
     letterSpacing = 0.sp,
@@ -35,5 +35,5 @@ val Typography = Typography(
     bodyLarge = Base,
     bodyMedium = Base,
     bodySmall = Base.copy(fontSize = 12.sp),
-    labelLarge = Base.copy(fontWeight = FontWeight.Medium),
+    labelLarge = Base.copy(fontWeight = FontWeight.SemiBold),
 )

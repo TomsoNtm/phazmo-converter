@@ -56,6 +56,7 @@ import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.BorderSubtle
+import com.ghostrip.downloader.ui.theme.DialogDark
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
@@ -148,7 +149,7 @@ private fun ShareBottomSheetContent(
         contentAlignment = Alignment.BottomCenter,
     ) {
         Surface(
-            color = Color(0xFF141418),
+            color = DialogDark,
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             border = BorderStroke(1.dp, BorderSubtle),
             modifier = Modifier
@@ -196,7 +197,7 @@ private fun ShareBottomSheetContent(
                         Text(
                             text = url,
                             color = FgMuted,
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontFamily = JetBrainsMono,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

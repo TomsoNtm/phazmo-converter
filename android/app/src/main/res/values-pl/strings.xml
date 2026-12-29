@@ -139,7 +139,14 @@
     <!-- Receive from PC (Beam) -->
     <string name="beam_title">Odbierz z PC</string>
     <string name="beam_badge">BEAM</string>
-    <string name="beam_hint">Uruchom Beam w Phazmo na PC i wklej adres albo zeskanuj kod QR i udostępnij go do Phazmo.</string>
+    <string name="beam_hint">Otwórz Beam w Phazmo na PC i zeskanuj kod QR. Możesz też wpisać adres.</string>
+    <string name="beam_scan">Zeskanuj kod QR</string>
+    <string name="beam_scan_title">Zeskanuj kod z komputera</string>
+    <string name="beam_scan_aim">Skieruj aparat na kod w oknie Beam</string>
+    <string name="beam_scan_wrong">To nie jest kod Phazmo Beam</string>
+    <string name="beam_camera_denied">Phazmo nie ma dostępu do aparatu. Zezwól na niego w ustawieniach Androida albo wpisz adres.</string>
+    <string name="beam_camera_failed">Aparat się nie uruchomił. Wpisz adres ręcznie.</string>
+    <string name="cd_close_scanner">Zamknij skaner</string>
     <string name="beam_address">http://192.168.…</string>
     <string name="beam_pin">6-cyfrowy PIN</string>
     <string name="beam_connect">Połącz</string>

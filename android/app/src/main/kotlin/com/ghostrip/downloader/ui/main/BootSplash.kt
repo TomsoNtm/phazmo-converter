@@ -263,7 +263,7 @@ private class BootSplashPicture(context: Context, private val density: Float) {
         /** ic_ghostrip.png is 256 px wide and has 2 clear pixels on each side. */
         private const val LOGO_FILL = 252f / 256f
         private const val AMBER_RGB = 0xE78A53
-        private const val BACKGROUND_RGB = 0x0D0C10
+        private const val BACKGROUND_RGB = 0x121215
 
         /** The dark background, which lets the home screen through during the flight. */
         fun background(time: Float): Int {

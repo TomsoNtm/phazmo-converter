@@ -100,6 +100,12 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.core)
 
+  // The QR code of Beam. Read on the phone itself: the scanner of Google Play would need the internet and Google services
+  implementation(libs.androidx.camera.camera2)
+  implementation(libs.androidx.camera.lifecycle)
+  implementation(libs.androidx.camera.view)
+  implementation(libs.zxing.core)
+
   implementation(libs.youtubedl.android.library)
   implementation(libs.youtubedl.android.ffmpeg)
 

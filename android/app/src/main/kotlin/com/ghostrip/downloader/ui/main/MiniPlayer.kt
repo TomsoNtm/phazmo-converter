@@ -62,7 +62,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-internal val MiniPlayerBackground = Color(0xFF141318)
+internal val MiniPlayerBackground = Color(0xFF17171B)
 
 internal const val ENTER_MS = 220
 internal const val EXIT_MS = 160
@@ -105,7 +105,7 @@ internal fun MiniPlayer(player: InAppPlayer, sheet: PlayerSheetState) {
                     .fillMaxWidth()
                     .height(2.5.dp)
                     .drawBehind {
-                        drawRect(Color(0xFF23222A))
+                        drawRect(Color(0xFF2A2A2F))
                         if (player.durationMs > 0) {
                             val part = (player.currentPositionMs.toFloat() / player.durationMs).coerceIn(0f, 1f)
                             drawRect(AccentOrange, size = Size(size.width * part, size.height))
@@ -203,7 +203,7 @@ private fun SwipeableTitle(item: PlayerItem, player: InAppPlayer, modifier: Modi
             Text(
                 text = info.title,
                 color = FgBright,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -211,7 +211,7 @@ private fun SwipeableTitle(item: PlayerItem, player: InAppPlayer, modifier: Modi
             Text(
                 text = info.artist ?: fileLabel(item.fileName, item.sizeBytes),
                 color = FgMuted,
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

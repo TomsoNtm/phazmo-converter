@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Phazmo.Splash" parent="Theme.SplashScreen">
-        <item name="windowSplashScreenBackground">#0D0C10</item>
+        <item name="windowSplashScreenBackground">#121215</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/avd_splash_ghost</item>
         <item name="windowSplashScreenAnimationDuration">500</item>
         <item name="postSplashScreenTheme">@style/Theme.Phazmo</item>
     </style>
 
     <style name="Theme.Phazmo" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0D0C10</item>
-        <item name="android:statusBarColor">#0D0C10</item>
-        <item name="android:navigationBarColor">#0D0C10</item>
+        <item name="android:windowBackground">#121215</item>
+        <item name="android:statusBarColor">#121215</item>
+        <item name="android:navigationBarColor">#121215</item>
     </style>
 
     <style name="Theme.Phazmo.Transparent" parent="android:Theme.Material.NoActionBar">

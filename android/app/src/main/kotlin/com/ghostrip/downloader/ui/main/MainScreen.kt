@@ -1,11 +1,14 @@
 package com.ghostrip.downloader.ui.main
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -65,6 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +99,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
@@ -114,6 +119,7 @@ import com.ghostrip.downloader.ui.FolderOpen
 import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.LibraryMusic
 import com.ghostrip.downloader.ui.Panel
+import com.ghostrip.downloader.ui.ScanCode
 import com.ghostrip.downloader.ui.SectionLabel
 import com.ghostrip.downloader.ui.rememberLast
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
@@ -153,6 +159,22 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
         contract = ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
         if (uri != null) viewModel.onCustomFolderSelected(uri)
+    }
+
+    val context = LocalContext.current
+    var isScanning by rememberSaveable { mutableStateOf(false) }
+    val hasCamera = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+        isScanning = isGranted
+        if (!isGranted) viewModel.onBeamScanFailed(R.string.beam_camera_denied)
+    }
+    val startScan = {
+        viewModel.onBeamScanStarted()
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            isScanning = true
+        } else {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
     }
 
     LaunchedEffect(player.isPlaying, player.current) {
@@ -227,14 +249,30 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
 
         if (state.showEngineDialog) EngineDialog(state, viewModel)
 
-        state.beam?.let { beam ->
+        // The dialog is a window of its own and would lie over the camera
+        state.beam?.takeIf { !isScanning }?.let { beam ->
             BeamDialog(
                 beam = beam,
+                onScan = if (hasCamera) startScan else null,
                 onAddressChange = viewModel::onBeamAddressChange,
                 onPinChange = viewModel::onBeamPinChange,
                 onCheck = viewModel::checkBeam,
                 onSaveAll = viewModel::acceptBeam,
                 onClose = viewModel::closeBeam,
+            )
+        }
+
+        if (isScanning) {
+            BeamScanner(
+                onFound = { address ->
+                    isScanning = false
+                    viewModel.openBeam(address)
+                },
+                onFailure = {
+                    isScanning = false
+                    viewModel.onBeamScanFailed(R.string.beam_camera_failed)
+                },
+                onClose = { isScanning = false },
             )
         }
 
@@ -300,7 +338,7 @@ private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xF0101014))
+            .background(Color(0xF0121215))
             .clipToBounds()
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .drawWithCache {
@@ -383,15 +421,15 @@ private fun EngineDialog(state: MainUiState, viewModel: MainScreenViewModel) {
                     else -> stringResource(R.string.engine_dialog_loading)
                 },
                 color = if (state.engineInitError != null) DangerRed else FgNormal,
-                fontSize = 13.sp,
+                fontSize = 14.sp,
             )
             state.engineVersion?.let { version ->
                 val age = version.ageDays
                 Spacer(Modifier.height(12.dp))
-                Text(engineName(version), color = FgBright, fontSize = 13.sp, fontFamily = JetBrainsMono)
-                if (age != null) Text(engineAge(age), color = FgMuted, fontSize = 12.sp)
+                Text(engineName(version), color = FgBright, fontSize = 14.sp, fontFamily = JetBrainsMono)
+                if (age != null) Text(engineAge(age), color = FgMuted, fontSize = 13.sp)
                 if (age != null && age > OLD_ENGINE_DAYS) {
-                    Text(stringResource(R.string.engine_version_old), color = AccentOrange, fontSize = 12.sp)
+                    Text(stringResource(R.string.engine_version_old), color = AccentOrange, fontSize = 13.sp)
                 }
                 if (version.isUpdated) {
                     TextButton(
@@ -399,13 +437,13 @@ private fun EngineDialog(state: MainUiState, viewModel: MainScreenViewModel) {
                         onClick = viewModel::restoreBuiltInYtDlp,
                         contentPadding = PaddingValues(0.dp),
                     ) {
-                        Text(stringResource(R.string.engine_restore), color = FgMuted, fontSize = 12.sp)
+                        Text(stringResource(R.string.engine_restore), color = FgMuted, fontSize = 13.sp)
                     }
                 }
             }
             state.statusBanner?.let {
                 Spacer(Modifier.height(12.dp))
-                Text(it, color = AccentOrange, fontSize = 13.sp)
+                Text(it, color = AccentOrange, fontSize = 14.sp)
             }
         }
     }
@@ -414,6 +452,8 @@ private fun EngineDialog(state: MainUiState, viewModel: MainScreenViewModel) {
 @Composable
 private fun BeamDialog(
     beam: BeamUiState,
+    /** Null on a device without a camera. */
+    onScan: (() -> Unit)?,
     onAddressChange: (String) -> Unit,
     onPinChange: (String) -> Unit,
     onCheck: () -> Unit,
@@ -445,10 +485,14 @@ private fun BeamDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(4.dp))
-                Text(stringResource(R.string.beam_skip_hint), color = FgNormal, fontSize = 13.sp)
+                Text(stringResource(R.string.beam_skip_hint), color = FgNormal, fontSize = 14.sp)
             } else {
-                Text(stringResource(R.string.beam_hint), color = FgNormal, fontSize = 13.sp)
+                Text(stringResource(R.string.beam_hint), color = FgNormal, fontSize = 14.sp)
                 Spacer(Modifier.height(16.dp))
+                if (onScan != null) {
+                    ScanButton(onScan, enabled = !beam.loading)
+                    Spacer(Modifier.height(18.dp))
+                }
                 SectionLabel(stringResource(R.string.beam_address_label), Modifier.padding(bottom = 6.dp))
                 BeamTextField(beam.address, onAddressChange, stringResource(R.string.beam_address), KeyboardType.Uri)
                 if (beam.needsPin) {
@@ -459,9 +503,27 @@ private fun BeamDialog(
             }
             if (beam.error != null) {
                 Spacer(Modifier.height(10.dp))
-                Text(stringResource(beam.error), color = DangerRed, fontSize = 12.sp)
+                Text(stringResource(beam.error), color = DangerRed, fontSize = 13.sp)
             }
         }
+    }
+}
+
+@Composable
+private fun ScanButton(onClick: () -> Unit, enabled: Boolean) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, AccentOrange.copy(alpha = 0.6f)),
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = AccentOrangeSoft, contentColor = AccentOrange),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp),
+    ) {
+        Icon(Icons.Rounded.ScanCode, contentDescription = null, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(10.dp))
+        Text(stringResource(R.string.beam_scan), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -478,13 +540,13 @@ private fun BeamTextField(value: String, onValueChange: (String) -> Unit, hint: 
         contentAlignment = Alignment.CenterStart,
     ) {
         if (value.isEmpty()) {
-            Text(text = hint, color = FgMuted, fontSize = 13.sp, fontFamily = JetBrainsMono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text = hint, color = FgMuted, fontSize = 14.sp, fontFamily = JetBrainsMono, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
             singleLine = true,
-            textStyle = TextStyle(color = FgBright, fontSize = 13.sp, fontFamily = JetBrainsMono),
+            textStyle = TextStyle(color = FgBright, fontSize = 14.sp, fontFamily = JetBrainsMono),
             cursorBrush = SolidColor(AccentOrange),
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
             modifier = Modifier.fillMaxWidth(),
@@ -688,7 +750,7 @@ private fun DownloaderTab(
                         Text(
                             text = stringResource(R.string.empty_title),
                             color = FgBright,
-                            fontSize = 13.sp,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center,
                         )
@@ -696,7 +758,7 @@ private fun DownloaderTab(
                         Text(
                             text = stringResource(R.string.empty_subtitle),
                             color = FgMuted,
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontFamily = JetBrainsMono,
                             textAlign = TextAlign.Center,
                         )
@@ -732,13 +794,13 @@ private fun BeamRow(onClick: () -> Unit) {
                 Text(
                     text = stringResource(R.string.beam_title),
                     color = FgBright,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
                     text = stringResource(R.string.beam_subtitle),
                     color = FgMuted,
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -778,7 +840,7 @@ private fun ClipboardBanner(sourceKey: String, onAccept: () -> Unit, onDismiss: 
             Text(
                 text = stringResource(R.string.clipboard_detected, sourceName),
                 color = FgBright,
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -790,7 +852,7 @@ private fun ClipboardBanner(sourceKey: String, onAccept: () -> Unit, onDismiss: 
                 Text(
                     text = stringResource(R.string.clipboard_paste),
                     color = AccentOrange,
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -828,7 +890,7 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
         Text(
             text = stringResource(R.string.url_prefix),
             color = TealSecondary,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontFamily = JetBrainsMono,
             fontWeight = FontWeight.Bold,
             letterSpacing = 1.sp,
@@ -839,7 +901,7 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
                 Text(
                     text = stringResource(R.string.url_placeholder),
                     color = FgMuted,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -848,7 +910,7 @@ private fun UrlBar(url: String, onChange: (String) -> Unit, onPaste: () -> Unit)
                 value = url,
                 onValueChange = onChange,
                 singleLine = true,
-                textStyle = TextStyle(color = FgBright, fontSize = 13.sp, fontFamily = Inter),
+                textStyle = TextStyle(color = FgBright, fontSize = 14.sp, fontFamily = Inter),
                 cursorBrush = SolidColor(AccentOrange),
                 // The usual keyboard corrects a typed address and starts it with a capital letter
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -898,7 +960,7 @@ private fun ExportPanel(
                 Text(
                     text = stringResource(R.string.spotify_ready),
                     color = TealSecondary,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontFamily = JetBrainsMono,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.sp,
@@ -927,7 +989,7 @@ private fun ExportPanel(
             ) {
                 Text(
                     text = stringResource(R.string.btn_export_audio),
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = JetBrainsMono,
                     letterSpacing = 1.2.sp,
@@ -968,7 +1030,7 @@ private fun SettingsTab(
                 Text(
                     text = state.customFolderLabel ?: stringResource(R.string.settings_folder_default),
                     color = FgBright,
-                    fontSize = 13.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 Spacer(Modifier.height(10.dp))
@@ -987,7 +1049,7 @@ private fun SettingsTab(
                             modifier = Modifier.size(20.dp),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 12.sp)
+                        Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 13.sp)
                     }
                     if (state.customFolderLabel != null) {
                         OutlinedButton(
@@ -997,7 +1059,7 @@ private fun SettingsTab(
                             contentPadding = PaddingValues(horizontal = 14.dp),
                             modifier = Modifier.height(44.dp),
                         ) {
-                            Text(stringResource(R.string.settings_folder_reset), color = FgMuted, fontSize = 12.sp)
+                            Text(stringResource(R.string.settings_folder_reset), color = FgMuted, fontSize = 13.sp)
                         }
                     }
                 }
@@ -1034,7 +1096,7 @@ private fun SettingsTab(
                         singleLine = true,
                         textStyle = TextStyle(
                             color = FgBright,
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             fontFamily = JetBrainsMono,
                         ),
                         cursorBrush = SolidColor(AccentOrange),
@@ -1060,7 +1122,7 @@ private fun SettingsTab(
                             Text(
                                 text = preset,
                                 color = if (active) AccentOrange else FgMuted,
-                                fontSize = 10.sp,
+                                fontSize = 11.sp,
                                 fontFamily = JetBrainsMono,
                                 maxLines = 1,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
@@ -1072,7 +1134,7 @@ private fun SettingsTab(
                 Text(
                     text = stringResource(R.string.settings_filename_hint),
                     color = FgMuted,
-                    fontSize = 10.sp,
+                    fontSize = 11.sp,
                     fontFamily = JetBrainsMono,
                 )
             }
@@ -1091,7 +1153,7 @@ private fun SettingsTab(
                         stringResource(R.string.engine_dialog_loading)
                     },
                     color = FgNormal,
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                 )
                 Spacer(Modifier.height(10.dp))
                 OutlinedButton(
@@ -1108,7 +1170,7 @@ private fun SettingsTab(
                             stringResource(R.string.engine_dialog_update)
                         },
                         color = AccentOrange,
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -1118,7 +1180,7 @@ private fun SettingsTab(
         Text(
             text = "${stringResource(R.string.app_version, BuildConfig.VERSION_NAME)} · ${engineName(state.engineVersion)}",
             color = FgMuted,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontFamily = JetBrainsMono,
             textAlign = TextAlign.Center,
             modifier = Modifier
@@ -1158,7 +1220,7 @@ private fun BottomNavItem(
             text = label,
             color = tint,
             fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
         )
     }
 }
@@ -1188,21 +1250,26 @@ private fun DownloadJobCard(
     }
 
     Panel(modifier = modifier, borderColor = if (isActive) BorderHighlight else BorderSubtle) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                // The tile is there from the start, so that nothing moves when the cover comes
+                Crossfade(targetState = job.savedUri, animationSpec = tween(ENTER_MS), label = "jobCover") { saved ->
+                    if (saved != null) TrackThumbnail(saved, job.savedBytes, 46.dp) else CoverTile(null, 46.dp)
+                }
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = job.title,
                         color = FgBright,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = if (isActive && job.progress > 0f) job.stage else job.detail ?: job.stage,
                         color = statusColor,
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                         maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1213,7 +1280,7 @@ private fun DownloadJobCard(
                             formatMegabytes(job.savedBytes),
                         ).filter { it.isNotEmpty() }.joinToString(" · "),
                         color = FgMuted,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         maxLines = 1,
                         style = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum"),
                     )
@@ -1221,7 +1288,7 @@ private fun DownloadJobCard(
                 Spacer(Modifier.width(8.dp))
                 if (job.isPending) {
                     TextButton(onClick = onCancel) {
-                        Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 } else if (job.savedUri != null) {
                     PlayPauseButton(isPlaying, onListen)
@@ -1254,7 +1321,7 @@ private fun DownloadJobCard(
 @Composable
 private fun JobTextButton(text: String, onClick: () -> Unit) {
     TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
-        Text(text, color = AccentOrange, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(text, color = AccentOrange, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

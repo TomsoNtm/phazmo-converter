@@ -51,6 +51,12 @@ internal fun rememberCover(uri: Uri, sizeBytes: Long, large: Boolean): State<Ima
 @Composable
 internal fun TrackThumbnail(uri: Uri, sizeBytes: Long, size: Dp, modifier: Modifier = Modifier) {
     val cover by rememberCover(uri, sizeBytes, large = false)
+    CoverTile(cover, size, modifier)
+}
+
+/** A small cover, or a note while there is none. */
+@Composable
+internal fun CoverTile(bitmap: ImageBitmap?, size: Dp, modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(8.dp)
     Box(
         modifier = modifier
@@ -60,7 +66,6 @@ internal fun TrackThumbnail(uri: Uri, sizeBytes: Long, size: Dp, modifier: Modif
             .border(1.dp, BorderSubtle, shape),
         contentAlignment = Alignment.Center,
     ) {
-        val bitmap = cover
         if (bitmap != null) {
             Image(bitmap = bitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         } else {
