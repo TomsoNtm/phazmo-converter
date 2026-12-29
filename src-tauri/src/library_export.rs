@@ -1,17 +1,70 @@
 //! Playlist files for other programs. Tracks keep the order given by the caller.
 
+use crate::downloader::analysis::analyze_track_musical;
+use crate::downloader::ffmpeg::detect_ffmpeg;
 use crate::downloader::musical_key::MusicalKey;
 use crate::models::LibraryTrack;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// A cue point for Rekordbox. `num` 0-7 is hot cue A-H; any other number gives only a memory cue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RekordboxCue {
+    #[serde(default)]
+    pub name: String,
+    #[serde(alias = "start_sec")]
+    pub start_sec: f64,
+    #[serde(default)]
+    pub num: i32,
+}
+
+/// Constant tempo from the first beat on.
+#[derive(Debug, Clone, Copy)]
+struct BeatGrid {
+    first_beat_sec: f64,
+    bpm: f64,
+}
+
+/// What a Rekordbox file can hold besides the tags, by track path.
+#[derive(Default)]
+struct RekordboxExtras {
+    grids: HashMap<String, BeatGrid>,
+    cues: HashMap<String, Vec<RekordboxCue>>,
+}
+
+/// Grids for all tracks. A first beat the caller does not know is measured from the file; a track
+/// where that fails gets no grid, because one that starts at a wrong place is worse than none.
+async fn beat_grids(tracks: &[LibraryTrack], first_beats: &HashMap<String, f64>) -> HashMap<String, BeatGrid> {
+    let ffmpeg = &detect_ffmpeg().await.path;
+    let grid_of = |track: LibraryTrack| async move {
+        let tagged = track.bpm.filter(|b| b.is_finite() && *b > 0.0);
+        let known = first_beats.get(&track.path).copied().filter(|s| s.is_finite() && *s >= 0.0);
+        if let (Some(bpm), Some(first_beat_sec)) = (tagged, known) {
+            return Some((track.path, BeatGrid { first_beat_sec, bpm }));
+        }
+        let found = analyze_track_musical(ffmpeg.as_deref()?, Path::new(&track.path)).await.ok()?;
+        let first_beat_sec = known.or(found.beat_times_sec.first().map(|b| *b as f64))?;
+        let bpm = tagged.or(Some(found.bpm).filter(|b| *b > 0.0))?;
+        Some((track.path, BeatGrid { first_beat_sec, bpm }))
+    };
+    futures::stream::iter(tracks.to_vec()).map(grid_of).buffer_unordered(4).filter_map(|g| async { g }).collect().await
+}
 
 /// Write a playlist. `format`: `rekordbox` (XML), or `m3u8`, `serato` and `traktor` (all .m3u8).
 /// The playlist is called like the file unless `playlist_name` says otherwise.
+/// `include_beatgrid`, `cues` and `first_beats` (seconds) are for Rekordbox only; both maps go by track path.
 #[tauri::command]
 pub async fn export_library_playlist(
     dest_path: String,
     format: String,
     tracks: Vec<LibraryTrack>,
     playlist_name: Option<String>,
+    include_beatgrid: Option<bool>,
+    cues: Option<HashMap<String, Vec<RekordboxCue>>>,
+    first_beats: Option<HashMap<String, f64>>,
 ) -> Result<usize, String> {
     if tracks.is_empty() {
         return Err("No tracks to export.".into());
@@ -23,7 +76,11 @@ pub async fn export_library_playlist(
         .or_else(|| out.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "Phazmo".into());
     let content = if format.trim().eq_ignore_ascii_case("rekordbox") || is_xml {
-        rekordbox_xml(&tracks, name.trim())
+        let grids = match include_beatgrid {
+            Some(true) => beat_grids(&tracks, &first_beats.unwrap_or_default()).await,
+            _ => HashMap::new(),
+        };
+        rekordbox_xml(&tracks, name.trim(), &RekordboxExtras { grids, cues: cues.unwrap_or_default() })
     } else {
         m3u8(tracks.iter().map(|t| (t, t.path.clone())))
     };
@@ -72,7 +129,30 @@ fn kind(ext: &str) -> String {
     }
 }
 
-fn rekordbox_xml(tracks: &[LibraryTrack], name: &str) -> String {
+/// `<TEMPO>` and `<POSITION_MARK>` lines of one track.
+fn track_marks(track: &LibraryTrack, extras: &RekordboxExtras) -> String {
+    let mut xml = String::new();
+    if let Some(grid) = extras.grids.get(&track.path) {
+        xml.push_str(&format!(
+            "      <TEMPO Inizio=\"{:.3}\" Bpm=\"{:.2}\" Metro=\"4/4\" Battito=\"1\"/>\n",
+            grid.first_beat_sec, grid.bpm
+        ));
+    }
+    let cues = extras.cues.get(&track.path).map(Vec::as_slice).unwrap_or_default();
+    for cue in cues.iter().filter(|c| c.start_sec.is_finite()) {
+        // Older players have no hot cues, so each one is also a memory cue (-1)
+        for num in Some(cue.num).filter(|n| (0..8).contains(n)).into_iter().chain([-1]) {
+            xml.push_str(&format!(
+                "      <POSITION_MARK Name=\"{}\" Type=\"0\" Start=\"{:.3}\" Num=\"{num}\"/>\n",
+                escape(&cue.name),
+                cue.start_sec.max(0.0)
+            ));
+        }
+    }
+    xml
+}
+
+fn rekordbox_xml(tracks: &[LibraryTrack], name: &str, extras: &RekordboxExtras) -> String {
     let count = tracks.len();
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<DJ_PLAYLISTS Version=\"1.0.0\">\n");
@@ -101,7 +181,12 @@ fn rekordbox_xml(tracks: &[LibraryTrack], name: &str) -> String {
         for (field, value) in fields.into_iter().filter_map(|(f, v)| Some((f, v?))) {
             xml.push_str(&format!(" {field}=\"{}\"", escape(&value)));
         }
-        xml.push_str("/>\n");
+        let marks = track_marks(track, extras);
+        if marks.is_empty() {
+            xml.push_str("/>\n");
+        } else {
+            xml.push_str(&format!(">\n{marks}    </TRACK>\n"));
+        }
     }
     xml.push_str("  </COLLECTION>\n  <PLAYLISTS>\n    <NODE Type=\"0\" Name=\"ROOT\" Count=\"1\">\n");
     xml.push_str(&format!("      <NODE Name=\"{}\" Type=\"1\" KeyType=\"0\" Entries=\"{count}\">\n", escape(name)));
@@ -126,11 +211,60 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn rekordbox_gets_beat_grid_and_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("set.xml");
+        let tracks = vec![track(r"C:\Music\one.mp3", "One"), track(r"C:\Music\two.mp3", "Two")];
+        // As the window sends it
+        let cues = serde_json::from_value(serde_json::json!({
+            r"C:\Music\one.mp3": [
+                { "name": "Drop <\"A\" & 'B'>\n", "startSec": 32.5, "num": 1 },
+                { "name": "Memory", "startSec": 64, "num": -1 },
+                { "name": "Early", "start_sec": -0.01, "num": 0 }
+            ]
+        }));
+        let beats = HashMap::from([(tracks[0].path.clone(), 0.1234)]);
+        export_library_playlist(
+            out.to_string_lossy().into(), "rekordbox".into(), tracks.clone(), None, Some(true), Some(cues.unwrap()), Some(beats),
+        )
+        .await
+        .unwrap();
+        let xml = std::fs::read_to_string(&out).unwrap();
+        let name = "Drop &lt;&quot;A&quot; &amp; 'B'&gt; ";
+        let marks = format!(
+            concat!(
+                "one.mp3\">\n",
+                "      <TEMPO Inizio=\"0.123\" Bpm=\"127.52\" Metro=\"4/4\" Battito=\"1\"/>\n",
+                "      <POSITION_MARK Name=\"{0}\" Type=\"0\" Start=\"32.500\" Num=\"1\"/>\n",
+                "      <POSITION_MARK Name=\"{0}\" Type=\"0\" Start=\"32.500\" Num=\"-1\"/>\n",
+                "      <POSITION_MARK Name=\"Memory\" Type=\"0\" Start=\"64.000\" Num=\"-1\"/>\n",
+                "      <POSITION_MARK Name=\"Early\" Type=\"0\" Start=\"0.000\" Num=\"0\"/>\n",
+                "      <POSITION_MARK Name=\"Early\" Type=\"0\" Start=\"0.000\" Num=\"-1\"/>\n",
+                "    </TRACK>\n",
+            ),
+            name
+        );
+        assert!(xml.contains(&marks), "{xml}");
+        // The second file does not exist, so its first beat cannot be measured
+        assert!(xml.contains("two.mp3\"/>\n"), "{xml}");
+        assert_eq!(xml.matches("<TEMPO").count(), 1);
+        assert_eq!(xml.matches("<TRACK ").count(), 4);
+        assert_eq!(xml.matches("</TRACK>").count(), 1);
+    }
+
+    #[test]
+    fn rekordbox_without_extras_has_plain_tracks() {
+        let tracks = [track(r"C:\Music\one.mp3", "One")];
+        let xml = rekordbox_xml(&tracks, "Set", &RekordboxExtras::default());
+        assert!(xml.contains("one.mp3\"/>\n") && !xml.contains("<TEMPO") && !xml.contains("<POSITION_MARK"));
+    }
+
+    #[tokio::test]
     async fn exports_keep_the_given_order_and_the_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let tracks = vec![track(r"C:\Music\zulu ż.mp3", "Zulu"), track(r"C:\Music\alpha.mp3", "Alpha\nx")];
         let xml_path = dir.path().join("Friday & Set.xml");
-        let n = export_library_playlist(xml_path.to_string_lossy().into(), "rekordbox".into(), tracks.clone(), None).await;
+        let n = export_library_playlist(xml_path.to_string_lossy().into(), "rekordbox".into(), tracks.clone(), None, None, None, None).await;
         assert_eq!(n, Ok(2));
         let xml = std::fs::read_to_string(&xml_path).unwrap();
         assert!(xml.contains("<NODE Name=\"Friday &amp; Set\" Type=\"1\""));
@@ -144,7 +278,7 @@ pub mod tests {
 
         for format in ["m3u8", "serato", "traktor"] {
             let list = dir.path().join(format!("{format}.m3u8"));
-            export_library_playlist(list.to_string_lossy().into(), format.into(), tracks.clone(), None).await.unwrap();
+            export_library_playlist(list.to_string_lossy().into(), format.into(), tracks.clone(), None, None, None, None).await.unwrap();
             let text = std::fs::read_to_string(&list).unwrap();
             assert_eq!(
                 text,
