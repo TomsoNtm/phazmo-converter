@@ -161,4 +161,63 @@ class UrlResolverTest {
             AppPrefs.buildYtDlpOutputTemplate("{title}"),
         )
     }
+
+    private fun embedPage(entity: String) =
+        """<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":$entity}}}}}</script></body></html>"""
+
+    @Test
+    fun readsTheSongsOfASpotifyList() {
+        val nbsp = '\u00a0'
+        val page = embedPage(
+            """{"type":"playlist","name":"Road trip","subtitle":"Spotify","trackList":[
+              {"uri":"spotify:track:aaa","title":"BbY WOW","subtitle":"KAROL G,${nbsp}Judeline","duration":225834},
+              {"uri":"spotify:episode:eee","title":"A podcast","subtitle":"Somebody","duration":1000},
+              {"uri":"spotify:track:bbb","title":"The Chain","subtitle":"Fleetwood Mac","duration":0},
+              {"uri":"spotify:track:aaa","title":"BbY WOW","subtitle":"KAROL G","duration":225834},
+              {"uri":"spotify:track:ccc","title":"","subtitle":"Nobody"}]}""",
+        )
+        val list = UrlResolver.parseSpotifyEmbed(page)!!
+        assertEquals("Road trip", list.name)
+        assertEquals(5, list.listedCount)
+        assertEquals(
+            listOf(
+                SpotifyEntry("aaa", CatalogTrack("KAROL G, Judeline - BbY WOW", "KAROL G, Judeline", "BbY WOW", 225.834)),
+                SpotifyEntry("bbb", CatalogTrack("Fleetwood Mac - The Chain", "Fleetwood Mac", "The Chain", null)),
+            ),
+            list.entries,
+        )
+        assertFalse(list.isCut)
+    }
+
+    @Test
+    fun knowsAPageWithoutAList() {
+        assertNull(UrlResolver.parseSpotifyEmbed("<html></html>"))
+        assertNull(UrlResolver.parseSpotifyEmbed(embedPage("""{"type":"track","name":"One song"}""")))
+        assertNull(UrlResolver.parseSpotifyEmbed(embedPage("null")))
+        assertEquals(emptyList<SpotifyEntry>(), UrlResolver.parseSpotifyEmbed(embedPage("""{"trackList":[]}"""))!!.entries)
+    }
+
+    @Test
+    fun readsTheFullLengthOfASpotifyList() {
+        assertEquals(200, UrlResolver.parseSpotifySongCount("""<meta name="music:song_count" content="200"/>"""))
+        assertEquals(
+            118,
+            UrlResolver.parseSpotifySongCount("""<meta property="og:description" content="Pitbull · Album · 2012 · 118 songs"/>"""),
+        )
+        assertNull(UrlResolver.parseSpotifySongCount("""<meta property="og:description" content="The hottest 50."/>"""))
+    }
+
+    @Test
+    fun knowsWhichSpotifyLinksAreLists() {
+        assertEquals("playlist" to "37i9dQ", UrlResolver.spotifyCollectionRef("https://open.spotify.com/playlist/37i9dQ?si=1"))
+        assertEquals("album" to "4aaw", UrlResolver.spotifyCollectionRef("https://open.spotify.com/intl-pl/album/4aaw"))
+        assertEquals("playlist" to "abc", UrlResolver.spotifyCollectionRef("https://open.spotify.com/user/someone/playlist/abc"))
+        for (url in listOf(
+            "https://open.spotify.com/track/abc",
+            "https://open.spotify.com/artist/abc",
+            "https://open.spotify.com/show/abc",
+            "https://music.apple.com/pl/album/xyz/123",
+            "https://youtube.com/playlist?list=abc",
+        )) assertNull(url, UrlResolver.spotifyCollectionRef(url))
+    }
 }

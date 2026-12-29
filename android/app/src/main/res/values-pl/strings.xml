@@ -27,6 +27,12 @@
     <string name="btn_clear">Wyczyść</string>
     <string name="btn_cancel">Anuluj</string>
     <string name="btn_listen">Odsłuchaj</string>
+    <string name="btn_resume">Wznów</string>
+    <string name="btn_resume_all">Wznów wszystko</string>
+    <string name="cd_play_pause">Odtwórz lub wstrzymaj</string>
+    <string name="cd_previous">Poprzedni utwór</string>
+    <string name="cd_next">Następny utwór</string>
+    <string name="cd_close_player">Zamknij odtwarzacz</string>
     <string name="empty_title">Wklej link albo Udostępnij → Phazmo</string>
     <string name="empty_subtitle">Spotify · SoundCloud · YouTube · 1000+ stron</string>
 
@@ -80,7 +86,22 @@
     <string name="stage_done">Gotowe</string>
     <string name="stage_cancelled">Anulowano</string>
     <string name="stage_error">Błąd</string>
-    <string name="error_collection_link">Linki do playlist i albumów nie są jeszcze obsługiwane na Androidzie. Udostępnij pojedynczy utwór.</string>
+    <string name="stage_paused">Wstrzymano</string>
+    <string name="stage_waiting_network">Czekam na sieć…</string>
+    <string name="stage_reading_list">Czytam listę utworów…</string>
+    <string name="stage_matching_item">Dopasowywanie %1$d z %2$d…</string>
+    <string name="stage_downloading_item">Pobieranie %1$d z %2$d</string>
+    <string name="paused_time_limit">Wyczerpał się dzienny limit Androida na pracę w tle. Otwórz Phazmo i wybierz Wznów wszystko.</string>
+    <string name="paused_no_network">Brak połączenia. Gdy wróci sieć, wybierz Wznów wszystko.</string>
+    <string name="paused_not_allowed">Android nie pozwolił uruchomić pobierania w tle. Otwórz Phazmo i wybierz Wznów wszystko.</string>
+    <string name="paused_interrupted">Phazmo zostało zamknięte przed końcem pobierania.</string>
+    <string name="notif_paused_title">Pobieranie wstrzymane</string>
+    <string name="saved_not_found">Bez pewnego dopasowania: %1$d</string>
+    <string name="list_cut">Odczytano tylko pierwsze %1$d utworów z %2$d</string>
+    <string name="list_maybe_cut">Odczytano tylko pierwsze %1$d utworów, lista może być dłuższa</string>
+    <string name="error_collection_empty">Ta lista Spotify nie ma utworów do pobrania</string>
+    <string name="error_collection_no_match">Żadnego utworu z tej listy nie udało się pewnie dopasować na YouTube</string>
+    <string name="error_collection_link">Tego rodzaju linku nie da się jeszcze pobrać na Androidzie. Udostępnij pojedynczy utwór albo album lub playlistę ze Spotify.</string>
     <string name="saved_single">Zapisano: %1$s</string>
     <string name="saved_multiple">Zapisano %1$d plików</string>
     <string name="ytdlp_updated">yt-dlp zaktualizowany</string>
@@ -119,7 +140,6 @@
     <string name="error_unavailable">Ten utwór usunięto lub jest niedostępny</string>
     <string name="error_unsupported">Ten link nie jest obsługiwany</string>
     <string name="error_outdated">Silnik nie odczytał tej strony. Pomóc może aktualizacja.</string>
-    <string name="error_time_limit">Android zatrzymał pobieranie po dziennym limicie czasu. Otwórz Phazmo i wybierz Ponów.</string>
 
     <!-- Receive from PC (Beam) -->
     <string name="beam_title">Odbierz z PC</string>

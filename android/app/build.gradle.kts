@@ -3,6 +3,15 @@ plugins {
   alias(libs.plugins.compose.compiler)
 }
 
+// The release key comes from the environment. Without it the debug key signs, so a local build still works.
+val releaseSigningVars = listOf("RELEASE_STORE_FILE", "RELEASE_STORE_PASSWORD", "RELEASE_KEY_ALIAS", "RELEASE_KEY_PASSWORD")
+val releaseSigningValues = releaseSigningVars.map { providers.environmentVariable(it).orNull?.takeIf(String::isNotBlank) }
+val hasReleaseKey = releaseSigningValues.all { it != null }
+if (!hasReleaseKey && releaseSigningValues.any { it != null }) {
+  val missing = releaseSigningVars.filterIndexed { index, _ -> releaseSigningValues[index] == null }
+  logger.warn("Release signing is incomplete (missing ${missing.joinToString()}), signing with the debug key")
+}
+
 android {
   namespace = "com.ghostrip.downloader"
   compileSdk = 35
@@ -17,6 +26,8 @@ android {
 
   splits {
     abi {
+      // Only the arm64-v8a APK is published: 55.4 MB (release with R8, v0.6.5). The universal one is 200.8 MB
+      // because it also carries x86 and x86_64; it stays for x86 emulators, which the other two cannot run on.
       isEnable = true
       reset()
       include("arm64-v8a", "armeabi-v7a")
@@ -24,11 +35,25 @@ android {
     }
   }
 
+  signingConfigs {
+    if (hasReleaseKey) {
+      create("release") {
+        val (store, storeSecret, alias, keySecret) = releaseSigningValues.map { it!! }
+        storeFile = rootProject.file(store)
+        storePassword = storeSecret
+        keyAlias = alias
+        keyPassword = keySecret
+      }
+    }
+  }
+
   buildTypes {
     release {
-      // Signed with debug keystore for direct sideloading; non-debuggable so ART runs at full 60/120fps speed
-      signingConfig = signingConfigs.getByName("debug")
-      isMinifyEnabled = false
+      // The debug key is the fallback for direct sideloading; non-debuggable so ART runs at full 60/120fps speed
+      signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
 

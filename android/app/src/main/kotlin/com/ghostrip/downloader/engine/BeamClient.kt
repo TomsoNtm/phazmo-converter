@@ -11,6 +11,9 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 data class BeamAddress(val host: String, val port: Int, val pin: String?) {
     val url: String get() = "http://$host:$port/" + if (pin != null) "?token=$pin" else ""
@@ -28,6 +31,35 @@ class BeamPinException : IOException("Wrong PIN")
 class NotBeamException : IOException("This is not a Phazmo Beam address")
 
 class BeamHttpException(val code: Int) : IOException("HTTP $code")
+
+/**
+ * Stops one Beam transfer at once. Closing the socket ends a connect or read that would otherwise sit there until
+ * its timeout. [cancel] may be called from any thread, and a signal cannot be used again afterwards.
+ */
+class BeamCancelSignal {
+    private val cancelled = CountDownLatch(1)
+    private val socket = AtomicReference<Socket?>()
+
+    val isCancelled: Boolean get() = cancelled.count == 0L
+
+    fun cancel() {
+        cancelled.countDown()
+        socket.getAndSet(null)?.let { runCatching { it.close() } }
+    }
+
+    internal fun attach(active: Socket) {
+        socket.set(active)
+        // Cancelled in the meantime, and cancel() may not have seen this socket
+        if (isCancelled) cancel()
+    }
+
+    internal fun detach(finished: Socket) {
+        socket.compareAndSet(finished, null)
+    }
+
+    /** Waits between two tries; true when the wait ended because of [cancel]. */
+    internal fun pause(millis: Long): Boolean = cancelled.await(millis, TimeUnit.MILLISECONDS)
+}
 
 /**
  * Receives files from Phazmo Beam on the PC. Beam speaks plain HTTP, so this talks over a socket and only to
@@ -70,8 +102,8 @@ object BeamClient {
         return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
     }
 
-    fun fetchManifest(address: BeamAddress): List<BeamFile> =
-        request(address, "/api/manifest?token=${address.pin.orEmpty()}").use { response ->
+    fun fetchManifest(address: BeamAddress, signal: BeamCancelSignal = BeamCancelSignal()): List<BeamFile> =
+        request(address, "/api/manifest?token=${address.pin.orEmpty()}", signal).use { response ->
             if (response.code != 200) throw BeamHttpException(response.code)
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(16 * 1024)
@@ -130,8 +162,10 @@ object BeamClient {
         dest: File,
         retryPauseMs: Long = 1_000L,
         isCancelled: () -> Boolean,
+        signal: BeamCancelSignal = BeamCancelSignal(),
         onBytes: (Long) -> Unit,
     ) {
+        fun stopped() = signal.isCancelled || isCancelled()
         dest.delete()
         var knownTotal = -1L
         var etag: String? = null
@@ -139,7 +173,7 @@ object BeamClient {
         while (true) {
             try {
                 val have = dest.length()
-                request(address, file.downloadPath, have, etag).use { response ->
+                request(address, file.downloadPath, signal, have, etag).use { response ->
                     val total: Long
                     when (response.code) {
                         200 -> total = response.contentLength.takeIf { it >= 0 } ?: file.sizeBytes
@@ -158,7 +192,7 @@ object BeamClient {
                     }
                     knownTotal = total
                     etag = response.etag
-                    copy(response, dest, append = response.code == 206, total = total, isCancelled = isCancelled, onBytes = onBytes)
+                    copy(response, dest, append = response.code == 206, total = total, isCancelled = ::stopped, onBytes = onBytes)
                 }
                 return
             } catch (e: BeamHttpException) {
@@ -167,8 +201,8 @@ object BeamClient {
                 throw e
             } catch (e: IOException) {
                 val diskFull = YtDlpErrors.classify(e.message.orEmpty()) == ErrorKind.NO_SPACE
-                if (isCancelled() || diskFull || ++tries >= MAX_TRIES) throw e
-                Thread.sleep(retryPauseMs * tries)
+                if (stopped() || diskFull || ++tries >= MAX_TRIES) throw e
+                if (signal.pause(retryPauseMs * tries)) throw e
             }
         }
     }
@@ -206,18 +240,29 @@ object BeamClient {
 
     private class Response(
         private val socket: Socket,
+        private val signal: BeamCancelSignal,
         val code: Int,
         val contentLength: Long,
         val contentRange: String?,
         val etag: String?,
         val body: InputStream,
     ) : Closeable {
-        override fun close() = socket.close()
+        override fun close() {
+            signal.detach(socket)
+            socket.close()
+        }
     }
 
-    private fun request(address: BeamAddress, path: String, offset: Long = 0L, etag: String? = null): Response {
+    private fun request(
+        address: BeamAddress,
+        path: String,
+        signal: BeamCancelSignal,
+        offset: Long = 0L,
+        etag: String? = null,
+    ): Response {
         val socket = Socket()
         try {
+            signal.attach(socket)
             socket.connect(InetSocketAddress(address.host, address.port), CONNECT_TIMEOUT_MS)
             socket.soTimeout = READ_TIMEOUT_MS
             val head = buildString {
@@ -240,6 +285,7 @@ object BeamClient {
             if ("transfer-encoding" in headers) throw NotBeamException()
             return Response(
                 socket = socket,
+                signal = signal,
                 code = code,
                 contentLength = headers["content-length"]?.toLongOrNull() ?: -1L,
                 contentRange = headers["content-range"],
@@ -247,6 +293,7 @@ object BeamClient {
                 body = body,
             )
         } catch (e: Throwable) {
+            signal.detach(socket)
             socket.close()
             throw e
         }

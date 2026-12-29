@@ -141,21 +141,29 @@ fun MainScreen(
         onDispose { player.stop() }
     }
 
-    fun openAudio(uri: Uri, mimeType: String?) {
-        val label = state.libraryTracks.firstOrNull { it.uri == uri }?.displayName?.substringBeforeLast('.')
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')
-            ?: "Audio"
-        player.play(uri, label) {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mimeType ?: "audio/*")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            runCatching {
-                context.startActivity(Intent.createChooser(intent, context.getString(R.string.chooser_listen)))
-            }.onFailure {
-                Toast.makeText(context, context.getString(R.string.no_audio_player), Toast.LENGTH_SHORT).show()
-            }
+    fun openInOtherApp(item: PlayerItem) {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(item.uri, item.mimeType ?: "audio/*")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        runCatching {
+            context.startActivity(Intent.createChooser(intent, context.getString(R.string.chooser_listen)))
+        }.onFailure {
+            Toast.makeText(context, context.getString(R.string.no_audio_player), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openAudio(uri: Uri, mimeType: String?) {
+        // A track of the library is followed by the ones below it, any other file plays on its own
+        val index = state.libraryTracks.indexOfFirst { it.uri == uri }
+        val queue = if (index >= 0) {
+            val items = state.libraryTracks.map { PlayerItem(it.uri, it.displayName.substringBeforeLast('.'), it.mimeType) }
+            PlayQueue(items, index)
+        } else {
+            val label = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Audio"
+            PlayQueue(listOf(PlayerItem(uri, label, mimeType)))
+        }
+        player.play(queue, ::openInOtherApp)
     }
 
     Box(
@@ -614,12 +622,27 @@ private fun DownloaderTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     SectionLabel(stringResource(R.string.queue_header, state.jobs.size))
-                    if (state.jobs.any { it.status != JobStatus.RUNNING && it.status != JobStatus.QUEUED }) {
-                        TextButton(
-                            onClick = viewModel::clearFinishedJobs,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text(stringResource(R.string.btn_clear), color = FgMuted, fontSize = 11.sp)
+                    Row {
+                        if (state.jobs.any { it.status == JobStatus.PAUSED }) {
+                            TextButton(
+                                onClick = viewModel::resumeAll,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.btn_resume_all),
+                                    color = AccentOrange,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        if (state.jobs.any { !it.isPending }) {
+                            TextButton(
+                                onClick = viewModel::clearFinishedJobs,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(stringResource(R.string.btn_clear), color = FgMuted, fontSize = 11.sp)
+                            }
                         }
                     }
                 }
@@ -1293,7 +1316,8 @@ private fun DownloadJobCard(
     val context = LocalContext.current
     val isActive = job.isActive
     val statusColor = when (job.status) {
-        JobStatus.RUNNING, JobStatus.QUEUED -> AccentOrange
+        JobStatus.RUNNING, JobStatus.QUEUED, JobStatus.WAITING_NETWORK -> AccentOrange
+        JobStatus.PAUSED -> FgNormal
         JobStatus.DONE -> OkGreen
         JobStatus.ERROR -> DangerRed
         JobStatus.CANCELLED -> FgMuted
@@ -1359,12 +1383,12 @@ private fun DownloadJobCard(
                     text = pctText,
                     color = statusColor,
                     fontSize = 12.sp,
-                    maxLines = 4,
+                    maxLines = 6,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
 
-                if (isActive) {
+                if (job.isPending) {
                     TextButton(onClick = onCancel) {
                         Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 12.sp)
                     }
@@ -1374,10 +1398,11 @@ private fun DownloadJobCard(
                 }
             }
 
-            if (!isActive && (job.canRetry || job.searchQuery != null)) {
+            if (!job.isPending && (job.canRetry || job.searchQuery != null)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (job.canRetry) {
-                        JobTextButton(stringResource(R.string.btn_retry)) { onRetry(false) }
+                        val label = if (job.status == JobStatus.PAUSED) R.string.btn_resume else R.string.btn_retry
+                        JobTextButton(stringResource(label)) { onRetry(false) }
                     }
                     if (job.offersEngineUpdate) {
                         JobTextButton(stringResource(R.string.btn_update_retry)) { onRetry(true) }

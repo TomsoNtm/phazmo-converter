@@ -14,6 +14,8 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class BeamClientTest {
@@ -170,6 +172,76 @@ class BeamClientTest {
             }
             assertEquals(ErrorKind.NETWORK, YtDlpErrors.classify(error.message!!))
             assertEquals(4, requests.size)
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun cancelEndsAReadThatIsWaitingAtOnce() = withStalledServer("HTTP/1.1 200 OK\r\nContent-Length: 1000") { address ->
+        val signal = BeamCancelSignal()
+        val received = CountDownLatch(1)
+        thread { received.await(); Thread.sleep(100); signal.cancel() }
+        val started = System.nanoTime()
+        assertThrows(IOException::class.java) {
+            BeamClient.download(address, BeamFile("a.mp3", 1000, "/file/0"), File(temp.root, "f"), 1, { false }, signal) {
+                received.countDown()
+            }
+        }
+        // The read timeout is 15 s
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
+    }
+
+    @Test(timeout = 10_000)
+    fun cancelEndsAWaitForTheTrackList() = withStalledServer(null) { address ->
+        val signal = BeamCancelSignal()
+        thread { Thread.sleep(200); signal.cancel() }
+        val started = System.nanoTime()
+        assertThrows(IOException::class.java) { BeamClient.fetchManifest(address, signal) }
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
+    }
+
+    @Test(timeout = 10_000)
+    fun cancelEndsThePauseBetweenTwoTries() {
+        withServer({ Answer("HTTP/1.1 200 OK\r\nContent-Length: 10", ByteArray(3)) }) { address, requests ->
+            val signal = BeamCancelSignal()
+            thread { while (requests.isEmpty()) Thread.sleep(10); Thread.sleep(200); signal.cancel() }
+            assertThrows(IOException::class.java) {
+                BeamClient.download(address, BeamFile("a.mp3", 10, "/file/0"), File(temp.root, "g"), 60_000, { false }, signal) {}
+            }
+            assertEquals(1, requests.size)
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun aSignalCancelledBeforehandNeverConnects() {
+        withServer({ Answer("HTTP/1.1 200 OK\r\nContent-Length: 0", ByteArray(0)) }) { address, requests ->
+            val signal = BeamCancelSignal().apply { cancel() }
+            assertThrows(IOException::class.java) { BeamClient.fetchManifest(address, signal) }
+            assertEquals(0, requests.size)
+        }
+    }
+
+    /** Takes one request, sends [head] with a few bytes of the body (nothing when null) and then stays silent. */
+    private fun withStalledServer(head: String?, block: (BeamAddress) -> Unit) {
+        val done = CountDownLatch(1)
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
+            thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use {
+                        val reader = it.getInputStream().bufferedReader()
+                        while (!reader.readLine().isNullOrEmpty()) Unit
+                        if (head != null) {
+                            it.getOutputStream().write("$head\r\n\r\n".toByteArray() + ByteArray(100))
+                            it.getOutputStream().flush()
+                        }
+                        done.await()
+                    }
+                }
+            }
+            try {
+                block(BeamAddress("127.0.0.1", server.localPort, "123456"))
+            } finally {
+                done.countDown()
+            }
         }
     }
 
