@@ -1,10 +1,11 @@
 //! Songs behind Apple Music, Deezer and Tidal links, and the details that yt-dlp leaves out of Bandcamp albums.
 
-use super::ytdlp::catalog_track;
+use super::ytdlp::{catalog_track, contains_name, split_artists, strip_diacritics_lower};
 use crate::models::{ResolveResult, TrackInfo};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -13,13 +14,13 @@ const ONLY_SONGS: &str =
 const NOT_FOUND: &str = "This song was not found. Check that the link is public.";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Service {
+pub(super) enum Service {
     Apple,
     Deezer,
     Tidal,
 }
 
-fn service_of(link: &str) -> Option<Service> {
+pub(super) fn service_of(link: &str) -> Option<Service> {
     let host = url::Url::parse(link.trim()).ok()?.host_str()?.to_lowercase();
     [("music.apple.com", Service::Apple), ("deezer.com", Service::Deezer), ("tidal.com", Service::Tidal)]
         .into_iter()
@@ -32,7 +33,7 @@ pub fn is_link(link: &str) -> bool {
 }
 
 /// Number of the song in a link. `None` for albums, playlists and shortened links.
-fn song_id(service: Service, link: &str) -> Option<String> {
+pub(super) fn song_id(service: Service, link: &str) -> Option<String> {
     let link = url::Url::parse(link.trim()).ok()?;
     let segments: Vec<&str> = link.path_segments()?.filter(|s| !s.is_empty()).collect();
     let after = |name: &str| segments.iter().position(|s| *s == name).map(|i| &segments[i + 1..]).unwrap_or_default();
@@ -85,6 +86,72 @@ pub async fn resolve(http: &Client, link: &str) -> Result<ResolveResult, String>
         duplicate_count: 0,
         missing_count: 0,
     })
+}
+
+/// Album of a song. Services that do not name one repeat the title, which says nothing.
+pub fn album_of(track: &TrackInfo) -> Option<&str> {
+    track.album.as_deref().map(str::trim).filter(|a| !a.is_empty() && *a != track.title.trim())
+}
+
+/// Last names, as they end the artist "Ludwig van Beethoven" but not "Bach Collegium Japan".
+const COMPOSERS: &[&str] = &[
+    "albinoni", "bach", "bartok", "beethoven", "berlioz", "bizet", "brahms", "britten", "bruckner", "chopin", "copland", "corelli",
+    "couperin", "debussy", "dvorak", "elgar", "faure", "franck", "gershwin", "gorecki", "grieg", "handel", "haydn", "holst", "janacek",
+    "korsakov", "liszt", "lutoslawski", "mahler", "mendelssohn", "messiaen", "moniuszko", "monteverdi", "mozart", "mussorgsky",
+    "pachelbel", "paganini", "part", "penderecki", "prokofiev", "puccini", "purcell", "rachmaninoff", "rachmaninov", "rameau", "ravel",
+    "rossini", "saens", "satie", "scarlatti", "schoenberg", "schubert", "schumann", "scriabin", "shostakovich", "sibelius", "smetana",
+    "strauss", "stravinsky", "szymanowski", "tchaikovsky", "telemann", "verdi", "vivaldi", "wagner", "wieniawski",
+];
+
+/// Soloists, conductors and orchestras of a classical piece, in the spelling of `split_artists`. None for other
+/// music, and when only one name is known: it may be the composer as well as the player.
+pub(super) fn classical_performers(artist: &str, title: &str) -> Option<Vec<String>> {
+    static PIECE_RE: OnceLock<Regex> = OnceLock::new();
+    // A catalogue number, or the name of a form. "K." and "D." need their dot: "D12" plays other music.
+    let re = PIECE_RE.get_or_init(|| {
+        Regex::new(r"\b(?i:op)\. ?\d|\b(?i:bwv|kv|hob|rv)\b\.? ?[\dIVX]|\b[KD]\. ?\d|(?i:\b(concerto|symphony|sonata)\b)").unwrap()
+    });
+    let mut names = split_artists(artist);
+    if names.len() < 2 || !re.is_match(title) {
+        return None;
+    }
+    names.retain(|name| !name.split(' ').next_back().is_some_and(|last| COMPOSERS.contains(&last)));
+    (!names.is_empty()).then_some(names)
+}
+
+/// Words of a title without guests and the year of a remaster.
+fn title_words(title: &str) -> Vec<String> {
+    static GUESTS_RE: OnceLock<Regex> = OnceLock::new();
+    let guests = GUESTS_RE.get_or_init(|| Regex::new(r"(?i)\b(feat|ft|featuring)\b\.?[^)\]]*|[(\[]with [^)\]]*").unwrap());
+    let title = strip_diacritics_lower(&guests.replace_all(title, " "));
+    let is_remaster = title.contains("remaster");
+    let is_year = |w: &str| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit());
+    let mut words: Vec<String> = title
+        .split(' ')
+        .filter(|w| !w.is_empty() && !w.starts_with("remaster") && !(is_remaster && is_year(w)))
+        .map(str::to_string)
+        .collect();
+    words.sort();
+    words
+}
+
+/// A song as two services describe it.
+pub(super) struct Song<'a> {
+    pub artist: &'a str,
+    pub title: &'a str,
+    pub seconds: f64,
+}
+
+/// Strict, because a sample of the wrong song would condemn the right recording: the same words in the title (so
+/// also the same version), a common artist and a length that differs by 3 s at most.
+pub(super) fn is_same_song(wanted: &Song, found: &Song) -> bool {
+    let words = title_words(wanted.title);
+    let found_artist = strip_diacritics_lower(found.artist);
+    let names = classical_performers(wanted.artist, wanted.title).unwrap_or_else(|| split_artists(wanted.artist));
+    (wanted.seconds - found.seconds).abs() <= 3.0
+        && !words.is_empty()
+        && words == title_words(found.title)
+        && names.iter().any(|name| contains_name(&found_artist, name))
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -221,6 +288,44 @@ mod tests {
             assert_eq!(id(link).as_deref(), want, "{link}");
         }
         assert!(!is_link("https://nottidal.com/track/1") && !is_link("https://open.spotify.com/track/1"));
+    }
+
+    #[test]
+    fn classical_pieces_and_their_musicians() {
+        let of = |artist: &str, title: &str| classical_performers(artist, title).unwrap_or_default().join("|");
+        assert_eq!(of("Johann Sebastian Bach, Glenn Gould", "Goldberg Variations, BWV 988: Aria"), "glenn gould");
+        assert_eq!(of("Ludwig van Beethoven, Berliner Philharmoniker, Herbert von Karajan", "Symphony No. 5"), "berliner philharmoniker|herbert von karajan");
+        assert_eq!(of("Bach Collegium Japan, Masaaki Suzuki", "Mass in B Minor, BWV 232: Kyrie"), "bach collegium japan|masaaki suzuki");
+        for title in ["Nocturne, Op. 9 No. 2", "Requiem, K. 626", "Requiem KV 626", "String Quartet, Hob. III:77", "Impromptu, D. 899", "Winter, RV 297"] {
+            assert_eq!(of("Frédéric Chopin; Maria João Pires", title), "maria joao pires", "{title}");
+        }
+        // One name, only composers, and other music
+        for (artist, title) in [("Glenn Gould", "Aria, BWV 988"), ("Mozart, Salieri", "Get Lucky"), ("D12, Eminem", "D12 World"), ("A, B", "Drop. 5"), ("Eminem, D12", "My Band")] {
+            assert_eq!(of(artist, title), "", "{title}");
+        }
+    }
+
+    #[test]
+    fn only_the_same_version_is_the_same_song() {
+        let same = |title: &str, artist: &str, seconds: f64| {
+            is_same_song(&Song { artist: "Daft Punk, Pharrell Williams", title: "Get Lucky (feat. Pharrell Williams)", seconds: 369.0 }, &Song { artist, title, seconds })
+        };
+        assert!(same("Get Lucky", "Daft Punk", 370.6) && same("Get Lucky - 2023 Remaster", "Pharrell Williams & Daft Punk", 367.0));
+        assert!(same("Get Lucky [feat. Nile Rodgers]", "Daft Punk", 369.0));
+        assert!(!same("Get Lucky (Radio Edit - feat. Pharrell Williams)", "Daft Punk", 369.0));
+        assert!(!same("Get Lucky", "Daft Punk", 373.0) && !same("Get Lucky", "Piano Covers", 369.0) && !same("Get Lucky (Live)", "Daft Punk", 369.0));
+        let sonata = |artist: &str| {
+            let wanted = Song { artist: "Mozart, Mitsuko Uchida", title: "Piano Sonata, K. 545", seconds: 180.0 };
+            is_same_song(&wanted, &Song { artist, title: "Piano Sonata, K. 545", seconds: 180.0 })
+        };
+        assert!(sonata("Mitsuko Uchida") && !sonata("Mozart") && !sonata("Lang Lang"));
+    }
+
+    #[test]
+    fn a_repeated_title_is_not_an_album() {
+        let track = TrackInfo { album: Some("Discovery".into()), ..catalog_track("a", "Aerodynamic", "Daft Punk", 0) };
+        assert_eq!(album_of(&track), Some("Discovery"));
+        assert_eq!(album_of(&catalog_track("a", "Aerodynamic", "Daft Punk", 0)), None);
     }
 
     #[test]

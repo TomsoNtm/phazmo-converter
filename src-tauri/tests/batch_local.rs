@@ -87,6 +87,25 @@ async fn a_track_that_panics_is_reported_and_leaves_nothing_behind() {
     assert_eq!(comment, "https://example.com/song");
 }
 
+/// Conversion and beat detection take their processor slots one after the other, also when all tracks want both.
+#[tokio::test(flavor = "multi_thread")]
+async fn wav_files_with_markers_do_not_block_each_other() {
+    let Some((dir, input)) = setup(8).await else { return };
+    let out = dir.path().join("out");
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    let mut req = request(&input, &out, &names);
+    (req.format, req.embed_wav_markers, req.encoding_speed) =
+        (sounddrop_lib::models::AudioFormat::Wav, true, sounddrop_lib::models::EncodingSpeed::Eco);
+    let done = Arc::new(Mutex::new(0));
+    let count = done.clone();
+    let batch = run(req, vec![], move |ev| {
+        assert_ne!(ev.stage, "error", "{:?}", ev.error);
+        *count.lock().unwrap() += usize::from(ev.stage == "done");
+    });
+    tokio::time::timeout(Duration::from_secs(60), batch).await.expect("nobody waits forever");
+    assert_eq!((*done.lock().unwrap(), files_in(&out).len()), (names.len(), names.len()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_stops_a_running_conversion_at_once() {
     let Some((dir, input)) = setup(1800).await else { return };
