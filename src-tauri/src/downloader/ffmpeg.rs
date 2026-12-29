@@ -305,6 +305,11 @@ pub fn build_audio_filters(
     let end = explicit_end.unwrap_or_else(|| total_duration_sec.max(start + 1.0));
     let clip_len = (end - start).max(MIN_CLIP_SEC);
 
+    // Before the fades: after them it would turn the quiet ends up again. `dual_mono` keeps mono files from
+    // coming out 3 LU quieter than stereo ones on two speakers.
+    if normalize_audio {
+        filters.push("loudnorm=I=-14:TP=-1.5:LRA=11:dual_mono=true".to_string());
+    }
     if let Some(fi) = fade_in_sec {
         if fi > 0.05 {
             let d = if has_known_end {
@@ -322,15 +327,87 @@ pub fn build_audio_filters(
             filters.push(format!("afade=t=out:st={:.3}:d={:.3}", st, d));
         }
     }
-    if normalize_audio {
-        filters.push("loudnorm=I=-14:TP=-1.5:LRA=11".to_string());
-    }
 
     if filters.is_empty() {
         None
     } else {
         Some(filters.join(","))
     }
+}
+
+/// A cut-off download converts without an error, only shorter. Missing more than this is a failure.
+fn allowed_gap_sec(expected: f64) -> f64 {
+    (expected * 0.02).max(3.0)
+}
+
+/// What FFmpeg says about the file it reads (`-loglevel level+info`).
+#[derive(Debug, Default, PartialEq)]
+struct InputReport {
+    duration_sec: Option<f64>,
+    /// Guessed from the bitrate: the file itself says nothing.
+    is_guess: bool,
+    has_video: bool,
+}
+
+fn read_input_report(log: &str) -> InputReport {
+    let mut report = InputReport::default();
+    for line in log.lines() {
+        report.is_guess |= line.contains("[warning] Estimating duration from bitrate");
+        let Some((_, text)) = line.split_once("[info] ") else { continue };
+        let text = text.trim_start();
+        if text.starts_with("Stream mapping:") || text.starts_with("Output #0") {
+            break;
+        }
+        if let Some(clock) = text.strip_prefix("Duration: ") {
+            let clock = clock.split(',').next().unwrap_or_default();
+            report.duration_sec =
+                clock.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|v| sum * 60.0 + v));
+        } else if text.starts_with("Stream #0:") && text.contains(": Video:") && !text.contains("(attached pic)") {
+            report.has_video = true;
+        }
+    }
+    report
+}
+
+/// Length of the written audio, from the last `-progress` report.
+fn output_seconds(progress: &str) -> Option<f64> {
+    let value = progress.lines().rev().find_map(|line| line.strip_prefix("out_time_us="))?;
+    value.trim().parse::<i64>().ok().map(|us| us.max(0) as f64 / 1_000_000.0)
+}
+
+/// How much audio should come out, when that can be known.
+fn expected_seconds(input: &InputReport, source_sec: f64, start: Option<f64>, end: Option<f64>) -> Option<f64> {
+    // The sound of a video may end before its picture
+    if source_sec <= 0.0 || input.has_video {
+        return None;
+    }
+    // The length in the file's header counts, not `source_sec`: the upload matched to a song of a catalog is
+    // often shorter than the song
+    let length = match input.duration_sec? {
+        guess if input.is_guess => {
+            // Without a header only `source_sec` can tell. A guess that agrees with it is left alone: then the
+            // guess is what may be wrong (VBR)
+            if (guess - source_sec).abs() <= allowed_gap_sec(source_sec) {
+                return None;
+            }
+            source_sec
+        }
+        declared => declared,
+    };
+    let to = end.map_or(length, |end| end.min(length));
+    Some(to - start.unwrap_or(0.0)).filter(|sec| *sec > 0.0)
+}
+
+/// The error messages of a `level+info` log, without the level mark.
+fn error_text(log: &str) -> String {
+    let lines: Vec<String> = log
+        .lines()
+        .filter_map(|line| {
+            let mark = ["[error] ", "[fatal] ", "[panic] "].into_iter().find(|mark| line.contains(mark))?;
+            Some(line.replacen(mark, "", 1))
+        })
+        .collect();
+    lines.join("\n").trim().to_string()
 }
 
 /// Remux or transcode audio file into the requested Spotify-ready output format,
@@ -353,7 +430,9 @@ pub async fn process_audio(
     ff_threads: u8,
 ) -> Result<(), FfmpegError> {
     let mut cmd = background_ffmpeg(ffmpeg_path);
-    cmd.args(["-y", "-loglevel", "error", "-threads", &ff_threads.clamp(1, 4).to_string()]);
+    // The log tells how long the source says it is, the progress how much came out
+    cmd.args(["-y", "-loglevel", "level+info", "-nostats", "-progress", "pipe:1"]);
+    cmd.args(["-threads", &ff_threads.clamp(1, 4).to_string()]);
 
     let (start_val, end_val) = effective_trim(trim_start_sec, trim_end_sec);
     let is_trimmed = start_val.is_some() || end_val.is_some();
@@ -433,13 +512,23 @@ pub async fn process_audio(
     cmd.arg(output_path);
 
     let out = cmd.output().await?;
+    let log = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(FfmpegError::ProcessFailed(if stderr.is_empty() {
+        let errors = error_text(&log);
+        return Err(FfmpegError::ProcessFailed(if errors.is_empty() {
             format!("Exit code: {:?}", out.status.code())
         } else {
-            stderr
+            errors
         }));
+    }
+    let expected = expected_seconds(&read_input_report(&log), total_duration_sec, start_val, end_val);
+    if let Some((got, expected)) = output_seconds(&String::from_utf8_lossy(&out.stdout)).zip(expected) {
+        if expected - got > allowed_gap_sec(expected) {
+            // "incomplete" is what makes the queue try the download again
+            return Err(FfmpegError::ProcessFailed(format!(
+                "The audio is incomplete: only {got:.0} of {expected:.0} seconds could be read."
+            )));
+        }
     }
     if *target_format == AudioFormat::Wav {
         plain_wav_header(output_path)?;
@@ -593,6 +682,97 @@ mod tests {
         assert!(f.contains("afade=t=in:st=0:d=2.000"));
         assert!(f.contains("afade=t=out:st=57.000:d=3.000"));
         assert!(f.contains("loudnorm=I=-14:TP=-1.5:LRA=11"));
+    }
+
+    #[test]
+    fn test_loudness_is_set_before_the_fades() {
+        let f = build_audio_filters(None, None, 60.0, Some(2.0), Some(3.0), true).unwrap();
+        assert_eq!(
+            f,
+            "loudnorm=I=-14:TP=-1.5:LRA=11:dual_mono=true,afade=t=in:st=0:d=2.000,afade=t=out:st=57.000:d=3.000"
+        );
+    }
+
+    #[test]
+    fn test_what_ffmpeg_says_about_a_file() {
+        let log = "[in#0 @ 01] [warning] Estimating duration from bitrate, this may be inaccurate\n\
+                   [info] Input #0, mp3, from 'a.mp3':\n\
+                   [info]     comment         : Duration: 09:00:00.00\n\
+                   [info]   Duration: 01:02:03.50, start: 0.000000, bitrate: 64 kb/s\n\
+                   [info]   Stream #0:1: Video: png, rgb24, 64x64 (attached pic)\n\
+                   [info] Stream mapping:\n";
+        assert_eq!(read_input_report(log), InputReport { duration_sec: Some(3723.5), is_guess: true, has_video: false });
+        let log = "[info]   Duration: N/A, bitrate: N/A\n[info]   Stream #0:0[0x1](und): Video: mpeg4, yuv420p\n";
+        assert_eq!(read_input_report(log), InputReport { duration_sec: None, is_guess: false, has_video: true });
+        assert_eq!(output_seconds("out_time_us=1\nprogress=continue\nout_time_us=2500000\n"), Some(2.5));
+        assert_eq!(output_seconds("out_time_us=N/A\n"), None);
+        assert_eq!(
+            error_text("[info] Input #0\n[in#0 @ 01] [error] moov atom not found\n[fatal] Stop\n"),
+            "[in#0 @ 01] moov atom not found\nStop"
+        );
+    }
+
+    #[test]
+    fn test_expected_length() {
+        let file = |duration_sec, is_guess, has_video| InputReport { duration_sec, is_guess, has_video };
+        let header = file(Some(200.0), false, false);
+        assert_eq!(expected_seconds(&header, 230.0, None, None), Some(200.0), "the file counts, not the catalog");
+        assert_eq!(expected_seconds(&header, 200.0, Some(50.0), Some(500.0)), Some(150.0));
+        assert_eq!(expected_seconds(&header, 200.0, Some(300.0), None), None);
+        assert_eq!(expected_seconds(&header, 0.0, None, None), None, "unknown length");
+        assert_eq!(expected_seconds(&file(None, false, false), 200.0, None, None), None);
+        assert_eq!(expected_seconds(&file(Some(200.0), false, true), 200.0, None, None), None);
+        assert_eq!(expected_seconds(&file(Some(100.0), true, false), 200.0, None, None), Some(200.0));
+        assert_eq!(expected_seconds(&file(Some(199.0), true, false), 200.0, None, None), None);
+        assert_eq!((allowed_gap_sec(60.0), allowed_gap_sec(600.0)), (3.0, 12.0));
+    }
+
+    #[tokio::test]
+    async fn test_a_cut_off_download_is_an_error() {
+        let ff = local_ffmpeg_path();
+        let ff = if ff.exists() { ff.to_string_lossy().into_owned() } else { "ffmpeg".into() };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        // Header at the front, as in downloads; without one (`c.mp3`) only the wanted length can tell
+        for (name, args) in [
+            ("a.m4a", &["-c:a", "aac", "-movflags", "+faststart"][..]),
+            ("b.webm", &["-c:a", "libopus"]),
+            ("c.mp3", &["-c:a", "libmp3lame", "-write_xing", "0"]),
+        ] {
+            let made = std::process::Command::new(&ff)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=20"])
+                .args(args)
+                .arg(path(name))
+                .status();
+            if !made.is_ok_and(|s| s.success()) {
+                return;
+            }
+            let whole = std::fs::read(path(name)).unwrap();
+            std::fs::write(path(&format!("cut_{name}")), &whole[..whole.len() / 2]).unwrap();
+        }
+        let convert = |name: String, total: f64, trim: (Option<f64>, Option<f64>), normalize: bool| {
+            let (ff, input, output) = (ff.clone(), path(&name), path("out.flac"));
+            async move {
+                process_audio(
+                    &ff, &input, &output, &StreamCodec::Original, &AudioFormat::Flac, &AudioQuality::Best,
+                    trim.0, trim.1, total, None, None, normalize, 5, 1,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+        };
+        for name in ["a.m4a", "b.webm", "c.mp3"] {
+            convert(name.into(), 20.0, (None, None), true).await.unwrap();
+            let error = convert(format!("cut_{name}"), 20.0, (None, None), false).await.unwrap_err();
+            assert!(error.contains("incomplete"), "{name}: {error}");
+            convert(format!("cut_{name}"), 0.0, (None, None), false).await.unwrap();
+        }
+        // The catalog song is longer than the upload: nothing is missing
+        convert("a.m4a".into(), 40.0, (None, None), false).await.unwrap();
+        convert("a.m4a".into(), 20.0, (Some(5.0), Some(15.0)), false).await.unwrap();
+        // A part before the damage is fine, one behind it is not
+        convert("cut_a.m4a".into(), 20.0, (None, Some(5.0)), false).await.unwrap();
+        assert!(convert("cut_a.m4a".into(), 20.0, (Some(15.0), None), false).await.is_err());
     }
 
     #[test]

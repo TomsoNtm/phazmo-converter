@@ -1,9 +1,12 @@
 use crate::lan;
 use crate::local_media::{parse_range, ByteRange};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex, Semaphore};
@@ -14,6 +17,8 @@ const MAX_WRONG_PINS: u32 = 20;
 const MAX_REQUEST_HEAD: u64 = 16 * 1024;
 /// A phone opens a few at once; anybody in the network can open thousands.
 const MAX_CONNECTIONS: usize = 64;
+/// A phone that takes nothing for this long is gone, and must not keep its connection slot.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,7 +253,7 @@ fn html_escape(s: &str) -> String {
 }
 
 /// `filename*` carries the real name; the plain one is only for clients that do not know it.
-fn content_disposition(name: &str) -> String {
+fn content_disposition(kind: &str, name: &str) -> String {
     let plain: String = name
         .nfkd()
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
@@ -267,7 +272,7 @@ fn content_disposition(name: &str) -> String {
             _ => format!("%{:02X}", b),
         })
         .collect();
-    format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
+    format!("{kind}; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
 }
 
 struct Request {
@@ -276,6 +281,25 @@ struct Request {
     is_head: bool,
     range: Option<String>,
     if_range: Option<String>,
+}
+
+impl Request {
+    fn has(&self, pair: &str) -> bool {
+        self.query.split('&').any(|kv| kv == pair)
+    }
+}
+
+fn audio_type(name: &str) -> &'static str {
+    match crate::path_ext_lower(Path::new(name)).as_str() {
+        "mp3" => "audio/mpeg",
+        "m4a" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "opus" | "ogg" => "audio/ogg",
+        "webm" => "audio/webm",
+        _ => "application/octet-stream",
+    }
 }
 
 async fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -306,6 +330,22 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
     tokio::time::timeout(std::time::Duration::from_secs(5), read).await.ok()?
 }
 
+async fn write_all(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, stream.write_all(bytes))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+/// Stops the transfer, and with it the connection, when Beam is closed.
+async fn until_closed(session: &Session, transfer: impl Future<Output = std::io::Result<()>>) -> std::io::Result<()> {
+    let mut closed = session.shutdown.subscribe();
+    tokio::select! {
+        biased;
+        _ = async { let _ = closed.wait_for(|closed| *closed).await; } => Ok(()),
+        done = transfer => done,
+    }
+}
+
 async fn respond(
     stream: &mut TcpStream,
     request: &Request,
@@ -318,9 +358,9 @@ async fn respond(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
+    write_all(stream, head.as_bytes()).await?;
     if !request.is_head {
-        stream.write_all(body.as_bytes()).await?;
+        write_all(stream, body.as_bytes()).await?;
     }
     stream.shutdown().await
 }
@@ -330,7 +370,6 @@ const TEXT: &str = "text/plain; charset=utf-8";
 
 async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::io::Result<()> {
     let Some(request) = read_request(&mut stream).await else { return Ok(()) };
-    session.connected.store(true, Ordering::Relaxed);
 
     let token = request.query.split('&').find_map(|kv| kv.strip_prefix("token=")).filter(|t| !t.is_empty());
     let denied = match session.check(token) {
@@ -343,6 +382,8 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
     if let Some((status, content_type, body)) = denied {
         return respond(&mut stream, &request, status, content_type, "", &body).await;
     }
+    // Only now is it known that this is the phone, not somebody else in the network
+    session.connected.store(true, Ordering::Relaxed);
 
     if request.path == "/api/manifest" {
         let items: Vec<serde_json::Value> = session
@@ -364,17 +405,20 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
             "files": items,
         })
         .to_string();
-        let cors = "Access-Control-Allow-Origin: *\r\n";
-        return respond(&mut stream, &request, "200 OK", "application/json; charset=utf-8", cors, &body).await;
+        return respond(&mut stream, &request, "200 OK", "application/json; charset=utf-8", "", &body).await;
     }
 
     if let Some(id) = request.path.strip_prefix("/file/") {
         if let Some(idx) = id.parse::<usize>().ok().filter(|i| *i < session.files.len()) {
             if let Ok(file) = tokio::fs::File::open(&session.files[idx].path).await {
-                return send_file(&mut stream, &request, &session, idx, file).await;
+                return until_closed(&session, send_file(&mut stream, &request, &session, idx, file)).await;
             }
         }
         return respond(&mut stream, &request, "404 Not Found", TEXT, "", "File not found").await;
+    }
+
+    if request.path == "/all.zip" {
+        return until_closed(&session, send_zip(&mut stream, &request, &session)).await;
     }
 
     // Default "/" mobile web page (works on Android, iPhone, iPad, any Wi-Fi device!)
@@ -409,12 +453,16 @@ async fn send_file(
             return respond(stream, request, "416 Range Not Satisfiable", TEXT, &header, "").await;
         }
     };
+    // The player on the page: a browser only plays what has an audio type
+    let inline = request.has("inline=1");
+    let filename = &session.files[idx].filename;
+    let (kind, content_type) = if inline { ("inline", audio_type(filename)) } else { ("attachment", "application/octet-stream") };
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\n{content_range}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        content_disposition(&session.files[idx].filename),
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Disposition: {}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\n{content_range}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        content_disposition(kind, filename),
         end - start
     );
-    stream.write_all(head.as_bytes()).await?;
+    write_all(stream, head.as_bytes()).await?;
     if request.is_head {
         return stream.shutdown().await;
     }
@@ -428,17 +476,272 @@ async fn send_file(
         if n == 0 {
             break;
         }
-        stream.write_all(&buffer[..n]).await?;
+        write_all(stream, &buffer[..n]).await?;
         position += n as u64;
-        session.add_sent(idx, start, position, size);
+        // Listening is not saving
+        if !inline {
+            session.add_sent(idx, start, position, size);
+        }
     }
-    if size == 0 {
+    if size == 0 && !inline {
         session.add_sent(idx, 0, 0, 0);
     }
     stream.shutdown().await
 }
 
-const PAGE_STYLE: &str = "body{margin:0;background:#0d0c10;color:#f4f2ef;font-family:system-ui,-apple-system,sans-serif;padding:20px;}h1{font-size:20px;margin:0 0 6px;color:#e78a53;}p{margin:0 0 18px;color:#9a96a0;font-size:13px;}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 14px;margin-bottom:8px;border-radius:12px;background:#16151c;border:1px solid rgba(255,255,255,.08);color:#f4f2ef;text-decoration:none;}.row:active{background:#221d1a;border-color:#e78a53;}.name{font-size:14px;font-weight:600;word-break:break-word;}.sz{font-family:monospace;font-size:12px;color:#e78a53;white-space:nowrap;}form{display:flex;gap:8px;max-width:320px;}input{flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#16151c;color:#f4f2ef;font:600 18px monospace;letter-spacing:4px;}button{padding:12px 20px;border:0;border-radius:12px;background:#e78a53;color:#121116;font-size:15px;font-weight:700;}";
+// The ZIP is made while it is sent. Nothing is compressed (audio does not shrink) and there is no
+// temporary file. Each file is read twice: the checksum goes before the data, because some
+// unpackers on Android refuse stored files that carry it behind.
+
+/// Sizes and places from here on need the 64-bit fields of ZIP64.
+const ZIP64_FROM: u64 = u32::MAX as u64;
+/// UTF-8 names
+const ZIP_FLAGS: u16 = 0x0800;
+
+struct ZipEntry {
+    idx: usize,
+    name: String,
+    size: u64,
+    offset: u64,
+    /// MS-DOS time and date
+    modified: (u16, u16),
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Starts with `u32::MAX`; the checksum is the inverse of the last value.
+fn crc_add(crc: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(crc, |c, b| CRC_TABLE[((c ^ *b as u32) & 0xFF) as usize] ^ (c >> 8))
+}
+
+/// UTC, as far as the format goes: it starts in 1980.
+fn dos_time(time: SystemTime) -> (u16, u16) {
+    let secs = time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // Days since 1970 to a calendar date (Howard Hinnant, "civil_from_days")
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if !(1980..=2107).contains(&year) {
+        return (0, 0x21);
+    }
+    let time = ((secs % 86_400 / 3600) << 11) | ((secs % 3600 / 60) << 5) | (secs % 60 / 2);
+    (time as u16, (((year - 1980) << 9) | (month << 5) | day) as u16)
+}
+
+/// Two files of the same name from two folders would overwrite each other on the phone.
+fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while !taken.insert(candidate.to_lowercase()) {
+        n += 1;
+        candidate = format!("{stem} ({n}){ext}");
+    }
+    candidate
+}
+
+fn put16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// A value that does not fit is all ones, and the real one is in the ZIP64 part.
+fn capped(value: u64) -> u32 {
+    value.min(ZIP64_FROM) as u32
+}
+
+/// The fields that the local and the central header share.
+fn zip_fields(out: &mut Vec<u8>, entry: &ZipEntry, crc: u32, version: u16, extra_len: usize) {
+    for value in [version, ZIP_FLAGS, 0, entry.modified.0, entry.modified.1] {
+        put16(out, value);
+    }
+    put32(out, crc);
+    put32(out, capped(entry.size));
+    put32(out, capped(entry.size));
+    put16(out, entry.name.len() as u16);
+    put16(out, extra_len as u16);
+}
+
+fn local_header(entry: &ZipEntry, crc: u32) -> Vec<u8> {
+    let large = entry.size >= ZIP64_FROM;
+    let mut out = Vec::new();
+    put32(&mut out, 0x0403_4b50);
+    zip_fields(&mut out, entry, crc, if large { 45 } else { 20 }, if large { 20 } else { 0 });
+    out.extend_from_slice(entry.name.as_bytes());
+    if large {
+        put16(&mut out, 1);
+        put16(&mut out, 16);
+        put64(&mut out, entry.size);
+        put64(&mut out, entry.size);
+    }
+    out
+}
+
+fn central_header(entry: &ZipEntry, crc: u32) -> Vec<u8> {
+    let mut extra = Vec::new();
+    if entry.size >= ZIP64_FROM {
+        put64(&mut extra, entry.size);
+        put64(&mut extra, entry.size);
+    }
+    if entry.offset >= ZIP64_FROM {
+        put64(&mut extra, entry.offset);
+    }
+    let version = if extra.is_empty() { 20 } else { 45 };
+    let mut out = Vec::new();
+    put32(&mut out, 0x0201_4b50);
+    put16(&mut out, version);
+    zip_fields(&mut out, entry, crc, version, if extra.is_empty() { 0 } else { extra.len() + 4 });
+    // Comment length, disk, internal and external attributes
+    for value in [0, 0, 0] {
+        put16(&mut out, value);
+    }
+    put32(&mut out, 0);
+    put32(&mut out, capped(entry.offset));
+    out.extend_from_slice(entry.name.as_bytes());
+    if !extra.is_empty() {
+        put16(&mut out, 1);
+        put16(&mut out, extra.len() as u16);
+        out.extend_from_slice(&extra);
+    }
+    out
+}
+
+fn zip_end(count: usize, directory_start: u64, directory_size: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    if count >= u16::MAX as usize || directory_start >= ZIP64_FROM || directory_size >= ZIP64_FROM {
+        put32(&mut out, 0x0606_4b50);
+        put64(&mut out, 44);
+        put16(&mut out, 45);
+        put16(&mut out, 45);
+        put32(&mut out, 0);
+        put32(&mut out, 0);
+        put64(&mut out, count as u64);
+        put64(&mut out, count as u64);
+        put64(&mut out, directory_size);
+        put64(&mut out, directory_start);
+        // Where the record above is
+        put32(&mut out, 0x0706_4b50);
+        put32(&mut out, 0);
+        put64(&mut out, directory_start + directory_size);
+        put32(&mut out, 1);
+    }
+    let count = count.min(u16::MAX as usize) as u16;
+    put32(&mut out, 0x0605_4b50);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, count);
+    put16(&mut out, count);
+    put32(&mut out, capped(directory_size));
+    put32(&mut out, capped(directory_start));
+    put16(&mut out, 0);
+    out
+}
+
+/// Reads exactly `size` bytes, sends them when there is a `stream`, and returns their checksum.
+async fn pass_file(path: &Path, size: u64, mut stream: Option<&mut TcpStream>) -> std::io::Result<u32> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut crc = u32::MAX;
+    let mut left = size;
+    while left > 0 {
+        let want = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = file.read(&mut buffer[..want]).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        crc = crc_add(crc, &buffer[..n]);
+        if let Some(stream) = stream.as_deref_mut() {
+            write_all(stream, &buffer[..n]).await?;
+        }
+        left -= n as u64;
+    }
+    Ok(!crc)
+}
+
+/// Every file of the session in one download.
+async fn send_zip(stream: &mut TcpStream, request: &Request, session: &Session) -> std::io::Result<()> {
+    let mut taken = HashSet::new();
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    for (idx, file) in session.files.iter().enumerate() {
+        // A file deleted since Beam was opened is left out
+        let Some(meta) = tokio::fs::metadata(&file.path).await.ok().filter(|m| m.is_file()) else { continue };
+        let entry = ZipEntry {
+            idx,
+            name: unique_name(&file.filename, &mut taken),
+            size: meta.len(),
+            offset,
+            modified: dos_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
+        };
+        offset += local_header(&entry, 0).len() as u64 + entry.size;
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return respond(stream, request, "404 Not Found", TEXT, "", "File not found").await;
+    }
+    // The length is known before anything is read, so the phone can show the progress
+    let directory_size: u64 = entries.iter().map(|e| central_header(e, 0).len() as u64).sum();
+    let length = offset + directory_size + zip_end(entries.len(), offset, directory_size).len() as u64;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: {}\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+        content_disposition("attachment", "Phazmo Beam.zip")
+    );
+    write_all(stream, head.as_bytes()).await?;
+    if request.is_head {
+        return stream.shutdown().await;
+    }
+
+    let mut directory = Vec::new();
+    for entry in &entries {
+        let path = &session.files[entry.idx].path;
+        let crc = pass_file(path, entry.size, None).await?;
+        write_all(stream, &local_header(entry, crc)).await?;
+        if pass_file(path, entry.size, Some(&mut *stream)).await? != crc {
+            // Changed in between: a broken download is better than a damaged track
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        directory.extend(central_header(entry, crc));
+    }
+    directory.extend(zip_end(entries.len(), offset, directory_size));
+    write_all(stream, &directory).await?;
+    // Without its end the ZIP cannot be opened, so only now are the tracks on the phone
+    for entry in &entries {
+        session.add_sent(entry.idx, 0, entry.size, entry.size);
+    }
+    stream.shutdown().await
+}
+
+const PAGE_STYLE: &str = "body{margin:0;background:#0d0c10;color:#f4f2ef;font-family:system-ui,-apple-system,sans-serif;padding:20px;}h1{font-size:20px;margin:0 0 6px;color:#e78a53;}p{margin:0 0 18px;color:#9a96a0;font-size:13px;}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 14px;margin-bottom:8px;border-radius:12px;background:#16151c;border:1px solid rgba(255,255,255,.08);color:#f4f2ef;text-decoration:none;}.row:active{background:#221d1a;border-color:#e78a53;}.track{margin-bottom:14px;}.track .row{margin-bottom:6px;}audio{display:block;width:100%;height:40px;}.all{display:block;text-align:center;padding:13px 14px;margin-bottom:16px;border-radius:12px;background:#e78a53;color:#121116;font-weight:700;text-decoration:none;}.name{font-size:14px;font-weight:600;word-break:break-word;}.sz{font-family:monospace;font-size:12px;color:#e78a53;white-space:nowrap;}form{display:flex;gap:8px;max-width:320px;}input{flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#16151c;color:#f4f2ef;font:600 18px monospace;letter-spacing:4px;}button{padding:12px 20px;border:0;border-radius:12px;background:#e78a53;color:#121116;font-size:15px;font-weight:700;}";
 
 fn page(content: &str) -> String {
     format!(
@@ -453,24 +756,29 @@ fn pin_page(error: &str) -> String {
     ))
 }
 
+/// Only one player at a time.
+const PLAYER_SCRIPT: &str = "<script>document.addEventListener('play',e=>{for(const a of document.querySelectorAll('audio'))if(a!==e.target)a.pause()},true)</script>";
+
+fn size_text(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_048_576.0;
+    if mb >= 1024.0 { format!("{:.2} GB", mb / 1024.0) } else { format!("{mb:.1} MB") }
+}
+
 fn list_page(session: &Session) -> String {
+    let pin = &session.pin;
     let mut rows = String::new();
     for (i, f) in session.files.iter().enumerate() {
-        let mb = f.size_bytes as f64 / 1_048_576.0;
         rows.push_str(&format!(
-            "<a class='row' href='/file/{}?token={}' download><span class='name'>{}</span><span class='sz'>{:.1} MB ↓</span></a>",
-            i,
-            session.pin,
+            "<div class='track'><a class='row' href='/file/{i}?token={pin}' download><span class='name'>{}</span><span class='sz'>{} ↓</span></a><audio controls preload='none' src='/file/{i}?token={pin}&amp;inline=1'></audio></div>",
             html_escape(&f.filename),
-            mb
+            size_text(f.size_bytes)
         ));
     }
     let count = session.files.len();
+    let total = size_text(session.files.iter().map(|f| f.size_bytes).sum());
     page(&format!(
-        "<p>{} {} ready over local Wi-Fi. Tap any track to save.</p>{}",
-        count,
-        if count == 1 { "track" } else { "tracks" },
-        rows
+        "<p>{count} {} ready over local Wi-Fi. Tap a track to save it, or play it here.</p><a class='all' href='/all.zip?token={pin}' download>Download all (.zip) · {total}</a>{rows}{PLAYER_SCRIPT}",
+        if count == 1 { "track" } else { "tracks" }
     ))
 }
 
@@ -523,7 +831,7 @@ mod tests {
 
     #[test]
     fn file_names_are_safe_in_the_header() {
-        let value = content_disposition("Żółć\r\nX: 1\" ąę.mp3");
+        let value = content_disposition("attachment", "Żółć\r\nX: 1\" ąę.mp3");
         assert!(value.is_ascii() && !value.contains('\r') && !value.contains('\n'));
         assert_eq!(value, "attachment; filename=\"Zolc__X: 1_ ae.mp3\"; filename*=UTF-8''%C5%BB%C3%B3%C5%82%C4%87%0D%0AX%3A%201%22%20%C4%85%C4%99.mp3");
     }
@@ -619,6 +927,112 @@ mod tests {
         drop(idle);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(beam.get("/", &[]).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_pin_is_not_a_connected_phone() {
+        let beam = Beam::new().await;
+        for path in ["/", "/?token=000000", "/api/manifest", "/file/0?token=000000", "/all.zip?token=000000"] {
+            beam.get(path, &[]).await.bytes().await.unwrap();
+        }
+        assert!(!beam.session.status().connected);
+        let manifest = beam.get(&format!("/api/manifest?token={}", beam.session.pin), &[]).await;
+        assert_eq!(header(&manifest, "access-control-allow-origin"), "", "no web page may read the list");
+        assert!(beam.session.status().connected);
+    }
+
+    #[tokio::test]
+    async fn a_track_can_be_played_in_the_browser() {
+        let beam = Beam::new().await;
+        let url = format!("{}&inline=1", beam.file(0));
+        let part = beam.get(&url, &[("Range", "bytes=0-1")]).await;
+        assert_eq!(part.status(), 206, "Safari asks for two bytes first");
+        assert!(header(&part, "content-disposition").starts_with("inline; "));
+        assert_eq!(header(&part, "content-type"), "audio/mpeg");
+        beam.get(&url, &[]).await.bytes().await.unwrap();
+        assert_eq!(beam.session.status().sent, 0, "listening is not saving");
+
+        let saved = beam.get(&beam.file(0), &[]).await;
+        assert!(header(&saved, "content-disposition").starts_with("attachment; "));
+        assert_eq!(header(&saved, "content-type"), "application/octet-stream");
+
+        let list = beam.get(&format!("/?token={}", beam.session.pin), &[]).await.text().await.unwrap();
+        assert!(list.contains("&amp;inline=1'></audio>") && list.contains("Download all (.zip) · 0.2 MB"));
+    }
+
+    #[tokio::test]
+    async fn everything_comes_as_one_zip() {
+        use std::io::Read;
+        let beam = Beam::new().await;
+        assert_eq!(beam.get("/all.zip", &[]).await.status(), 403);
+        let res = beam.get(&format!("/all.zip?token={}", beam.session.pin), &[]).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(header(&res, "content-type"), "application/zip");
+        assert!(header(&res, "content-disposition").starts_with("attachment; filename=\"Phazmo Beam.zip\""));
+        let length: usize = header(&res, "content-length").parse().unwrap();
+        let body = res.bytes().await.unwrap();
+        assert_eq!((body.len(), &body[..4]), (length, &b"PK\x03\x04"[..]));
+
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).unwrap();
+        assert_eq!(zip.len(), 2);
+        for (i, (name, size)) in [(NAME, 200_000), ("empty.wav", 0)].into_iter().enumerate() {
+            let mut entry = zip.by_index(i).unwrap();
+            assert_eq!((entry.name(), entry.compression()), (name, zip::CompressionMethod::Stored));
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap(); // checks the CRC
+            assert_eq!(data, content(size));
+        }
+        assert_eq!(beam.session.status().sent, 2);
+    }
+
+    #[test]
+    fn zip_names_and_dates() {
+        let mut taken = HashSet::new();
+        let names = ["a.mp3", "A.mp3", "a.mp3", "b"].map(|n| unique_name(n, &mut taken));
+        assert_eq!(names, ["a.mp3", "A (2).mp3", "a (3).mp3", "b"]);
+        assert_eq!(!crc_add(u32::MAX, b"123456789"), 0xCBF4_3926);
+        // 2026-12-29 13:45:30 UTC
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_551_930);
+        assert_eq!(dos_time(time), ((13 << 11) | (45 << 5) | 15, (46 << 9) | (12 << 5) | 29));
+        assert_eq!(dos_time(SystemTime::UNIX_EPOCH), (0, 0x21));
+    }
+
+    /// Places past 4 GB, without writing 4 GB.
+    #[test]
+    fn a_large_zip_gets_the_64_bit_records() {
+        let entry = ZipEntry { idx: 0, name: "a".into(), size: 10, offset: ZIP64_FROM + 5, modified: (0, 0x21) };
+        let central = central_header(&entry, 0);
+        assert_eq!(central.len(), 46 + 1 + 12);
+        assert_eq!(central[central.len() - 8..], (ZIP64_FROM + 5).to_le_bytes());
+        let end = zip_end(1, ZIP64_FROM + 100, central.len() as u64);
+        assert_eq!((end.len(), &end[..4], &end[56..60]), (56 + 20 + 22, &b"PK\x06\x06"[..], &b"PK\x06\x07"[..]));
+    }
+
+    #[tokio::test]
+    async fn closing_beam_stops_a_running_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("set.wav");
+        // Far more than the network buffers hold
+        let size = 64 * 1024 * 1024;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let file = BeamFile { filename: "set.wav".into(), path, size_bytes: size };
+
+        for url in ["file/0", "all.zip"] {
+            let (port, session) = serve(vec![file.clone()]).await.unwrap();
+            let state = BeamServerState::default();
+            state.replace(Some(session.clone())).await;
+            let url = format!("http://127.0.0.1:{port}/{url}?token={}", session.pin);
+            let mut res = Client::new().get(&url).send().await.unwrap();
+            assert!(res.chunk().await.unwrap().is_some());
+            state.stop().await;
+            let rest = async {
+                while res.chunk().await?.is_some() {}
+                Ok::<_, reqwest::Error>(())
+            };
+            let rest = tokio::time::timeout(Duration::from_secs(10), rest).await.expect("the connection is closed");
+            assert!(rest.is_err(), "{url}: the file was not sent to its end");
+            assert_eq!(session.status().sent, 0);
+        }
     }
 
     #[tokio::test]
