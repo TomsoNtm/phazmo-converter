@@ -1,5 +1,9 @@
 package com.ghostrip.downloader.ui.main
 
+import androidx.compose.runtime.MonotonicFrameClock
+import androidx.compose.ui.geometry.Offset
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -26,5 +30,24 @@ class BootSplashTest {
         state.skip()
         assertEquals(false, state.isRunning)
         assertEquals(true, state.isRevealing)
+    }
+
+    @Test
+    fun `the home screen starts to show as soon as the system lets go`() {
+        val state = BootSplashState(play = true)
+        state.takeOver(Offset(540f, 1200f), iconStartedMs = 0L)
+        assertEquals(true, state.isRunning)
+        assertEquals(true, state.isRevealing)
+    }
+
+    @Test
+    fun `the ghost lands within 340 ms`() = runBlocking {
+        val state = BootSplashState(play = true)
+        var frames = 0
+        withContext(object : MonotonicFrameClock {
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R = onFrame(frames++ * 16_666_667L)
+        }) { state.run() }
+        assertEquals(false, state.isRunning)
+        assertEquals(true, (frames - 1) * 16.67f in 280f..340f)
     }
 }

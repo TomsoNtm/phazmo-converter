@@ -148,12 +148,11 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
             .fillMaxSize()
             .background(BgDark),
     ) {
-        SubtleAsciiBackdrop(modifier = Modifier.fillMaxSize().bootReveal(bootSplash))
+        SubtleAsciiBackdrop(modifier = Modifier.fillMaxSize())
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .bootReveal(bootSplash)
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
@@ -163,6 +162,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
                 hasError = state.engineInitError != null,
                 onEngineClick = { viewModel.setEngineDialogVisible(true) },
                 isLit = bootSplash.isRevealing,
+                logoModifier = Modifier.bootSplashSlot(bootSplash),
             )
             HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
 
@@ -226,6 +226,7 @@ private fun TopBar(
     hasError: Boolean,
     onEngineClick: () -> Unit,
     isLit: Boolean,
+    logoModifier: Modifier,
 ) {
     // Mascot, brand and one status badge that opens the engine dialog
     Row(
@@ -239,7 +240,7 @@ private fun TopBar(
             Image(
                 painter = painterResource(id = R.drawable.ic_ghostrip),
                 contentDescription = stringResource(R.string.app_name),
-                modifier = Modifier
+                modifier = logoModifier
                     .size(28.dp)
                     .clip(RoundedCornerShape(7.dp)),
             )
