@@ -939,7 +939,8 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
   min-height: 0;
   overflow-y: auto;
   /* The content stays centered, the scrollbar stands at the edge of the window */
-  --gutter: max(24px, calc((100vw - 1412px) / 2));
+  --content-w: 1412px;
+  --gutter: max(24px, calc((100vw - var(--content-w)) / 2));
   padding: 18px var(--gutter) 28px;
   display: flex;
   flex-direction: column;
@@ -1116,7 +1117,8 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
 }
 .vol-slider:hover::-webkit-slider-thumb { transform: scale(1.2); }
 
-.settings-stack { max-width: 660px; }
+/* Not max-width: the gutters lie inside this element and would eat the whole width */
+.settings-stack { --content-w: 612px; }
 
 /* In-App Mini-Spek Spectrogram Modal */
 .spek-modal {
