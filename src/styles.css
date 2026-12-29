@@ -492,15 +492,15 @@ body.win-maximized .app-shell {
 .trim-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .trim-panel .trim-bar { flex-wrap: wrap; }
 .trim-panel .trim-actions { width: 100%; }
-.trim-bar > .vol-control { margin-left: auto; }
+.trim-bar > .mini-icon-btn { margin-left: auto; } /* Loop stands with the volume at the right edge */
 .trim-bar .vol-slider { width: 68px; min-width: 68px; } /* The minimum also holds in the .deck-fx copy */
 @container trim (min-width: 690px) {
   .trim-panel .trim-bar { flex-wrap: nowrap; gap: 10px; }
   .trim-panel .trim-actions { flex: 1; width: auto; }
-  .trim-bar > .vol-control { order: 3; }
+  .trim-bar > :is(.mini-icon-btn, .vol-control) { order: 3; }
 }
 .trim-play-group { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.trim-play-group .mini-icon-btn:not(:hover, .active) { color: var(--muted); }
+.trim-bar .mini-icon-btn:not(:hover, .active) { color: var(--muted); }
 .play-btn {
   width: 30px; height: 30px; flex-shrink: 0; border-radius: 50%; border: none; box-shadow: var(--bevel-accent);
   background: var(--primary); color: var(--primary-fg);
@@ -589,7 +589,6 @@ body.dj-tools #trim-panel { max-height: 394px; }
   font-family: var(--mono); font-size: 10.5px; color: var(--muted);
 }
 .trim-foot > * { flex-shrink: 0; }
-.trim-foot .trim-hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .trim-foot strong { color: var(--fg-bright); }
 
 /* Metadata Editor — natural spacing without awkward gap */
@@ -1046,9 +1045,7 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
   display: flex;
   align-items: center;
   gap: 3px;
-  padding: 4px 4px 4px 28px;
-  background: linear-gradient(90deg, transparent 0%, rgba(16, 16, 20, 0.96) 24px);
-  border-radius: 0 9px 9px 0;
+  padding: 4px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.16s var(--ease), transform 0.16s var(--ease);
@@ -1063,6 +1060,8 @@ body.window-away :is(*, *::before, *::after) { animation-play-state: paused !imp
   transform: translateY(-50%) translateX(0);
   pointer-events: auto;
 }
+/* A long title fades out before the buttons, so they need no dark plate over the row */
+.lib-item:has(.lib-row-actions):is(:hover, :focus-within) .lib-item-meta { mask-image: linear-gradient(to left, transparent 180px, #000 212px); }
 .lib-action-btn {
   padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border);
   background: var(--recessed); color: var(--fg); font-family: var(--mono); font-size: 10.5px;

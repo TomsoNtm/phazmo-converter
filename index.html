@@ -183,15 +183,15 @@
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
-                      <button id="btn-trim-loop" type="button" class="mini-icon-btn" title="Loop selection (L)" aria-label="Loop selection" aria-pressed="false">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <polyline points="17 1 21 5 17 9"></polyline>
-                          <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
-                          <polyline points="7 23 3 19 7 15"></polyline>
-                          <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
-                        </svg>
-                      </button>
                     </div>
+                    <button id="btn-trim-loop" type="button" class="mini-icon-btn" title="Loop selection (L)" aria-label="Loop selection" aria-pressed="false">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="17 1 21 5 17 9"></polyline>
+                        <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                        <polyline points="7 23 3 19 7 15"></polyline>
+                        <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                      </svg>
+                    </button>
                     <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
                       <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
                         <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
@@ -981,13 +981,22 @@
 
         <div class="trim-bar">
           <div class="trim-play-group">
-            <button id="btn-lt-play" type="button" class="play-btn" title="Play / Pause">
+            <button id="btn-lt-play" type="button" class="play-btn" title="Play / Pause (Space)">
               <svg id="lt-icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
               <svg id="lt-icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
             </button>
             <span id="lt-playhead" class="trim-time">0:00</span>
+            <button id="btn-lt-loop" type="button" class="mini-icon-btn" title="Loop selection (L)" aria-label="Loop selection" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="17 1 21 5 17 9"></polyline>
+                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                <polyline points="7 23 3 19 7 15"></polyline>
+                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+              </svg>
+            </button>
           </div>
           <div class="trim-actions">
+            <button id="btn-lt-reset" type="button" class="text-btn is-off">Reset</button>
             <label class="fade-pill" title="Fade In duration">
               <span>FADE IN</span>
               <select id="lt-fade-in" class="fade-select">
@@ -1000,9 +1009,7 @@
                 <option value="0">0s</option><option value="0.5">0.5s</option><option value="1">1s</option><option value="2">2s</option><option value="3">3s</option><option value="5">5s</option>
               </select>
             </label>
-            <button id="btn-lt-loop" type="button" class="text-btn trim-loop-btn" aria-pressed="false" title="Loop Selection (Hotkey: L)">Loop</button>
             <button id="btn-lt-silence" type="button" class="text-btn">Trim Silence</button>
-            <button id="btn-lt-reset" type="button" class="text-btn">Reset</button>
           </div>
         </div>
 
@@ -1013,10 +1020,9 @@
         </div>
 
         <div class="trim-foot">
-          <span title="Click to edit start time">START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong></span>
-          <span id="lt-clip-duration" class="trim-clip-pill">Clip: 0:00</span>
-          <span id="lt-hint" class="trim-hint">Space: Play · I/O: In/Out · Alt+←→: 10ms</span>
-          <span title="Click to edit end time">END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
+          <span title="Click to edit start time. I sets it to the playhead, Alt+←→ moves it by 10 ms">START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong></span>
+          <span id="lt-clip-duration" class="trim-clip-pill hidden" title="Selected clip duration">Clip: 0:00</span>
+          <span title="Click to edit end time. O sets it to the playhead, Alt+←→ moves it by 10 ms">END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
         </div>
 
         <div class="tags-actions">
