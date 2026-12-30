@@ -4,7 +4,7 @@ use crate::downloader::analysis::analyze_track_musical;
 use crate::downloader::ffmpeg::detect_ffmpeg;
 use crate::downloader::musical_key::MusicalKey;
 use crate::models::LibraryTrack;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ async fn beat_grids(tracks: &[LibraryTrack], first_beats: &HashMap<String, f64>)
         let bpm = tagged.or(Some(found.bpm).filter(|b| *b > 0.0))?;
         Some((track.path, BeatGrid { first_beat_sec, bpm }))
     };
-    futures::stream::iter(tracks.to_vec()).map(grid_of).buffer_unordered(4).filter_map(|g| async { g }).collect().await
+    futures_util::stream::iter(tracks.to_vec()).map(grid_of).buffer_unordered(4).filter_map(|g| async { g }).collect().await
 }
 
 /// Write a playlist. `format`: `rekordbox` (XML), or `m3u8`, `serato` and `traktor` (all .m3u8).

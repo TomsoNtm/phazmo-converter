@@ -17,8 +17,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
+import com.ghostrip.downloader.ui.theme.AccentOrange
+import com.ghostrip.downloader.ui.theme.TealSecondary
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -172,7 +176,7 @@ private const val BACKDROP_CELL_Y = 18
 
 /** The ribbons of characters behind the window of the desktop app (drawAmbient in src/asciiArt.ts), in its colours and pace. */
 @Composable
-internal fun SubtleAsciiBackdrop(modifier: Modifier = Modifier) {
+internal fun SubtleAsciiBackdrop(modifier: Modifier = Modifier, bright: Color = AccentOrange, quiet: Color = TealSecondary) {
     val position = rememberInfiniteTransition(label = "bgAscii").animateFloat(
         initialValue = 0f,
         targetValue = BACKDROP_FRAMES.toFloat(),
@@ -192,6 +196,8 @@ internal fun SubtleAsciiBackdrop(modifier: Modifier = Modifier) {
         val rows = (size.height / cellY).toInt() + 1
         tealPaint.textSize = 11.dp.toPx()
         amberPaint.textSize = 11.dp.toPx()
+        tealPaint.color = quiet.toArgb()
+        amberPaint.color = bright.toArgb()
         val canvas = drawContext.canvas.nativeCanvas
         val char = CharArray(1)
         for (row in 0 until rows) {

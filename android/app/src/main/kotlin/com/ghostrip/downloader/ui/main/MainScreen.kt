@@ -1,7 +1,6 @@
 package com.ghostrip.downloader.ui.main
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.text.format.Formatter
@@ -65,7 +64,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -95,6 +93,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
@@ -110,7 +109,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
@@ -121,16 +123,13 @@ import com.ghostrip.downloader.data.readableFileName
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.EngineVersion
-import com.ghostrip.downloader.engine.UrlResolver
-import com.ghostrip.downloader.service.DownloadJobUi
-import com.ghostrip.downloader.service.JobStatus
 import com.ghostrip.downloader.ui.Close
 import com.ghostrip.downloader.ui.ContentPaste
 import com.ghostrip.downloader.ui.DarkmatterDialog
 import com.ghostrip.downloader.ui.Devices
 import com.ghostrip.downloader.ui.Download
 import com.ghostrip.downloader.ui.FolderOpen
-import com.ghostrip.downloader.ui.FormatPicker
+import com.ghostrip.downloader.ui.FormatPills
 import com.ghostrip.downloader.ui.LibraryMusic
 import com.ghostrip.downloader.ui.Panel
 import com.ghostrip.downloader.ui.ScanCode
@@ -157,9 +156,8 @@ import kotlinx.coroutines.delay
 
 private val FILENAME_PRESETS = listOf("{artist} - {title}", "{title}", "{title} - {artist}")
 private val NAV_LIGHT_WIDTH = 28.dp
+private val NAV_LIGHT_BOTTOM = 3.dp
 private const val NAV_FADE_MS = 160
-private const val PROGRESS_MS = 200L
-private const val DONE_HOLD_MS = 300L
 private const val OLD_ENGINE_DAYS = 90 // yt-dlp itself warns after 90 days
 
 @Composable
@@ -190,10 +188,14 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
         }
     }
 
-    LaunchedEffect(player.isPlaying, player.current) {
-        while (player.isPlaying) {
-            player.updatePosition()
-            delay(250L)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, player.isPlaying, player.current) {
+        // Music that plays with the screen off needs no progress bar
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (player.isPlaying) {
+                player.updatePosition()
+                delay(250L)
+            }
         }
     }
     // The next track that is started must not open the full player by itself
@@ -246,6 +248,7 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
                         onSelectDefaultFormat = viewModel::onDefaultFormatChange,
                         onFilenameTemplateChange = viewModel::onFilenameTemplateChange,
                         onShowLyricsChange = viewModel::onShowLyricsChange,
+                        onWifiOnlyChange = viewModel::onWifiOnlyChange,
                         onUpdateYtDlp = viewModel::updateYtDlp,
                         onCheckAppUpdate = viewModel::checkAppUpdate,
                     )
@@ -260,7 +263,6 @@ internal fun MainScreen(viewModel: MainScreenViewModel, bootSplash: BootSplashSt
             sheet = playerSheet,
             player = player,
             showLyrics = state.showLyrics,
-            onShare = { viewModel.share(it.uri, it.mimeType) },
         )
 
         if (state.showEngineDialog) EngineDialog(state, viewModel)
@@ -354,7 +356,10 @@ private fun TopBar(
     }
 }
 
-/** Quiet like the bars of the big music apps: the open tab has a filled, bright icon, and one thin light glides above it. */
+/**
+ * Quiet like the bars of the big music apps: the open tab has a filled, bright icon, and one thin light
+ * glides below its label. On the upper edge it would look like a handle of the player bar.
+ */
 @Composable
 private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
     val lightPlace = animateFloatAsState(
@@ -372,7 +377,7 @@ private fun BottomNavigation(activeTab: AppTab, onSelect: (AppTab) -> Unit) {
                 val tab = size.width / AppTab.entries.size
                 drawRoundRect(
                     color = AccentOrange,
-                    topLeft = Offset(tab * (lightPlace.value + 0.5f) - light.width / 2f, 0f),
+                    topLeft = Offset(tab * (lightPlace.value + 0.5f) - light.width / 2f, size.height - light.height - NAV_LIGHT_BOTTOM.toPx()),
                     size = light,
                     cornerRadius = CornerRadius(light.height / 2f),
                 )
@@ -471,7 +476,11 @@ private fun UpdateDialog(update: AppUpdate, onDownload: () -> Unit, onLater: () 
         confirmText = stringResource(R.string.update_download),
         onConfirm = onDownload,
         dismissText = stringResource(R.string.update_later),
-        stackButtons = true,
+        confirmWeight = 2f,
+        // Large letters would cut the label of a button that is only a part of the row
+        stackButtons = LocalDensity.current.fontScale > 1.1f,
+        skipText = stringResource(R.string.update_skip),
+        onSkip = onSkip,
     ) {
         Column {
             val details = listOf("v${BuildConfig.VERSION_NAME} → v${update.version}", formatMegabytes(update.sizeBytes))
@@ -493,9 +502,6 @@ private fun UpdateDialog(update: AppUpdate, onDownload: () -> Unit, onLater: () 
             if (update.sizeBytes > 0) {
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(R.string.update_hint), color = FgMuted, fontSize = 13.sp)
-            }
-            TextButton(onClick = onSkip, contentPadding = PaddingValues(0.dp)) {
-                Text(stringResource(R.string.update_skip), color = FgMuted, fontSize = 13.sp)
             }
         }
     }
@@ -778,8 +784,16 @@ private fun DownloaderTab(
 ) {
     val clipboard = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
-    val player = viewModel.player
     val keyboard = LocalSoftwareKeyboardController.current
+    var isQueueOpen by rememberSaveable { mutableStateOf(false) }
+
+    if (isQueueOpen) {
+        if (state.jobs.isEmpty()) {
+            isQueueOpen = false
+        } else {
+            DownloadQueueSheet(state.jobs, viewModel, onClose = { isQueueOpen = false })
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         val suggestion = rememberLast(state.clipboardSuggestion)
@@ -802,6 +816,15 @@ private fun DownloaderTab(
             onChange = viewModel::onUrlChange,
             onPaste = { clipboard.getText()?.text?.let { viewModel.onUrlChange(it) } },
         )
+        val preview = rememberLast(state.linkPreview)
+        AnimatedVisibility(
+            visible = state.isReadingLink || state.linkPreview != null,
+            enter = expandVertically(tween(ENTER_MS)) + fadeIn(tween(ENTER_MS)),
+            exit = shrinkVertically(tween(EXIT_MS)) + fadeOut(tween(EXIT_MS)),
+        ) {
+            // Keeps its text while it folds away
+            LinkPreviewRow(if (state.isReadingLink) null else preview, Modifier.padding(top = 10.dp))
+        }
         Spacer(Modifier.height(10.dp))
         ExportPanel(
             selectedFormat = state.selectedFormat,
@@ -821,60 +844,13 @@ private fun DownloaderTab(
 
         Spacer(Modifier.height(10.dp))
 
-        // Bottom area: 1) Active queue -> 2) Recent downloads -> 3) 3D ASCII CD empty state
+        if (state.jobs.isNotEmpty()) {
+            DownloadQueueButton(state.jobs, onClick = { isQueueOpen = true })
+            Spacer(Modifier.height(10.dp))
+        }
+
+        // Bottom area: recent downloads, or the 3D ASCII CD while there are none
         when {
-            state.jobs.isNotEmpty() -> {
-                Row(
-                    // As high as its buttons, so that the cards do not jump when the first job ends
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    SectionLabel(stringResource(R.string.queue_header, state.jobs.size))
-                    Row {
-                        if (state.jobs.any { it.status == JobStatus.PAUSED }) {
-                            TextButton(
-                                onClick = viewModel::resumeAll,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) {
-                                SectionLabel(stringResource(R.string.btn_resume_all).uppercase(), color = AccentOrange)
-                            }
-                        }
-                        if (state.jobs.any { !it.isPending }) {
-                            TextButton(
-                                onClick = viewModel::clearFinishedJobs,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) {
-                                SectionLabel(stringResource(R.string.btn_clear).uppercase(), color = FgNormal)
-                            }
-                        }
-                    }
-                }
-
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 10.dp),
-                ) {
-                    items(state.jobs, key = { it.id }) { job ->
-                        DownloadJobCard(
-                            job = job,
-                            onCancel = { viewModel.cancelJob(job.id) },
-                            isPlaying = player.isPlaying && job.savedUri != null && player.current?.uri == job.savedUri,
-                            onListen = {
-                                job.savedUri?.let { uri ->
-                                    if (player.current?.uri == uri) player.togglePlaying() else viewModel.playSaved(uri, job.savedMime)
-                                }
-                            },
-                            onRetry = { updateEngine -> viewModel.retryJob(job, updateEngine) },
-                            modifier = Modifier.animateItem(),
-                        )
-                    }
-                }
-            }
-
             state.libraryTracks.isNotEmpty() -> {
                 SectionLabel(stringResource(R.string.recent_header), Modifier.padding(bottom = 6.dp))
                 LazyColumn(
@@ -1115,7 +1091,7 @@ private fun ExportPanel(
 
             Spacer(Modifier.height(8.dp))
 
-            FormatPicker(selected = selectedFormat, onSelect = onFormatSelect)
+            FormatPills(selected = selectedFormat, onSelect = onFormatSelect, showsHint = false)
 
             Spacer(Modifier.height(10.dp))
 
@@ -1160,6 +1136,7 @@ private fun SettingsTab(
     onSelectDefaultFormat: (AudioFormat) -> Unit,
     onFilenameTemplateChange: (String) -> Unit,
     onShowLyricsChange: (Boolean) -> Unit,
+    onWifiOnlyChange: (Boolean) -> Unit,
     onUpdateYtDlp: () -> Unit,
     onCheckAppUpdate: () -> Unit,
 ) {
@@ -1170,6 +1147,14 @@ private fun SettingsTab(
             .padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // First, because it is about money
+        SwitchPanel(
+            title = stringResource(R.string.settings_wifi_title),
+            hint = stringResource(if (state.wifiOnly) R.string.settings_wifi_on else R.string.settings_wifi_off),
+            isOn = state.wifiOnly,
+            onChange = onWifiOnlyChange,
+        )
+
         // SAF Folder picker section
         Panel {
             Column(modifier = Modifier.padding(14.dp)) {
@@ -1183,32 +1168,9 @@ private fun SettingsTab(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = onPickFolder,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, BorderHighlight),
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                        modifier = Modifier.height(44.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
-                            contentDescription = null,
-                            tint = FgNormal,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.settings_folder_choose), color = FgBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
+                    SettingsButton(stringResource(R.string.settings_folder_choose), onPickFolder, icon = Icons.Rounded.FolderOpen)
                     if (state.customFolderLabel != null) {
-                        OutlinedButton(
-                            onClick = onResetFolder,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, BorderSubtle),
-                            contentPadding = PaddingValues(horizontal = 14.dp),
-                            modifier = Modifier.height(44.dp),
-                        ) {
-                            Text(stringResource(R.string.settings_folder_reset), color = FgNormal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        }
+                        SettingsButton(stringResource(R.string.settings_folder_reset), onResetFolder)
                     }
                 }
             }
@@ -1219,7 +1181,7 @@ private fun SettingsTab(
             Column(modifier = Modifier.padding(14.dp)) {
                 SectionLabel(stringResource(R.string.settings_default_format), color = FgNormal)
                 Spacer(Modifier.height(8.dp))
-                FormatPicker(selected = state.defaultFormat, onSelect = onSelectDefaultFormat)
+                FormatPills(selected = state.defaultFormat, onSelect = onSelectDefaultFormat, showsHint = true)
             }
         }
 
@@ -1231,10 +1193,9 @@ private fun SettingsTab(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
+                        .height(44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(RecessedDark)
-                        .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1263,7 +1224,6 @@ private fun SettingsTab(
                         Surface(
                             color = if (active) AccentOrangeSoft else RecessedDark,
                             shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(1.dp, if (active) AccentOrange else BorderSubtle),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable { onFilenameTemplateChange(preset) },
@@ -1290,32 +1250,12 @@ private fun SettingsTab(
         }
 
         // Lyrics section
-        Panel {
-            Row(
-                modifier = Modifier
-                    .toggleable(state.showLyrics, role = Role.Switch, onValueChange = onShowLyricsChange)
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    SectionLabel(stringResource(R.string.settings_lyrics_title), color = FgNormal)
-                    Spacer(Modifier.height(6.dp))
-                    Text(stringResource(R.string.settings_lyrics_hint), color = FgMuted, fontSize = 13.sp)
-                }
-                Spacer(Modifier.width(14.dp))
-                Switch(
-                    checked = state.showLyrics,
-                    onCheckedChange = null,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = AccentOnOrange,
-                        checkedTrackColor = AccentOrange,
-                        uncheckedThumbColor = FgMuted,
-                        uncheckedTrackColor = RecessedDark,
-                        uncheckedBorderColor = BorderHighlight,
-                    ),
-                )
-            }
-        }
+        SwitchPanel(
+            title = stringResource(R.string.settings_lyrics_title),
+            hint = stringResource(R.string.settings_lyrics_hint),
+            isOn = state.showLyrics,
+            onChange = onShowLyricsChange,
+        )
 
         // Engine update section
         Panel {
@@ -1333,24 +1273,13 @@ private fun SettingsTab(
                     fontSize = 14.sp,
                 )
                 Spacer(Modifier.height(10.dp))
-                OutlinedButton(
+                SettingsButton(
+                    text = stringResource(if (state.updatingYtDlp) R.string.settings_updating else R.string.engine_dialog_update),
                     onClick = onUpdateYtDlp,
                     enabled = state.engineReady && !state.updatingYtDlp,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, AccentOrange.copy(alpha = 0.6f)),
-                    modifier = Modifier.height(44.dp),
-                ) {
-                    Text(
-                        text = if (state.updatingYtDlp) {
-                            stringResource(R.string.settings_updating)
-                        } else {
-                            stringResource(R.string.engine_dialog_update)
-                        },
-                        color = AccentOrange,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
+                    containerColor = AccentOrangeSoft,
+                    contentColor = AccentOrange,
+                )
             }
         }
 
@@ -1379,6 +1308,68 @@ private fun SettingsTab(
     }
 }
 
+/** One thing that is on or off; the whole panel takes the tap. */
+@Composable
+private fun SwitchPanel(title: String, hint: String, isOn: Boolean, onChange: (Boolean) -> Unit) {
+    Panel {
+        Row(
+            modifier = Modifier
+                .toggleable(isOn, role = Role.Switch, onValueChange = onChange)
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                SectionLabel(title, color = FgNormal)
+                Spacer(Modifier.height(6.dp))
+                Text(hint, color = FgMuted, fontSize = 13.sp)
+            }
+            Spacer(Modifier.width(14.dp))
+            Switch(
+                checked = isOn,
+                onCheckedChange = null,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AccentOnOrange,
+                    checkedTrackColor = AccentOrange,
+                    uncheckedThumbColor = FgMuted,
+                    uncheckedTrackColor = RecessedDark,
+                    uncheckedBorderColor = BorderHighlight,
+                ),
+            )
+        }
+    }
+}
+
+/** Filled and without an outline: the panel around it already has one. */
+@Composable
+private fun SettingsButton(
+    text: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    icon: ImageVector? = null,
+    containerColor: Color = Color(0x14FFFFFF),
+    contentColor: Color = FgBright,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(8.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = containerColor,
+            contentColor = contentColor,
+            disabledContainerColor = RecessedDark,
+            disabledContentColor = FgMuted,
+        ),
+        modifier = Modifier.height(44.dp),
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = FgNormal, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
 @Composable
 private fun BottomNavItem(
     icon: ImageVector,
@@ -1398,7 +1389,7 @@ private fun BottomNavItem(
                 indication = ripple(bounded = false, radius = 40.dp),
                 onClick = onClick,
             )
-            .padding(top = 11.dp, bottom = 9.dp),
+            .padding(top = 10.dp, bottom = 11.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Crossfade(targetState = selected, animationSpec = tween(NAV_FADE_MS), label = "navIcon") { isActive ->
@@ -1411,134 +1402,5 @@ private fun BottomNavItem(
         }
         Spacer(Modifier.height(4.dp))
         Text(text = label, color = tint, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-    }
-}
-
-/**
- * Set like the cards of the library: the title and what people read in Inter, below them one line of
- * technical details in JetBrains Mono. A line never mixes the two.
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DownloadJobCard(
-    job: DownloadJobUi,
-    isPlaying: Boolean,
-    onCancel: () -> Unit,
-    onListen: () -> Unit,
-    onRetry: (updateEngine: Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    val isActive = job.isActive
-    val statusColor = when (job.status) {
-        JobStatus.RUNNING, JobStatus.QUEUED, JobStatus.WAITING_NETWORK -> AccentOrange
-        JobStatus.PAUSED -> FgNormal
-        JobStatus.DONE -> OkGreen
-        JobStatus.ERROR -> DangerRed
-        JobStatus.CANCELLED -> FgMuted
-    }
-
-    Panel(modifier = modifier, borderColor = if (isActive) BorderHighlight else BorderSubtle) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                // The tile is there from the start, so that nothing moves when the cover comes
-                Crossfade(targetState = job.savedUri, animationSpec = tween(ENTER_MS), label = "jobCover") { saved ->
-                    if (saved != null) TrackThumbnail(saved, job.savedBytes, 46.dp) else CoverTile(null, 46.dp)
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = job.title,
-                        color = FgBright,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (isActive && job.progress > 0f) job.stage else job.detail ?: job.stage,
-                        color = statusColor,
-                        fontSize = 13.sp,
-                        maxLines = 6,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = listOf(
-                            if (job.isBeam) stringResource(R.string.beam_badge) else job.format.badge,
-                            if (isActive && job.progress > 0f) "${(job.progress * 100).toInt()}%" else "",
-                            formatMegabytes(job.savedBytes),
-                        ).filter { it.isNotEmpty() }.joinToString(" · "),
-                        color = FgMuted,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        style = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum"),
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                if (job.isPending) {
-                    TextButton(onClick = onCancel) {
-                        Text(stringResource(R.string.btn_cancel), color = DangerRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                } else if (job.savedUri != null) {
-                    PlayPauseButton(isPlaying, onListen)
-                }
-            }
-
-            JobProgress(job)
-
-            if (!job.isPending && (job.canRetry || job.searchQuery != null)) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (job.canRetry) {
-                        val label = if (job.status == JobStatus.PAUSED) R.string.btn_resume else R.string.btn_retry
-                        JobTextButton(stringResource(label)) { onRetry(false) }
-                    }
-                    if (job.offersEngineUpdate) {
-                        JobTextButton(stringResource(R.string.btn_update_retry)) { onRetry(true) }
-                    }
-                    job.searchQuery?.let { query ->
-                        JobTextButton(stringResource(R.string.btn_search_youtube)) {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(UrlResolver.youtubeSearchUrl(query)))
-                            runCatching { context.startActivity(intent) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun JobTextButton(text: String, onClick: () -> Unit) {
-    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
-        Text(text, color = AccentOrange, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-/** Runs smoothly between the values, ends full and green, and only then folds away. */
-@Composable
-private fun JobProgress(job: DownloadJobUi) {
-    val isActive = job.isActive
-    val isDone = job.status == JobStatus.DONE
-    var isShown by remember { mutableStateOf(isActive) }
-    LaunchedEffect(isActive, isDone) {
-        if (isDone && isShown) delay(PROGRESS_MS + DONE_HOLD_MS)
-        isShown = isActive
-    }
-    val progress by animateFloatAsState(job.progress, tween(PROGRESS_MS.toInt()), label = "jobProgress")
-    val color by animateColorAsState(if (isDone) OkGreen else AccentOrange, tween(PROGRESS_MS.toInt()), label = "jobColor")
-
-    AnimatedVisibility(
-        visible = isShown,
-        enter = expandVertically(tween(ENTER_MS)) + fadeIn(tween(ENTER_MS)),
-        exit = shrinkVertically(tween(ENTER_MS)) + fadeOut(tween(ENTER_MS)),
-    ) {
-        val modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 10.dp)
-        if (job.progress > 0f || !isActive) {
-            LinearProgressIndicator(progress = { progress }, modifier = modifier, color = color, trackColor = RecessedDark)
-        } else {
-            LinearProgressIndicator(modifier = modifier, color = color, trackColor = RecessedDark)
-        }
     }
 }

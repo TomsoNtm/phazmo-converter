@@ -10,7 +10,7 @@ use crate::universal::checksum;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::js_runtime;
 use crate::universal::matches::{self, SourceMatch};
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ const UPDATE_COOLDOWN: Duration = Duration::from_secs(600);
 async fn install_ytdlp(http: &Client, release: &str, local: &Path) -> Result<(), String> {
     let file = if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" };
     let bytes = checksum::download_ytdlp(http, release, file).await?;
-    checksum::replace_file(local, &bytes)
+    checksum::replace_file(local, bytes)
         .await
         .map_err(|e| format!("Failed replacing yt-dlp (close active downloads first): {}", e))
 }

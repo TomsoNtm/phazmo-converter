@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { getCamelotPalette, getBpmPalette, getHarmonicCompatibleKeys, parseCamelotLabel, applyPillPalette } from "./camelot";
+import { createBpmPill, createKeyPill, getHarmonicCompatibleKeys, parseCamelotLabel } from "./camelot";
 import { setAsciiStage, setWindowShown, startAsciiArt } from "./asciiArt";
 import { initAsciiCoverMorph } from "./asciiCoverMorph";
 import { initDeckTransition } from "./deckTransition";
@@ -12,35 +12,52 @@ import { bindBatchTags, closeBatchTags, isBatchTagsOpen, openBatchTags, UNDO_TOA
 import { bindChapters, canHaveChapters, openChapters, pageUrlOf, type Chapter } from "./chapters";
 import { fitCanvas } from "./canvas";
 import { bindCommandPalette, closeCommandPalette, isCommandPaletteOpen, toggleCommandPalette, type PaletteCommand } from "./commandPalette";
-import { enhanceCustomSelects, syncCustomSelects } from "./customSelect";
+import { createArt } from "./containerArt";
+import { bindContextMenus, closeMenu, isMenuOpen, openMenu, placeInWindow, requestMenu, textBoxOf, type MenuEntry } from "./contextMenu";
+import { closeActiveDmMenu, enhanceCustomSelects, isSelectOpen, syncCustomSelects } from "./customSelect";
+import { bindDetails, setDetails } from "./details";
 import { $, setText } from "./dom";
-import { EQ_BANDS } from "./spectrum";
+import { EQ_BANDS, type Spectrum } from "./spectrum";
 import {
-  bindQueue, closeQueueDrawer, createQueueBatch, listenToQueue, openQueueDrawer, playlistOrder, pumpBackgroundQueue, queue, queueDrawer,
-  renderQueueDrawer, restoreQueue, writePlaylistFile,
+  bindQueue, closeQueueDrawer, createQueueBatch, isEngineBusy, listenToQueue, openQueueDrawer, playlistOrder, pumpBackgroundQueue, queue, queueDrawer,
+  renderQueueDrawer, renderQueueProgress, restoreQueue, writePlaylistFile,
   type QueueHost,
 } from "./queue";
 import { friendlyError, NOT_A_LINK, resultText } from "./errors";
-import { ACTION_ICONS, CLOSE_ICON, EDIT_ICON, FOLDER_ICON, NOTE_ICON, PAUSE_ICON, PLAY_ICON, SPINNER } from "./icons";
+import { ACTION_ICONS, CLOSE_ICON, EDIT_ICON, HEART_FILLED_ICON, HEART_ICON, NOTE_ICON, PAUSE_ICON, PLAY_ICON, SPINNER } from "./icons";
+import { FOLDER_COLORS, folderColor, saveFolderColor } from "./folderColors";
+import { beginLibraryDrag, endLibraryDrag, makeCollectionDraggable, type LibraryDrag } from "./libraryDrag";
+import { bindHeader, renderHeader } from "./libraryHeader";
+import { bindSidebar, renderSidebar, type SideTarget } from "./librarySidebar";
 import {
-  camelotOf, duplicateGroups, lowerQualityDuplicates, mixNoteFor, sortsByTempo, visibleTracks,
+  camelotOf, duplicateGroups, folderColumns, lowerQualityDuplicates, mixNoteFor, sortsByTempo, visibleTracks,
   type HarmonicMix, type LibrarySort, type LibraryView,
 } from "./libraryView";
 import {
   createAudioBlobUrl, createStreamedAudio, decodePeaks, localStreamUrl, PLAY_AGAIN_SEC, previewBlobUrl, shouldStream, STREAM_MIN_BYTES, type DiskAudio,
 } from "./localAudio";
-import { bindLyrics, closeLyrics, isLyricsOpen, syncLyricsTime, syncLyricsTrack } from "./lyrics";
+import { bindListening, closeListening, isListeningOpen, openListening, syncListening, syncListeningTime, toggleListeningFullscreen } from "./listeningMode";
+import { bindLyrics, closeLyrics, isLyricsOpen, syncLyricsTime, syncLyricsTrack, toggleLyrics } from "./lyrics";
+import { clearMediaPanel, listenToMediaButtons, showMediaSong, syncMediaPlayback, type MediaButton, type MediaSong } from "./mediaControls";
 import { bindTabIndicator, crossfade, flashRow, flip } from "./motion";
+import { isInsideRoot, NavHistory, parentInsideRoot, type NavPlace } from "./navigation";
+import {
+  askForNewFolder, askForNewName, askForPlaylist, bindPlaylists, closeFolderPopover, closePlaylistWindow, deleteFolder, FAVORITES_ID, folderById,
+  isFavorite, isFolderPopoverOpen, isPlaylistWindowOpen, loadPlaylists, openFolderPopover, openPlaylist, removeCollection, removeFromOpenPlaylist,
+  renameInPlaylists, setFolderPicture, setOpenPlaylist, toggleFavorite, userFolders,
+} from "./playlists";
+import { isDownloaded, ownCoverOf } from "./playlistCover";
 import { PlayQueue, type LoopMode } from "./playQueue";
 import { bindRecentSources, recentSources, rememberSource } from "./recentSources";
 import { bindReport } from "./report";
+import { clearPlayerSession, loadPlayerSession, loadToolsOpen, savePlayerSession, saveToolsOpen, type PlayerSession } from "./sessionState";
 import { bindShortcuts, closeShortcuts, isShortcutsOpen, openShortcuts } from "./shortcuts";
 import { bindSourcePicker, closeSourcePicker, isSourcePickerOpen, openSourcePicker, pauseSourcePreview } from "./sourcePicker";
 import { autoIdentify, bindTagEditor, closeTagEditor, isEditingTagsOf, isTagEditorOpen, openTagEditor, requestCloseTagEditor } from "./tagEditor";
 import { buildSet, keySteps, SET_PROFILES, summarizeSet, type SetProfile } from "./setBuilder";
 import { formatBpm, keyRelation, matchTempo, mixNote, TEMPO_RANGES } from "./tempo";
 import {
-  cleanMusicTitleClient, dupLabel, foldText, formatBytes, formatDuration, formatMs, formatSec, isSupportedStreamingUrl,
+  cleanMusicTitleClient, dupLabel, foldText, formatBytes, formatDuration, formatMs, formatSec, formatTrimTime, isSupportedStreamingUrl,
   linksInText, sanitizeFilenameClient, toLink,
 } from "./text";
 import { resolveTracklist, songTextOf, takeTracklist } from "./tracklist";
@@ -48,15 +65,16 @@ import {
   MIN_CLIP_SEC, bindTimeEdit, clampEnd, clampStart, fadeGain, fadeLengths, isTrimmed, nudgeSeconds, setFadeValue, trimPoints, type TrimEdits,
 } from "./trim";
 import { bindTrimWindow, closeTrimWindow, handleTrimWindowKey, isTrimmingFile, isTrimWindowOpen, openTrimWindow, pauseTrimWindow, setTrimWindowVolume } from "./trimWindow";
+import { bindUpNext, closeUpNext, isUpNextOpen, renderUpNext, toggleUpNext } from "./upNext";
 import { bindUpdateWindow, closeUpdateWindow, isUpdateWindowOpen } from "./updateWindow";
 import { bindUsbCopy, closeUsbCopy, isUsbCopyOpen, openUsbCopy } from "./usbCopy";
 import type {
   AudioFormat, AudioQuality, EncodingSpeed, StreamCandidate, TrackInfo, SourceMatch, SourceCandidate, ResolveResult,
-  WatchedPlaylist, AppConfig, FfmpegStatus, FfmpegDownloadEvent, LibraryTrack, LibraryFolder, LibraryBrowseResult,
+  WatchedPlaylist, AppConfig, FfmpegStatus, FfmpegDownloadEvent, LibraryTrack, LibraryFolder, LibraryBrowseResult, LocalPlaylist,
   AudioQualityReport, CoreDepsInfo, BgQueueItem, PlaylistEntry, AudioMetrics, HotCue, SpectralWave, TrackStructure,
 } from "./types";
 import {
-  beatGrid, checkSpectral, CUE_COLORS, drawBeatGrid, drawSnapFlash, hotCueAt, drawFade, drawHotCues, drawPlayhead, drawSilhouette, drawWave, endAfterBars, silhouette, snapToBeat, withoutSilence,
+  beatGrid, checkSpectral, clipText, CUE_COLORS, drawBeatGrid, drawSnapFlash, hotCueAt, drawFade, drawHotCues, drawPlayhead, drawSilhouette, drawTimeAxis, drawWave, endAfterBars, silhouette, snapToBeat, withoutSilence,
 } from "./waveform";
 
 let config: AppConfig;
@@ -116,6 +134,21 @@ let previewGainNode: GainNode | null = null;
 let vizDataArray: Float32Array<ArrayBuffer> | null = null;
 const connectedMediaSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
 
+/** Windows keeps the sound device open as long as the graph runs, so it rests when nothing plays. */
+const AUDIO_REST_MS = 10_000;
+let audioRestTimer = 0;
+function restAudioGraph() {
+  window.clearTimeout(audioRestTimer);
+  audioRestTimer = window.setTimeout(() => {
+    if (!isPlayerRunning() && !audition) vizAudioCtx?.suspend().catch(() => {});
+  }, AUDIO_REST_MS);
+}
+/** Also after a restart: a player made without a click is silent until the first Play. */
+function wakeAudioGraph() {
+  window.clearTimeout(audioRestTimer);
+  vizAudioCtx?.resume().catch(() => {});
+}
+
 function openAudioGraph() {
   if (!vizAudioCtx || !vizAnalyser || !previewGainNode) {
     vizAudioCtx = new AudioContext();
@@ -127,9 +160,8 @@ function openAudioGraph() {
     previewGainNode = vizAudioCtx.createGain();
     previewGainNode.connect(vizAnalyser);
   }
-  if (vizAudioCtx.state === "suspended") {
-    vizAudioCtx.resume().catch(() => {});
-  }
+  wakeAudioGraph();
+  restAudioGraph(); // a player may be made and never started
   return { ctx: vizAudioCtx, analyser: vizAnalyser, previewGain: previewGainNode };
 }
 
@@ -140,8 +172,17 @@ function attachAudioToVisualizer(el: HTMLAudioElement, isPreview = false) {
       const src = ctx.createMediaElementSource(el);
       src.connect(isPreview ? previewGain : analyser);
       connectedMediaSources.set(el, src);
+      el.addEventListener("play", wakeAudioGraph);
+      el.addEventListener("pause", restAudioGraph);
     }
   } catch {}
+}
+
+/** What plays now, for the equalizers. */
+function readSpectrum(): Spectrum | null {
+  if (!vizAnalyser || !vizDataArray) return null;
+  vizAnalyser.getFloatFrequencyData(vizDataArray);
+  return { db: vizDataArray, sampleRate: vizAnalyser.context.sampleRate, gain: Math.pow(globalVolume, 2.2) };
 }
 
 const isPlayerRunning = () => [previewAudio, libAudio].some((audio) => audio && !audio.paused);
@@ -180,10 +221,21 @@ let globalVolume = (() => {
 let lastNonZeroVolume = globalVolume > 0.02 ? globalVolume : 0.6;
 
 // Library state
+/** Every song below the library folder. */
+let allTracks: LibraryTrack[] = [];
+/** The songs of the open place; its collections are not opened here. */
 let libraryTracks: LibraryTrack[] = [];
-let libraryFolders: LibraryFolder[] = [];
+/** Folders of the disk inside of the open place, and the songs in them. */
+let libContainers: LibraryFolder[] = [];
+let libContainerTracks: LibraryTrack[] = [];
+/** The open place: All Tracks, a folder kept by Phazmo (`openPlaylist()`), or else this folder of the disk. */
+let isAllTracks = true;
 let libCurrentDir = "";
-let libParentDir: string | null = null;
+/** Kind and covers of the open folder of the disk. */
+let libOpenFolder: LibraryFolder | null = null;
+/** Folders of the disk seen so far, by `dirKey`. */
+const knownFolders = new Map<string, LibraryFolder>();
+const navHistory = new NavHistory();
 let libAudio: HTMLAudioElement | null = null;
 let libAudioUrl: string | null = null;
 let libStreamUrl: string | null = null;
@@ -288,7 +340,7 @@ const qualityLabel = $<HTMLLabelElement>("quality-label");
 const streamCopyPill = $<HTMLSpanElement>("stream-copy-pill");
 const fmtLine = $<HTMLParagraphElement>("fmt-line");
 const upscaleWarnEl = $<HTMLParagraphElement>("upscale-warn");
-const selectFormat = $<HTMLSelectElement>("select-format");
+let selectedFormat: AudioFormat = "m4a";
 const selectQuality = $<HTMLSelectElement>("select-quality");
 const selectFlacLevel = $<HTMLSelectElement>("select-flac-level");
 const chkNormalize = $<HTMLInputElement>("chk-normalize");
@@ -323,7 +375,7 @@ const btnMiniShuffle = $<HTMLButtonElement>("btn-mini-shuffle");
 const btnMiniPrev = $<HTMLButtonElement>("btn-mini-prev");
 const btnMiniPlay = $<HTMLButtonElement>("btn-mini-play");
 const btnMiniNext = $<HTMLButtonElement>("btn-mini-next");
-const miniUpNext = $<HTMLSpanElement>("mini-up-next");
+const btnMiniHeart = $<HTMLButtonElement>("btn-mini-heart");
 const btnMiniLoop = $<HTMLButtonElement>("btn-mini-loop");
 const miniLoopOne = $<HTMLSpanElement>("mini-loop-one");
 
@@ -370,20 +422,11 @@ function renderSingleTrackStats(t: TrackInfo) {
   const keyRaw = t.initialKey ?? (cached ? `${cached.camelot} (${cached.key})` : undefined);
 
   if (config?.autoBpmKey !== false && bpmVal) {
-    const bpmEl = document.createElement("span");
-    bpmEl.className = "musical-pill";
-    applyPillPalette(bpmEl, getBpmPalette(bpmVal));
-    bpmEl.textContent = `${formatBpm(bpmVal)} BPM`;
-    bpmEl.title = `Detected Tempo: ${formatBpm(bpmVal)} BPM (auto-embedded in TBPM tag)`;
+    const bpmEl = createBpmPill(bpmVal);
     previewStats.appendChild(bpmEl);
   }
   if (config?.autoBpmKey !== false && keyRaw) {
-    const parsed = parseCamelotLabel(keyRaw);
-    const keyEl = document.createElement("span");
-    keyEl.className = "musical-pill";
-    applyPillPalette(keyEl, getCamelotPalette(parsed.camelot));
-    keyEl.textContent = parsed.shortLabel;
-    keyEl.title = `Detected Key: ${keyRaw} (auto-embedded in TKEY tag)`;
+    const keyEl = createKeyPill(keyRaw);
     previewStats.appendChild(keyEl);
   }
 }
@@ -495,6 +538,8 @@ const btnBulkNormalize = $<HTMLButtonElement>("btn-bulk-normalize");
 const btnBulkDelete = $<HTMLButtonElement>("btn-bulk-delete");
 const btnBulkFlow = $<HTMLButtonElement>("btn-bulk-flow");
 const btnBulkUsb = $<HTMLButtonElement>("btn-bulk-usb");
+const btnBulkPlaylist = $<HTMLButtonElement>("btn-bulk-playlist");
+const btnBulkUnlist = $<HTMLButtonElement>("btn-bulk-unlist");
 const btnBulkAll = $<HTMLButtonElement>("btn-bulk-all");
 const btnBulkClear = $<HTMLButtonElement>("btn-bulk-clear");
 const miniVolTip = $<HTMLSpanElement>("mini-vol-tip");
@@ -505,10 +550,12 @@ const btnUpdateYtdlp = $<HTMLButtonElement>("btn-update-ytdlp");
 
 let volTipTimer: number | undefined;
 
-const btnLibBack = $<HTMLButtonElement>("btn-lib-back");
-const btnLibFolder = $<HTMLButtonElement>("btn-lib-folder");
-const libCrumbs = $<HTMLElement>("lib-crumbs");
-const libSummary = $<HTMLSpanElement>("lib-summary");
+const libScroll = viewLibrary.querySelector<HTMLElement>(".tab-scroll")!;
+const btnLibFilter = $<HTMLButtonElement>("btn-lib-filter");
+const libFilterPop = $<HTMLDivElement>("lib-filter-pop");
+const btnLibSubfolders = $<HTMLButtonElement>("btn-lib-subfolders");
+const chipExt = $<HTMLButtonElement>("chip-ext");
+const chipSubfolders = $<HTMLButtonElement>("chip-subfolders");
 const filenameLabel = $<HTMLLabelElement>("filename-label");
 const btnOpenOnboarding = $<HTMLButtonElement>("btn-open-onboarding");
 
@@ -562,6 +609,7 @@ function applyGlobalVolume(rawVal: number, flashTip = false) {
     btn.querySelector(".vol-icon-on")?.classList.toggle("hidden", muted);
     btn.querySelector(".vol-icon-off")?.classList.toggle("hidden", !muted);
   });
+  syncListening();
   if (flashTip) showVolumeTooltip();
 }
 
@@ -570,7 +618,7 @@ function toggleGlobalMute() {
     lastNonZeroVolume = globalVolume;
     applyGlobalVolume(0, true);
   } else {
-    applyGlobalVolume(lastNonZeroVolume > 0.02 ? lastNonZeroVolume : 0.55, true);
+    applyGlobalVolume(lastNonZeroVolume, true);
   }
 }
 
@@ -734,8 +782,15 @@ async function exportChapters(t: TrackInfo, all: Chapter[], chosen: number[]) {
   await queueExport(items, setTitle, order);
 }
 
+/** Playlists downloaded before covers were kept get theirs when the link is opened again. */
+function keepPlaylistCover(list: ResolveResult) {
+  const url = ownCoverOf(list);
+  if (!url || !chkSubfolder.checked || !isDownloaded(list)) return;
+  invoke("save_playlist_cover", { outputDir: folderInput.value, title: list.title, url }).catch(() => {});
+}
+
 /** Queue item with the current export settings. */
-function newQueueItem(track: TrackInfo, customFilename: string, edits: TrimEdits, playlistTitle: string | null): BgQueueItem {
+function newQueueItem(track: TrackInfo, customFilename: string, edits: TrimEdits, playlistTitle: string | null, playlistCover: string | null = null): BgQueueItem {
   return {
     id: `bg-${queue.seq++}`,
     track: { ...track }, // later edits on the deck belong to the next export
@@ -745,8 +800,9 @@ function newQueueItem(track: TrackInfo, customFilename: string, edits: TrimEdits
     fadeInSec: edits.fadeInSec ?? null,
     fadeOutSec: edits.fadeOutSec ?? null,
     playlistTitle,
+    playlistCover,
     outputDir: folderInput.value,
-    format: selectFormat.value as AudioFormat,
+    format: selectedFormat,
     quality: selectQuality.value as AudioQuality,
     embedArtwork: chkArtwork.checked,
     embedMetadata: chkMetadata.checked,
@@ -776,7 +832,7 @@ async function queueExport(newItems: BgQueueItem[], batchTitle: string | null, o
   exportErrorEl.classList.add("hidden");
   renderQueueDrawer();
 
-  if (queue.activeId !== null || queue.paused) {
+  if (isEngineBusy() || queue.paused) {
     showToast(
       queue.paused
         ? `Added ${newItems.length} ${newItems.length === 1 ? "track" : "tracks"} to paused Queue`
@@ -858,7 +914,7 @@ function dismissToast(el: HTMLElement) {
 function showToast(
   msg: string,
   /** A newer toast with the same key replaces the older one. */
-  opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number; /** Stays until its × is clicked. */ sticky?: boolean; /** Work in progress: shows a spinner. */ busy?: boolean }
+  opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number; /** Stays until its × is clicked. */ sticky?: boolean; /** Work in progress: shows a spinner. */ busy?: boolean; /** Long text, shown whole. */ isDetails?: boolean }
 ) {
   const inferredType =
     opts?.type ||
@@ -869,6 +925,7 @@ function showToast(
         : "info");
   const el = document.createElement("div");
   el.className = `toast-item ${opts?.busy ? "is-busy" : `is-${inferredType}`}`;
+  el.classList.toggle("is-details", Boolean(opts?.isDetails));
   const txt = document.createElement("span");
   txt.textContent = msg;
   el.appendChild(txt);
@@ -898,7 +955,7 @@ function showToast(
     close.type = "button";
     close.className = "toast-close-btn";
     close.innerHTML = CLOSE_ICON;
-    close.title = "Close";
+    close.setAttribute("aria-label", "Close");
     close.addEventListener("click", () => dismissToast(el));
     el.appendChild(close);
     return;
@@ -923,7 +980,7 @@ function applyFilenameTemplate(track: Pick<TrackInfo, "title" | "artist" | "albu
 /** The file name the pattern gives, for the track on the deck or a made-up one. */
 function syncTemplateExample() {
   const track = resolved?.tracks[0] ?? { title: "Midnight Drive", artist: "Nova Lane", album: "City Lights", year: 2024 };
-  templateExample.textContent = `${applyFilenameTemplate(track)}.${selectFormat.value || "m4a"}`;
+  templateExample.textContent = `${applyFilenameTemplate(track)}.${selectedFormat}`;
 }
 
 function clearRevealState() {
@@ -936,7 +993,7 @@ function clearRevealState() {
 function updateUpscaleWarning() {
   const t = resolved?.tracks[0];
   const codec = t && sourceCodec(t);
-  const fmt = selectFormat.value;
+  const fmt = selectedFormat;
   const isTrap = codec !== undefined && !isLosslessCodec(codec) && (fmt === "flac" || fmt === "wav");
   upscaleWarnEl.classList.toggle("hidden", !isTrap);
   if (!isTrap) return;
@@ -1022,7 +1079,7 @@ interface ExportPlan {
 
 /** What the engine does with this track (ffmpeg.rs, `can_lossless_remux`): it copies only an untouched stream of the same codec. */
 function exportPlan(t: TrackInfo | undefined, isTrackEdited: boolean): ExportPlan {
-  const fmt = selectFormat.value as AudioFormat;
+  const fmt = selectedFormat;
   const isBest = selectQuality.value === "best";
   const isEdited = chkNormalize.checked || isTrackEdited;
   let codec = t && sourceCodec(t);
@@ -1049,7 +1106,7 @@ function sourceSite(t: TrackInfo): string {
 
 const signalRow = $<HTMLDivElement>("signal-row");
 const signalPathEl = $<HTMLSpanElement>("signal-path");
-/** One line from the source to the file: teal for an exact copy, amber for a new encoding. */
+/** One line from the source to the file. Amber only for a lossless format made from a lossy sound, which is a waste of space. */
 function syncSignalPath() {
   const t = getActiveDeckTrack();
   signalRow.classList.toggle("hidden", !t);
@@ -1059,19 +1116,18 @@ function syncSignalPath() {
   const result = {
     copy: "exact copy",
     encode: isLossless ? "1 encode" : codec ? "1 re-encode" : "encoded",
-    unpack: codec === undefined ? "uncompressed or lossless" : isLossless ? "no lossy step" : "lossy source, no extra detail",
+    unpack: codec === undefined ? "uncompressed or lossless" : isLossless ? "no lossy step" : "lossy source",
     unknown: "copied when the source has the same codec",
   }[how];
   signalPathEl.textContent = `${sourceSite(t)} · ${codec ? CODEC_NAMES[codec] ?? codec.toUpperCase() : "Audio"} → ${target} · ${result}`;
-  signalPathEl.classList.toggle("is-copy", how === "copy");
-  signalPathEl.classList.toggle("is-encode", how === "encode");
+  signalPathEl.classList.toggle("is-warn", how === "unpack" && codec !== undefined && !isLossless);
 }
 
 /** Everything that tells what the export will do with the sound. */
 function syncStreamCopyPill() {
   syncSignalPath();
   syncLiveGain();
-  const fmt = selectFormat.value;
+  const fmt = selectedFormat;
   if (fmt !== "m4a" && fmt !== "opus") return;
   const deck = getActiveDeckTrack();
   const { how, target } = exportPlan(deck ?? resolved?.tracks[0], Boolean(deck && (isTrimActive() || hasFades())));
@@ -1112,7 +1168,7 @@ function syncMetrics() {
   const lufs = m?.integratedLufs;
   const parts = m ? [...(m.cutoffKhz > 0 ? [`${m.cutoffKhz.toFixed(1)} kHz`] : []), ...(typeof lufs === "number" ? [`${lufs.toFixed(1)} LUFS`] : [])] : [];
   metricsPill.textContent = parts.join(" · ");
-  metricsPill.title = m ? `Measured in the whole recording: highest frequency and loudness${typeof m.truePeakDb === "number" ? ` · true peak ${m.truePeakDb.toFixed(1)} dB` : ""}` : "";
+  setDetails(metricsPill, m && `Measured in the whole recording: highest frequency and loudness${typeof m.truePeakDb === "number" ? ` · true peak ${m.truePeakDb.toFixed(1)} dB` : ""}`);
   metricsPill.classList.toggle("hidden", parts.length === 0);
   const t = getActiveDeckTrack();
   const isFake = Boolean(m && t && localPathOf(t) && isLosslessCodec(sourceCodec(t)) && m.cutoffKhz > 0 && m.cutoffKhz <= FAKE_LOSSLESS_KHZ);
@@ -1137,7 +1193,7 @@ function syncLiveGain() {
   const isLive = chkNormalize.checked && typeof lufs === "number";
   liveAbEl.classList.toggle("hidden", !isLive);
   liveAbEl.textContent = `Live A/B ${db < 0 ? "−" : "+"}${Math.abs(db).toFixed(1)} dB`;
-  liveAbEl.title = `You hear the preview at the loudness of the export. Switch "Same Volume for All Songs" to compare${isCapped ? ". The peaks leave no room for more here, so the export will be louder" : ""}`;
+  setDetails(liveAbEl, `You hear the preview at the loudness of the export. Switch "Same Volume for All Songs" to compare${isCapped ? ". The peaks leave no room for more here, so the export will be louder" : ""}`);
   if (vizAudioCtx && previewGainNode) previewGainNode.gain.setTargetAtTime(10 ** (db / 20), vizAudioCtx.currentTime, 0.015);
 }
 
@@ -1273,7 +1329,7 @@ function syncDjRow() {
     const cue = cues.find((c) => c.num === num);
     b.classList.toggle("is-set", Boolean(cue));
     setText(b, cue ? `${num + 1} ${formatSec(cue.startSec, true)}` : String(num + 1));
-    b.title = cue ? `${cue.name} · jump here (${num + 1}). Remove with a right click or Shift+${num + 1}` : `Set hot cue ${num + 1} at the playhead (Hotkey: ${num + 1})`;
+    b.setAttribute("aria-label", cue ? `Hot cue ${num + 1}: ${cue.name}, ${formatSec(cue.startSec, true)}` : `Set hot cue ${num + 1}`);
   });
   btnAutoCues.classList.toggle("hidden", !deckStructure?.autoCues?.length || cues.length >= HOT_CUE_COUNT);
   btnSnap.classList.toggle("active", isSnapOn);
@@ -1387,7 +1443,7 @@ const trackLength = (ms: number) => (ms > 0 ? formatDuration(ms) : "--:--");
 function estimateDownloadSize(seconds: number) {
   return invoke<{ neededBytes: number; freeBytes: number | null }>("estimate_download_size", {
     seconds,
-    format: selectFormat.value,
+    format: selectedFormat,
     quality: selectQuality.value,
     normalize: chkNormalize.checked,
     flacLevel: Number(selectFlacLevel.value || 5),
@@ -1547,13 +1603,19 @@ function openSlicesFolder() {
     .catch((err) => showToast(`Could not open the folder: ${err}`, { type: "error" }));
 }
 
-/** Hand a file to the system, so it can be dropped into another program. */
-function startFileDrag(e: DragEvent, path: string) {
+/** Hand a file to the system, so it can be dropped into another program. `drag` is what a folder of the sidebar takes instead. */
+function startFileDrag(e: DragEvent, path: string, drag?: LibraryDrag) {
   e.preventDefault();
   draggingLibraryPath = path;
+  if (drag) beginLibraryDrag(drag);
   invoke("start_file_drag", { path })
     .catch(() => {})
-    .finally(() => { window.setTimeout(() => { draggingLibraryPath = null; }, 400); });
+    .finally(() => {
+      window.setTimeout(() => {
+        draggingLibraryPath = null;
+        if (drag) endLibraryDrag(drag);
+      }, 400);
+    });
 }
 
 // Bumped on every load/reset, so a slow load of a previous track can never replace the current one.
@@ -1610,6 +1672,9 @@ const FADE_HANDLE_OFFSET_PX = 12;
 const waveZoomTrack = $<HTMLDivElement>("wave-zoom-track");
 const waveZoomThumb = $<HTMLDivElement>("wave-zoom-thumb");
 
+/** Height of the bar that moves a zoomed view; the times stand over it. */
+const ZOOM_TRACK_PX = 9;
+
 function drawWaveform() {
   const canvas = fitCanvas(waveformCanvas, waveformWrap);
   if (!canvas) return;
@@ -1645,17 +1710,8 @@ function drawWaveform() {
   const range = { start: trimStartSec, end: trimEndSec, now: currentSec };
   drawWave(canvas, { bars, spectral: deckSpectral }, view, range, waveRevealT < 1 ? reveal : undefined);
   const isDj = chkDjTools.checked;
-  if (isDj && zoomLevel >= 1.95) drawBeatGrid(canvas, deckBeats, view);
-
-  if (zoomed) {
-    const stepSec = viewSpan <= 15 ? 1 : viewSpan <= 40 ? 2 : 5;
-    const firstTick = Math.ceil(viewStart / stepSec) * stepSec;
-    ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
-    for (let ts = firstTick; ts < viewEnd; ts += stepSec) {
-      const tx = Math.round(((ts - viewStart) / viewSpan) * w);
-      ctx.fillRect(tx, h - Math.round(6 * dpr), Math.max(1, dpr), Math.round(6 * dpr));
-    }
-  }
+  if (isDj) drawBeatGrid(canvas, deckBeats, view);
+  if (trackDurationSec > 1) drawTimeAxis(canvas, view, zoomed ? ZOOM_TRACK_PX : 0);
 
   const xOf = (sec: number) => ((sec - viewStart) / viewSpan) * w;
   const fades = fadeLengths(trimStartSec, trimEndSec, Number(selectFadeIn.value), Number(selectFadeOut.value));
@@ -1699,7 +1755,7 @@ function drawWaveform() {
   }
 
   const precise = zoomed || isTrimActive();
-  const time = precise ? formatMs : formatSec;
+  const time = (sec: number) => formatTrimTime(sec, precise);
   // Do not remove the input of a time that is being typed
   if (!trimStartLabel.querySelector("input")) setText(trimStartLabel, time(trimStartSec));
   if (!trimEndLabel.querySelector("input")) setText(trimEndLabel, time(trimEndSec));
@@ -1707,9 +1763,9 @@ function drawWaveform() {
   trimPlayheadEl.style.minWidth = `${formatMs(trackDurationSec).length}ch`;
   const clipSec = Math.max(0, trimEndSec - trimStartSec);
   const trimmed = isTrimActive();
-  setText(trimClipDuration, `Clip: ${time(clipSec)}`);
+  setText(trimClipDuration, clipText(clipSec, deckStructure?.bpm || deckTrack?.bpm));
   trimClipDuration.classList.toggle("hidden", !trimmed);
-  setText(deckRangeReadout, trimmed ? `${formatSec(trimStartSec, precise)} → ${formatSec(trimEndSec, precise)}` : "");
+  setText(deckRangeReadout, trimmed ? `${time(trimStartSec)} → ${time(trimEndSec)}` : "");
 
   btnResetTrim.classList.toggle("is-off", !trimmed && !zoomed && !hasFades());
   syncSliceButton();
@@ -1841,9 +1897,9 @@ async function ensurePreviewAudioLoaded(track: TrackInfo, allowPlaylistInline = 
       if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null) renderTracklist();
     };
     previewAudio = audio; previewObjectUrl = objectUrl; previewTrackId = track.id;
-    bindMediaSession("preview", audio, () => {
-      setMediaMetadata(track.title, track.artist, track.album, track.artworkUrlHiRes || track.artworkUrl);
-    });
+    bindMediaSession("preview", audio, () => ({
+      title: track.title, artist: track.artist, album: track.album, coverPath: localPathOf(track), durationSec: track.durationMs / 1000,
+    }));
     if (objectUrl) return;
     // The file changed under a running stream: continue from a copy in memory at the same position
     audio.onerror = async () => {
@@ -1954,11 +2010,11 @@ function syncFormatLine() {
     flac: "FLAC · Lossless — Large files",
     opus: "OPUS · Original — Smallest files",
     wav: "WAV · 24-bit for DAWs — No tags",
-  }[selectFormat.value as AudioFormat]);
+  }[selectedFormat]);
 }
 
 function syncFormatButtonsUI() {
-  const fmt = selectFormat.value as AudioFormat;
+  const fmt = selectedFormat;
   syncFormatLine();
   filenameExt.textContent = `.${fmt}`;
   document.querySelectorAll<HTMLButtonElement>(".fmt-btn[data-fmt]:not(.ob-fmt)").forEach((btn) => {
@@ -1967,6 +2023,7 @@ function syncFormatButtonsUI() {
 
   // Format-dependent Bitrate / Compression / Stream Copy / WAV Markers UI
   wavMarkersRow.classList.toggle("hidden", fmt !== "wav");
+  metaEditor.classList.toggle("is-wav", fmt === "wav");
   if (fmt === "flac") {
     qualityLabel.textContent = "COMPRESSION";
     selectQuality.classList.add("hidden");
@@ -1995,7 +2052,7 @@ async function persistConfig() {
   config = {
     ...config,
     outputDir: folderInput.value,
-    format: selectFormat.value as AudioFormat,
+    format: selectedFormat,
     quality: selectQuality.value as AudioQuality,
     embedArtwork: chkArtwork.checked,
     embedMetadata: chkMetadata.checked,
@@ -2028,8 +2085,7 @@ async function persistConfig() {
     pasteTracklist: chkPasteTracklist.checked,
     djTools: chkDjTools.checked,
   };
-  btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
-  showLibraryPath(config.outputDir);
+  btnWinClose.setAttribute("aria-label", chkMinimizeTray.checked ? "Hide to system tray" : "Close");
   await invoke("update_config", { config });
 }
 
@@ -2079,8 +2135,9 @@ function updateDownloadButton(pct?: number) {
   dlErr.classList.add("hidden");
   dlIdle.classList.remove("hidden");
   btnCancel.textContent = "Clear";
-  const verb = isLocalDeck() ? "EXPORT" : "DOWNLOAD";
   const isOneOfList = isPlaylistTrackOpen();
+  const isList = !isOneOfList && resolved !== null && resolved.tracks.length > 1;
+  const verb = isLocalDeck() && !isList ? "EXPORT" : "DOWNLOAD";
   const canExport = isOneOfList ? Boolean(getActiveDeckTrack()?.bestStream) : selectedTrackIndices.size > 0;
   if (!resolved || !canExport || !ffmpegAvailable) {
     btnDownload.disabled = true;
@@ -2091,7 +2148,7 @@ function updateDownloadButton(pct?: number) {
   btnDownload.disabled = false;
   dlLabel.textContent = isOneOfList
     ? `${verb} THIS TRACK`
-    : resolved.tracks.length > 1
+    : isList
       ? `${verb} (${selectedTrackIndices.size})`
       : verb;
   syncAnalyzeButtonState();
@@ -2134,14 +2191,13 @@ function triggerExportErrorState(message: string) {
   const txt = document.createElement("span");
   txt.className = "export-error-text";
   txt.textContent = friendly.text;
-  txt.title = message;
+  setDetails(txt, message);
   exportErrorEl.appendChild(txt);
   if (friendly.isAgeGate) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "export-error-link";
     btn.textContent = "Cookies →";
-    btn.title = "Open Settings: YouTube Cookies (18+ Tracks)";
     btn.addEventListener("click", jumpToCookiesSetting);
     exportErrorEl.appendChild(btn);
   }
@@ -2158,7 +2214,9 @@ function triggerExportErrorState(message: string) {
   }, 4200);
 }
 
+let artGlowSeq = 0;
 function applyAdaptiveArtGlow(imgUrl?: string | null) {
+  const seq = ++artGlowSeq;
   if (!imgUrl || document.body.classList.contains("solid-mode")) {
     document.documentElement.style.setProperty("--art-glow", "transparent");
     return;
@@ -2166,6 +2224,7 @@ function applyAdaptiveArtGlow(imgUrl?: string | null) {
   const img = new Image();
   img.crossOrigin = "anonymous";
   img.onload = () => {
+    if (seq !== artGlowSeq) return; // a slower cover of an earlier song
     try {
       const c = document.createElement("canvas");
       c.width = 8; c.height = 8;
@@ -2214,15 +2273,15 @@ function syncTrackRowJob(r: TrackRowRefs) {
   let status = r.status;
   if (job) {
     status ??= document.createElement("span");
-    status.title = "";
     status.className = `track-status-pill${job.stage === "done" ? " done" : job.stage === "error" ? " error" : " active"}`;
     if (job.stage === "done") status.textContent = "SAVED ✓";
-    else if (job.stage === "error") { status.textContent = "ERROR"; status.title = job.error ? `${friendlyError(job.error).text}\n${job.error}` : "Failed"; }
+    else if (job.stage === "error") status.textContent = "ERROR";
     else if (job.stage === "queued") status.textContent = "QUEUED";
     else status.textContent = `${Math.round(job.progress)}%`;
+    setDetails(status, job.stage === "error" && job.error ? `${friendlyError(job.error).text}\n${job.error}` : null);
   } else if (r.isDup || r.track.skipReason) {
     status ??= document.createElement("span");
-    status.title = "";
+    setDetails(status);
     status.className = "badge-dup";
     status.textContent = r.isDup ? dupLabel(r.track.duplicateStatus) : r.track.skipReason!;
   } else {
@@ -2358,13 +2417,12 @@ function buildTrackRows() {
     playBtn.type = "button";
     playBtn.className = "track-play-btn";
     playBtn.style.fontSize = "9px";
-    playBtn.title = "Play / Pause preview to verify match";
+    playBtn.setAttribute("aria-label", `Play / Pause ${track.title}`);
     playBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       if (previewTrackId === track.id && previewAudio) {
         if (previewAudio.paused) {
           pauseAllOtherPlayers("preview");
-          if (vizAudioCtx?.state === "suspended") vizAudioCtx.resume().catch(() => {});
           await previewAudio.play();
         } else {
           previewAudio.pause();
@@ -2377,7 +2435,6 @@ function buildTrackRows() {
       const audio = await loading;
       if (audio) {
         pauseAllOtherPlayers("preview");
-        if (vizAudioCtx?.state === "suspended") vizAudioCtx.resume().catch(() => {});
         await audio.play();
       }
       renderTracklist();
@@ -2399,7 +2456,6 @@ function buildTrackRows() {
     const tn = document.createElement("div"); tn.className = "track-name"; tn.textContent = track.title;
     const ts = document.createElement("div"); ts.className = "track-sub"; ts.textContent = track.artist;
     info.append(tn, ts);
-    info.title = "Open full Trim Deck & Metadata Editor";
     info.addEventListener("click", () => openPlaylistTrack(idx));
 
     const right = document.createElement("div");
@@ -2410,7 +2466,7 @@ function buildTrackRows() {
     const ed = document.createElement("button");
     ed.type = "button"; ed.className = "track-edit-btn";
     ed.innerHTML = EDIT_ICON;
-    ed.title = "Open in full Signal & Trim Deck";
+    ed.setAttribute("aria-label", "Open on the deck");
     ed.addEventListener("click", () => openPlaylistTrack(idx));
     right.appendChild(ed);
 
@@ -2578,7 +2634,7 @@ function drawPreview() {
 
 function showUrlError(text: string, details = text) {
   urlError.textContent = text;
-  urlError.title = details;
+  setDetails(urlError, details === text ? null : details);
   urlError.classList.remove("hidden");
 }
 
@@ -2624,7 +2680,7 @@ async function loadLocalFilesToDeck(filePaths: string[]) {
       await loadLocalFileToDeck(lastLoadedPath);
       return;
     }
-    if (queue.activeId !== null) {
+    if (isEngineBusy()) {
       isDownloading = false;
       exportButtonState = "idle";
     }
@@ -2661,7 +2717,7 @@ async function loadLocalFileToDeck(filePath: string) {
   try {
     const res = await invoke<ResolveResult>("resolve_local_file", { path: filePath });
     if (mySeq !== resolveSeq) return;
-    if (queue.activeId !== null) {
+    if (isEngineBusy()) {
       isDownloading = false;
       exportButtonState = "idle";
     }
@@ -2787,7 +2843,7 @@ function scheduleProgress() {
     if (resolved && resolved.kind !== "track" && inspectingPlaylistIdx === null && !viewHome.classList.contains("hidden")) {
       trackRowRefs.forEach(syncTrackRowJob);
     }
-    renderQueueDrawer();
+    renderQueueProgress();
   }, 180);
 }
 
@@ -2841,7 +2897,7 @@ function showProgress() {
     const own = isPlaylistTrackOpen() ? queue.trackJobs.get(getActiveDeckTrack()!.id) : undefined;
     updateDownloadButton(own ? Math.round(own.progress) : avg);
   }
-  if (queue.activeId !== null) setTaskbarProgress(ProgressBarStatus.Normal, avg);
+  if (isEngineBusy()) setTaskbarProgress(ProgressBarStatus.Normal, avg);
 }
 
 let resolveSeq = 0;
@@ -2954,7 +3010,7 @@ async function handleResolve(): Promise<boolean> {
         showToast(`Resolved ${allTracks.length} tracks (${failedCount} link${failedCount > 1 ? "s" : ""} failed)`);
       }
       res = {
-        kind: "playlist",
+        kind: "links",
         title: `Batch Queue (${multiUrls.length} links)`,
         artist: `${allTracks.length} tracks`,
         artworkUrl: firstArt,
@@ -2974,6 +3030,7 @@ async function handleResolve(): Promise<boolean> {
         createPlaylistSubfolder: chkSubfolder.checked,
       });
       if (mySeq !== resolveSeq) return false;
+      keepPlaylistCover(res);
     }
 
     if (res.missingCount) {
@@ -2984,7 +3041,7 @@ async function handleResolve(): Promise<boolean> {
     }
     lastResolvedRawInput = raw;
     playlistFilter.value = "";
-    if (queue.activeId !== null) {
+    if (isEngineBusy()) {
       isDownloading = false;
       exportButtonState = "idle";
     }
@@ -3031,29 +3088,10 @@ async function quickDownload() {
   else btnDownload.click();
 }
 
-// Windows media overlay & media keys. The player started last owns the session.
+// Media panel and media keys of Windows. The player started last owns them.
 type MediaOwner = "library" | "preview";
 let mediaOwner: MediaOwner | null = null;
 let mediaAudio: HTMLAudioElement | null = null;
-let mediaMetaSeq = 0;
-
-function setMediaMetadata(
-  title: string,
-  artist: string,
-  album?: string,
-  artwork?: string | null | Promise<string | null>
-) {
-  const mySeq = ++mediaMetaSeq;
-  const apply = (src?: string | null) => {
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title, artist, album: album ?? "", artwork: src ? [{ src }] : [],
-    });
-  };
-  apply();
-  Promise.resolve(artwork)
-    .then((src) => { if (src && mySeq === mediaMetaSeq) apply(src); })
-    .catch(() => {});
-}
 
 function toggleFromMediaKey(play: boolean) {
   const audio = mediaOwner === "library" ? libAudio : previewAudio;
@@ -3074,59 +3112,39 @@ function toggleFromMediaKey(play: boolean) {
   }
 }
 
+function pressMediaButton(button: MediaButton) {
+  if (!mediaAudio) return;
+  if (button === "next" || button === "previous") {
+    if (mediaOwner === "library") playAdjacentLibraryTrack(button === "next" ? 1 : -1);
+  } else if (button === "toggle") toggleFromMediaKey(mediaAudio.paused);
+  else toggleFromMediaKey(button === "play");
+}
+
+const isMediaAudio = (audio: HTMLAudioElement) => audio === mediaAudio && (audio === libAudio || audio === previewAudio);
 function syncMediaState(audio: HTMLAudioElement) {
-  if (audio !== mediaAudio || (audio !== libAudio && audio !== previewAudio)) return;
-  navigator.mediaSession.playbackState = audio.paused ? "paused" : "playing";
-  const { duration, currentTime, playbackRate } = audio;
-  try {
-    if (Number.isFinite(duration) && duration > 0 && Number.isFinite(currentTime)) {
-      navigator.mediaSession.setPositionState({
-        duration, playbackRate, position: Math.max(0, Math.min(currentTime, duration)),
-      });
-    } else {
-      navigator.mediaSession.setPositionState();
-    }
-  } catch {}
+  if (isMediaAudio(audio)) syncMediaPlayback(audio);
 }
 
 /** Follows the element's own events, so every way of starting or pausing it is covered. */
-function bindMediaSession(owner: MediaOwner, audio: HTMLAudioElement, applyMetadata: () => void) {
+function bindMediaSession(owner: MediaOwner, audio: HTMLAudioElement, song: () => MediaSong) {
   audio.addEventListener("play", () => {
     if (audio !== (owner === "library" ? libAudio : previewAudio)) return;
-    if (audio !== mediaAudio) {
-      mediaOwner = owner;
-      mediaAudio = audio;
-      const isLib = owner === "library";
-      const ms = navigator.mediaSession;
-      ms.setActionHandler("play", () => toggleFromMediaKey(true));
-      ms.setActionHandler("pause", () => toggleFromMediaKey(false));
-      ms.setActionHandler("previoustrack", isLib ? () => playAdjacentLibraryTrack(-1) : null);
-      ms.setActionHandler("nexttrack", isLib ? () => playAdjacentLibraryTrack(1) : null);
-      ms.setActionHandler("seekto", isLib ? (d) => {
-        if (!libAudio || !Number.isFinite(libAudio.duration) || !Number.isFinite(d.seekTime)) return;
-        libAudio.currentTime = Math.max(0, Math.min(d.seekTime!, libAudio.duration));
-      } : null);
-      applyMetadata();
+    if (audio === mediaAudio) {
+      syncMediaState(audio);
+      return;
     }
-    syncMediaState(audio);
+    mediaOwner = owner;
+    mediaAudio = audio;
+    showMediaSong(song(), audio);
   });
-  for (const ev of ["pause", "seeked", "durationchange"]) {
-    audio.addEventListener(ev, () => syncMediaState(audio));
-  }
+  for (const ev of ["pause", "seeked"]) audio.addEventListener(ev, () => syncMediaState(audio));
 }
 
 function releaseMediaSession(owner: MediaOwner) {
   if (mediaOwner !== owner) return;
   mediaOwner = null;
   mediaAudio = null;
-  mediaMetaSeq++;
-  const ms = navigator.mediaSession;
-  for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto"] as const) {
-    ms.setActionHandler(action, null);
-  }
-  ms.metadata = null;
-  ms.playbackState = "none";
-  ms.setPositionState();
+  clearMediaPanel();
 }
 
 // Library
@@ -3165,8 +3183,10 @@ function stopLibraryAudio(keepVisible = false) {
     playingLibPath = null;
     playingLibTrack = null;
     syncLyricsTrack();
+    syncListening();
     miniPlayer.classList.add("hidden");
     document.body.classList.remove("has-docked-player");
+    if (isUpNextOpen()) closeUpNext();
     if (stoppedPath) refreshLibRow(stoppedPath);
   }
 }
@@ -3177,28 +3197,53 @@ function syncMiniPlayerUI() {
   miniIconPause.classList.toggle("hidden", !playing);
   const row = playingLibPath ? libNodes.get(playingLibPath)?.el : undefined;
   row?.querySelector(".lib-eq-overlay")?.classList.toggle("is-paused", !playing);
+  renderUpNext();
+  syncListening();
 }
 
 function syncShuffleLoopUI() {
   btnMiniShuffle.classList.toggle("active", shuffleEnabled);
   btnMiniShuffle.setAttribute("aria-pressed", String(shuffleEnabled));
-  btnMiniShuffle.title = shuffleEnabled
-    ? "Shuffle: ON (full-queue bag, no repeats until all tracks finish)"
-    : "Shuffle: OFF";
   btnMiniLoop.classList.toggle("active", loopMode !== "off");
   btnMiniLoop.setAttribute("aria-pressed", String(loopMode !== "off"));
   miniLoopOne.classList.toggle("hidden", loopMode !== "one");
-  btnMiniLoop.title =
-    loopMode === "one" ? "Loop: Single Track" : loopMode === "all" ? "Loop: All Tracks" : "Loop: Off";
+  btnMiniLoop.setAttribute("aria-label", loopMode === "one" ? "Loop: Single Track" : loopMode === "all" ? "Loop: All Tracks" : "Loop: Off");
+  syncListening();
 }
 
-/** The badge and the tooltip of Next tell what comes. */
-function syncUpNext() {
-  const waiting = playQueue.upNext.length;
-  miniUpNext.textContent = String(waiting);
-  miniUpNext.classList.toggle("hidden", waiting === 0);
-  const next = playQueue.peek();
-  btnMiniNext.title = next ? `Next: ${next.title}${waiting > 1 ? ` · ${waiting} in Up Next` : ""}` : "Next";
+function setShuffle(isOn: boolean) {
+  shuffleEnabled = isOn;
+  localStorage.setItem("phazmo_shuffle", isOn ? "1" : "0");
+  playQueue.setShuffle(isOn);
+  renderUpNext();
+  syncShuffleLoopUI();
+}
+
+/** The newest data of a file; it may be outside of the library, or gone. */
+const readTrack = async (path: string): Promise<LibraryTrack | null> =>
+  libraryTracks.find((t) => t.path === path) ?? allTracks.find((t) => t.path === path) ?? (await invoke<LibraryTrack>("get_library_track", { path }).catch(() => null));
+
+/** Plays a track to which the queue has moved, also when it is the playing one. */
+async function startFromQueue(item: LibraryTrack) {
+  if (item.path !== playingLibPath || !libAudio) return playLibraryTrack(item, { fromQueue: true });
+  pauseAllOtherPlayers("library");
+  libAudio.currentTime = 0;
+  await libAudio.play().catch(() => {});
+  renderUpNext();
+  syncMiniPlayerUI();
+}
+
+/** A click in the Up Next drawer. */
+async function jumpInQueue(take: () => LibraryTrack | null) {
+  const target = take();
+  if (!target) return;
+  const seq = ++libMoveSeq;
+  const item = await readTrack(target.path);
+  if (seq !== libMoveSeq) return;
+  if (item) return startFromQueue(item);
+  playQueue.remove(target.path);
+  renderUpNext();
+  showToast(`"${target.title}" is not on the disk any more`, { type: "warn" });
 }
 
 let libMoveSeq = 0;
@@ -3215,22 +3260,13 @@ async function playAdjacentLibraryTrack(delta: 1 | -1, fromAutoEnd = false) {
   while (next) {
     const { path } = next;
     // The list may be from another folder, where files have changed or gone since then
-    const item = libraryTracks.find((t) => t.path === path) ?? (await invoke<LibraryTrack>("get_library_track", { path }).catch(() => null));
+    const item = await readTrack(path);
     if (seq !== libMoveSeq || playSeq !== libPlaySeq) return;
-    if (item) {
-      if (path === playingLibPath && libAudio) {
-        libAudio.currentTime = 0;
-        await libAudio.play().catch(() => {});
-        syncUpNext();
-      } else {
-        await playLibraryTrack(item, { fromQueue: true });
-      }
-      return;
-    }
+    if (item) return startFromQueue(item);
     playQueue.remove(path);
     next = playQueue.move(delta, loopMode, fromAutoEnd);
   }
-  syncUpNext();
+  renderUpNext();
   syncMiniPlayerUI();
 }
 
@@ -3243,7 +3279,7 @@ function addUpNext(tracks: LibraryTrack[], first: boolean) {
     playLibraryTrack(now);
     return;
   }
-  syncUpNext();
+  renderUpNext();
   const what = tracks.length === 1 ? `"${now.title}"` : `${tracks.length} tracks`;
   showToast(first ? `Plays next: ${what}` : `Added to Up Next: ${what}`, { type: "ok", key: "up-next" });
 }
@@ -3251,36 +3287,56 @@ function addUpNext(tracks: LibraryTrack[], first: boolean) {
 /** The player's track with its newest tags. */
 const playingTrack = () => libraryTracks.find((t) => t.path === playingLibPath) ?? playingLibTrack;
 
-// Continue Listening: the last track and the place in it
-const LAST_PLAYED_KEY = "phazmo_last_played";
+// Continue Listening: the last track, the place in it, and the list it was played from
+const OLD_SESSION_KEY = "phazmo_last_played"; // up to 0.7.2
 const SAVE_POSITION_MS = 5000;
 let positionSavedAt = 0;
+/** Where the list in the player comes from. */
+let playedFrom: LibraryPlace = { dir: "", playlistId: null, allTracks: true };
 
-function saveLastPlayed() {
+function savePosition() {
   if (!playingLibPath || !libAudio) return;
   positionSavedAt = performance.now();
-  localStorage.setItem(LAST_PLAYED_KEY, JSON.stringify({ path: playingLibPath, sec: Math.round(libAudio.currentTime * 10) / 10 }));
+  savePlayerSession({
+    trackPath: playingLibPath,
+    positionSec: Math.round(libAudio.currentTime * 10) / 10,
+    contextLabel: playQueue.contextLabel(),
+    contextDir: playedFrom.dir,
+    contextPlaylistId: playedFrom.playlistId,
+    contextAllTracks: playedFrom.allTracks,
+    savedAtMs: Date.now(),
+  });
+}
+
+/** The session of an older Phazmo knows only the file and the position. */
+function takeOldSession(): Pick<PlayerSession, "trackPath" | "positionSec"> | null {
+  try {
+    const last = JSON.parse(localStorage.getItem(OLD_SESSION_KEY) ?? "null") as { path?: unknown; sec?: unknown } | null;
+    localStorage.removeItem(OLD_SESSION_KEY);
+    return typeof last?.path === "string" ? { trackPath: last.path, positionSec: Number(last.sec) || 0 } : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Put the last track of the previous session in the player, paused. */
 async function restoreLastPlayed() {
-  let last: { path?: unknown; sec?: unknown } | null = null;
-  try {
-    last = JSON.parse(localStorage.getItem(LAST_PLAYED_KEY) ?? "null");
-  } catch {}
-  if (typeof last?.path !== "string") return;
-  const item = await invoke<LibraryTrack>("get_library_track", { path: last.path }).catch(() => null);
+  const session = loadPlayerSession();
+  const old = takeOldSession();
+  const last = session ?? old;
+  if (!last) return;
+  const item = await readTrack(last.trackPath);
   if (!item || playingLibPath) return;
-  let list = libraryTracks;
-  if (!list.some((t) => t.path === item.path)) {
-    const dir = item.path.slice(0, -item.filename.length - 1);
-    list = (await invoke<LibraryBrowseResult>("list_library", { dir, recursive: false }).catch(() => null))?.tracks ?? [];
-    if (playingLibPath) return;
-  }
+  const place: LibraryPlace = session
+    ? { dir: session.contextDir, playlistId: session.contextPlaylistId, allTracks: session.contextAllTracks }
+    : { dir: "", playlistId: null, allTracks: true };
+  const list = await tracksOfPlace(place);
+  if (playingLibPath) return;
   playQueue.start(item, list);
-  const sec = Number(last.sec) || 0;
-  const isAtEnd = item.durationSec > 0 && sec > item.durationSec - 3;
-  await playLibraryTrack(item, { fromQueue: true, startSec: isAtEnd ? 0 : sec, autoplay: false });
+  playQueue.setContextLabel(session?.contextLabel ?? "All Tracks");
+  playedFrom = place;
+  const isAtEnd = item.durationSec > 0 && last.positionSec > item.durationSec - 3;
+  await playLibraryTrack(item, { fromQueue: true, startSec: isAtEnd ? 0 : last.positionSec, autoplay: false });
 }
 
 let libPlaySeq = 0;
@@ -3288,6 +3344,11 @@ let libPlaySeq = 0;
 // Cover thumbnails are fetched only for rows that scroll into view and cached per file version
 interface CoverEntry { pending: Promise<string | null>; url?: string | null }
 const libCoverCache = new Map<string, CoverEntry>();
+/** Cover of a file that may be known only by its path. */
+const coverOfPath = (path: string): Promise<string | null> => {
+  const item = allTracks.find((t) => t.path === path) ?? libraryTracks.find((t) => t.path === path);
+  return item ? getLibraryCover(item) : invoke<string | null>("get_library_cover", { path }).catch(() => null);
+};
 const libCoverKey = (item: LibraryTrack) => `${item.path}|${item.modifiedMs}|${item.sizeBytes}`;
 function getLibraryCover(item: LibraryTrack): Promise<string | null> {
   const key = libCoverKey(item);
@@ -3329,9 +3390,12 @@ async function playLibraryTrack(item: LibraryTrack, { fromQueue = false, startSe
   }
   const mySeq = ++libPlaySeq;
   if (!fromQueue) {
-    // The list on the screen, or the whole folder when a filter hides this track (command palette)
-    const onScreen = tracksOnScreen(false);
-    playQueue.start(item, onScreen.some((t) => t.path === item.path) ? onScreen : libraryTracks);
+    // The list on the screen, or all songs when it does not show this track (command palette, downloads)
+    const isHere = libraryTracks.some((t) => t.path === item.path);
+    const lists = [tracksToPlay(), isHere ? libraryTracks : allTracks];
+    playQueue.start(item, lists.find((list) => list.some((t) => t.path === item.path)) ?? [item]);
+    playQueue.setContextLabel(isHere ? placeName() : "All Tracks");
+    playedFrom = isHere ? currentPlace() : ALL_TRACKS;
   }
   pauseAllOtherPlayers("library");
   // Keep bottom player bar visible during track switch (prevents 0.5s disappear flicker)
@@ -3339,8 +3403,9 @@ async function playLibraryTrack(item: LibraryTrack, { fromQueue = false, startSe
   const previousPath = playingLibPath;
   playingLibPath = item.path;
   playingLibTrack = item;
-  syncUpNext();
+  renderUpNext();
   syncLyricsTrack();
+  syncListening();
   getLibraryCover(item).then((cover) => {
     if (mySeq !== libPlaySeq) return;
     crossfade(miniArt, () => {
@@ -3358,6 +3423,7 @@ async function playLibraryTrack(item: LibraryTrack, { fromQueue = false, startSe
   miniProgressFill.style.width = `${item.durationSec > 0 ? Math.min(100, (startSec / item.durationSec) * 100) : 0}%`;
   miniPlayer.classList.remove("hidden");
   document.body.classList.add("has-docked-player");
+  syncMiniHeart();
   if (previousPath) refreshLibRow(previousPath);
   refreshLibRow(item.path);
   await startLibraryAudio(item, mySeq, shouldStream(item), startSec, autoplay);
@@ -3372,9 +3438,9 @@ function beginLibFileEdit(): () => void {
 }
 
 let libMediaKey = "";
-function setLibraryMediaMetadata(item: LibraryTrack) {
+function librarySong(item: LibraryTrack): MediaSong {
   libMediaKey = libCoverKey(item);
-  setMediaMetadata(item.title, item.artist, item.album, getLibraryCover(item));
+  return { title: item.title, artist: item.artist, album: item.album, coverPath: item.path, durationSec: item.durationSec };
 }
 
 async function startLibraryAudio(item: LibraryTrack, mySeq: number, streamed: boolean, startSec = 0, autoplay = true) {
@@ -3410,16 +3476,18 @@ async function startLibraryAudio(item: LibraryTrack, mySeq: number, streamed: bo
       }
       if (libAudio !== el) return;
       syncLyricsTime(el.currentTime);
-      if (performance.now() - positionSavedAt > SAVE_POSITION_MS) saveLastPlayed();
+      syncListeningTime(el.currentTime);
+      if (performance.now() - positionSavedAt > SAVE_POSITION_MS) {
+        savePosition();
+        syncMediaState(el); // Windows does not move the time in its panel by itself
+      }
     };
-    // Made without a click after a restart, so the browser keeps it silent until the first Play
-    el.addEventListener("play", () => { if (vizAudioCtx?.state === "suspended") vizAudioCtx.resume().catch(() => {}); });
-    el.addEventListener("pause", () => { if (libAudio === el) saveLastPlayed(); });
+    el.addEventListener("pause", () => { if (libAudio === el) savePosition(); });
     el.onended = () => {
       playAdjacentLibraryTrack(1, true);
     };
     libAudio = el;
-    bindMediaSession("library", el, () => setLibraryMediaMetadata(item));
+    bindMediaSession("library", el, () => librarySong(playingTrack() ?? item));
     if (startSec > 0) el.currentTime = startSec;
     if (autoplay) await el.play();
     syncMiniPlayerUI();
@@ -3443,11 +3511,12 @@ function reopenLibraryAudio(item: LibraryTrack, streamed: boolean) {
 
 /** After a library refresh: follow changes of the playing file (tags, external edits). */
 function syncPlayingLibraryTrack() {
-  playQueue.refresh(libraryTracks);
-  const item = playingLibPath ? libraryTracks.find((t) => t.path === playingLibPath) : undefined;
+  playQueue.refresh([...allTracks, ...libraryTracks]);
+  renderUpNext();
+  const item = playingLibPath ? [...libraryTracks, ...allTracks].find((t) => t.path === playingLibPath) : undefined;
   if (!item || !libAudio) return;
   playingLibTrack = item;
-  if (mediaOwner === "library" && libMediaKey !== libCoverKey(item)) setLibraryMediaMetadata(item);
+  if (mediaOwner === "library" && libMediaKey !== libCoverKey(item)) showMediaSong(librarySong(item), libAudio);
   if (libStreamUrl && libStreamUrl !== localStreamUrl(item)) reopenLibraryAudio(item, shouldStream(item));
 }
 
@@ -3482,12 +3551,13 @@ async function deleteLibraryFiles(paths: string[]) {
   const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
   if (failed.length > 0) showToast(resultText("Deleted", { updated: deleted, failed: failed.length, firstError: failed[0] }), { type: "error" });
   else if (deleted > 0) showToast(deleted === recycled ? `Moved ${files(deleted)} to Recycle Bin` : `Deleted ${files(deleted)}`);
-  syncUpNext();
+  renderUpNext();
   await refreshLibrary();
 }
 
 /** Selected and queued files stay so under their new names. */
 function followRenamedFiles(files: { path: string; newPath: string }[]) {
+  renameInPlaylists(files);
   playQueue.rename(files);
   for (const f of files) {
     const cues = f.path !== f.newPath ? hotCues.get(cuePathKey(f.path)) : undefined;
@@ -3502,8 +3572,9 @@ function followRenamedFiles(files: { path: string; newPath: string }[]) {
 
 /** Tracks for tools and exports, in the order of the list on screen; selected ones hidden by a filter go last. */
 function tracksOnScreen(selectedOnly: boolean): LibraryTrack[] {
+  if (!selectedOnly) return libTracksInView;
   const byPath = new Map(libraryTracks.map((t) => [t.path, t]));
-  const paths = selectedOnly ? [...renderedLibPaths.filter((p) => selectedLibPaths.has(p)), ...selectedLibPaths] : renderedLibPaths;
+  const paths = [...renderedLibPaths.filter((p) => selectedLibPaths.has(p)), ...selectedLibPaths];
   return [...new Set(paths)].flatMap((p) => byPath.get(p) ?? []);
 }
 
@@ -3515,10 +3586,13 @@ function getBatchTargetTracks(): LibraryTrack[] {
 
 /** New BPM and key of a file that is already in the list. */
 function setTrackMusical(path: string, bpm?: number | null, key?: string | null) {
-  const track = libraryTracks.find((t) => t.path === path);
-  if (!track) return;
-  if (bpm) track.bpm = bpm;
-  if (key) track.initialKey = key;
+  for (const list of [libraryTracks, allTracks]) {
+    for (const track of list) {
+      if (track.path !== path) continue;
+      if (bpm) track.bpm = bpm;
+      if (key) track.initialKey = key;
+    }
+  }
 }
 
 const analyzing = new Set<string>();
@@ -3565,16 +3639,13 @@ let harmonicFor: HarmonicMix | null = null;
 const TEMPO_RANGE_KEY = "phazmo_mix_range";
 /** Shows only tracks within this many percent of the tempo; 0 shows all. */
 let harmonicRange = Number(localStorage.getItem(TEMPO_RANGE_KEY)) || 0;
-const libSortLabel = $<HTMLSpanElement>("lib-sort-label");
 const libTempoRange = $<HTMLDivElement>("lib-tempo-range");
 const pillHarmonic = $<HTMLButtonElement>("pill-harmonic");
 const btnBulkBpm = $<HTMLButtonElement>("btn-bulk-bpm");
 const btnExportPlaylist = $<HTMLButtonElement>("btn-export-playlist");
-const libCtxMenu = $<HTMLDivElement>("lib-ctx-menu");
 
 /** The sort menu has no meaning while the closest tempo is on top, so the tempo switch takes its place. */
 function syncTempoRange(byTempo: boolean) {
-  libSortLabel.textContent = byTempo ? "TEMPO" : "SORT";
   libSortSelect.classList.toggle("hidden", byTempo);
   libTempoRange.classList.toggle("hidden", !byTempo);
   libTempoRange.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
@@ -3582,12 +3653,6 @@ function syncTempoRange(byTempo: boolean) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-pressed", String(active));
   });
-}
-
-function closeLibCtxMenu() {
-  libCtxSeq++;
-  libCtxMenu.classList.add("hidden");
-  libCtxMenu.innerHTML = "";
 }
 
 const SOURCE_SITES = [
@@ -3626,32 +3691,35 @@ async function openReplaceAudio(item: LibraryTrack) {
   });
 }
 
-let libCtxSeq = 0;
 async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
   e.preventDefault();
   e.stopPropagation();
-  closeLibCtxMenu();
-  const seq = libCtxSeq;
+  const asked = requestMenu();
   // Reading the tag takes a few ms; a slow drive must not hold the menu back
   const inTime = <T,>(work: Promise<T>) => Promise.race([work.catch(() => null), new Promise<null>((r) => window.setTimeout(() => r(null), 250))]);
   const [link, undoable] = await Promise.all([
     inTime(invoke<string | null>("read_source_link", { path: item.path })),
     inTime(invoke<{ path: string; action: string }[]>("list_audio_undo")),
   ]);
-  if (seq !== libCtxSeq) return;
   const source = link && isKnownSourceLink(link) ? link : null;
-  const isPlaying = playingLibPath === item.path && libAudio !== null && !libAudio.paused;
+  const isCurrent = playingLibPath === item.path && libAudio !== null;
+  const isPlaying = isCurrent && !libAudio!.paused;
   const lastEdit = undoable?.find((u) => u.path.toLowerCase() === item.path.toLowerCase())?.action;
   // A click on a selected file corrects the whole selection
   const scaled = selectedLibPaths.has(item.path) && selectedLibPaths.size > 1 ? tracksOnScreen(true) : [item];
   const scaledLabel = scaled.length > 1 ? ` (${scaled.length} files)` : "";
-  const entries: ({ sep: true } | { label: string; danger?: boolean; run: () => void })[] = [
+  const paths = scaled.map((t) => t.path);
+  openMenu(e, [
     { label: isPlaying ? "Pause" : "Play", run: () => playLibraryTrack(item) },
     { label: `Play Next${scaledLabel}`, run: () => addUpNext(scaled, true) },
     { label: `Add to Up Next${scaledLabel}`, run: () => addUpNext(scaled, false) },
-    ...(playQueue.upNext.length > 0
-      ? [{ label: `Clear Up Next (${playQueue.upNext.length})`, run: () => { playQueue.upNext = []; syncUpNext(); } }]
+    { sep: true },
+    { label: isFavorite(item.path) ? "Remove from Favorites" : "Add to Favorites", run: () => { toggleFavorite(item.path); } },
+    { label: `Add to Folder…${scaledLabel}`, run: () => askForPlaylist(paths) },
+    ...(openPlaylist() && openPlaylist()!.id !== FAVORITES_ID
+      ? [{ label: `Remove from Folder${scaledLabel}`, run: () => { removeFromOpenPlaylist(paths); } }]
       : []),
+    ...(isCurrent ? [{ label: isLyricsOpen() ? "Close Lyrics Panel" : "Lyrics Beside the List", run: toggleLyrics }] : []),
     { sep: true },
     { label: "Edit Tags (Lossless)", run: () => openTagEditor(item) },
     { label: "Auto-ID Track (Fingerprint)", run: async () => { await openTagEditor(item); autoIdentify(); } },
@@ -3688,28 +3756,7 @@ async function openLibCtxMenu(e: MouseEvent, item: LibraryTrack) {
       if (!(await confirmDialog({ title: "Delete File?", detail: `Move "${item.filename}" to the Recycle Bin?`, confirmLabel: "Move to Recycle Bin", danger: true }))) return;
       await deleteLibraryFiles([item.path]);
     }},
-  ];
-  for (const ent of entries) {
-    if ("sep" in ent) {
-      const sep = document.createElement("div");
-      sep.className = "lib-ctx-sep";
-      libCtxMenu.appendChild(sep);
-      continue;
-    }
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = `dm-select-opt${ent.danger ? " danger" : ""}`;
-    b.textContent = ent.label;
-    b.addEventListener("click", () => { closeLibCtxMenu(); ent.run(); });
-    libCtxMenu.appendChild(b);
-  }
-  libCtxMenu.classList.remove("hidden");
-  const mw = libCtxMenu.offsetWidth || 190;
-  const mh = libCtxMenu.offsetHeight || 260;
-  const left = Math.min(window.innerWidth - mw - 10, Math.max(8, e.clientX));
-  const top = Math.min(window.innerHeight - mh - 10, Math.max(8, e.clientY));
-  libCtxMenu.style.left = `${left}px`;
-  libCtxMenu.style.top = `${top}px`;
+  ], asked);
 }
 
 const bulkDeleteCount = document.createTextNode("");
@@ -3729,7 +3776,7 @@ let libBulkJob: BulkJob | null = null;
 
 function setLibBulkJob(job: BulkJob | null) {
   libBulkJob = job;
-  [btnKeepBest, btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkFlow, btnBulkUsb, btnBulkDelete, btnBulkAll].forEach((b) => { b.disabled = job !== null; });
+  [btnKeepBest, btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkFlow, btnBulkUsb, btnBulkPlaylist, btnBulkUnlist, btnBulkDelete, btnBulkAll].forEach((b) => { b.disabled = job !== null; });
   btnBulkClear.disabled = false;
   btnBulkClear.textContent = job ? "Stop" : "Clear Selection";
 }
@@ -3759,6 +3806,7 @@ function syncLibraryBulkBar(dupTrackCount: number) {
   const inDups = libFilterExt === "dups" && dupTrackCount > 0;
   const showBar = selCount > 0 || inDups || libBulkJob !== null;
   libBulkBar.classList.toggle("hidden", !showBar);
+  libListEl.classList.toggle("has-selection", selCount > 0);
   // Floats over the list so rows never move under the cursor; in DUPS it is always there, on top
   libBulkBar.classList.toggle("is-floating", !inDups);
   document.body.classList.toggle("has-lib-bulk", showBar && !inDups && currentTab === "library");
@@ -3769,7 +3817,8 @@ function syncLibraryBulkBar(dupTrackCount: number) {
       ? `${selCount} selected${hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ""}`
       : `${dupTrackCount} duplicate files`;
   btnKeepBest.classList.toggle("hidden", !showKeepBest);
-  [btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkFlow, btnBulkUsb, btnBulkDelete].forEach((b) => b.classList.toggle("hidden", selCount === 0));
+  [btnBulkBpm, btnBulkConvert, btnBulkNormalize, btnBulkFlow, btnBulkUsb, btnBulkPlaylist, btnBulkDelete].forEach((b) => b.classList.toggle("hidden", selCount === 0));
+  btnBulkUnlist.classList.toggle("hidden", selCount === 0 || !openPlaylist());
   bulkDeleteCount.data = ` (${selCount})`;
   btnBulkAll.textContent = `Select All (${renderedLibPaths.length})`;
   btnBulkAll.classList.toggle("hidden", selCount === 0 || selCount - hiddenCount === renderedLibPaths.length);
@@ -3810,8 +3859,9 @@ function libRowFor(item: LibraryTrack): HTMLElement {
   const showMusical = config?.autoBpmKey !== false;
   const note = harmonicFor && item.path !== harmonicFor.path ? mixNoteFor(harmonicFor, item) : null;
   const folder = subfolderLabel(item);
-  const signature = JSON.stringify([item, isPlaying, isConfirming, isDup, showMusical, note, folder]);
-  const row = libNode(item.path, signature, () => buildLibRow(item, { isPlaying, isConfirming, isDup, showMusical, note, folder }));
+  const isLiked = isFavorite(item.path);
+  const signature = JSON.stringify([item, isPlaying, isConfirming, isDup, showMusical, note, folder, isLiked]);
+  const row = libNode(item.path, signature, () => buildLibRow(item, { isPlaying, isConfirming, isDup, showMusical, note, folder, isLiked }));
   showRowSelected(row, selectedLibPaths.has(item.path));
   return row;
 }
@@ -3827,6 +3877,59 @@ function libRowsFor(start: number, end: number): HTMLElement[] {
     const title = `${item.title}${item.artist ? ` — ${item.artist}` : ""}`;
     return [libNode(`group|${group}`, title, () => buildLibGroupHead(title)), row];
   });
+}
+
+/** Names of the columns, in the order of the parts of a row; a click sorts by one. */
+function buildLibTableHead(): HTMLElement {
+  const head = document.createElement("div");
+  head.className = "lib-table-head";
+  const cell = (label: string, className = "", sort?: LibrarySort) => {
+    const el = document.createElement(sort ? "button" : "span");
+    el.className = className;
+    el.textContent = label;
+    if (sort && el instanceof HTMLButtonElement) {
+      el.type = "button";
+      el.classList.toggle("active", libSortBy === sort);
+      el.addEventListener("click", () => setLibrarySort(sort));
+    }
+    return el;
+  };
+  const musical = document.createElement("div");
+  musical.className = "lib-musical-tags";
+  musical.append(cell("BPM", "", "bpm"), cell("Key", "", "key"));
+  head.append(
+    cell("#", "lib-head-num"), cell(""), cell("Title", "", "name"), cell("Artist", "lib-cell-artist", "artist"), cell(""), musical,
+    cell("Format", "lib-cell lib-cell-format"), cell("Size (MB)", "lib-cell lib-cell-size", "size"), cell("Time", "lib-cell lib-cell-time"),
+  );
+  return head;
+}
+
+function setLibrarySort(sort: LibrarySort) {
+  libSortBy = sort;
+  libSortSelect.value = sort;
+  syncCustomSelects();
+  renderLibraryList();
+}
+
+/** A folder kept by Phazmo opens in its own order; the sorting of the disk comes back after it. */
+const manualSortOption = new Option("Folder order", "manual");
+let sortBeforePlaylist: LibrarySort | null = null;
+let sortedPlaylistId: string | null = null;
+function syncPlaylistSort() {
+  const id = openPlaylist()?.id ?? null;
+  if (id === sortedPlaylistId) return;
+  sortedPlaylistId = id;
+  if (id) {
+    sortBeforePlaylist ??= libSortBy;
+    libSortSelect.prepend(manualSortOption);
+    libSortBy = "manual";
+  } else {
+    manualSortOption.remove();
+    libSortBy = sortBeforePlaylist ?? "newest";
+    sortBeforePlaylist = null;
+  }
+  libSortSelect.value = libSortBy;
+  syncCustomSelects();
 }
 
 function buildLibGroupHead(title: string): HTMLElement {
@@ -3889,6 +3992,11 @@ function syncLibrarySelection() {
   syncLibraryBulkBar(getLibraryDuplicatesCached().size);
 }
 
+function selectAllTracks() {
+  renderedLibPaths.forEach((p) => selectedLibPaths.add(p));
+  syncLibrarySelection();
+}
+
 /** Scroll to a track of the current list and flash it. False when the list does not show it. */
 function locateLibraryRow(path: string): boolean {
   const idx = renderedLibPaths.indexOf(path);
@@ -3910,10 +4018,9 @@ function clearLibraryFilters() {
   libSearchInput.value = "";
   harmonicFor = null;
   libFilterExt = "all";
-  libFilterPills().forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
 }
 const libCoverTargets = new WeakMap<Element, LibraryTrack>();
-const LIB_OBSERVER_AREA = { root: viewLibrary.querySelector(".tab-scroll"), rootMargin: "600px 0px" };
+const LIB_OBSERVER_AREA = { root: libScroll, rootMargin: "600px 0px" };
 const libCoverObserver = new IntersectionObserver((entries) => {
   for (const { isIntersecting, target } of entries) {
     if (!isIntersecting) continue;
@@ -3933,33 +4040,84 @@ const libEndObserver = new IntersectionObserver((entries) => {
 
 /** " · Folder" for tracks from a subfolder of the open one. */
 function subfolderLabel(item: LibraryTrack): string {
-  if (!libSubfolders) return "";
+  if (openPlaylist()) return "";
   const dir = item.path.slice(0, -item.filename.length - 1);
   return dir.length > libCurrentDir.length + 1 ? ` · ${dir.slice(dir.lastIndexOf("\\") + 1)}` : "";
 }
 
-/** "16 tracks · 1 h 12 min · 210 MB" for the tracks in view. */
-function syncLibrarySummary() {
-  const count = libTracksInView.length;
-  const minutes = Math.round(libTracksInView.reduce((sum, t) => sum + Math.max(0, t.durationSec), 0) / 60);
-  const bytes = libTracksInView.reduce((sum, t) => sum + t.sizeBytes, 0);
+/** "16 tracks · 1 h 12 min · 210 MB" */
+function totalsOf(tracks: LibraryTrack[], label = `${tracks.length} ${tracks.length === 1 ? "track" : "tracks"}`): string {
+  const minutes = Math.round(tracks.reduce((sum, t) => sum + Math.max(0, t.durationSec), 0) / 60);
+  const bytes = tracks.reduce((sum, t) => sum + t.sizeBytes, 0);
   const hours = Math.floor(minutes / 60);
   const length = [hours > 0 ? `${hours} h` : "", minutes % 60 > 0 ? `${minutes % 60} min` : ""].filter(Boolean).join(" ");
   // Tenths of a megabyte say nothing about a whole folder
-  const size = formatBytes(bytes).replace(/\.\d(?= MB)/, "");
-  libSummary.textContent = [`${count} ${count === 1 ? "track" : "tracks"}`, length, size].filter(Boolean).join(" · ");
-  libSummary.classList.toggle("hidden", count === 0);
+  const size = bytes > 0 ? formatBytes(bytes).replace(/\.\d(?= MB)/, "") : "";
+  return [label, length, size].filter(Boolean).join(" · ");
+}
+
+const isFiltered = () => libFilterExt !== "all" || harmonicFor !== null || libSearchInput.value.trim() !== "";
+const uniqueTracks = (tracks: LibraryTrack[]) => [...new Map(tracks.map((t) => [t.path.toLowerCase(), t])).values()];
+
+/** What Play starts here: the list on the screen, then the songs of the collections shown over it. */
+const tracksToPlay = () => (isFiltered() ? libTracksInView : uniqueTracks([...libTracksInView, ...libContainerTracks]));
+
+const KIND_LABELS = { album: "ALBUM", playlist: "PLAYLIST", folder: "FOLDER" };
+function renderPlaceHeader() {
+  const list = openPlaylist();
+  const everything = uniqueTracks([...libraryTracks, ...libContainerTracks]);
+  const shown = tracksToPlay();
+  const counted = isFiltered() ? totalsOf(shown, `${shown.length} of ${everything.length} tracks`) : totalsOf(everything);
+  const missing = playlistMissing > 0 ? ` · ${playlistMissing} not found on the disk` : "";
+  const art = list
+    ? list.id === FAVORITES_ID
+      ? { kind: "favorites" as const, label: "FAVORITES", paths: [] }
+      : { kind: "folder" as const, label: "FOLDER", paths: [], file: list.picture, color: folderColor(list.id) }
+    : isAllTracks
+      ? null
+      : { kind: libOpenFolder?.kind ?? "folder", label: KIND_LABELS[libOpenFolder?.kind ?? "folder"], paths: libOpenFolder?.coverPaths ?? [], file: libOpenFolder?.picture?.file };
+  renderHeader({
+    key: placeKey(),
+    name: placeName(),
+    art,
+    // Only what lies between the library folder and a nested one; the sidebar leads to the rest
+    crumbs: list || isAllTracks ? [] : crumbsOf(libCurrentDir, libRoot()).slice(1, -1),
+    stats: counted + missing,
+    canPlay: shown.length > 0,
+  });
+}
+
+/** The filters in use stand beside the Filter button, each with an × to take it off. */
+function syncFilterChips() {
+  const chip = (el: HTMLButtonElement, isOn: boolean, text: string) => {
+    el.classList.toggle("hidden", !isOn);
+    if (!isOn) return;
+    el.innerHTML = `<span></span>${CLOSE_ICON}`;
+    el.firstElementChild!.textContent = text;
+  };
+  const isDisk = !isAllTracks && !openPlaylist();
+  chip(chipExt, libFilterExt !== "all", libFilterExt.toUpperCase());
+  chip(chipSubfolders, isDisk && libSubfolders, "Subfolders");
+  btnLibSubfolders.classList.toggle("active", libSubfolders || isAllTracks);
+  btnLibSubfolders.disabled = !isDisk;
+  libFilterPills().forEach((p) => p.classList.toggle("active", p.dataset.ext === libFilterExt));
+}
+
+function toggleFilterMenu(isOpen = libFilterPop.classList.contains("hidden")) {
+  libFilterPop.classList.toggle("hidden", !isOpen);
+  btnLibFilter.classList.toggle("is-open", isOpen);
+  btnLibFilter.setAttribute("aria-expanded", String(isOpen));
+  const { left, bottom } = btnLibFilter.getBoundingClientRect();
+  if (isOpen) placeInWindow(libFilterPop, left, bottom + 5);
 }
 
 function renderLibraryList() {
   const dupGroups = getLibraryDuplicatesCached();
-  libCountEl.textContent = String(libraryTracks.length);
+  libCountEl.textContent = String(allTracks.length);
   libDupCount.textContent = String(dupGroups.size);
   pillDups.classList.toggle("hidden", dupGroups.size === 0);
-  if (libFilterExt === "dups" && dupGroups.size === 0) {
-    libFilterExt = "all";
-    libFilterPills().forEach((p) => p.classList.toggle("active", p.dataset.ext === "all"));
-  }
+  $("lib-filter-dot").classList.toggle("hidden", dupGroups.size === 0);
+  if (libFilterExt === "dups" && dupGroups.size === 0) libFilterExt = "all";
 
   if (harmonicFor) {
     // Its BPM or key may have been corrected since the click
@@ -3975,8 +4133,9 @@ function renderLibraryList() {
   syncTempoRange(sortsByTempo(view));
   libTracksInView = visibleTracks(libraryTracks, view, dupGroups);
   renderedLibPaths = libTracksInView.map((t) => t.path);
-  syncLibrarySummary();
-  const folders = libFilterExt === "all" && !harmonicFor ? libraryFolders.filter((f) => !q || foldText(f.name).includes(q)) : [];
+  syncFilterChips();
+  renderPlaceHeader();
+  const folders = libFilterExt === "all" && !harmonicFor ? libContainers.filter((f) => !q || foldText(f.name).includes(q)) : [];
   // BPM and Key get their own columns as soon as one track of the list has them
   libListEl.classList.toggle(
     "has-musical",
@@ -3985,7 +4144,7 @@ function renderLibraryList() {
   syncLibraryBulkBar(dupGroups.size);
 
   // Keep the scrolled depth when only row state changed; start over for a different view
-  const viewKey = [libCurrentDir, libSubfolders, libFilterExt, libSortBy, harmonicFor?.path, harmonicRange, q].join("|");
+  const viewKey = [placeKey(), libLayout, libSubfolders, libFilterExt, libSortBy, harmonicFor?.path, harmonicRange, q].join("|");
   if (viewKey !== libViewKey) {
     libViewKey = viewKey;
     libRowsShown = LIB_CHUNK;
@@ -3993,12 +4152,14 @@ function renderLibraryList() {
 
   const focused = document.activeElement?.closest(".lib-select-cb input") ?? null;
   const focusedPath = focused && libTracksInView.find((t) => libNodes.get(t.path)?.el.contains(focused))?.path;
-  // Subfolders first so playlists/albums are neatly grouped and browsable
+  // Collections of a folder stand over its loose tracks
   const els = [
-    ...(folders.length > 0 ? [libNode("folders", JSON.stringify(folders), () => buildLibFolders(folders))] : []),
+    ...(folders.length === 0 ? [] : [libNode("folders", JSON.stringify([placeKey(), folders]), () => buildLibFolders(folders))]),
+    ...(libLayout === "table" && libTracksInView.length > 0 ? [libNode("table-head", libSortBy, buildLibTableHead)] : []),
     ...libRowsFor(0, libRowsShown),
   ];
   placeInLibList(els.length > 0 ? els : [buildLibEmptyState(q)]);
+  syncFolderColumns();
   watchLibListEnd();
   // A moved or new row does not have the keyboard focus of the old one
   if (focusedPath) libNodes.get(focusedPath)?.el.querySelector<HTMLInputElement>(".lib-select-cb input")?.focus({ preventScroll: true });
@@ -4006,12 +4167,10 @@ function renderLibraryList() {
 
 function buildLibEmptyState(q: string): HTMLElement {
   if (libLoadError) {
-    const failed = createEmptyState("Could not open this folder.", "Retry", refreshLibrary);
-    failed.title = libLoadError;
-    return failed;
+    return createEmptyState(`Could not open this folder: ${friendlyError(libLoadError).text}`, "Retry", refreshLibrary);
   }
   if (q) {
-    return createEmptyState("No matching tracks or folders.", "Clear Search", () => {
+    return createEmptyState("No matching tracks or collections.", "Clear Search", () => {
       libSearchInput.value = "";
       renderLibraryList();
     });
@@ -4024,7 +4183,10 @@ function buildLibEmptyState(q: string): HTMLElement {
   }
   const empty = document.createElement("div");
   empty.className = "lib-empty";
-  empty.textContent = "This folder is empty.";
+  const list = openPlaylist();
+  empty.textContent = list?.id === FAVORITES_ID
+    ? "No favorites yet. Click the heart of a track."
+    : list ? "This folder is empty. Drag tracks and collections onto it in the sidebar, or click + on a track." : isAllTracks ? "No music here yet. Downloads show up on their own." : "This folder is empty.";
   return empty;
 }
 
@@ -4035,34 +4197,33 @@ function buildLibFolders(folders: LibraryFolder[]): HTMLElement {
   return grid;
 }
 
-function openLibFolder(path: string) {
-  libCurrentDir = path;
-  libSearchInput.value = "";
-  selectedLibPaths.clear();
-  refreshLibrary();
+function syncFolderColumns() {
+  const grid = libListEl.querySelector<HTMLElement>(".lib-folder-grid");
+  if (grid && libListEl.clientWidth > 0) grid.style.setProperty("--folder-cols", String(folderColumns(grid.childElementCount, libListEl.clientWidth)));
 }
 
 function buildLibFolder(folder: LibraryFolder): HTMLElement {
-  const frow = document.createElement("div");
-  frow.className = "lib-folder-item";
-  frow.title = `Open folder: ${folder.name}`;
-  frow.addEventListener("click", () => openLibFolder(folder.path));
-
-  const ficon = document.createElement("div");
-  ficon.className = "lib-folder-icon";
-  ficon.innerHTML = FOLDER_ICON;
-
-  const fmeta = document.createElement("div");
-  fmeta.className = "lib-item-meta";
-  const ftitle = document.createElement("div");
-  ftitle.className = "lib-item-title";
-  ftitle.textContent = folder.name;
-  const fsub = document.createElement("div");
-  fsub.className = "lib-item-sub";
-  fsub.textContent = `${folder.trackCount} ${folder.trackCount === 1 ? "track" : "tracks"}`;
-  fmeta.append(ftitle, fsub);
-  frow.append(ficon, fmeta);
-  return frow;
+  const isGone = folder.modifiedMs < 0;
+  const card = document.createElement("button");
+  card.type = "button";
+  card.className = `lib-folder-item${isGone ? " is-gone" : ""}`;
+  if (isGone) setDetails(card, `Not found on the disk: ${folder.path}`);
+  if (!isGone) {
+    card.addEventListener("click", () => openLibFolder(folder.path));
+    makeCollectionDraggable(card, folder.path);
+  }
+  card.addEventListener("contextmenu", (e) => openPlaceMenu(e, { kind: "disk", folder }, openPlaylist()?.id));
+  const meta = document.createElement("span");
+  meta.className = "lib-item-meta";
+  const title = document.createElement("span");
+  title.className = "lib-item-title";
+  title.textContent = folder.name;
+  const sub = document.createElement("span");
+  sub.className = "lib-item-sub";
+  sub.textContent = isGone ? "Not found" : `${folder.trackCount} ${folder.trackCount === 1 ? "track" : "tracks"}`;
+  meta.append(title, sub);
+  card.append(createArt(folder.kind, folder.coverPaths, coverOfPath, folder.picture?.file), meta);
+  return card;
 }
 
 interface LibRowState {
@@ -4073,15 +4234,23 @@ interface LibRowState {
   /** How the track fits in Harmonic Mix */
   note: string | null;
   folder: string;
+  isLiked: boolean;
 }
 
-function noMusicalValue(what: string): HTMLElement {
+function noMusicalValue(): HTMLElement {
   const dash = document.createElement("span");
   dash.className = "lib-musical-none";
   dash.textContent = "—";
-  dash.title = `No ${what} in this file`;
   return dash;
 }
+
+function syncHeart(btn: HTMLButtonElement, isLiked: boolean) {
+  btn.innerHTML = isLiked ? HEART_FILLED_ICON : HEART_ICON;
+  btn.classList.toggle("is-liked", isLiked);
+  btn.setAttribute("aria-label", isLiked ? "Remove from Favorites" : "Add to Favorites");
+  btn.setAttribute("aria-pressed", String(isLiked));
+}
+const syncMiniHeart = () => syncHeart(btnMiniHeart, playingLibPath !== null && isFavorite(playingLibPath));
 
 /** Icon button of a Library row; `tip` is its name in the bubble and for screen readers. */
 function createRowAction(icon: string, tip: string, run: () => unknown): HTMLButtonElement {
@@ -4090,23 +4259,25 @@ function createRowAction(icon: string, tip: string, run: () => unknown): HTMLBut
   btn.className = "lib-action-btn";
   btn.innerHTML = icon;
   btn.dataset.tip = tip;
-  btn.title = ""; // Or the tooltip of the row would show over the bubble
   btn.setAttribute("aria-label", tip);
   btn.addEventListener("click", (e) => { e.stopPropagation(); run(); });
   return btn;
 }
 
-function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showMusical, note, folder }: LibRowState): HTMLElement {
+function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showMusical, note, folder, isLiked }: LibRowState): HTMLElement {
   const row = document.createElement("div");
   row.className = `lib-item${isPlaying ? " playing" : ""}`;
   row.draggable = true;
-  row.title = "Click to play · Shift+Click checkbox for range select · Drag out to DAW/Desktop";
   row.addEventListener("dragstart", (e) => {
-    startFileDrag(e, item.path);
+    const isSelected = selectedLibPaths.has(item.path);
+    startFileDrag(e, item.path, { paths: isSelected ? tracksOnScreen(true).map((t) => t.path) : [item.path], dirs: [] });
   });
   row.addEventListener("click", () => playLibraryTrack(item));
   row.addEventListener("contextmenu", (e) => openLibCtxMenu(e, item));
 
+  // The number of the row (a CSS counter) and the checkbox share one place
+  const lead = document.createElement("div");
+  lead.className = "lib-lead";
   // Multi-select checkbox with Shift+Click range support
   const cbWrap = document.createElement("label");
   cbWrap.className = "check-row lib-select-cb";
@@ -4139,7 +4310,8 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
     if (e.target === cb) setTimeout(() => { cb.checked = selectedLibPaths.has(item.path); });
   });
   cbWrap.append(cb, cbBox);
-  row.appendChild(cbWrap);
+  lead.append(cbWrap);
+  row.appendChild(lead);
 
   const artWrap = document.createElement("div");
   artWrap.className = "lib-art-wrap";
@@ -4160,6 +4332,11 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
     eq.innerHTML = "<span></span><span></span><span></span>";
     artWrap.appendChild(eq);
   }
+  // Only the grid shows it, over the cover
+  const tilePlay = document.createElement("span");
+  tilePlay.className = "lib-tile-play";
+  tilePlay.innerHTML = isPlaying && libAudio && !libAudio.paused ? PAUSE_ICON : PLAY_ICON;
+  artWrap.appendChild(tilePlay);
   row.appendChild(artWrap);
 
   const meta = document.createElement("div"); meta.className = "lib-item-meta";
@@ -4172,14 +4349,27 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
   }
   const sizeMb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
   const sub = document.createElement("div"); sub.className = "lib-item-sub";
-  sub.textContent = `${item.artist || item.ext.toUpperCase()}${item.durationSec > 0 ? ` · ${formatSec(item.durationSec)}` : ""} · ${item.ext.toUpperCase()} · ${sizeMb} MB${folder}`;
+  const span = (className: string, text: string) => {
+    const el = document.createElement("span");
+    el.className = className;
+    el.textContent = text;
+    return el;
+  };
+  // Format, size and time stand in columns of their own
+  sub.append(span("lib-sub-artist", item.artist || item.ext.toUpperCase()), span("lib-sub-rest", folder));
   if (note !== null) {
-    const noteEl = document.createElement("span");
-    noteEl.className = "lib-mix-note";
-    noteEl.textContent = note;
-    sub.prepend(noteEl, " · ");
+    sub.prepend(span("lib-mix-note", note), span("lib-sub-rest", " · "));
   }
   meta.append(t, sub);
+  const cells = [
+    span("lib-cell lib-cell-format", item.ext.toUpperCase()), span("lib-cell lib-cell-size", `${sizeMb} MB`),
+    span("lib-cell lib-cell-time", item.durationSec > 0 ? formatSec(item.durationSec) : "—"),
+  ];
+  const btnHeart = document.createElement("button");
+  btnHeart.type = "button";
+  btnHeart.className = "lib-heart heart-btn";
+  syncHeart(btnHeart, isLiked);
+  btnHeart.addEventListener("click", (e) => { e.stopPropagation(); toggleFavorite(item.path); });
 
   const actions = document.createElement("div");
   actions.className = "lib-row-actions";
@@ -4193,21 +4383,14 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
   const keySlot = document.createElement("span");
   musicalTags.append(bpmSlot, keySlot);
   if (displayBpm) {
-    const bpmPill = document.createElement("span");
-    bpmPill.className = "musical-pill";
-    applyPillPalette(bpmPill, getBpmPalette(displayBpm));
-    bpmPill.textContent = `${formatBpm(displayBpm)} BPM`;
-    bpmPill.title = `Tempo: ${formatBpm(displayBpm)} BPM`;
+    const bpmPill = createBpmPill(displayBpm);
     bpmSlot.appendChild(bpmPill);
-  } else bpmSlot.appendChild(noMusicalValue("BPM"));
+  } else bpmSlot.appendChild(noMusicalValue());
   if (displayKeyRaw) {
     const parsedKey = parseCamelotLabel(displayKeyRaw);
-    const keyPill = document.createElement("button");
+    const keyPill = createKeyPill(displayKeyRaw, "button") as HTMLButtonElement;
     keyPill.type = "button";
     keyPill.className = "bpm-badge";
-    applyPillPalette(keyPill, getCamelotPalette(parsedKey.camelot));
-    keyPill.textContent = parsedKey.shortLabel;
-    keyPill.title = `Key: ${displayKeyRaw} · click for Harmonic Mix Match`;
     keyPill.addEventListener("click", (e) => {
       e.stopPropagation();
       if (parsedKey.camelot) {
@@ -4219,8 +4402,9 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
       }
     });
     keySlot.appendChild(keyPill);
-  } else keySlot.appendChild(noMusicalValue("key"));
+  } else keySlot.appendChild(noMusicalValue());
 
+  const btnAdd = createRowAction(ACTION_ICONS.add, "Add to Folder", () => openFolderPopover(btnAdd, [item.path]));
   const btnTags = createRowAction(ACTION_ICONS.tags, "Edit Tags", () => openTagEditor(item));
   const btnTrim = createRowAction(ACTION_ICONS.trim, "Quick Trim", () => openTrimWindow(item));
   const btnSpek = createRowAction(ACTION_ICONS.spectrum, "Spectrum", () => openSpekModal(item.title, item.path));
@@ -4258,17 +4442,16 @@ function buildLibRow(item: LibraryTrack, { isPlaying, isConfirming, isDup, showM
     btnDel.textContent = "Confirm?";
     btnDel.removeAttribute("aria-label");
     delete btnDel.dataset.tip;
-    btnDel.title = "Move file to the Recycle Bin";
   }
 
-  actions.append(btnBpm, btnTags, btnTrim, btnSpek, btnRev, btnDel);
-  row.append(meta, musicalTags, actions);
+  actions.append(btnAdd, btnBpm, btnTags, btnTrim, btnSpek, btnRev, btnDel);
+  row.append(meta, span("lib-cell-artist", item.artist || "—"), btnHeart, musicalTags, ...cells, actions);
   return row;
 }
 
 async function openOnboardingModal() {
   obFolder.value = folderInput.value;
-  obSelectedFmt = (selectFormat.value as AudioFormat) || "m4a";
+  obSelectedFmt = selectedFormat;
   obSelectedQ = (selectQuality.value as AudioQuality) || "best";
   obSelectedSpeed = (selectEncodingSpeed.value as EncodingSpeed) || "balanced";
   document.querySelectorAll<HTMLButtonElement>(".ob-fmt").forEach((b) => {
@@ -4307,6 +4490,7 @@ let obMissing: string[] = [];
 let enginesInstalling = false;
 
 function showObInstalling() {
+  setDetails(obFfStatus);
   btnObStart.disabled = true;
   btnObStart.textContent = "INSTALLING…";
   btnObSkip.classList.remove("hidden");
@@ -4319,8 +4503,7 @@ const dismissOnboarding = () => hide(onboardingModal);
 async function closeOnboarding(ready: boolean) {
   onboardingModal.classList.add("hidden");
   folderInput.value = obFolder.value;
-  showLibraryPath(obFolder.value);
-  selectFormat.value = obSelectedFmt;
+  selectedFormat = obSelectedFmt;
   selectQuality.value = obSelectedQ;
   selectEncodingSpeed.value = obSelectedSpeed;
   chkAutoBpmKey.checked = obAutoBpmKey.checked;
@@ -4329,7 +4512,7 @@ async function closeOnboarding(ready: boolean) {
   syncFormatButtonsUI();
   if (config) config.onboardingCompleted = true;
   await persistConfig();
-  await refreshLibrary();
+  await showNewRoot();
   if (ready) showToast("Phazmo ready");
 }
 
@@ -4351,7 +4534,7 @@ async function installAndStart() {
     else await closeOnboarding(true);
   } catch (err) {
     obFfStatus.textContent = friendlyError(err).text;
-    obFfStatus.title = String(err);
+    setDetails(obFfStatus, String(err));
     btnObStart.disabled = false;
     btnObStart.textContent = "TRY AGAIN";
   } finally {
@@ -4363,13 +4546,14 @@ async function installAndStart() {
 async function installFfmpeg() {
   btnInstallFfmpeg.disabled = true;
   btnInstallFfmpeg.textContent = "Downloading…";
+  setDetails(ffmpegBannerMsg);
   ffmpegProgressTrack.classList.remove("hidden");
   try {
     await invoke("install_ffmpeg");
     await refreshFfmpegStatus();
   } catch (err) {
     ffmpegBannerMsg.textContent = friendlyError(err).text;
-    ffmpegBannerMsg.title = String(err);
+    setDetails(ffmpegBannerMsg, String(err));
     btnInstallFfmpeg.disabled = false;
     btnInstallFfmpeg.textContent = "Retry";
     throw err;
@@ -4379,42 +4563,299 @@ async function installFfmpeg() {
 let libRefreshSeq = 0;
 let libLoadError = "";
 
-async function refreshLibrary() {
-  const targetDir = libCurrentDir || folderInput.value;
-  const seq = ++libRefreshSeq;
-  try {
-    const recursive = libSubfolders;
-    const res = await invoke<LibraryBrowseResult>("list_library", { dir: targetDir, recursive });
-    if (seq !== libRefreshSeq) return; // a newer refresh, maybe of another folder, is on its way
-    libLoadError = "";
-    libCurrentDir = res.currentDir;
-    libParentDir = res.parentDir ?? null;
-    libraryFolders = res.folders;
-    libraryTracks = res.tracks;
-    showLibraryPath(res.currentDir);
-    btnLibBack.classList.toggle("hidden", !libParentDir);
-    syncPlayingLibraryTrack();
-  } catch (err) {
-    if (seq !== libRefreshSeq) return;
-    libLoadError = String(err);
-    libraryFolders = [];
-    libraryTracks = [];
+/** Files of the open playlist that are gone. */
+let playlistMissing = 0;
+const PLAYLIST_READS = 24;
+
+/** The loose tracks of a folder kept by Phazmo, in its order. Those outside of the library are read one by one. */
+async function tracksOfPlaylist(playlist: LocalPlaylist): Promise<LibraryTrack[]> {
+  const known = new Map(allTracks.map((t) => [t.path.toLowerCase(), t]));
+  const found: LibraryTrack[] = [];
+  for (let i = 0; i < playlist.tracks.length; i += PLAYLIST_READS) {
+    const part = await Promise.all(playlist.tracks.slice(i, i + PLAYLIST_READS).map(
+      (path) => known.get(path.toLowerCase()) ?? invoke<LibraryTrack | null>("get_library_track", { path }).catch(() => null),
+    ));
+    found.push(...part.filter((t) => t !== null));
   }
+  return found;
+}
+
+type LibraryPlace = Pick<NavPlace, "dir" | "playlistId" | "allTracks">;
+const ALL_TRACKS: LibraryPlace = { dir: "", playlistId: null, allTracks: true };
+const libRoot = () => folderInput.value || config?.outputDir || "";
+const dirKey = (dir: string) => dir.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+const nameOfDir = (dir: string) => dir.split(/[\\/]/).filter(Boolean).pop() ?? "";
+
+/** The place that is open in the Library. */
+function currentPlace(): LibraryPlace {
+  const list = openPlaylist();
+  return { dir: isAllTracks || list ? "" : libCurrentDir, playlistId: list?.id ?? null, allTracks: isAllTracks };
+}
+const placeKey = () => openPlaylist()?.id ?? (isAllTracks ? "" : dirKey(libCurrentDir));
+const placeName = () => openPlaylist()?.name ?? (isAllTracks ? "All Tracks" : nameOfDir(libCurrentDir));
+
+const byDiskOrder = (tracks: LibraryTrack[]) =>
+  visibleTracks(tracks, { ext: "all", sort: sortBeforePlaylist ?? libSortBy, text: "", mix: null, tempoRange: 0 }, new Map());
+
+/** All songs in and below a folder of the disk, as its list shows them. */
+async function tracksInFolder(dir: string): Promise<LibraryTrack[]> {
+  const start = `${dirKey(dir)}\\`;
+  const tracks = isInsideRoot(dir, libRoot())
+    ? allTracks.filter((t) => t.path.replace(/\//g, "\\").toLowerCase().startsWith(start))
+    : (await invoke<LibraryBrowseResult>("list_library", { dir, recursive: true }).catch(() => null))?.tracks ?? [];
+  return byDiskOrder(tracks);
+}
+
+let countedTracks: LibraryTrack[] = [];
+let countedKeys: string[] = [];
+/** How many songs a folder kept by Phazmo holds together with its collections, each song once. */
+function countOfList(list: LocalPlaylist): number {
+  if (countedTracks !== allTracks) {
+    countedTracks = allTracks;
+    countedKeys = allTracks.map((t) => dirKey(t.path));
+  }
+  const starts = list.collections.map((dir) => `${dirKey(dir)}\\`);
+  const inside = starts.length > 0 ? countedKeys.filter((key) => starts.some((start) => key.startsWith(start))) : [];
+  return new Set([...list.tracks.map(dirKey), ...inside]).size;
+}
+
+/** Every song that belongs to a place, once. */
+async function tracksOfPlace(place: LibraryPlace): Promise<LibraryTrack[]> {
+  if (place.allTracks) return byDiskOrder(allTracks);
+  if (!place.playlistId) return tracksInFolder(place.dir);
+  const list = folderById(place.playlistId);
+  if (!list) return [];
+  const parts = await Promise.all([tracksOfPlaylist(list), ...list.collections.map(tracksInFolder)]);
+  return uniqueTracks(parts.flat());
+}
+
+function rememberFolders(folders: LibraryFolder[]) {
+  folders.forEach((f) => knownFolders.set(dirKey(f.path), f));
+  return folders;
+}
+
+/** Kind, covers and size of a folder. The engine tells them for the folders inside of its parent. A folder that is gone has a negative time. */
+async function describeFolder(path: string): Promise<LibraryFolder> {
+  const find = () => knownFolders.get(dirKey(path));
+  if (!find()) {
+    const dir = path.replace(/[\\/]+[^\\/]+[\\/]*$/, "");
+    rememberFolders(await invoke<LibraryFolder[] | null>("list_library_folders", { dir }).catch(() => null) ?? []);
+  }
+  return find() ?? { path, name: nameOfDir(path), trackCount: 0, modifiedMs: -1, kind: "folder", coverPaths: [] };
+}
+
+async function refreshLibrary() {
+  const seq = ++libRefreshSeq;
+  const root = libRoot();
+  const wanted = currentPlace();
+  const isDisk = !wanted.allTracks && !wanted.playlistId;
+  const list = (dir: string, recursive: boolean) => invoke<LibraryBrowseResult>("list_library", { dir, recursive });
+  const [all, sideFolders, here] = await Promise.allSettled([
+    list(root, true), invoke<LibraryFolder[] | null>("list_library_folders", { dir: root }), isDisk ? list(wanted.dir, libSubfolders) : null, loadPlaylists(),
+  ]);
+  if (seq !== libRefreshSeq) return; // a newer refresh, maybe of another folder, is on its way
+  allTracks = all.status === "fulfilled" ? all.value.tracks : [];
+  knownFolders.clear();
+  const collections = rememberFolders(sideFolders.status === "fulfilled" ? sideFolders.value ?? [] : []);
+
+  const playlist = openPlaylist();
+  if (wanted.playlistId && !playlist) isAllTracks = true; // the folder was deleted
+  if (!isDisk) libCurrentDir = root;
+  const failed = isDisk ? here : isAllTracks ? all : null;
+  libLoadError = failed?.status === "rejected" ? String(failed.reason) : "";
+  let tracks = allTracks;
+  let containers: LibraryFolder[] = [];
+  if (playlist) {
+    [tracks, containers] = await Promise.all([tracksOfPlaylist(playlist), Promise.all(playlist.collections.map(describeFolder))]);
+  } else if (isDisk) {
+    const found = here.status === "fulfilled" ? here.value : null;
+    tracks = found?.tracks ?? [];
+    containers = rememberFolders(libSubfolders ? [] : found?.folders ?? []);
+  }
+  const [openFolder, ...inside] = await Promise.all([
+    isDisk && !libLoadError ? describeFolder(wanted.dir) : null, ...containers.map((f) => (f.modifiedMs < 0 ? [] : tracksInFolder(f.path))),
+  ]);
+  if (seq !== libRefreshSeq) return;
+  // A folder of many folders counts only its own songs, so the cards show how much is really inside
+  libContainers = containers.map((f, i) => ({ ...f, trackCount: inside[i].length }));
+  libContainerTracks = uniqueTracks(inside.flat());
+  libOpenFolder = openFolder;
+  playlistMissing = playlist ? playlist.tracks.length - tracks.length : 0;
+  libraryTracks = tracks;
+  syncPlayingLibraryTrack();
   cachedLibDupGroups = null;
   lastLibRefreshMs = performance.now();
   watchLibraryFolder();
+  syncPlaylistSort();
+  // All Tracks above already shows the count, and without it the line always fits
+  renderSidebar({ trackCount: allTracks.length, collections, root, stats: totalsOf(allTracks, "") });
+  syncMiniHeart();
   renderLibraryList();
+}
+
+const recordPlace = () => navHistory.record({ tab: currentTab, ...(currentTab === "library" ? currentPlace() : { dir: "", playlistId: null, allTracks: false }) });
+
+/** Shows a place of the Library. `isNew`: false for Back and Forward, which move in the history themselves. */
+async function openLibraryPlace(place: LibraryPlace, isNew = true) {
+  const isRoot = !place.playlistId && (place.allTracks || !place.dir || dirKey(place.dir) === dirKey(libRoot()));
+  setOpenPlaylist(place.playlistId);
+  isAllTracks = isRoot;
+  libCurrentDir = isRoot || place.playlistId ? libRoot() : place.dir;
+  libSearchInput.value = "";
+  selectedLibPaths.clear();
+  lastClickedLibIdx = null;
+  libScroll.scrollTop = 0;
+  renderSidebar();
+  if (currentTab !== "library") return switchTab("library", isNew);
+  if (isNew) recordPlace();
+  await refreshLibrary();
+}
+const openLibFolder = (dir: string) => openLibraryPlace({ dir, playlistId: null, allTracks: false });
+
+/** The library folder is another one now: old places have no meaning. */
+async function showNewRoot() {
+  navHistory.reset();
+  setOpenPlaylist(null);
+  isAllTracks = true;
+  recordPlace();
+  await refreshLibrary();
+}
+
+const placeOf = (target: SideTarget): LibraryPlace =>
+  target.kind === "all" ? ALL_TRACKS : { dir: target.kind === "disk" ? target.folder.path : "", playlistId: target.kind === "list" ? target.list.id : null, allTracks: false };
+const nameOf = (target: SideTarget) => (target.kind === "all" ? "All Tracks" : target.kind === "list" ? target.list.name : target.folder.name);
+const isOpenPlace = (place: LibraryPlace) =>
+  currentTab === "library" && place.allTracks === isAllTracks && place.playlistId === (openPlaylist()?.id ?? null) && dirKey(place.dir) === dirKey(currentPlace().dir);
+
+/** Play and Shuffle of a whole place. */
+async function playPlace(target: SideTarget, isShuffled: boolean) {
+  const place = placeOf(target);
+  const tracks = isOpenPlace(place) ? tracksToPlay() : await tracksOfPlace(place);
+  if (tracks.length === 0) {
+    showToast(`There is nothing to play in "${nameOf(target)}"`, { type: "info" });
+    return;
+  }
+  libMoveSeq++;
+  setShuffle(isShuffled);
+  const first = isShuffled ? tracks[Math.floor(Math.random() * tracks.length)] : tracks[0];
+  playQueue.start(first, tracks);
+  playQueue.setContextLabel(nameOf(target));
+  playedFrom = place;
+  await startFromQueue(first);
+}
+
+/** The open place as the sidebar would give it. */
+function openTarget(): SideTarget {
+  const list = openPlaylist();
+  if (list) return { kind: "list", list };
+  if (isAllTracks) return { kind: "all" };
+  return { kind: "disk", folder: libOpenFolder ?? { path: libCurrentDir, name: nameOfDir(libCurrentDir), trackCount: 0, modifiedMs: 0, kind: "folder", coverPaths: [] } };
+}
+
+/** Menu of a place. `insideId`: the folder kept by Phazmo whose card was clicked. */
+function openPlaceMenu(e: MouseEvent, target: SideTarget, insideId?: string) {
+  e.preventDefault();
+  e.stopPropagation();
+  const disk = target.kind === "disk" ? target.folder : null;
+  const list = target.kind === "list" ? target.list : null;
+  const own = list && list.id !== FAVORITES_ID ? list : null;
+  const isGone = disk !== null && disk.modifiedMs < 0;
+  const addAll = async () => {
+    const tracks = await tracksOfPlace(placeOf(target));
+    if (tracks.length > 0) addUpNext(tracks, false);
+    else showToast(`There is nothing to play in "${nameOf(target)}"`, { type: "info" });
+  };
+  openMenu(e, [
+    ...(isGone ? [] : [
+      { label: "Play", run: () => { playPlace(target, false); } },
+      { label: "Shuffle", run: () => { playPlace(target, true); } },
+      { label: "Add to Up Next", run: addAll },
+    ]),
+    ...(disk && !isGone ? [{ label: "Add to Folder…", run: () => askForPlaylist([], [disk.path]) }] : []),
+    ...(list ? [{ label: "Add to Folder…", disabled: list.tracks.length + list.collections.length === 0, run: () => askForPlaylist(list.tracks, list.collections) }] : []),
+    ...(disk && insideId ? [{ label: "Remove from Folder", run: () => { removeCollection(insideId, disk.path); } }] : []),
+    ...(own || (disk && !isGone) ? [
+      { sep: true as const },
+      { label: "Change Picture…", run: () => { changePicture(target); } },
+      ...(own?.picture || disk?.picture?.isChosen ? [{ label: "Remove Picture", run: () => { setPicture(target, null); } }] : []),
+      ...(own ? [{ label: "Folder Color", colors: FOLDER_COLORS, current: folderColor(own.id), pick: (color: string) => setFolderColor(own.id, color) }] : []),
+    ] : []),
+    ...(own ? [{ sep: true as const }, { label: "Rename", run: () => askForNewName(own) }, { label: "Delete", danger: true, run: () => { deleteFolder(own); } }] : []),
+    ...(list || isGone ? [] : [{ sep: true as const }, { label: "Reveal in Explorer", run: () => revealFolder(disk?.path ?? null) }]),
+  ]);
+}
+
+function setFolderColor(id: string, color: string) {
+  saveFolderColor(id, color);
+  renderSidebar();
+  if (id === openPlaylist()?.id) renderPlaceHeader();
+}
+
+async function changePicture(target: SideTarget) {
+  const image = await open({ multiple: false, filters: [{ name: "Picture", extensions: ["jpg", "jpeg", "png", "webp"] }] });
+  if (typeof image === "string" && image) await setPicture(target, image);
+}
+
+/** Without `image` the picture chosen before is taken off. */
+async function setPicture(target: SideTarget, image: string | null) {
+  try {
+    if (target.kind === "list") await setFolderPicture(target.list, image);
+    else if (target.kind === "disk") {
+      await invoke("set_folder_picture", { dir: target.folder.path, image });
+      await refreshLibrary();
+    }
+  } catch (err) {
+    showToast(`The picture was not changed: ${friendlyError(err).text}`, { type: "error" });
+  }
+}
+
+/** A folder is shown marked in its parent; the library folder itself is opened. */
+function revealFolder(dir: string | null) {
+  const opened = dir ? invoke("reveal_in_explorer", { path: dir }) : invoke("open_folder", { path: libRoot() });
+  opened.catch((err) => showToast(`Could not open the folder: ${friendlyError(err).text}`, { type: "error" }));
+}
+
+/** Right click beside the tracks. */
+function openLibraryMenu(e: MouseEvent) {
+  if (textBoxOf(e.target)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const at = { clientX: e.clientX, clientY: e.clientY };
+  const sorts = (): MenuEntry[] => [...libSortSelect.options].map((o) => ({
+    label: o.text, isOn: o.value === libSortBy, run: () => setLibrarySort(o.value as LibrarySort),
+  }));
+  openMenu(at, [
+    { label: "New Folder", run: askForNewFolder },
+    { label: "Select All", disabled: libTracksInView.length === 0, run: selectAllTracks },
+    { label: "Sort…", run: () => openMenu(at, sorts()) },
+    { label: "Refresh", run: () => { refreshLibrary(); } },
+    { sep: true },
+    { label: "Open in Explorer", run: () => revealFolder(isAllTracks || openPlaylist() ? null : libCurrentDir) },
+  ]);
+}
+
+/** Playlists that are gone and folders outside of the library are skipped. */
+const isPlaceValid = (place: NavPlace) =>
+  place.playlistId ? folderById(place.playlistId) !== null : place.tab !== "library" || place.allTracks || isInsideRoot(place.dir, libRoot());
+
+async function goThroughHistory(delta: -1 | 1, isOnlyLibrary = false) {
+  const place = navHistory.step(delta, (p) => isPlaceValid(p) && (!isOnlyLibrary || p.tab === "library"));
+  if (place) return place.tab === "library" ? openLibraryPlace(place, false) : switchTab(place.tab, false);
+  if (delta > 0 || currentTab !== "library" || isAllTracks) return;
+  // Opened straight from the Downloader: one folder up, and never out of the library
+  const parent = openPlaylist() ? null : parentInsideRoot(libCurrentDir, libRoot());
+  await openLibraryPlace(parent ? { dir: parent, playlistId: null, allTracks: false } : ALL_TRACKS);
 }
 
 let lastLibRefreshMs = -Infinity;
 
 /** Windows reports changes only for the folder that is on screen. */
 function watchLibraryFolder() {
-  invoke("watch_library", { dir: currentTab === "library" ? libCurrentDir : null, recursive: libSubfolders }).catch(() => {});
+  invoke("watch_library", { dir: currentTab === "library" ? libCurrentDir || libRoot() : null, recursive: isAllTracks || openPlaylist() !== null || libSubfolders }).catch(() => {});
 }
 
-/** Name for a playlist made from the open folder. */
-const libFolderName = () => sanitizeFilenameClient(libCurrentDir.split(/[\\/]/).filter(Boolean).pop() ?? "") || "Phazmo";
+/** Name for a playlist file made from the open place. */
+const libFolderName = () => sanitizeFilenameClient(isAllTracks ? nameOfDir(libRoot()) : placeName()) || "Phazmo";
 
 /** The folders from the Library folder down to `dir`, or from the drive when it lies elsewhere. */
 function crumbsOf(dir: string, root: string): { name: string; path: string }[] {
@@ -4429,31 +4870,6 @@ function crumbsOf(dir: string, root: string): { name: string; path: string }[] {
     crumbs.push({ name, path });
   }
   return crumbs;
-}
-
-const CRUMBS_SHOWN = 5;
-
-/** The open folder as links to the folders above it. `fallback` is shown until a folder was opened. */
-function showLibraryPath(fallback: string) {
-  const dir = libCurrentDir || fallback;
-  libCrumbs.title = dir;
-  const all = crumbsOf(dir, config?.outputDir ?? "");
-  const cut = all.length - CRUMBS_SHOWN;
-  const shown = cut > 0 ? [all[0], { name: "…", path: all[cut + 1].path }, ...all.slice(cut + 2)] : all;
-  libCrumbs.replaceChildren(...shown.flatMap(({ name, path }, i) => {
-    const crumb = document.createElement("button");
-    crumb.type = "button";
-    crumb.className = "lib-crumb";
-    crumb.textContent = name;
-    crumb.title = path;
-    if (i === shown.length - 1) crumb.setAttribute("aria-current", "page");
-    else crumb.addEventListener("click", () => openLibFolder(path));
-    if (i === 0) return [crumb];
-    const sep = document.createElement("span");
-    sep.className = "lib-crumb-sep";
-    sep.textContent = "/";
-    return [sep, crumb];
-  }));
 }
 
 // ============================================================
@@ -4491,6 +4907,7 @@ async function playAudition(a: LibraryTrack, b: LibraryTrack, onChange: () => vo
       timers.forEach((t) => clearTimeout(t));
       cleanUps.forEach((run) => run());
       if (audition === mine) audition = null;
+      restAudioGraph();
       onChange();
     },
     setVolume: (gain: number) => players.forEach((el) => { el.volume = gain; }),
@@ -4594,7 +5011,7 @@ function buildSetTrack(t: LibraryTrack, i: number): HTMLElement {
   };
   const meta = cell("lib-item-meta", "");
   meta.append(cell("lib-item-title", t.title), cell("lib-item-sub", t.artist));
-  row.append(cell("set-track-num", String(i + 1)), meta, cell("set-track-value", t.bpm ? formatBpm(t.bpm) : "—"), cell("set-track-value", camelotOf(t) || "—"));
+  row.append(cell("set-track-num", String(i + 1)), meta, t.bpm ? createBpmPill(t.bpm) : cell("set-track-none", "—"), t.initialKey ? createKeyPill(t.initialKey) : cell("set-track-none", "—"));
   return row;
 }
 
@@ -4603,8 +5020,9 @@ function buildSetStep(a: LibraryTrack, b: LibraryTrack): HTMLElement {
   row.className = "set-step";
   const tempo = a.bpm && b.bpm ? matchTempo(a.bpm, b.bpm) : null;
   const steps = keySteps(a.initialKey, b.initialKey);
-  const relation = keyRelation(camelotOf(a), camelotOf(b)) || (steps !== null ? "keys clash" : "");
-  row.classList.toggle("is-rough", (tempo !== null && Math.abs(tempo.percent) > 6) || (steps !== null && steps > 1));
+  const isClash = steps !== null && steps > 1;
+  row.classList.toggle("is-rough", tempo !== null && Math.abs(tempo.percent) > 6);
+  row.classList.toggle("is-clash", isClash);
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "text-btn";
@@ -4614,12 +5032,18 @@ function buildSetStep(a: LibraryTrack, b: LibraryTrack): HTMLElement {
     btn.textContent = isActive ? "■ Stop" : "⇄ Audition";
     btn.classList.toggle("active", isActive);
   };
-  btn.title = "Hear this transition: 4 s of the end, then a 4 s crossfade";
   btn.addEventListener("click", () => playAudition(a, b, sync));
   sync();
   const note = document.createElement("span");
-  note.textContent = mixNote(tempo, relation);
+  note.textContent = mixNote(tempo, keyRelation(camelotOf(a), camelotOf(b)));
   row.append(btn, note);
+  if (isClash) {
+    const clash = document.createElement("span");
+    clash.className = "set-clash";
+    clash.textContent = "keys clash";
+    setDetails(clash, `${camelotOf(a)} and ${camelotOf(b)} are ${steps} steps apart on the Camelot wheel`);
+    row.append(clash);
+  }
   return row;
 }
 
@@ -4650,13 +5074,12 @@ async function exportPlaylist(chosen: LibraryTrack[], name: string) {
 }
 
 function bindSetArchitect() {
-  for (const { id, label, hint } of SET_PROFILES) {
+  for (const { id, label } of SET_PROFILES) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "filter-pill";
     b.dataset.profile = id;
     b.textContent = label;
-    b.title = hint;
     b.addEventListener("click", () => {
       setProfile = id;
       localStorage.setItem(SET_PROFILE_KEY, id);
@@ -4675,27 +5098,53 @@ function bindSetArchitect() {
   });
 }
 
-/** Row height of the Library list. */
+type LibLayout = "comfortable" | "compact" | "table" | "grid";
+const LIB_LAYOUTS: LibLayout[] = ["comfortable", "compact", "table", "grid"];
+let libLayout: LibLayout = "comfortable";
+
+/** How the Library list looks: the height of the rows, a table or a grid of covers. */
 function bindLibDensity() {
   const DENSITY_KEY = "phazmo_lib_density";
   const buttons = [...document.querySelectorAll<HTMLButtonElement>("#lib-density button")];
-  const apply = (density: string) => {
-    libListEl.classList.toggle("is-compact", density === "compact");
+  const apply = (density: LibLayout) => {
+    libLayout = density;
+    LIB_LAYOUTS.forEach((name) => libListEl.classList.toggle(`is-${name}`, name === density));
+    tileSizeWrap.classList.toggle("hidden", density !== "grid");
     buttons.forEach((b) => {
       b.classList.toggle("active", b.dataset.density === density);
       b.setAttribute("aria-pressed", String(b.dataset.density === density));
     });
   };
-  apply(localStorage.getItem(DENSITY_KEY) === "compact" ? "compact" : "comfortable");
+  const TILE_KEY = "phazmo_grid_tile";
+  const tileSizeWrap = $<HTMLLabelElement>("lib-tile-size-wrap");
+  const tileSize = $<HTMLInputElement>("lib-tile-size");
+  const applyTileSize = () => {
+    const [min, max, now] = [tileSize.min, tileSize.max, tileSize.value].map(Number);
+    libListEl.style.setProperty("--grid-tile-size", `${now}px`);
+    tileSize.style.setProperty("--vol-pct", `${((now - min) / (max - min)) * 100}%`);
+    tileSize.setAttribute("aria-valuetext", `${now} px`);
+  };
+  tileSize.value = localStorage.getItem(TILE_KEY) ?? tileSize.value; // the slider keeps it between its ends
+  applyTileSize();
+  tileSize.addEventListener("input", () => {
+    localStorage.setItem(TILE_KEY, tileSize.value);
+    applyTileSize();
+  });
+  apply(LIB_LAYOUTS.find((name) => name === localStorage.getItem(DENSITY_KEY)) ?? "comfortable");
   buttons.forEach((b) => b.addEventListener("click", () => {
     localStorage.setItem(DENSITY_KEY, b.dataset.density!);
-    apply(b.dataset.density!);
+    apply(b.dataset.density as LibLayout);
+    renderLibraryList();
   }));
+
+  // Each of these changes the layout again, so they wait for the next frame
+  const onResize = (el: HTMLElement, run: () => void) => new ResizeObserver(() => requestAnimationFrame(run)).observe(el);
+  onResize(libListEl, syncFolderColumns);
   // The duplicates bar stands right under the controls, which may take two lines
   const controls = $<HTMLDivElement>("lib-controls-bar");
-  new ResizeObserver(() => { document.body.style.setProperty("--lib-controls-h", `${controls.offsetHeight}px`); }).observe(controls);
+  onResize(controls, () => document.body.style.setProperty("--lib-controls-h", `${controls.offsetHeight}px`));
   // The lyrics panel keeps clear of the bulk bar, which may take two lines
-  new ResizeObserver(() => { document.body.style.setProperty("--lib-bulk-h", `${libBulkBar.offsetHeight}px`); }).observe(libBulkBar);
+  onResize(libBulkBar, () => document.body.style.setProperty("--lib-bulk-h", `${libBulkBar.offsetHeight}px`));
 }
 
 async function refreshCoreDeps() {
@@ -4707,8 +5156,12 @@ async function refreshCoreDeps() {
   } catch {}
 }
 
-async function switchTab(tab: "home" | "library" | "settings") {
+/** `isNew`: false for Back and Forward, which move in the history themselves. */
+async function switchTab(tab: "home" | "library" | "settings", isNew = true) {
+  closeListening();
+  toggleFilterMenu(false);
   currentTab = tab;
+  if (isNew) recordPlace();
   setAsciiStage(tab === "home");
   viewHome.classList.toggle("hidden", tab !== "home");
   viewLibrary.classList.toggle("hidden", tab !== "library");
@@ -4787,7 +5240,8 @@ const isTextField = (el: Element | null) =>
 
 const isShown = (el: Element) => !el.classList.contains("hidden");
 const hide = (el: Element) => el.classList.add("hidden");
-const isModalOpen = () => document.querySelector(".spek-modal:not(.hidden)") !== null;
+const isDialogOpen = () => document.querySelector(".spek-modal:not(.hidden)") !== null;
+const isModalOpen = () => isDialogOpen() || isListeningOpen();
 
 /** Short text with one button that leads out of an empty list. */
 function createEmptyState(text: string, button: string, run: () => void): HTMLDivElement {
@@ -4801,7 +5255,7 @@ function createEmptyState(text: string, button: string, run: () => void): HTMLDi
 }
 
 function pickFormat(format: AudioFormat, quality: AudioQuality) {
-  selectFormat.value = format;
+  selectedFormat = format;
   selectQuality.value = quality;
   syncFormatButtonsUI();
   return persistConfig();
@@ -4810,8 +5264,7 @@ function pickFormat(format: AudioFormat, quality: AudioQuality) {
 /** Fills the settings and the export panel from the saved configuration. */
 function showSettings() {
   folderInput.value = config.outputDir;
-  showLibraryPath(config.outputDir);
-  selectFormat.value = config.format;
+  selectedFormat = config.format;
   selectQuality.value = config.quality;
   selectFlacLevel.value = String(config.flacCompression ?? 5);
   chkNormalize.checked = !!config.normalizeAudio;
@@ -4835,7 +5288,7 @@ function showSettings() {
   chkDjTools.checked = config.djTools === true;
   document.body.classList.toggle("dj-tools", chkDjTools.checked);
   syncWatched();
-  btnWinClose.title = chkMinimizeTray.checked ? "Hide to system tray" : "Close";
+  btnWinClose.setAttribute("aria-label", chkMinimizeTray.checked ? "Hide to system tray" : "Close");
   chkSkipDups.checked = config.skipDuplicates;
   chkSubfolder.checked = config.createPlaylistSubfolder;
   chkPlaylistFile.checked = config.playlistFile !== false;
@@ -4888,7 +5341,7 @@ async function bindWindowFrame(appWindow: ReturnType<typeof getCurrentWindow>) {
       document.body.classList.toggle("win-maximized", isMax);
       winIconMax.classList.toggle("hidden", isMax);
       winIconRestore.classList.toggle("hidden", !isMax);
-      btnWinMax.title = isMax ? "Restore" : "Maximize";
+      btnWinMax.setAttribute("aria-label", isMax ? "Restore" : "Maximize");
     } catch {}
   };
   btnWinMin.addEventListener("click", () => appWindow.minimize());
@@ -4941,6 +5394,11 @@ function paletteCommands(words: string[]): PaletteCommand[] {
     { group: "Navigation", label: "Go to Downloader", run: () => switchTab("home") },
     { group: "Navigation", label: "Go to Library", run: () => switchTab("library") },
     { group: "Navigation", label: "Go to Settings", run: () => switchTab("settings") },
+    { group: "Navigation", label: "Go to All Tracks", run: () => openLibraryPlace(ALL_TRACKS) },
+    ...[folderById(FAVORITES_ID)!, ...userFolders()].map((p) => ({
+      group: "Navigation", label: `Go to ${p.name}`, run: () => openLibraryPlace({ dir: "", playlistId: p.id, allTracks: false }),
+    })),
+    { group: "Library", label: "New Folder", run: askForNewFolder },
     { group: "Help", label: "Keyboard Shortcuts", kbd: "?", run: openShortcuts },
     { group: "Format", label: "Switch Format → M4A (Recommended)", run: () => pickFormat("m4a", "best") },
     { group: "Format", label: "Switch Format → MP3 320k", run: () => pickFormat("mp3", "320") },
@@ -4948,12 +5406,16 @@ function paletteCommands(words: string[]): PaletteCommand[] {
     { group: "Format", label: "Switch Format → OPUS Original", run: () => pickFormat("opus", "best") },
     { group: "Format", label: "Switch Format → WAV 24-bit (DAW)", run: () => pickFormat("wav", "best") },
     { group: "Audio", label: "Toggle Same Volume for All Songs (-14 LUFS)", run: () => { chkNormalize.checked = !chkNormalize.checked; chkNormalizeSettings.checked = chkNormalize.checked; updateEstimatedFileSize(); persistConfig(); showToast(`Same volume for all songs: ${chkNormalize.checked ? "ON" : "OFF"}`, { key: "normalize" }); } },
-    { group: "Library", label: "Send to Phone (Wi-Fi, Phazmo Beam)", run: () => { switchTab("library"); btnBeamLib.click(); } },
+    { group: "Library", label: "Phazmo Beam: Send to Phone (Wi-Fi)", run: () => { switchTab("library"); btnBeamLib.click(); } },
     { group: "Library", label: "Export Library Playlist (.m3u8 / Rekordbox XML)", run: () => { switchTab("library"); btnExportPlaylist.click(); } },
     ...(chkDjTools.checked ? [{ group: "Library", label: "Auto-Flow: Build a DJ Set", run: async () => { await switchTab("library"); openSetArchitect(); } }] : []),
+    ...(playingLibPath ? [{ group: "Player", label: "Listening Mode", kbd: "F", run: () => openListening() }] : []),
+    ...(playingLibPath ? [{ group: "Player", label: "Listening Mode: Full Screen", run: toggleListeningFullscreen }] : []),
+    ...(playingLibPath ? [{ group: "Player", label: "Up Next", run: toggleUpNext }] : []),
+    ...(playingLibPath ? [{ group: "Player", label: "Lyrics Beside the List", kbd: "L", run: toggleLyrics }] : []),
     { group: "Sync", label: "Run Ghost Sync Now", run: () => { btnGhostSyncNow.click(); } },
     { group: "Library", label: "Open Batch Tag Tools", run: () => { switchTab("library"); openBatchTags(); } },
-    { group: "Queue", label: "Open Queue Drawer", run: () => openQueueDrawer() },
+    { group: "Downloads", label: "Open Downloads", run: () => openQueueDrawer() },
   );
   for (const source of recentSources()) {
     actions.push({ group: "Recent", label: source.title, sub: source.sub, run: () => openPasted(source.url) });
@@ -4962,7 +5424,7 @@ function paletteCommands(words: string[]): PaletteCommand[] {
     const text = foldText(`${t.title} — ${t.artist}`);
     return words.every((w) => text.includes(w));
   };
-  for (const tr of libraryTracks.filter(isMatch).slice(0, 14)) {
+  for (const tr of allTracks.filter(isMatch).slice(0, 14)) {
     actions.push({
       group: "Tracks",
       label: tr.artist ? `${tr.title} — ${tr.artist}` : tr.title,
@@ -5028,25 +5490,116 @@ async function init() {
   bindLibDensity();
   bindSetArchitect();
 
-  // Library Filter Pills & Sort
-  libFilterPills().forEach((pill) => {
-    pill.addEventListener("click", () => {
-      libFilterExt = pill.dataset.ext || "all";
-      libFilterPills().forEach((p) => p.classList.toggle("active", p === pill));
-      renderLibraryList();
-    });
+  // Library filters, Tools & Sort
+  const setFormatFilter = (ext: string) => {
+    libFilterExt = ext;
+    renderLibraryList();
+  };
+  libFilterPills().forEach((pill) => pill.addEventListener("click", () => setFormatFilter(pill.dataset.ext || "all")));
+  chipExt.addEventListener("click", () => setFormatFilter("all"));
+  btnLibFilter.addEventListener("click", () => toggleFilterMenu());
+  document.addEventListener("pointerdown", (e) => {
+    const target = e.target as Node;
+    if (!libFilterPop.contains(target) && !btnLibFilter.contains(target)) toggleFilterMenu(false);
   });
-  const btnLibSubfolders = $<HTMLButtonElement>("btn-lib-subfolders");
-  btnLibSubfolders.classList.toggle("active", libSubfolders);
-  btnLibSubfolders.addEventListener("click", () => {
+  window.addEventListener("resize", () => toggleFilterMenu(false));
+  const toggleSubfolders = () => {
     libSubfolders = !libSubfolders;
     localStorage.setItem("phazmo_lib_subfolders", libSubfolders ? "1" : "0");
-    btnLibSubfolders.classList.toggle("active", libSubfolders);
     refreshLibrary();
+  };
+  btnLibSubfolders.addEventListener("click", toggleSubfolders);
+  chipSubfolders.addEventListener("click", toggleSubfolders);
+  const btnLibTools = $<HTMLButtonElement>("btn-lib-tools");
+  const showTools = (isOpen: boolean) => {
+    $("lib-tools").classList.toggle("hidden", !isOpen);
+    btnLibTools.classList.toggle("is-open", isOpen);
+    btnLibTools.setAttribute("aria-expanded", String(isOpen));
+  };
+  showTools(loadToolsOpen());
+  btnLibTools.addEventListener("click", () => {
+    const isOpen = !btnLibTools.classList.contains("is-open");
+    saveToolsOpen(isOpen);
+    showTools(isOpen);
   });
   libSortSelect.addEventListener("change", () => {
     libSortBy = libSortSelect.value as LibrarySort;
     renderLibraryList();
+  });
+  bindPlaylists({
+    showToast,
+    confirmDialog,
+    onChange: (id) => {
+      renderSidebar();
+      syncMiniHeart();
+      if (id === openPlaylist()?.id) refreshLibrary();
+      else if (id === FAVORITES_ID) renderLibraryList();
+    },
+    onDelete: (wasOpen) => {
+      if (wasOpen) openLibraryPlace(ALL_TRACKS);
+      else renderSidebar();
+    },
+  });
+  bindSidebar({
+    open: (target) => { openLibraryPlace(placeOf(target)); },
+    menu: openPlaceMenu,
+    isActive: (target) => {
+      const place = placeOf(target);
+      if (target.kind === "disk") return !isAllTracks && !openPlaylist() && isInsideRoot(libCurrentDir, place.dir);
+      return place.playlistId === (openPlaylist()?.id ?? null) && place.allTracks === isAllTracks;
+    },
+    countOf: countOfList,
+    loadCover: coverOfPath,
+    changeRoot: async () => {
+      const dir = await open({ directory: true, defaultPath: libRoot() });
+      if (typeof dir !== "string" || dir.length === 0) return;
+      folderInput.value = dir;
+      await persistConfig();
+      await showNewRoot();
+      showToast(`Library folder: ${dir}`);
+    },
+  });
+  bindHeader({
+    play: (isShuffled) => { playPlace(openTarget(), isShuffled); },
+    menu: (e) => openPlaceMenu(e, openTarget()),
+    back: () => { goThroughHistory(-1, true); },
+    openDir: openLibFolder,
+    loadCover: coverOfPath,
+  });
+  bindUpNext({
+    queue: playQueue,
+    loadCover: coverOfPath,
+    isPlaying: () => libAudio !== null && !libAudio.paused,
+    jump: jumpInQueue,
+    onChange: renderUpNext,
+  });
+  $("lib-stage").addEventListener("contextmenu", (e) => openLibraryMenu(e as MouseEvent));
+  bindContextMenus(() => showToast("Windows did not allow reading the clipboard. Press Ctrl+V", { type: "warn", key: "paste" }));
+  btnMiniHeart.addEventListener("click", (e) => {
+    e.stopPropagation(); // the names beside it lead to the track in the list
+    if (playingLibPath) toggleFavorite(playingLibPath);
+  });
+  btnBulkPlaylist.addEventListener("click", () => askForPlaylist(tracksOnScreen(true).map((t) => t.path)));
+  btnBulkUnlist.addEventListener("click", () => removeFromOpenPlaylist(tracksOnScreen(true).map((t) => t.path)));
+
+  const COLORFUL_DECK_KEY = "phazmo_colorful_deck";
+  const chkColorfulDeck = $<HTMLInputElement>("chk-colorful-deck");
+  chkColorfulDeck.checked = localStorage.getItem(COLORFUL_DECK_KEY) === "1";
+  const syncColorfulDeck = () => document.body.classList.toggle("colorful-deck", chkColorfulDeck.checked);
+  syncColorfulDeck();
+  chkColorfulDeck.addEventListener("change", () => {
+    localStorage.setItem(COLORFUL_DECK_KEY, chkColorfulDeck.checked ? "1" : "0");
+    syncColorfulDeck();
+  });
+
+  const COVER_ACCENTS_KEY = "phazmo_cover_accents";
+  const chkCoverAccents = $<HTMLInputElement>("chk-cover-accents");
+  chkCoverAccents.checked = localStorage.getItem(COVER_ACCENTS_KEY) !== "0";
+  const syncCoverAccents = () => document.body.classList.toggle("plain-covers", !chkCoverAccents.checked);
+  syncCoverAccents();
+  chkCoverAccents.addEventListener("change", () => {
+    localStorage.setItem(COVER_ACCENTS_KEY, chkCoverAccents.checked ? "1" : "0");
+    syncCoverAccents();
   });
 
   // Template presets & live sync
@@ -5097,9 +5650,8 @@ async function init() {
     const saved = lastSavedOutputPath;
     const lastSep = Math.max(saved.lastIndexOf("\\"), saved.lastIndexOf("/"));
     const dir = lastSep > 0 ? saved.slice(0, lastSep) : "";
-    if (dir) libCurrentDir = dir;
     clearLibraryFilters();
-    await switchTab("library");
+    await openLibraryPlace({ dir, playlistId: null, allTracks: false });
     locateLibraryRow(saved);
   });
   btnSpekClose.addEventListener("click", () => { spekModal.classList.add("hidden"); spekCurrentPath = null; });
@@ -5145,29 +5697,11 @@ async function init() {
     },
   });
 
-  // Library Back & direct folder picker chip
-  btnLibBack.addEventListener("click", () => {
-    if (!libParentDir) return;
-    libCurrentDir = libParentDir;
-    libSearchInput.value = "";
-    refreshLibrary();
-  });
-  btnLibFolder.addEventListener("click", async () => {
-    const dir = await open({ directory: true, defaultPath: libCurrentDir || folderInput.value });
-    if (typeof dir === "string" && dir.length > 0) {
-      folderInput.value = dir;
-      libCurrentDir = dir;
-      showLibraryPath(dir);
-      await persistConfig();
-      await refreshLibrary();
-      showToast(`Library folder: ${dir}`);
-    }
-  });
-
   bindTrimWindow({
     showToast, showUndoToast: showAudioUndoToast,
     volume: () => Math.pow(globalVolume, 2.2),
     pauseOtherPlayers: () => pauseAllOtherPlayers("trim"),
+    isDj: () => chkDjTools.checked,
     releaseFile: (path) => { if (playingLibPath === path) stopLibraryAudio(); },
     onSaved: (path, newStartSec, lengthSec) => {
       const key = cuePathKey(path);
@@ -5228,7 +5762,7 @@ async function init() {
   await listen("library-changed", () => {
     if (currentTab !== "library") return;
     // During downloads and bulk jobs files change all the time: refresh every few seconds at most
-    const busy = isDownloading || queue.activeId !== null || libBulkJob !== null;
+    const busy = isDownloading || isEngineBusy() || libBulkJob !== null;
     if (libChangedTimer !== null) {
       if (busy) return;
       clearTimeout(libChangedTimer);
@@ -5260,7 +5794,7 @@ function batchScopeLabel(count: number): string {
     const hidden = countHiddenSelected();
     return `${count} selected ${files}${hidden > 0 ? ` (${hidden} hidden by the current filter)` : ""}`;
   }
-  return count < libraryTracks.length ? `${count} visible ${files}` : `all ${count} ${files} in this folder`;
+  return count < libraryTracks.length ? `${count} visible ${files}` : `all ${count} ${files} ${isAllTracks ? "of the Library" : "in this folder"}`;
 }
 
   bindBatchTags({
@@ -5273,8 +5807,6 @@ function batchScopeLabel(count: number): string {
     beginFileEdit: beginLibFileEdit,
     onChanged: (report) => {
       followRenamedFiles(report.files);
-      const moved = report.files.filter((f) => f.path !== f.newPath).map((f) => [f.path, f.newPath]);
-      if (moved.length > 0) invoke("move_lyrics_files", { moved }).catch(() => {});
       return refreshLibrary();
     },
   });
@@ -5286,7 +5818,7 @@ function batchScopeLabel(count: number): string {
   });
   await bindAnalyze({
     isEnabled: () => chkAnalyzeAfter.checked,
-    isQueueBusy: () => queue.activeId !== null || queue.items.some((it) => it.status === "queued" || it.status === "running"),
+    isQueueBusy: () => isEngineBusy() || queue.items.some((it) => it.status === "queued" || it.status === "running"),
     onFile: (file) => {
       setTrackMusical(file.path, file.bpm, file.camelot && file.key ? `${file.camelot} (${file.key})` : null);
       // Sorting has to wait: rows must not jump while a long list is measured
@@ -5302,7 +5834,6 @@ function batchScopeLabel(count: number): string {
     b.className = "filter-pill";
     b.dataset.range = String(range);
     b.textContent = `±${range}%`;
-    b.title = `Show only tracks within ${range}% of the BPM, also at half and double tempo`;
     b.addEventListener("click", () => {
       harmonicRange = harmonicRange === range ? 0 : range;
       localStorage.setItem(TEMPO_RANGE_KEY, String(harmonicRange));
@@ -5314,11 +5845,7 @@ function batchScopeLabel(count: number): string {
   // Shuffle & Loop controls in Library Docked Player
   syncShuffleLoopUI();
   btnMiniShuffle.addEventListener("click", () => {
-    shuffleEnabled = !shuffleEnabled;
-    localStorage.setItem("phazmo_shuffle", shuffleEnabled ? "1" : "0");
-    playQueue.setShuffle(shuffleEnabled);
-    syncUpNext();
-    syncShuffleLoopUI();
+    setShuffle(!shuffleEnabled);
   });
   btnMiniLoop.addEventListener("click", () => {
     loopMode = loopMode === "off" ? "all" : loopMode === "all" ? "one" : "off";
@@ -5340,14 +5867,31 @@ function batchScopeLabel(count: number): string {
   });
   btnMiniClose.addEventListener("click", () => {
     stopLibraryAudio(false);
-    localStorage.removeItem(LAST_PLAYED_KEY);
+    clearPlayerSession();
   });
-  window.addEventListener("beforeunload", saveLastPlayed);
-  await listen("app-quitting", saveLastPlayed);
+  window.addEventListener("beforeunload", savePosition);
+  await listen("app-quitting", savePosition);
+  await listenToMediaButtons(pressMediaButton);
   bindLyrics({
     track: playingTrack,
     positionSec: () => libAudio?.currentTime ?? 0,
+    isPlaying: () => libAudio !== null && !libAudio.paused,
     seek: (sec) => { if (libAudio) libAudio.currentTime = sec; },
+  });
+  bindListening({
+    track: playingTrack,
+    positionSec: () => libAudio?.currentTime ?? 0,
+    durationSec: () => (libAudio && Number.isFinite(libAudio.duration) ? libAudio.duration : playingTrack()?.durationSec ?? 0),
+    seek: (sec) => { if (libAudio) libAudio.currentTime = sec; },
+    isPlaying: () => libAudio !== null && !libAudio.paused,
+    shuffle: () => shuffleEnabled,
+    loop: () => loopMode,
+    volume: () => globalVolume,
+    setVolume: (volume) => applyGlobalVolume(volume),
+    toggleMute: toggleGlobalMute,
+    cover: getLibraryCover,
+    spectrum: readSpectrum,
+    buttons: { play: btnMiniPlay, prev: btnMiniPrev, next: btnMiniNext, shuffle: btnMiniShuffle, loop: btnMiniLoop },
   });
 
   // Synced Global Volume controls (sliders, mute buttons, and scroll-wheel ±5%)
@@ -5440,10 +5984,6 @@ function batchScopeLabel(count: number): string {
     selectedLibPaths.clear();
     syncLibrarySelection();
   });
-  const selectAllTracks = () => {
-    renderedLibPaths.forEach((p) => selectedLibPaths.add(p));
-    syncLibrarySelection();
-  };
   btnBulkAll.addEventListener("click", selectAllTracks);
   btnBulkDelete.addEventListener("click", async () => {
     const targets = Array.from(selectedLibPaths);
@@ -5463,6 +6003,7 @@ function batchScopeLabel(count: number): string {
 
   bindQueue(queueHost);
   bindReport(showToast);
+  bindDetails((text) => showToast(text, { type: "info", key: "details", sticky: true, isDetails: true }));
 
   await listen<FfmpegDownloadEvent>("ffmpeg-download", (ev) => {
     ffmpegBannerMsg.textContent = ev.payload.message;
@@ -5556,7 +6097,7 @@ function batchScopeLabel(count: number): string {
     }
   });
   document.addEventListener("dragover", (e) => {
-    if (!e.dataTransfer) return;
+    if (!e.dataTransfer || e.defaultPrevented) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   });
@@ -5573,7 +6114,7 @@ function batchScopeLabel(count: number): string {
     urlBarEl.classList.remove("url-drop-active");
     idleStage.classList.remove("is-dragover");
     deckLeft.classList.remove("is-dragover");
-    if (!e.dataTransfer) return;
+    if (!e.dataTransfer || e.defaultPrevented) return; // a folder of the sidebar or Up Next took it
     e.preventDefault();
 
     // 1. Local audio/video files dropped from Library or Windows Explorer
@@ -5597,7 +6138,7 @@ function batchScopeLabel(count: number): string {
         const resolvedPaths = await Promise.all(
           files.map(async (f) => {
             // Prefer the REAL original file path in Library/outputDir before staging a temp copy!
-            const inMem = libraryTracks.find(
+            const inMem = allTracks.find(
               (tr) => tr.filename.toLowerCase() === f.name.toLowerCase() && (tr.sizeBytes === f.size || f.size === 0)
             );
             if (inMem) return inMem.path;
@@ -5659,7 +6200,7 @@ function batchScopeLabel(count: number): string {
   document.querySelectorAll<HTMLButtonElement>(".fmt-btn[data-fmt]:not(.ob-fmt)").forEach((btn) => {
     btn.addEventListener("click", async () => {
       clearRevealState();
-      selectFormat.value = btn.dataset.fmt || "m4a";
+      selectedFormat = (btn.dataset.fmt as AudioFormat) || "m4a";
       selectQuality.value = btn.dataset.q || "best";
       syncFormatButtonsUI();
       await persistConfig();
@@ -5715,7 +6256,7 @@ function batchScopeLabel(count: number): string {
       list.push({
         url,
         title: resolved.title,
-        format: selectFormat.value as AudioFormat,
+        format: selectedFormat,
         quality: selectQuality.value as AudioQuality,
         lastSyncedMs: Date.now(),
       });
@@ -5755,6 +6296,7 @@ function batchScopeLabel(count: number): string {
           console.warn(`Ghost Sync: ${wp.title}`, err);
           continue;
         }
+        keepPlaylistCover(res);
         const pendingIds = new Set(
           [...queue.unresumed, ...queue.items].filter((it) => it.status === "queued" || it.status === "running").map((it) => it.track.id)
         );
@@ -5766,7 +6308,7 @@ function batchScopeLabel(count: number): string {
           const batch = createQueueBatch(res.title, folderInput.value, order);
           const playlistTitle = chkSubfolder.checked ? res.title : null;
           queue.items.push(...fresh.map((tr) => ({
-            ...newQueueItem(tr, applyFilenameTemplate(tr), {}, playlistTitle), batchId: batch.id, format: wp.format, quality: wp.quality,
+            ...newQueueItem(tr, applyFilenameTemplate(tr), {}, playlistTitle, ownCoverOf(res)), batchId: batch.id, format: wp.format, quality: wp.quality,
           })));
           added += fresh.length;
         }
@@ -5775,7 +6317,7 @@ function batchScopeLabel(count: number): string {
       await persistConfig();
       if (added > 0) {
         renderQueueDrawer();
-        if (queue.activeId === null && !queue.paused) pumpBackgroundQueue();
+        if (!isEngineBusy() && !queue.paused) pumpBackgroundQueue();
         showToast(`Ghost Sync: queued ${added} new ${added === 1 ? "track" : "tracks"}!`);
       } else if (failed === 0 && !quiet) {
         showToast("Ghost Sync: all watched playlists are up to date");
@@ -5795,7 +6337,7 @@ function batchScopeLabel(count: number): string {
   btnSelectFolder.addEventListener("click", async () => {
     const dir = await open({ directory: true, defaultPath: folderInput.value });
     if (typeof dir === "string" && dir.length > 0) {
-      folderInput.value = dir; await persistConfig(); await refreshLibrary();
+      folderInput.value = dir; await persistConfig(); await showNewRoot();
     }
   });
   btnOpenSlices.classList.toggle("hidden", localStorage.getItem("phazmo_has_slices") !== "1");
@@ -6280,34 +6822,89 @@ function batchScopeLabel(count: number): string {
     if (!takePaste(e.clipboardData?.getData("text") ?? "")) showToast("No link in clipboard", { type: "info" });
   });
 
+  /** In the listening mode the keys always mean the Library player, also when a deck is open under it. */
+  const handleListeningKey = (e: KeyboardEvent) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const skip = (e.shiftKey ? 10 : 2) * (e.key === "ArrowLeft" ? -1 : 1);
+    if (e.code === "Space") btnMiniPlay.click();
+    else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      if (!libAudio || !Number.isFinite(libAudio.duration)) return;
+      libAudio.currentTime = Math.max(0, Math.min(libAudio.duration, libAudio.currentTime + skip));
+      syncListeningTime(libAudio.currentTime);
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") applyGlobalVolume(globalVolume + (e.key === "ArrowUp" ? 0.05 : -0.05));
+    else if (e.key.toLowerCase() === "m") toggleGlobalMute();
+    else if (e.key.toLowerCase() === "f") closeListening();
+    else return;
+    e.preventDefault();
+  };
+
+  /** Ways to close what is open, the top one first. */
+  const openLayers = (): (() => void)[] => {
+    // A question on top of an editor stays the only thing that can be closed
+    if (isShown(confirmModal)) return [() => btnConfirmCancel.click()];
+    const layers: [isOpen: boolean, close: () => void][] = [
+      [isMenuOpen(), closeMenu],
+      [isSelectOpen(), closeActiveDmMenu],
+      [isFolderPopoverOpen(), closeFolderPopover],
+      [isShown(libFilterPop), () => toggleFilterMenu(false)],
+      [isTrimWindowOpen(), closeTrimWindow],
+      [isTagEditorOpen(), requestCloseTagEditor],
+      [isShown(spekModal), () => { spekCurrentPath = null; hide(spekModal); }],
+      [isBatchTagsOpen(), closeBatchTags],
+      [isUsbCopyOpen(), closeUsbCopy],
+      [isShown(setModal), closeSetArchitect],
+      [isShortcutsOpen(), closeShortcuts],
+      [isShown(onboardingModal), dismissOnboarding],
+      [isUpdateWindowOpen(), closeUpdateWindow],
+      [isSourcePickerOpen(), closeSourcePicker],
+      [isBeamOpen(), closeBeam],
+      [isCommandPaletteOpen(), closeCommandPalette],
+      [isPlaylistWindowOpen(), closePlaylistWindow],
+      ...[chaptersModal, $("report-modal"), $("ghost-sync-modal")].map((el): [boolean, () => void] => [isShown(el), () => hide(el)]),
+      [isShown(queueDrawer), closeQueueDrawer],
+      [isUpNextOpen(), closeUpNext],
+      [isListeningOpen(), closeListening],
+    ];
+    return layers.filter(([isOpen]) => isOpen).map(([, close]) => close);
+  };
+
+  /** Back first closes what is on top; Forward does nothing while something is open. */
+  const navigate = (delta: -1 | 1) => {
+    const [closeTop] = openLayers();
+    if (!closeTop) goThroughHistory(delta);
+    else if (delta < 0) closeTop();
+  };
+
+  /** Alt+arrow stays the 10 ms step of the trim handles where there are some. */
+  const navDirection = (e: KeyboardEvent, isTyping: boolean): -1 | 1 | null => {
+    if (e.key === "BrowserBack") return -1;
+    if (e.key === "BrowserForward") return 1;
+    if (isTyping || e.repeat) return null;
+    if (e.key === "Backspace" && !e.ctrlKey && !e.metaKey && !e.altKey) return -1;
+    if (nudgeSeconds(e) === null || e.shiftKey) return null;
+    const isTrimming = isTrimWindowOpen() || (currentTab === "home" && getActiveDeckTrack() !== null && openLayers().length === 0);
+    return isTrimming ? null : e.key === "ArrowLeft" ? -1 : 1;
+  };
+
+  // The side buttons of the mouse. Before everything else, so no control and no page history takes them
+  for (const type of ["mousedown", "mouseup", "auxclick"] as const) {
+    window.addEventListener(type, (e) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (type === "mouseup") navigate(e.button === 3 ? -1 : 1);
+    }, true);
+  }
+
   // Global & Deck Keyboard Shortcuts (Escape, Space, I, O)
   window.addEventListener("keydown", async (e) => {
     // Escape closes the window on top, also while typing in it
     if (e.key === "Escape") {
-      // A question on top of an editor handles its own Escape
-      const isAsking = !confirmModal.classList.contains("hidden");
-      const windows: [isOpen: boolean, close: () => void][] = [
-        [isShown(libCtxMenu), closeLibCtxMenu],
-        [isTrimWindowOpen(), closeTrimWindow],
-        [isTagEditorOpen(), () => { if (!isAsking) requestCloseTagEditor(); }],
-        [isShown(spekModal), () => { spekCurrentPath = null; hide(spekModal); }],
-        [isBatchTagsOpen(), () => { if (!isAsking) closeBatchTags(); }],
-        [isUsbCopyOpen(), closeUsbCopy],
-        [isShown(setModal), closeSetArchitect],
-        [isShortcutsOpen(), closeShortcuts],
-        [isShown(onboardingModal), dismissOnboarding],
-        [isUpdateWindowOpen(), closeUpdateWindow],
-        [isSourcePickerOpen(), closeSourcePicker],
-        [isBeamOpen(), closeBeam],
-        [isCommandPaletteOpen(), closeCommandPalette],
-        ...[chaptersModal, $("report-modal"), $("ghost-sync-modal")].map((el): [boolean, () => void] => [isShown(el), () => hide(el)]),
-        [isShown(queueDrawer), closeQueueDrawer],
-        [isLyricsOpen(), closeLyrics],
-      ];
-      const top = windows.find(([isOpen]) => isOpen);
-      if (top) {
+      // A question handles its own Escape
+      const closeTop = isShown(confirmModal) ? () => {} : openLayers()[0] ?? (isLyricsOpen() ? closeLyrics : null);
+      if (closeTop) {
         e.preventDefault();
-        top[1]();
+        closeTop();
         return;
       }
     }
@@ -6320,6 +6917,13 @@ function batchScopeLabel(count: number): string {
       e.preventDefault();
       if (active === urlInput) quickDownload();
       else btnDownload.click();
+      return;
+    }
+
+    const direction = navDirection(e, typing);
+    if (direction) {
+      e.preventDefault();
+      navigate(direction);
       return;
     }
 
@@ -6347,7 +6951,17 @@ function batchScopeLabel(count: number): string {
       handleTrimWindowKey(e);
       return;
     }
+    if (isListeningOpen() && !isDialogOpen()) {
+      handleListeningKey(e);
+      return;
+    }
     if (anyModalOpen) return;
+
+    if (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey && !e.altKey && playingLibPath) {
+      e.preventDefault();
+      openListening();
+      return;
+    }
 
     if (e.key === "?") {
       e.preventDefault();
@@ -6355,8 +6969,13 @@ function batchScopeLabel(count: number): string {
       return;
     }
 
-    // Library shortcuts: Ctrl+F (focus search), Ctrl+A (select all visible), Delete (bulk delete)
+    // Library shortcuts: Ctrl+F (focus search), Ctrl+A (select all visible), Delete (bulk delete), L (lyrics panel)
     if (currentTab === "library") {
+      if (e.key.toLowerCase() === "l" && !e.ctrlKey && !e.metaKey && !e.altKey && playingLibPath) {
+        e.preventDefault();
+        toggleLyrics();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         libSearchInput.focus();
@@ -6407,14 +7026,6 @@ function batchScopeLabel(count: number): string {
         libAudio.currentTime = Math.min(libAudio.duration, libAudio.currentTime + step);
         return;
       }
-    }
-
-    if (e.key === "Backspace" && currentTab === "library" && libParentDir) {
-      e.preventDefault();
-      libCurrentDir = libParentDir;
-      libSearchInput.value = "";
-      refreshLibrary();
-      return;
     }
 
     if (e.key.toLowerCase() === "m" && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -6506,7 +7117,6 @@ function batchScopeLabel(count: number): string {
   const btnPlHideLong = $<HTMLButtonElement>("btn-pl-hide-long");
   btnPlHideLong.addEventListener("click", () => {
     plHideLong = !plHideLong;
-    btnPlHideLong.classList.toggle("trim-loop-btn", plHideLong);
     btnPlHideLong.classList.toggle("active", plHideLong);
     const list = resolved;
     // A filter must not leave hours of mixes selected where nobody sees them
@@ -6545,10 +7155,7 @@ function batchScopeLabel(count: number): string {
       updateDownloadButton();
       renderQueueDrawer();
     } else if (isDownloading) {
-      queue.activeIds.forEach((id) => {
-        const it = queue.items.find((q) => q.id === id);
-        if (it && (it.status === "queued" || it.status === "running")) it.status = "canceled";
-      });
+      for (const it of queue.activeById.values()) if (it.status === "queued" || it.status === "running") it.status = "canceled";
       await invoke("cancel_downloads");
       renderQueueDrawer();
     } else {
@@ -6588,7 +7195,7 @@ function batchScopeLabel(count: number): string {
     const playlistTitle = isSingle ? null : playlistFolderName(list);
     const newItems = indices.map((idx, i) => {
       const tr = list.tracks[idx];
-      return newQueueItem(tr, (isSingle && singleName) || applyFilenameTemplate(tr), edits[i], playlistTitle);
+      return newQueueItem(tr, (isSingle && singleName) || applyFilenameTemplate(tr), edits[i], playlistTitle, ownCoverOf(list));
     });
     const isLocal = list.tracks.every((t) => localPathOf(t) !== null);
     const order = playlistTitle && chkSubfolder.checked && !isLocal ? playlistOrder(list.tracks) : undefined;
@@ -6598,17 +7205,14 @@ function batchScopeLabel(count: number): string {
   }
 
   // --- v0.6.0 Wiring: Harmonic Filter, Bulk BPM, Export Playlist, Auto-ID, Docked Player, Ghost Sync Manager & Queue Persistence ---
-  document.addEventListener("click", closeLibCtxMenu);
   pillHarmonic.addEventListener("click", () => {
     harmonicFor = null;
     renderLibraryList();
   });
 
   btnBulkBpm.addEventListener("click", async () => {
-    const targets = Array.from(selectedLibPaths).filter((p) => {
-      const tr = libraryTracks.find((x) => x.path === p);
-      return !(tr?.bpm && tr?.initialKey);
-    });
+    const isDone = new Set(libraryTracks.filter((t) => t.bpm && t.initialKey).map((t) => t.path));
+    const targets = [...selectedLibPaths].filter((p) => !isDone.has(p));
     if (targets.length === 0) {
       showToast("All selected tracks already have BPM & Key tags", { type: "ok" });
       return;
@@ -6643,16 +7247,21 @@ function batchScopeLabel(count: number): string {
     await exportPlaylist(chosen, libFolderName());
   });
 
-  // C3: Docked Player micro-interactions (hover timecode, click-to-locate, quick Spek/Trim)
+  // C3: Docked Player micro-interactions (hover timecode, click-to-locate)
   const dockLeftLocate = $<HTMLDivElement>("dock-left-locate");
   const miniSeekThumb = $<HTMLDivElement>("mini-seek-thumb");
   const miniSeekTip = $<HTMLSpanElement>("mini-seek-tip");
-  const btnMiniSpek = $<HTMLButtonElement>("btn-mini-spek");
-  const btnMiniTrim = $<HTMLButtonElement>("btn-mini-trim");
   dockLeftLocate.addEventListener("click", async () => {
     if (!playingLibPath) return;
     if (currentTab !== "library") await switchTab("library");
-    if (playingLibPath) locateLibraryRow(playingLibPath);
+    if (!playingLibPath || locateLibraryRow(playingLibPath)) return;
+    // Not in the open list: go to where it was played from
+    clearLibraryFilters();
+    await openLibraryPlace(isPlaceValid({ tab: "library", ...playedFrom }) ? playedFrom : ALL_TRACKS);
+    if (playingLibPath && !locateLibraryRow(playingLibPath) && allTracks.some((t) => t.path === playingLibPath)) {
+      await openLibraryPlace(ALL_TRACKS);
+      locateLibraryRow(playingLibPath);
+    }
   });
   miniSeekTrack.addEventListener("pointermove", (e) => {
     if (!libAudio || !Number.isFinite(libAudio.duration) || libAudio.duration <= 0) return;
@@ -6667,17 +7276,6 @@ function batchScopeLabel(count: number): string {
   miniSeekTrack.addEventListener("pointerleave", () => {
     miniSeekTip.classList.add("hidden");
   });
-  btnMiniSpek.addEventListener("click", () => {
-    if (!playingLibPath) return;
-    const tr = playingTrack();
-    openSpekModal(tr?.title || miniTitleEl.textContent || "Playing Track", playingLibPath);
-  });
-  btnMiniTrim.addEventListener("click", () => {
-    if (!playingLibPath) return;
-    const tr = playingTrack();
-    if (tr) openTrimWindow(tr);
-  });
-
   // C4: Ghost Sync Manager Modal
   const ghostSyncModal = $<HTMLDivElement>("ghost-sync-modal");
   const gsList = $<HTMLDivElement>("gs-list");
@@ -6753,12 +7351,9 @@ function batchScopeLabel(count: number): string {
       syncEqSilhouette();
       return isDownloading;
     },
-    spectrum: () => {
-      if (!vizAnalyser || !vizDataArray) return null;
-      vizAnalyser.getFloatFrequencyData(vizDataArray);
-      return { db: vizDataArray, sampleRate: vizAnalyser.context.sampleRate, gain: Math.pow(globalVolume, 2.2) };
-    },
+    spectrum: readSpectrum,
   });
+  recordPlace();
   await Promise.all([refreshFfmpegStatus(), refreshLibrary()]); // the first one starts a program, the list must not wait for it
   restoreLastPlayed();
   if (!config.onboardingCompleted) {

@@ -25,6 +25,8 @@ data class BeamFile(
     val filename: String?,
     val sizeBytes: Long,
     val downloadPath: String,
+    /** Older versions of Phazmo on the PC do not tell. */
+    val hasLyrics: Boolean = false,
 )
 
 class BeamPinException : IOException("Wrong PIN")
@@ -71,6 +73,7 @@ object BeamClient {
     private const val CONNECT_TIMEOUT_MS = 6_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+    private const val MAX_LYRICS_BYTES = 4 * 1024 * 1024
     private const val MAX_HEADER_BYTES = 16 * 1024
     private const val MAX_TRIES = 4
     private const val MAX_STEM_BYTES = 200
@@ -106,16 +109,31 @@ object BeamClient {
     fun fetchManifest(address: BeamAddress, signal: BeamCancelSignal = BeamCancelSignal()): List<BeamFile> =
         request(address, "/api/manifest?token=${address.pin.orEmpty()}", signal).use { response ->
             if (response.code != 200) throw BeamHttpException(response.code)
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(16 * 1024)
-            while (true) {
-                val n = response.body.read(buffer)
-                if (n < 0) break
-                out.write(buffer, 0, n)
-                if (out.size() > MAX_MANIFEST_BYTES) throw IOException("The track list is too big")
-            }
-            parseManifest(out.toString("UTF-8"))
+            parseManifest(readText(response, MAX_MANIFEST_BYTES))
         }
+
+    /** The `.lrc` text of a file, as the PC has it; null when it has none. */
+    fun fetchLyrics(address: BeamAddress, file: BeamFile, signal: BeamCancelSignal = BeamCancelSignal()): String? =
+        request(address, file.downloadPath.replaceFirst("/file/", "/lyrics/"), signal).use { response ->
+            when (response.code) {
+                200 -> readText(response, MAX_LYRICS_BYTES).takeIf { it.isNotBlank() }
+                404 -> null
+                else -> throw BeamHttpException(response.code)
+            }
+        }
+
+    private fun readText(response: Response, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val n = response.body.read(buffer)
+            if (n < 0) break
+            out.write(buffer, 0, n)
+            if (out.size() > maxBytes) throw IOException("The answer is too big")
+        }
+        if (out.size() < response.contentLength) throw IOException("The PC closed the connection")
+        return out.toString("UTF-8")
+    }
 
     internal fun parseManifest(json: String): List<BeamFile> {
         val files = runCatching { JSONObject(json).getJSONArray("files") }.getOrNull()
@@ -127,6 +145,7 @@ object BeamClient {
                 filename = safeFileName(item.optString("filename")),
                 sizeBytes = item.optLong("sizeBytes").coerceAtLeast(0L),
                 downloadPath = path,
+                hasLyrics = item.optBoolean("hasLyrics"),
             )
         }
     }
@@ -144,16 +163,24 @@ object BeamClient {
         return stem.trimEnd('.', ' ').takeIf { it.isNotEmpty() }?.let { "$it.$extension" }
     }
 
+    /** Same name and size. */
+    internal fun isAlreadySaved(filename: String, sizeBytes: Long, savedNamesBySize: Map<Long, List<String>>): Boolean =
+        savedNamesBySize[sizeBytes].orEmpty().any { isSameName(filename, it) }
+
+    /** The files of the phone that [isAlreadySaved] finds. */
+    fun savedCopies(file: BeamFile, tracks: List<LibraryTrackItem>): List<LibraryTrackItem> {
+        val name = file.filename ?: return emptyList()
+        return tracks.filter { it.sizeBytes == file.sizeBytes && isSameName(name, it.displayName) }
+    }
+
     /**
-     * Same name and size. The extension does not count, because Android may save .opus as .ogg, and neither
-     * does the "(1)" it adds when another file already has the name.
+     * The extension does not count, because Android may save .opus as .ogg, and neither does the "(1)" it adds
+     * when another file already has the name.
      */
-    internal fun isAlreadySaved(filename: String, sizeBytes: Long, savedNamesBySize: Map<Long, List<String>>): Boolean {
+    private fun isSameName(filename: String, saved: String): Boolean {
         val stem = filename.substringBeforeLast('.')
-        return savedNamesBySize[sizeBytes].orEmpty().any { saved ->
-            val savedStem = saved.substringBeforeLast('.')
-            savedStem.equals(stem, ignoreCase = true) || copyMark.replace(savedStem, "").equals(stem, ignoreCase = true)
-        }
+        val savedStem = saved.substringBeforeLast('.')
+        return savedStem.equals(stem, ignoreCase = true) || copyMark.replace(savedStem, "").equals(stem, ignoreCase = true)
     }
 
     /** A part of a file, both ends included. The PC does not count it as sent, the same as listening on its web page. */

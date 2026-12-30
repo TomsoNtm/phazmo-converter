@@ -3,6 +3,16 @@ import type { LibraryTrack } from "./types.ts";
 
 export type LoopMode = "off" | "all" | "one";
 
+/** What the Up Next drawer shows. The lists are copies. */
+export interface QueueSnapshot {
+  current: LibraryTrack | null;
+  /** Added by hand, played first. */
+  upNext: LibraryTrack[];
+  /** The rest of the list being played, in the order it will play. */
+  upcoming: LibraryTrack[];
+  contextLabel: string;
+}
+
 function shuffled<T>(list: T[]): T[] {
   const a = [...list];
   for (let i = a.length - 1; i > 0; i--) {
@@ -22,12 +32,16 @@ export class PlayQueue {
   /** The place in the list. A track from Up Next does not move it. */
   private place: string | null = null;
   private onUpNext = false;
+  /** May come from Up Next, so it is not always the track at `place`. */
+  private current: LibraryTrack | null = null;
+  private label = "";
 
   /** The user started `item` from `list`. */
   start(item: LibraryTrack, list: LibraryTrack[]) {
     this.tracks = list.some((t) => t.path === item.path) ? [...list] : [item];
     this.place = item.path;
     this.onUpNext = false;
+    this.current = item;
     if (this.bag) this.setShuffle(true);
   }
 
@@ -48,7 +62,7 @@ export class PlayQueue {
   move(delta: 1 | -1, loop: LoopMode, fromAutoEnd = false): LibraryTrack | null {
     if (delta > 0 && this.upNext.length > 0) {
       this.onUpNext = true;
-      return this.upNext.shift()!;
+      return (this.current = this.upNext.shift()!);
     }
     let order = this.order;
     if (order.length === 0) return null;
@@ -68,16 +82,69 @@ export class PlayQueue {
     } else if (index < 0) {
       index = order.length - 1;
     }
-    this.onUpNext = false;
-    this.place = order[index];
-    return this.tracks.find((t) => t.path === this.place) ?? null;
+    return this.goTo(order[index]);
   }
 
-  /** What Next would play, without moving. Null when that is not known yet. */
-  peek(): LibraryTrack | null {
-    if (this.upNext.length > 0) return this.upNext[0];
-    const next = this.order[this.place === null ? 0 : this.order.indexOf(this.place) + 1];
-    return this.tracks.find((t) => t.path === next) ?? null;
+  private goTo(path: string): LibraryTrack | null {
+    this.onUpNext = false;
+    this.place = path;
+    const found = this.tracks.find((t) => t.path === path) ?? null;
+    if (found) this.current = found;
+    return found;
+  }
+
+  /** Where the list comes from, such as "All Tracks" or the name of an album. */
+  setContextLabel(label: string) {
+    this.label = label;
+  }
+
+  contextLabel(): string {
+    return this.label;
+  }
+
+  private upcoming(): LibraryTrack[] {
+    const order = this.order;
+    const byPath = new Map(this.tracks.map((t) => [t.path, t]));
+    const rest = order.slice(this.place === null ? 0 : order.indexOf(this.place) + 1);
+    return rest.filter((p) => p !== this.current?.path).flatMap((p) => byPath.get(p) ?? []);
+  }
+
+  snapshot(): QueueSnapshot {
+    return { current: this.current, upNext: [...this.upNext], upcoming: this.upcoming(), contextLabel: this.label };
+  }
+
+  private isInUpNext(index: number) {
+    return Number.isInteger(index) && index >= 0 && index < this.upNext.length;
+  }
+
+  removeUpNext(index: number): boolean {
+    if (!this.isInUpNext(index)) return false;
+    this.upNext.splice(index, 1);
+    return true;
+  }
+
+  /** `toIndex` is the place the track has after the move. */
+  moveUpNext(fromIndex: number, toIndex: number): boolean {
+    if (!this.isInUpNext(fromIndex) || !this.isInUpNext(toIndex)) return false;
+    this.upNext.splice(toIndex, 0, ...this.upNext.splice(fromIndex, 1));
+    return true;
+  }
+
+  clearUpNext() {
+    this.upNext = [];
+  }
+
+  /** Play this one now; the rest of Up Next and the place in the list stay. */
+  jumpToUpNext(index: number): LibraryTrack | null {
+    if (!this.isInUpNext(index)) return null;
+    this.onUpNext = true;
+    return (this.current = this.upNext.splice(index, 1)[0]);
+  }
+
+  /** `index` is in `snapshot().upcoming`. The tracks before it are skipped. */
+  jumpToUpcoming(index: number): LibraryTrack | null {
+    const target = this.upcoming()[index];
+    return target ? this.goTo(target.path) : null;
   }
 
   /** New tags of files that are in the list. */
@@ -86,6 +153,7 @@ export class PlayQueue {
     const swap = (t: LibraryTrack) => byPath.get(t.path) ?? t;
     this.tracks = this.tracks.map(swap);
     this.upNext = this.upNext.map(swap);
+    if (this.current) this.current = swap(this.current);
   }
 
   rename(files: { path: string; newPath: string }[]) {
@@ -95,6 +163,7 @@ export class PlayQueue {
     const move = (t: LibraryTrack) => (newPaths.has(t.path) ? { ...t, path: path(t.path) } : t);
     this.tracks = this.tracks.map(move);
     this.upNext = this.upNext.map(move);
+    if (this.current) this.current = move(this.current);
     this.bag = this.bag?.map(path) ?? null;
     if (this.place !== null) this.place = path(this.place);
   }
@@ -105,5 +174,6 @@ export class PlayQueue {
     this.tracks = this.tracks.filter((t) => t.path !== path);
     this.upNext = this.upNext.filter((t) => t.path !== path);
     this.bag = this.bag?.filter((p) => p !== path) ?? null;
+    if (this.current?.path === path) this.current = null;
   }
 }

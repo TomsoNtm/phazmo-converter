@@ -21,7 +21,7 @@
     <string name="cd_clear">Clear</string>
     <string name="export_target">EXPORT TARGET</string>
     <string name="btn_export_audio">DOWNLOAD AUDIO</string>
-    <string name="queue_header">QUEUE · %1$d</string>
+    <string name="queue_header">DOWNLOADS · %1$d</string>
     <string name="recent_header">RECENT DOWNLOADS</string>
     <string name="btn_clear">Clear</string>
     <string name="btn_cancel">Cancel</string>
@@ -84,18 +84,20 @@
     <string name="stage_error">Error</string>
     <string name="stage_paused">Paused</string>
     <string name="stage_waiting_network">Waiting for the network…</string>
+    <string name="stage_waiting_wifi">Waiting for Wi-Fi. You can allow mobile data in Settings.</string>
     <string name="stage_reading_list">Reading the track list…</string>
     <string name="stage_matching_item">Matching %1$d of %2$d…</string>
     <string name="stage_downloading_item">Downloading %1$d of %2$d</string>
     <string name="paused_time_limit">Android\'s daily limit for background work is used up. Open Phazmo and tap Resume all.</string>
     <string name="paused_no_network">No connection. Tap Resume all when you are online again.</string>
+    <string name="paused_no_wifi">No Wi-Fi. Tap Resume all when you are connected, or allow mobile data in Settings.</string>
     <string name="paused_not_allowed">Android did not allow the download to start in the background. Open Phazmo and tap Resume all.</string>
     <string name="paused_interrupted">Phazmo was closed before this finished.</string>
     <string name="notif_paused_title">Downloads paused</string>
     <string name="saved_not_found">No safe match for %1$d</string>
     <string name="list_cut">Only the first %1$d of %2$d tracks could be read</string>
     <string name="list_maybe_cut">Only the first %1$d tracks could be read, the list may be longer</string>
-    <string name="error_collection_empty">This Spotify list has no songs to download</string>
+    <string name="error_collection_empty">This list has no songs to download</string>
     <string name="error_collection_no_match">No safe match on YouTube for any song of this list</string>
     <string name="error_collection_link">This kind of link is not supported on Android yet. Share a single track, or a Spotify album or playlist.</string>
     <string name="saved_single">✓ Saved · %1$s</string>
@@ -189,9 +191,10 @@
 
     <!-- Player -->
     <string name="now_playing">NOW PLAYING</string>
+    <string name="queue_title">QUEUE</string>
+    <string name="cd_queue">Queue</string>
     <string name="cd_close_now_playing">Hide the full player</string>
     <string name="cd_open_now_playing">Open the full player</string>
-    <string name="cd_share">Share</string>
     <string name="cd_shuffle">Shuffle</string>
     <string name="cd_repeat_off">Repeat: off</string>
     <string name="cd_repeat_all">Repeat: all tracks</string>
@@ -206,13 +209,11 @@
     <string name="library_search">Search title or artist</string>
     <string name="library_no_results">Nothing matches this search</string>
     <string name="cd_track_menu">Track menu</string>
-    <string name="track_share">Share</string>
     <string name="track_open_with">Open in another app</string>
     <string name="track_delete">Delete</string>
     <string name="delete_title">Delete this track?</string>
     <string name="delete_text">“%1$s” will be removed from this phone for good.</string>
     <string name="delete_failed">Could not delete this file</string>
-    <string name="share_failed">Could not share this file</string>
 
     <!-- Engine, Beam and version labels -->
     <string name="engine_age_today">released today</string>
@@ -226,9 +227,13 @@
     <string name="lyrics">Lyrics</string>
     <string name="lyrics_searching">Searching…</string>
     <string name="lyrics_none">No lyrics</string>
-    <string name="lyrics_retry">No answer · Retry</string>
+    <string name="lyrics_retry">Retry lyrics</string>
+    <string name="lyrics_sync">Sync to song</string>
     <string name="settings_lyrics_title">LYRICS IN THE PLAYER</string>
     <string name="settings_lyrics_hint">Shown when lrclib.net has them. The artist and title are sent there.</string>
+    <string name="settings_wifi_title">DOWNLOAD ONLY OVER WI-FI</string>
+    <string name="settings_wifi_on">Without Wi-Fi downloads wait. Mobile data is not used for them.</string>
+    <string name="settings_wifi_off">Downloads also use mobile data.</string>
 
     <!-- Update of the app -->
     <string name="update_check">Check for app update</string>
@@ -241,4 +246,19 @@
     <string name="update_none">You have the latest version of Phazmo</string>
     <string name="update_failed">Could not check for updates. Check your connection.</string>
     <string name="update_no_browser">No browser found on this device</string>
+
+    <!-- Lists, waits and the download queue -->
+    <string name="reading_title">Reading the title…</string>
+    <string name="stage_reading_list_part">Reading the list: %1$d of %2$d</string>
+    <string name="stage_pause_item">A short break before %1$d of %2$d…</string>
+    <string name="stage_waiting_youtube">YouTube asks for a break, I will go on at %1$s</string>
+    <string name="stage_waiting_site">The site asks for a break, I will go on at %1$s</string>
+    <string name="paused_blocked">The site still asks for a break. Tap Resume later or switch to another network. What is saved stays saved.</string>
+    <string name="btn_try_now">Try now</string>
+    <string name="btn_remove">Remove</string>
+    <string name="download_queue_open">Open the download queue</string>
+    <plurals name="song_count">
+        <item quantity="one">%1$d song</item>
+        <item quantity="other">%1$d songs</item>
+    </plurals>
 </resources>

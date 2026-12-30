@@ -5,6 +5,28 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.5] - 2026-12-30
+
+Phazmo evolves into a full-fledged **Local Music Library & Player** alongside major listening, sync, and reliability upgrades across Desktop and Android.
+
+### Desktop (Windows)
+- **Library 2.0 & Sidebar Navigation**: collapsible left sidebar (`216 px` ↔ `52 px`) with true recursive `All Tracks`, pinned `♥ Favorites`, virtual user folders (`+ New Folder`, `.m3u8` with `#PHAZMO-COLLECTION:` mixing loose tracks and whole albums/playlists without moving files), customizable folder colors, custom collection pictures (`Change Picture…`), and optional album/playlist cover accents toggle in Settings.
+- **Decluttered Toolbar, Cover Grid & Clean Rows**: contextual collection Hero Header (`Play` / `Shuffle`), single `48 px` sticky toolbar with 1-click `Tools` toggle, `Cover Grid` with tile size slider, `Table` view, borderless hover-checkbox track rows with `Size (MB)`, and Drag & Drop onto sidebar folders & Favorites (preserving native DAW drag-out).
+- **Up Next Queue & Redesigned Player**: slide-out `Up Next` drawer (`Now Playing`, drag/arrow reorderable `Up Next`, `Next from…`), header `Queue` renamed to `Downloads`, quick `+` folder popover, session persistence across restarts, and native **Windows SMTC** media overlay & hardware media keys.
+- **Listening Mode & Enhanced LRC Word Sync**: windowed and true OS fullscreen Listening Mode (zero browser banner) with large cover art, dynamic cover-art accent color (silver fallback for B&W/white covers), Zen auto-hide chrome for multi-monitor listening, 60 fps **Enhanced LRC** word/syllable-synced karaoke highlighting (`<mm:ss.xx>`), and clean `Lyrics Vault` outside the music folder.
+- **Native Desktop Feel**: `Mouse4`/`Mouse5` Back/Forward history (`Alt+←/→`, `Backspace`), `Back` clamped to library root, disabled browser context menu & `F5`/`Ctrl+R`/`Ctrl+P` accelerators, custom Darkmatter context menus, and zero browser `title` tooltips.
+- **1-Click In-App Auto-Updater**: downloads and verifies Windows Setup (NSIS) or Portable updates via `SHA256SUMS.txt` and restarts automatically without opening GitHub.
+- **Waveform & Set Architect Polish**: time axis + beatgrid + bars counter, unified time rounding, Phazmo Beam QR corners, and Camelot-colored Set Architect.
+
+### Android
+- **Enhanced LRC Word Sync & Offline Lyrics**: 60 fps word/syllable-synced lyrics in the full player, manual lyrics scroll with `Synchronizuj` button, cover swipe between tracks, dynamic cover-art accent color, and an in-player Queue sheet.
+- **Phazmo Beam `.lrc` Sync**: beaming tracks from PC automatically transfers `.lrc` lyrics (including Enhanced LRC) into private app storage for offline playback, and updates lyrics for tracks already on the phone.
+- **Resilient Long Playlists & Wi-Fi Only**: removes the 100-track Spotify playlist cap, adds randomized delays and automatic cooldown resume on YouTube bot checks, instant link title/cover previews, a dedicated Download Queue sheet, and a `Download only over Wi-Fi` toggle (on by default).
+- **Cleaner UI**: single-row format selector, refined bottom navigation indicator, animated mini-EQ on playing cards, cleaner update dialog, and faster MediaStore-indexed library search.
+
+### Reliability & Security
+- **51 Audit Fixes across Rust, Desktop & Android**: single-pass tag saving, faster Beam SHA-256 hashing, non-blocking background playback on Android, safer shutdown persistence for match/Beam caches, and strict CSP/WebView2 hardening.
+
 ## [0.7.2] - 2026-12-29
 
 A major visual, motion, and playback polish across both **Phazmo Desktop** and **Phazmo Android**.

@@ -103,4 +103,52 @@ class NetworkRetryTest {
         assertEquals(1, both.skippedCount)
         assertEquals(ListLimit(100, 250), both.listLimit)
     }
+
+    private fun runBlocked(wait: NetworkWait, savesEachTime: Boolean, attempts: () -> DownloadOutcome): Pair<RetriedDownload, List<Int>> {
+        val blockWaits = mutableListOf<Int>()
+        var saves = 0
+        val result = runBlocking {
+            downloadWithNetworkRetry(
+                maxRetries = 3,
+                savedCount = { if (savesEachTime) saves else 0 },
+                isNetworkFailure = { false },
+                waitForNetwork = { error("Not a network failure") },
+                maxBlockRetries = 3,
+                isBlock = { it === offline },
+                waitForBlock = { _, retry ->
+                    blockWaits += retry
+                    wait
+                },
+            ) {
+                saves++
+                attempts()
+            }
+        }
+        return result to blockWaits
+    }
+
+    @Test
+    fun aBlockWaitsLongerEachTimeAndThenPauses() {
+        val (result, blockWaits) = runBlocked(NetworkWait.ONLINE, savesEachTime = false) { throw offline }
+        assertEquals(listOf(0, 1, 2), blockWaits)
+        assertTrue(result.isBlocked)
+        assertFalse(result.networkLost)
+    }
+
+    @Test
+    fun aListGoesOnAfterEveryBlock() {
+        var tries = 0
+        val (result, blockWaits) = runBlocked(NetworkWait.ONLINE, savesEachTime = true) {
+            if (++tries < 6) tracks("t$tries").copy(failedCount = 1, error = offline) else tracks("last")
+        }
+        assertEquals(6, result.outcome.savedTracks.size)
+        assertFalse(result.isBlocked)
+        // Something was saved in between, so each block starts with the short wait
+        assertEquals(listOf(0, 0, 0, 0, 0), blockWaits)
+    }
+
+    @Test
+    fun aCancelDuringABlockIsACancel() {
+        assertThrows(CancellationException::class.java) { runBlocked(NetworkWait.CANCELLED, savesEachTime = false) { throw offline } }
+    }
 }

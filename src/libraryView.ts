@@ -4,7 +4,8 @@ import { formatBpm, isInTempoRange, keyRelation, matchTempo, mixNote } from "./t
 import { cleanMusicTitleClient, foldText } from "./text.ts";
 import type { LibraryTrack } from "./types.ts";
 
-export type LibrarySort = "newest" | "name" | "artist" | "bpm" | "key" | "size";
+/** "manual" keeps the given order, which is that of a playlist. */
+export type LibrarySort = "manual" | "newest" | "name" | "artist" | "bpm" | "key" | "size";
 
 /** Harmonic Mix: the track the others have to fit. */
 export interface HarmonicMix { path: string; key: string; bpm?: number }
@@ -31,6 +32,16 @@ const tempoFit = (mix: HarmonicMix, track: LibraryTrack) => (mix.bpm && track.bp
 export function mixNoteFor(mix: HarmonicMix, track: LibraryTrack): string {
   const relation = keyRelation(mix.key, camelotOf(track));
   return mix.bpm ? mixNote(tempoFit(mix, track), relation) : relation;
+}
+
+const FOLDER_TILE_MIN_PX = 190;
+const FOLDER_GAP_PX = 7;
+/** Tiles of folders in one row: as many as fit, but never one folder alone in the last row. */
+export function folderColumns(count: number, widthPx: number): number {
+  const most = Math.max(1, Math.floor((widthPx + FOLDER_GAP_PX) / (FOLDER_TILE_MIN_PX + FOLDER_GAP_PX)));
+  if (count <= most) return most;
+  for (let columns = most; columns > 1; columns--) if (count % columns !== 1) return columns;
+  return most;
 }
 
 const DUP_MAX_LENGTH_DIFF_SEC = 3;
@@ -126,6 +137,7 @@ export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGrou
     });
   }
   switch (view.sort) {
+    case "manual": return shown;
     case "name": return shown.sort((a, b) => a.title.localeCompare(b.title));
     case "artist": return shown.sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
     case "bpm": return sortBy(shown, (t) => t.bpm || Infinity);

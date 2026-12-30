@@ -1,0 +1,383 @@
+/** Listening mode: the playing song over the whole window or screen, as song card and lyrics, song card and equalizer, or lyrics only. */
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { fitCanvas } from "./canvas";
+import { accentOf, DEFAULT_ACCENT } from "./coverAccent";
+import { $, setText } from "./dom";
+import { LyricsList, type LyricsHost } from "./lyrics";
+import type { LoopMode } from "./playQueue";
+import { SpectrumMeter, type Spectrum } from "./spectrum";
+import { formatSec } from "./text";
+import type { LibraryTrack } from "./types";
+import { isUpNextOpen } from "./upNext";
+import { barSlots } from "./waveform";
+
+interface ListeningHost extends LyricsHost {
+  durationSec(): number;
+  shuffle(): boolean;
+  loop(): LoopMode;
+  volume(): number;
+  setVolume(volume: number): void;
+  toggleMute(): void;
+  /** Small cover, here at once; the big one is read from the file. */
+  cover(track: LibraryTrack): Promise<string | null>;
+  spectrum(): Spectrum | null;
+  /** Buttons of the player at the bottom, which this window only repeats. */
+  buttons: Record<"play" | "prev" | "next" | "shuffle" | "loop", HTMLButtonElement>;
+}
+let host: ListeningHost;
+let lyrics: LyricsList;
+
+type Mode = "showcase" | "spectrum" | "lyrics";
+const MODES: Mode[] = ["showcase", "spectrum", "lyrics"];
+const MODE_KEY = "phazmo_listening_mode";
+let mode: Mode = MODES.find((m) => m === localStorage.getItem(MODE_KEY)) ?? "showcase";
+
+const root = $<HTMLElement>("listening");
+const backdrop = $<HTMLImageElement>("ls-backdrop");
+const cover = $<HTMLImageElement>("ls-cover");
+const titleEl = $<HTMLHeadingElement>("ls-title");
+const artistEl = $<HTMLParagraphElement>("ls-artist");
+const topTitle = $<HTMLSpanElement>("ls-top-title");
+const eqCanvas = $<HTMLCanvasElement>("ls-eq");
+const btnPlay = $<HTMLButtonElement>("btn-ls-play");
+const btnShuffle = $<HTMLButtonElement>("btn-ls-shuffle");
+const btnLoop = $<HTMLButtonElement>("btn-ls-loop");
+const btnFullscreen = $<HTMLButtonElement>("btn-ls-fullscreen");
+/** The window is moved by them, but only while it does not fill the screen. */
+const dragRegions = root.querySelectorAll("[data-tauri-drag-region]");
+const loopOne = $<HTMLSpanElement>("ls-loop-one");
+const btnMute = $<HTMLButtonElement>("btn-ls-mute");
+const volume = $<HTMLInputElement>("ls-vol");
+const seekTrack = $<HTMLDivElement>("ls-seek");
+const seekFill = $<HTMLDivElement>("ls-seek-fill");
+const timeNow = $<HTMLSpanElement>("ls-time-cur");
+const timeAll = $<HTMLSpanElement>("ls-time-dur");
+const modeButtons = [...document.querySelectorAll<HTMLButtonElement>("#ls-modes button")];
+
+let shownKey: string | null = null;
+let isSeeking = false;
+let frame: number | null = null;
+let currentAccent = DEFAULT_ACCENT;
+
+function setAccent(color: string) {
+  currentAccent = color;
+  root.style.setProperty("--ls-accent", color);
+}
+
+export const isListeningOpen = () => !root.classList.contains("hidden");
+
+/** Opens inside the window of Phazmo; with `fullscreen` it also takes the whole screen. */
+export function openListening(options?: { fullscreen?: boolean }): void {
+  if (isListeningOpen() || !host.track()) return;
+  root.classList.remove("hidden");
+  setInert(true);
+  setFullscreenWanted(options?.fullscreen === true);
+  hasMoved = false;
+  wakeControls();
+  lyrics.forget();
+  shownKey = null;
+  syncListening();
+}
+
+export function closeListening() {
+  if (!isListeningOpen()) return;
+  root.classList.add("hidden");
+  setInert(false);
+  setFullscreenWanted(false);
+  lyrics.stop();
+  clearTimeout(idleTimer);
+  isHeld = false;
+  if (frame !== null) cancelAnimationFrame(frame);
+  frame = null;
+}
+
+/** Opens straight on the whole screen; while open, switches between the screen and the window. */
+export function toggleListeningFullscreen(): void {
+  if (isListeningOpen()) setFullscreenWanted(!wantsFullscreen);
+  else openListening({ fullscreen: true });
+}
+
+function setFullscreenWanted(isWanted: boolean) {
+  wantsFullscreen = isWanted;
+  syncFullscreenButton();
+  syncFullscreen();
+}
+
+function syncFullscreenButton() {
+  btnFullscreen.classList.toggle("active", wantsFullscreen);
+  btnFullscreen.setAttribute("aria-pressed", String(wantsFullscreen));
+  btnFullscreen.setAttribute("aria-label", wantsFullscreen ? "Back to the window" : "Full screen");
+  dragRegions.forEach((el) => el.toggleAttribute("data-tauri-drag-region", !wantsFullscreen));
+}
+
+let wantsFullscreen = false;
+let fullscreenChain: Promise<void> = Promise.resolve();
+let ownsFullscreen = false;
+/**
+ * The window fills the screen while this mode asks for it. Not requestFullscreen(): WebView2 shows a banner for it.
+ * One change at a time, so switching quickly cannot leave the window in the wrong state.
+ */
+function syncFullscreen() {
+  fullscreenChain = fullscreenChain.then(async () => {
+    const appWindow = getCurrentWindow();
+    if (wantsFullscreen) {
+      if (await appWindow.isFullscreen()) return;
+      await appWindow.setFullscreen(true);
+      ownsFullscreen = true;
+    } else if (ownsFullscreen) {
+      await appWindow.setFullscreen(false);
+      ownsFullscreen = false;
+    }
+    document.body.classList.toggle("win-fullscreen", ownsFullscreen);
+  }).catch(() => {}); // in a plain browser there is no window to change
+}
+
+/** The controls hide when the mouse rests this long. */
+const IDLE_MS = 2500;
+/** The same when the mouse or the focus went elsewhere, for example to the other monitor. */
+const AWAY_MS = 150;
+let idleTimer: number | undefined;
+/** A mouse button is down on the controls, for example on the volume slider. */
+let isHeld = false;
+/** Opened with a click, the mouse can rest over the controls without meaning them. */
+let hasMoved = false;
+
+function wakeControls() {
+  root.classList.remove("is-idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    const isOnControls = hasMoved && document.hasFocus() && root.querySelector(":is(.ls-top, .ls-bottom):hover") !== null;
+    if (!isHeld && !isOnControls) hideControls();
+  }, IDLE_MS);
+}
+
+/** The controls stay beside the open Up Next, which is closed with one of them. */
+function hideControls() {
+  if (!isUpNextOpen()) root.classList.add("is-idle");
+}
+
+function leaveControls() {
+  if (!isListeningOpen() || isHeld) return;
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(hideControls, AWAY_MS);
+}
+
+/** Only the controls react to the focus; lyrics and equalizer go on while the user works on another monitor. */
+function bindIdleControls() {
+  let lastPlace = "";
+  window.addEventListener("pointermove", (e) => {
+    // The browser may repeat the last move when something scrolls under a resting mouse
+    const place = `${e.screenX},${e.screenY}`;
+    if (!isListeningOpen() || place === lastPlace) return;
+    lastPlace = place;
+    hasMoved = true;
+    wakeControls();
+  }, true);
+  window.addEventListener("pointerdown", (e) => {
+    if (!isListeningOpen()) return;
+    isHeld = (e.target as Element).closest(".ls-top, .ls-bottom") !== null;
+    wakeControls();
+  }, true);
+  const release = (e: PointerEvent) => {
+    if (!isListeningOpen()) return;
+    isHeld = false;
+    wakeControls();
+    const isOutside = e.clientX < 0 || e.clientY < 0 || e.clientX >= innerWidth || e.clientY >= innerHeight;
+    if (isOutside || !document.hasFocus()) leaveControls();
+  };
+  window.addEventListener("pointerup", release, true);
+  window.addEventListener("pointercancel", release, true);
+  window.addEventListener("keydown", () => { if (isListeningOpen()) wakeControls(); }, true);
+  window.addEventListener("blur", leaveControls);
+  document.documentElement.addEventListener("mouseleave", leaveControls);
+}
+
+/** Tab must not reach the window underneath. Up Next opens over this mode too. */
+function setInert(isInert: boolean) {
+  for (const el of root.parentElement!.children) if (el !== root && el.id !== "up-next-drawer") (el as HTMLElement).inert = isInert;
+}
+
+function setMode(next: Mode) {
+  mode = next;
+  localStorage.setItem(MODE_KEY, mode);
+  syncMode();
+}
+
+function syncMode() {
+  root.dataset.mode = mode;
+  modeButtons.forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === mode);
+    b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
+  });
+  if (mode === "spectrum") startEqualizer();
+  else lyrics.center();
+}
+
+/** Everything of the player that is not the time: another song, play, shuffle, loop and the volume. */
+export function syncListening() {
+  if (!isListeningOpen()) return;
+  const track = host.track();
+  if (!track) return closeListening();
+  const key = [track.path, track.modifiedMs, track.title, track.artist].join("|");
+  if (key !== shownKey) {
+    shownKey = key;
+    showTrack(track, key);
+  }
+  root.classList.toggle("is-playing", host.isPlaying());
+  btnPlay.querySelector(".ls-icon-play")!.classList.toggle("hidden", host.isPlaying());
+  btnPlay.querySelector(".ls-icon-pause")!.classList.toggle("hidden", !host.isPlaying());
+  for (const [btn, isOn, source] of [
+    [btnShuffle, host.shuffle(), host.buttons.shuffle], [btnLoop, host.loop() !== "off", host.buttons.loop],
+  ] as const) {
+    btn.classList.toggle("active", isOn);
+    btn.setAttribute("aria-pressed", String(isOn));
+    btn.setAttribute("aria-label", source.getAttribute("aria-label")!);
+  }
+  loopOne.classList.toggle("hidden", host.loop() !== "one");
+  volume.value = String(host.volume());
+  volume.style.setProperty("--vol-pct", `${Math.round(host.volume() * 100)}%`);
+  const isMuted = host.volume() <= 0.005;
+  btnMute.classList.toggle("is-muted", isMuted);
+  btnMute.querySelector(".vol-icon-on")!.classList.toggle("hidden", isMuted);
+  btnMute.querySelector(".vol-icon-off")!.classList.toggle("hidden", !isMuted);
+  syncListeningTime(host.positionSec());
+  if (mode === "spectrum") startEqualizer();
+}
+
+function showTrack(track: LibraryTrack, key: string) {
+  titleEl.textContent = track.title;
+  artistEl.textContent = track.artist || track.ext.toUpperCase();
+  topTitle.textContent = [track.title, track.artist].filter(Boolean).join(" — ");
+  const isCurrent = () => shownKey === key && isListeningOpen();
+  const showCover = (src: string | null) => {
+    root.classList.toggle("has-cover", Boolean(src));
+    if (!src) return void setAccent(DEFAULT_ACCENT);
+    cover.src = src;
+    backdrop.src = src;
+    readAccent(src).then((accent) => { if (isCurrent()) setAccent(accent); });
+  };
+  // The thumbnail of the list is too small for a picture of this size, so it only stands in for the real one
+  let hasBig = false;
+  host.cover(track).then((src) => { if (isCurrent() && !hasBig) showCover(src); });
+  invoke<{ artworkDataUrl?: string } | null>("read_file_tags", { path: track.path })
+    .then((tags) => {
+      if (!isCurrent() || !tags?.artworkDataUrl) return;
+      hasBig = true;
+      showCover(tags.artworkDataUrl);
+    })
+    .catch(() => {}); // the thumbnail stays
+  lyrics.show();
+  syncMode();
+}
+
+/** The color of a cover, read from a tiny copy of it. */
+async function readAccent(src: string): Promise<string> {
+  try {
+    const image = new Image();
+    image.src = src;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 16;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(image, 0, 0, 16, 16);
+    return accentOf(ctx.getImageData(0, 0, 16, 16).data);
+  } catch {
+    return DEFAULT_ACCENT; // not a picture that can be read
+  }
+}
+
+/** Called a few times a second while a song plays. */
+export function syncListeningTime(sec: number) {
+  if (!isListeningOpen()) return;
+  if (!isSeeking) showTime(sec);
+  lyrics.sync(sec);
+}
+
+function showTime(sec: number) {
+  const total = host.durationSec();
+  const percent = total > 0 ? Math.min(100, (sec / total) * 100) : 0;
+  seekFill.style.width = `${percent}%`;
+  setText(timeNow, formatSec(sec));
+  setText(timeAll, formatSec(total));
+  seekTrack.setAttribute("aria-valuenow", String(Math.round(percent)));
+  seekTrack.setAttribute("aria-valuetext", formatSec(sec));
+}
+
+const meter = new SpectrumMeter();
+let meterMs = 0;
+/** Bars mirrored around the middle line; the loop ends when they have come to rest. */
+function startEqualizer() {
+  if (frame !== null) return;
+  const draw = (now: number) => {
+    frame = null;
+    if (!isListeningOpen() || mode !== "spectrum") return;
+    meter.update(host.isPlaying() ? host.spectrum() : null, Math.min(0.1, Math.max(0, now - meterMs) / 1000));
+    meterMs = now;
+    const canvas = fitCanvas(eqCanvas);
+    if (canvas) {
+      const { ctx, w, h, dpr } = canvas;
+      ctx.clearRect(0, 0, w, h);
+      const gradient = ctx.createLinearGradient(0, 0, 0, h);
+      [[0, "#ffffff"], [0.22, currentAccent], [0.5, "rgba(255, 255, 255, 0.28)"], [0.78, currentAccent], [1, "#ffffff"]].forEach(([at, color]) => gradient.addColorStop(at as number, color as string));
+      ctx.fillStyle = gradient;
+      barSlots(w, dpr, meter.levels.length).forEach(({ x, width }, i) => {
+        const height = Math.max(2 * dpr, meter.levels[i] * h);
+        ctx.fillRect(x, (h - height) / 2, width, height);
+      });
+    }
+    if (host.isPlaying() || meter.isMoving) frame = requestAnimationFrame(draw);
+  };
+  frame = requestAnimationFrame(draw);
+}
+
+export function bindListening(listeningHost: ListeningHost) {
+  host = listeningHost;
+  lyrics = new LyricsList($<HTMLDivElement>("ls-lyrics"), host, true);
+  bindIdleControls();
+  $<HTMLButtonElement>("btn-mini-listening").addEventListener("click", () => openListening({ fullscreen: false }));
+  for (const btn of [btnFullscreen, $<HTMLButtonElement>("btn-mini-fullscreen")]) btn.addEventListener("click", toggleListeningFullscreen);
+  syncFullscreenButton();
+  for (const id of ["btn-ls-close", "btn-ls-listening"]) $<HTMLButtonElement>(id).addEventListener("click", closeListening);
+  modeButtons.forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode as Mode)));
+  for (const [id, source] of [
+    ["btn-ls-play", host.buttons.play], ["btn-ls-prev", host.buttons.prev], ["btn-ls-next", host.buttons.next],
+    ["btn-ls-shuffle", host.buttons.shuffle], ["btn-ls-loop", host.buttons.loop],
+  ] as const) {
+    $<HTMLButtonElement>(id).addEventListener("click", () => source.click());
+  }
+  btnMute.addEventListener("click", () => host.toggleMute());
+  volume.addEventListener("input", () => host.setVolume(Number(volume.value)));
+  $<HTMLDivElement>("ls-vol-wrap").addEventListener("wheel", (e) => {
+    e.preventDefault();
+    host.setVolume(host.volume() + (e.deltaY < 0 ? 0.05 : -0.05));
+  }, { passive: false });
+
+  const secAt = (e: PointerEvent) => {
+    const rect = seekTrack.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))) * host.durationSec();
+  };
+  seekTrack.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || host.durationSec() <= 0) return;
+    isSeeking = true;
+    seekTrack.setPointerCapture(e.pointerId);
+    seekTrack.classList.add("is-scrubbing");
+    showTime(secAt(e));
+  });
+  seekTrack.addEventListener("pointermove", (e) => { if (isSeeking) showTime(secAt(e)); });
+  const finish = (e: PointerEvent) => {
+    if (!isSeeking) return;
+    isSeeking = false;
+    seekTrack.classList.remove("is-scrubbing");
+    if (e.type === "pointerup") host.seek(secAt(e));
+    syncListeningTime(host.positionSec());
+  };
+  seekTrack.addEventListener("pointerup", finish);
+  seekTrack.addEventListener("pointercancel", finish);
+  new ResizeObserver(() => {
+    if (!isListeningOpen()) return;
+    lyrics.center();
+    if (mode === "spectrum") startEqualizer(); // at rest it would stay stretched after a change of size
+  }).observe(root);
+}

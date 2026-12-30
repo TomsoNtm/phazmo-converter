@@ -1,4 +1,4 @@
-use crate::downloader::ffmpeg::{background_ffmpeg, decode_mono, detect_ffmpeg};
+use crate::downloader::ffmpeg::{background_ffmpeg, clock_seconds, decode_mono, detect_ffmpeg};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::path::Path;
@@ -142,22 +142,6 @@ pub fn classify_pcm_cutoff(pcm: &[f32], sample_rate: f32) -> (f32, &'static str,
     }
 }
 
-fn encode_base64_png(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
-
 /// Parse duration, audio bitrate (kbps), and sample rate (Hz) from `ffmpeg -hide_banner -i` stderr
 /// as a rock-solid fallback when Lofty fails to parse a file or reports 0 kbps.
 fn parse_ffmpeg_probe_stderr(stderr: &str) -> (Option<f64>, Option<u32>, Option<u32>) {
@@ -168,22 +152,9 @@ fn parse_ffmpeg_probe_stderr(stderr: &str) -> (Option<f64>, Option<u32>, Option<
 
     for line in stderr.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("Duration:") {
+        if let Some(clock) = trimmed.strip_prefix("Duration:") {
             // Duration: 00:02:00.11, start: 0.023021, bitrate: 323 kb/s
-            if let Some(rest) = trimmed.strip_prefix("Duration:") {
-                if let Some(time_part) = rest.split(',').next() {
-                    let parts: Vec<&str> = time_part.trim().split(':').collect();
-                    if parts.len() == 3 {
-                        if let (Ok(h), Ok(m), Ok(s)) = (
-                            parts[0].parse::<f64>(),
-                            parts[1].parse::<f64>(),
-                            parts[2].parse::<f64>(),
-                        ) {
-                            dur_sec = Some(h * 3600.0 + m * 60.0 + s);
-                        }
-                    }
-                }
-            }
+            dur_sec = clock_seconds(clock);
             if let Some(idx) = trimmed.find("bitrate:") {
                 let tail = trimmed[idx + 8..].trim();
                 if let Some(num) = tail.split_whitespace().next() {
@@ -267,7 +238,7 @@ async fn read_properties(ffmpeg_path: &str, path: &Path) -> AudioProperties {
 /// The frequency limit, measured on six seconds from the first half of the track.
 async fn measure_cutoff(ffmpeg_path: &str, path: &Path, duration_sec: f64) -> Result<(f32, &'static str, &'static str), String> {
     let start = if duration_sec > 24.0 { (duration_sec * 0.35).min(45.0) } else { 0.0 };
-    let samples = decode_mono(ffmpeg_path, path, Some(start), 6, 44100)
+    let samples = decode_mono(ffmpeg_path, path, Some(start), 6.0, 44100)
         .await
         .map_err(|e| format!("Failed to run FFmpeg analyzer: {}", e))?;
     if samples.len() < 1024 {
@@ -293,7 +264,7 @@ async fn draw_spectrogram(ffmpeg_path: &str, path: &Path) -> Option<String> {
     ]);
     let out = cmd.output().await.ok()?;
     let is_drawn = out.status.success() && !out.stdout.is_empty();
-    is_drawn.then(|| format!("data:image/png;base64,{}", encode_base64_png(&out.stdout)))
+    is_drawn.then(|| format!("data:image/png;base64,{}", crate::encode_base64(&out.stdout)))
 }
 
 /// Analyze real acoustic frequency cutoff (and optionally render an in-app Mini-Spek spectrogram PNG).

@@ -46,9 +46,10 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// The same for every way to write one path.
-fn path_key(path: &str) -> String {
-    path.replace('/', "\\").to_lowercase()
+/// The same for every way to write one path, also with the prefix that `canonicalize` adds.
+/// Works for files that no longer exist.
+pub(crate) fn path_key(path: &str) -> String {
+    recycle::plain_path(&path.replace('/', "\\").to_lowercase())
 }
 
 type Recycler = fn(&Path) -> Result<Option<PathBuf>, String>;

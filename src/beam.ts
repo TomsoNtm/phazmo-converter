@@ -1,6 +1,7 @@
 /** Phazmo Beam window: sends Library files to a phone over the local network. */
 import { invoke } from "@tauri-apps/api/core";
-import { $ } from "./dom";
+import { setDetails } from "./details";
+import { $, setText } from "./dom";
 
 interface BeamAddress {
   label: string;
@@ -37,6 +38,7 @@ const beamQrWrap = $<HTMLDivElement>("beam-qr-wrap");
 const beamUrl = $<HTMLSpanElement>("beam-url");
 const beamPin = $<HTMLSpanElement>("beam-pin");
 const beamStatus = $<HTMLDivElement>("beam-status");
+const beamStatusText = $<HTMLSpanElement>("beam-status-text");
 const beamHint = $<HTMLDivElement>("beam-hint");
 const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
 
@@ -82,13 +84,16 @@ function renderAddresses(addresses: BeamAddress[]) {
 }
 
 function renderStatus(status: BeamStatus, openedAt: number) {
-  beamStatus.textContent = status.locked
-    ? "Closed after too many wrong PINs. Open Send to Phone again for a new PIN."
+  const isDone = status.total > 0 && status.sent >= status.total;
+  const [state, text] = status.locked
+    ? ["locked", "Too many wrong PINs. Open Phazmo Beam again"]
     : status.sent > 0
-      ? `Sent ${status.sent} of ${status.total}`
+      ? [isDone ? "done" : "sending", `Sent ${status.sent}/${status.total}`]
       : status.connected
-        ? "Phone connected"
-        : "Waiting for phone";
+        ? ["connected", "Connected"]
+        : ["waiting", "Waiting for phone"];
+  beamStatus.dataset.state = state;
+  setText(beamStatusText, text);
   const waitingLong = !status.connected && Date.now() - openedAt > NO_PHONE_HINT_MS;
   beamHint.classList.toggle("hidden", !waitingLong);
 }
@@ -118,9 +123,10 @@ export function bindBeam({ getTargets, scopeLabel, showToast }: BeamHost) {
     }
     try {
       const info = await invoke<BeamInfo>("start_beam_server", { paths: targets.map((t) => t.path) });
-      beamSub.textContent = `Sending ${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over local Wi-Fi (${scopeLabel(targets.length)}). Scan the QR code, or type the address and PIN in a browser.`;
+      beamSub.textContent = `${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over the local Wi-Fi`;
+      setDetails(beamSub, scopeLabel(targets.length));
       renderAddresses(info.addresses);
-      beamPin.textContent = `PIN: ${info.pin}`;
+      beamPin.textContent = info.pin;
       watchStatus(info.trackCount);
       beamModal.classList.remove("hidden");
     } catch (err) {

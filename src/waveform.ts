@@ -1,10 +1,11 @@
 /** Parts of the waveform picture shared by the deck and the Library trim window. */
 import type { SharpCanvas } from "./canvas";
 import type { HotCue, SpectralWave } from "./types";
+import { formatMs, formatSec } from "./text.ts";
 
-export interface WaveRange { start: number; end: number; now: number }
+interface WaveRange { start: number; end: number; now: number }
 /** The part of the recording that is on the screen, in seconds. */
-export interface WaveView { start: number; end: number; total: number }
+interface WaveView { start: number; end: number; total: number }
 
 const BAND_COLORS = { low: "#e78a53", mid: "#ffd5b8", high: "#5f8787" } as const;
 const RMS_COLOR = "rgba(255, 250, 245, 0.25)";
@@ -32,13 +33,13 @@ export function checkSpectral(wave: SpectralWave | null | undefined): SpectralWa
   return [wave.low, wave.mid, wave.high, wave.rms].every((band) => band?.length === count) ? wave : null;
 }
 
-export interface WaveSource {
+interface WaveSource {
   /** Bars from 0 to 100 */
   bars: number[];
   spectral: SpectralWave | null;
 }
 
-export interface SilhouetteBar {
+interface SilhouetteBar {
   /** Height from 0 to 1 */
   level: number;
   /** Shares of the three bands, together 1; null without spectral data */
@@ -154,17 +155,58 @@ export function drawFade({ ctx, h, dpr }: SharpCanvas, x0: number, x1: number, i
 
 const BEATS_PER_BAR = 4;
 
-/** Beat lines, the first beat of each bar brighter. When beats stand too close, only bars are drawn. */
+const TICK_STEPS_SEC = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+const TICK_ROOM_PX = 62;
+/** Seconds between two times under the waveform: as many as fit, always on round values. */
+export function timeTickStep(spanSec: number, widthPx: number): number {
+  const fits = (step: number) => (step / Math.max(0.01, spanSec)) * widthPx >= TICK_ROOM_PX;
+  return TICK_STEPS_SEC.find(fits) ?? Math.ceil(((TICK_ROOM_PX / Math.max(1, widthPx)) * spanSec) / 3600) * 3600;
+}
+
+/** Times at the lower edge: 0:00, 1:00… closer together in a zoomed view. `liftPx` keeps them over the zoom bar. */
+export function drawTimeAxis({ ctx, w, h, dpr }: SharpCanvas, view: WaveView, liftPx = 0) {
+  const span = Math.max(0.01, view.end - view.start);
+  const step = timeTickStep(span, w / dpr);
+  const bottom = h - Math.round(liftPx * dpr);
+  const px = Math.max(1, Math.round(dpr));
+  ctx.font = `600 ${Math.round(9 * dpr)}px "Cascadia Mono", Consolas, monospace`;
+  ctx.textBaseline = "alphabetic";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 3 * dpr;
+  for (let i = Math.ceil(view.start / step); i * step <= Math.min(view.end, view.total); i++) {
+    const x = Math.round(((i * step - view.start) / span) * w);
+    ctx.fillStyle = "rgba(244, 244, 246, 0.30)";
+    ctx.fillRect(x, bottom - Math.round(5 * dpr), px, Math.round(5 * dpr));
+    const text = formatSec(i * step);
+    const width = ctx.measureText(text).width;
+    // A time that would be cut at the right edge is left out, the tick stays
+    if (x + width + 6 * dpr > w) continue;
+    ctx.textAlign = "left";
+    ctx.strokeStyle = "rgba(10, 10, 13, 0.85)";
+    ctx.strokeText(text, x + 4 * dpr, bottom - 3 * dpr);
+    ctx.fillStyle = "rgba(201, 201, 206, 0.72)";
+    ctx.fillText(text, x + 4 * dpr, bottom - 3 * dpr);
+  }
+}
+
+/** Beats between two lines, so that they never crowd: single beats, bars, then 4, 8, 16… bars. */
+export function beatStride(beatPx: number): number {
+  if (beatPx >= 7) return 1;
+  let stride = BEATS_PER_BAR;
+  while (stride * beatPx < 16) stride *= stride === BEATS_PER_BAR ? 4 : 2;
+  return stride;
+}
+
+/** Faint beat lines, the first beat of each bar brighter. From far away only every 4th, 8th… bar has one. */
 export function drawBeatGrid({ ctx, w, h, dpr }: SharpCanvas, beats: number[], view: WaveView) {
   if (beats.length < 2) return;
   const span = Math.max(0.01, view.end - view.start);
   const beatPx = ((beats[beats.length - 1] - beats[0]) / (beats.length - 1) / span) * w;
-  if (beatPx * BEATS_PER_BAR < 5 * dpr) return;
-  const onlyBars = beatPx < 6 * dpr;
-  for (let i = 0; i < beats.length; i++) {
-    const isBar = i % BEATS_PER_BAR === 0;
-    if ((onlyBars && !isBar) || beats[i] < view.start || beats[i] > view.end) continue;
-    ctx.fillStyle = isBar ? "rgba(244, 244, 246, 0.34)" : "rgba(244, 244, 246, 0.13)";
+  if (!(beatPx > 0)) return;
+  const stride = beatStride(beatPx / dpr);
+  for (let i = 0; i < beats.length; i += stride) {
+    if (beats[i] < view.start || beats[i] > view.end) continue;
+    ctx.fillStyle = i % BEATS_PER_BAR === 0 ? "rgba(244, 244, 246, 0.24)" : "rgba(244, 244, 246, 0.10)";
     ctx.fillRect(Math.round(((beats[i] - view.start) / span) * w), 0, Math.max(1, Math.round(dpr)), h);
   }
 }
@@ -263,6 +305,22 @@ export function endAfterBars(beats: number[], start: number, bars: number, total
   const target = beats[i + bars * BEATS_PER_BAR];
   const end = target === undefined ? NaN : start + (target - beats[i]);
   return end <= total + 0.05 ? Math.min(end, total) : null;
+}
+
+/** "8 bars", or "7.5 bars" when the clip does not end on one. Empty without a tempo. */
+export function barsText(lengthSec: number, bpm: number | null | undefined): string {
+  if (!bpm || bpm <= 0 || lengthSec <= 0) return "";
+  const bars = (lengthSec * bpm) / 60 / BEATS_PER_BAR;
+  // A tempo is rounded, so a long clip of whole bars may be off by a little
+  const near = Math.round(bars);
+  const shown = near >= 1 && Math.abs(bars - near) < 0.04 ? String(near) : bars.toFixed(1);
+  return `${shown} ${shown === "1" ? "bar" : "bars"}`;
+}
+
+/** The pill under the waveform: "Clip: 8 bars · 0:15.4". */
+export function clipText(lengthSec: number, bpm: number | null | undefined): string {
+  const bars = barsText(lengthSec, bpm);
+  return `Clip: ${bars ? `${bars} · ` : ""}${formatMs(lengthSec)}`;
 }
 
 const SILENT_BAR = 6;

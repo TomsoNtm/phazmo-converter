@@ -1,4 +1,4 @@
-import type { DuplicateStatus } from "./types";
+import type { DuplicateStatus, UpdateProgress } from "./types";
 
 /** Plain reason for a failed download; anything unknown stays "Other". */
 export function errorReason(error = ""): string {
@@ -71,15 +71,8 @@ export function formatSec(sec: number, showTenths = false): string {
   const hours = Math.floor(clamped / 3600);
   const remAfterHours = clamped - hours * 3600;
   const mins = Math.floor(remAfterHours / 60);
-  if (showTenths) {
-    const rem = remAfterHours - mins * 60;
-    const whole = Math.floor(rem);
-    const tenths = Math.floor((rem - whole) * 10);
-    if (hours > 0) {
-      return `${hours}:${mins.toString().padStart(2, "0")}:${whole.toString().padStart(2, "0")}.${tenths}`;
-    }
-    return `${mins}:${whole.toString().padStart(2, "0")}.${tenths}`;
-  }
+  // Cut from the text with milliseconds, so the two can never show a different tenth
+  if (showTenths) return formatMs(sec).slice(0, -2);
   const secs = Math.floor(remAfterHours % 60);
   if (hours > 0) {
     return `${hours}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
@@ -97,6 +90,9 @@ export function formatMs(sec: number): string {
   return hours > 0 ? `${hours}:${pad(mins)}:${tail}` : `${mins}:${tail}`;
 }
 
+/** Every time of a trim: the range in the header, START, END, the playhead and the clip. Milliseconds only when they matter. */
+export const formatTrimTime = (sec: number, isPrecise: boolean): string => (isPrecise ? formatMs(sec) : formatSec(sec));
+
 export function formatElapsedShort(ms: number): string {
   const s = Math.max(0.1, ms / 1000);
   if (s < 60) return `${s.toFixed(1)}s`;
@@ -110,6 +106,15 @@ export function formatBytes(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   if (mb < 1) return `${Math.round(mb * 1024)} KB`;
   return mb < 1000 ? `${mb.toFixed(1)} MB` : `${(mb / 1024).toFixed(1)} GB`;
+}
+
+/** Status line of the update window. */
+export function updateStatusText({ stage, downloaded, total }: UpdateProgress): string {
+  if (stage === "verifying") return "Verifying SHA-256…";
+  if (stage === "installing") return "Installing & restarting…";
+  const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
+  if (total <= 0) return `Downloading… ${mb(downloaded)} MB`;
+  return `Downloading… ${Math.min(100, Math.floor((downloaded / total) * 100))}% (${mb(downloaded)} / ${mb(total)} MB)`;
 }
 
 export function parseTimeString(raw: string): number | null {

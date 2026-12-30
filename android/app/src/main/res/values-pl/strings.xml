@@ -21,7 +21,7 @@
     <string name="cd_clear">Wyczyść</string>
     <string name="export_target">FORMAT EKSPORTU</string>
     <string name="btn_export_audio">POBIERZ AUDIO</string>
-    <string name="queue_header">KOLEJKA · %1$d</string>
+    <string name="queue_header">KOLEJKA POBIERANIA · %1$d</string>
     <string name="recent_header">OSTATNIO POBRANE</string>
     <string name="btn_clear">Wyczyść</string>
     <string name="btn_cancel">Anuluj</string>
@@ -84,18 +84,20 @@
     <string name="stage_error">Błąd</string>
     <string name="stage_paused">Wstrzymano</string>
     <string name="stage_waiting_network">Czekam na sieć…</string>
+    <string name="stage_waiting_wifi">Czekam na Wi-Fi. Dane komórkowe włączysz w Ustawieniach.</string>
     <string name="stage_reading_list">Czytam listę utworów…</string>
     <string name="stage_matching_item">Dopasowywanie %1$d z %2$d…</string>
     <string name="stage_downloading_item">Pobieranie %1$d z %2$d</string>
     <string name="paused_time_limit">Wyczerpał się dzienny limit Androida na pracę w tle. Otwórz Phazmo i wybierz Wznów wszystko.</string>
     <string name="paused_no_network">Brak połączenia. Gdy wróci sieć, wybierz Wznów wszystko.</string>
+    <string name="paused_no_wifi">Brak Wi-Fi. Gdy się połączysz, wybierz Wznów wszystko albo zezwól na dane komórkowe w Ustawieniach.</string>
     <string name="paused_not_allowed">Android nie pozwolił uruchomić pobierania w tle. Otwórz Phazmo i wybierz Wznów wszystko.</string>
     <string name="paused_interrupted">Phazmo zostało zamknięte przed końcem pobierania.</string>
     <string name="notif_paused_title">Pobieranie wstrzymane</string>
     <string name="saved_not_found">Bez pewnego dopasowania: %1$d</string>
     <string name="list_cut">Odczytano tylko pierwsze %1$d utworów z %2$d</string>
     <string name="list_maybe_cut">Odczytano tylko pierwsze %1$d utworów, lista może być dłuższa</string>
-    <string name="error_collection_empty">Ta lista Spotify nie ma utworów do pobrania</string>
+    <string name="error_collection_empty">Ta lista nie ma utworów do pobrania</string>
     <string name="error_collection_no_match">Żadnego utworu z tej listy nie udało się pewnie dopasować na YouTube</string>
     <string name="error_collection_link">Tego rodzaju linku nie da się jeszcze pobrać na Androidzie. Udostępnij pojedynczy utwór albo album lub playlistę ze Spotify.</string>
     <string name="saved_single">✓ Zapisano · %1$s</string>
@@ -197,9 +199,10 @@
 
     <!-- Player -->
     <string name="now_playing">TERAZ ODTWARZANE</string>
+    <string name="queue_title">KOLEJKA</string>
+    <string name="cd_queue">Kolejka utworów</string>
     <string name="cd_close_now_playing">Zwiń odtwarzacz</string>
     <string name="cd_open_now_playing">Otwórz pełny odtwarzacz</string>
-    <string name="cd_share">Udostępnij</string>
     <string name="cd_shuffle">Losowa kolejność</string>
     <string name="cd_repeat_off">Powtarzanie: wyłączone</string>
     <string name="cd_repeat_all">Powtarzanie: wszystkie utwory</string>
@@ -214,13 +217,11 @@
     <string name="library_search">Szukaj tytułu lub artysty</string>
     <string name="library_no_results">Nic nie pasuje do wyszukiwania</string>
     <string name="cd_track_menu">Menu utworu</string>
-    <string name="track_share">Udostępnij</string>
     <string name="track_open_with">Otwórz w innej aplikacji</string>
     <string name="track_delete">Usuń</string>
     <string name="delete_title">Usunąć ten utwór?</string>
     <string name="delete_text">„%1$s” zniknie z telefonu na zawsze.</string>
     <string name="delete_failed">Nie udało się usunąć pliku</string>
-    <string name="share_failed">Nie udało się udostępnić pliku</string>
 
     <!-- Engine, Beam and version labels -->
     <string name="engine_age_today">wersja z dzisiaj</string>
@@ -234,9 +235,13 @@
     <string name="lyrics">Słowa</string>
     <string name="lyrics_searching">Szukam słów…</string>
     <string name="lyrics_none">Brak słów</string>
-    <string name="lyrics_retry">Brak odpowiedzi · Ponów</string>
+    <string name="lyrics_retry">Ponów słowa</string>
+    <string name="lyrics_sync">Synchronizuj</string>
     <string name="settings_lyrics_title">SŁOWA W ODTWARZACZU</string>
     <string name="settings_lyrics_hint">Pokazują się, gdy ma je lrclib.net. Trafia tam wykonawca i tytuł utworu.</string>
+    <string name="settings_wifi_title">POBIERAJ TYLKO PRZEZ WI-FI</string>
+    <string name="settings_wifi_on">Bez Wi-Fi pobieranie czeka i nie zużywa danych komórkowych.</string>
+    <string name="settings_wifi_off">Pobieranie korzysta też z danych komórkowych.</string>
 
     <!-- Update of the app -->
     <string name="update_check">Sprawdź aktualizację aplikacji</string>
@@ -249,4 +254,21 @@
     <string name="update_none">Masz najnowszą wersję Phazmo</string>
     <string name="update_failed">Nie udało się sprawdzić aktualizacji. Sprawdź połączenie.</string>
     <string name="update_no_browser">Brak przeglądarki na urządzeniu</string>
+
+    <!-- Lists, waits and the download queue -->
+    <string name="reading_title">Czytam tytuł…</string>
+    <string name="stage_reading_list_part">Czytam listę: %1$d z %2$d</string>
+    <string name="stage_pause_item">Krótka przerwa przed %1$d z %2$d…</string>
+    <string name="stage_waiting_youtube">YouTube każe czekać, wznowię o %1$s</string>
+    <string name="stage_waiting_site">Strona każe czekać, wznowię o %1$s</string>
+    <string name="paused_blocked">Strona nadal każe czekać. Wznów później albo zmień sieć. Pobrane utwory zostają.</string>
+    <string name="btn_try_now">Spróbuj teraz</string>
+    <string name="btn_remove">Usuń</string>
+    <string name="download_queue_open">Otwórz kolejkę pobierania</string>
+    <plurals name="song_count">
+        <item quantity="one">%1$d utwór</item>
+        <item quantity="few">%1$d utwory</item>
+        <item quantity="many">%1$d utworów</item>
+        <item quantity="other">%1$d utworu</item>
+    </plurals>
 </resources>

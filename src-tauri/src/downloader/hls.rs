@@ -1,6 +1,6 @@
 use crate::temp_files::create_scratch;
 use crate::universal::cancelled;
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use reqwest::{Client, StatusCode};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;

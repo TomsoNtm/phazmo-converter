@@ -59,7 +59,7 @@ async fn verified(path: &Path) -> Option<PathBuf> {
 
 async fn install(http: &Client, path: &Path) -> Result<(), String> {
     let bytes = checksum::download(http, QJS_URL, QJS_SHA256).await?;
-    checksum::replace_file(path, &bytes).await
+    checksum::replace_file(path, bytes).await
 }
 
 async fn ensure_at(http: &Client, path: &Path) -> Option<PathBuf> {

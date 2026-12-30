@@ -85,6 +85,32 @@ class BeamClientTest {
     }
 
     @Test
+    fun receivesTheLyricsOfASong() {
+        val text = "[00:01.00]<00:01.00>Zażó<00:01.50>łć"
+        val body = text.toByteArray()
+        withServer({ head ->
+            when {
+                head.startsWith("GET /api/manifest?token=123456 ") -> {
+                    val json = """{"files":[{"filename":"A.mp3","sizeBytes":3,"downloadPath":"/file/0?token=123456","hasLyrics":true},
+                        {"filename":"B.mp3","sizeBytes":3,"downloadPath":"/file/1?token=123456","hasLyrics":false},
+                        {"filename":"C.mp3","sizeBytes":3,"downloadPath":"/file/2?token=123456"}]}""".toByteArray()
+                    Answer("HTTP/1.1 200 OK\r\nContent-Length: ${json.size}", json)
+                }
+                head.startsWith("GET /lyrics/0?token=123456 ") -> Answer("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}", body)
+                head.startsWith("GET /lyrics/1?token=123456 ") -> Answer("HTTP/1.1 404 Not Found\r\nContent-Length: 0", ByteArray(0))
+                // Breaks off
+                else -> Answer("HTTP/1.1 200 OK\r\nContent-Length: ${body.size}", body.copyOf(5))
+            }
+        }) { address, _ ->
+            val files = BeamClient.fetchManifest(address)
+            assertEquals(listOf(true, false, false), files.map { it.hasLyrics })
+            assertEquals(text, BeamClient.fetchLyrics(address, files[0]))
+            assertNull(BeamClient.fetchLyrics(address, files[1]))
+            assertThrows(IOException::class.java) { BeamClient.fetchLyrics(address, files[2]) }
+        }
+    }
+
+    @Test
     fun knowsWhatIsAlreadySaved() {
         val saved = mapOf(10L to listOf("A.mp3", "B (1).mp3", "C_2.mp3", "D.ogg"))
         for (name in listOf("A.mp3", "a.mp3", "B.mp3", "C.mp3", "D.opus")) assertTrue(name, BeamClient.isAlreadySaved(name, 10, saved))

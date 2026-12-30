@@ -4,6 +4,7 @@ use crate::downloader::ffmpeg::{can_lossless_remux, detect_ffmpeg, effective_tri
 use crate::downloader::hls::{download_hls, download_progressive};
 use crate::downloader::metadata::{fetch_artwork_bytes, read_existing_tags, write_metadata};
 use crate::downloader::workfiles::{publish, remove_leftovers, work_path, InUse};
+use crate::lyrics_store::LyricsStore;
 use crate::models::{
     AudioFormat, AudioQuality, DownloadBatchRequest, DownloadProgressEvent, DownloadTrackRequest, EncodingSpeed,
     StreamCandidate, StreamCodec, StreamProtocol, TrackInfo,
@@ -55,6 +56,10 @@ where
     tokio::fs::create_dir_all(&target_dir)
         .await
         .map_err(|e| format!("Could not create the output folder: {}", e))?;
+
+    if let Some(url) = req.playlist_cover.take().filter(|_| target_dir != Path::new(&req.output_dir)) {
+        tokio::spawn(crate::pictures::save_source_cover(sc.http.clone(), target_dir.clone(), url));
+    }
 
     let dir = target_dir.clone();
     let _ = tokio::task::spawn_blocking(move || remove_leftovers(&dir)).await;
@@ -451,7 +456,7 @@ pub(crate) fn detect_downloaded_codec(path: &Path, fallback: StreamCodec) -> Str
     fallback
 }
 
-/// Fetch synced `.lrc` lyrics (falling back to plain lyrics) from the free public LRCLIB API.
+/// Fetch synced lyrics (falling back to plain lyrics) from the free public LRCLIB API.
 /// Runs concurrently with audio download/conversion so it adds ~0 ms latency and fails silently.
 async fn fetch_lrclib_lyrics(
     http: &reqwest::Client,
@@ -483,11 +488,7 @@ async fn fetch_lrclib_lyrics(
         return None;
     }
     let json: serde_json::Value = resp.json().await.ok()?;
-    json["syncedLyrics"]
-        .as_str()
-        .or_else(|| json["plainLyrics"].as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::library::lrclib_lyrics(&json).map(|(_, text)| text)
 }
 
 type Trim = (Option<f64>, Option<f64>);
@@ -1057,7 +1058,8 @@ where
 
     if let Some(lyrics) = lyrics {
         if let Ok(Some(text)) = lyrics.await {
-            let _ = tokio::fs::write(output.path.with_extension("lrc"), text).await;
+            let song = output.path.clone();
+            let _ = tokio::task::spawn_blocking(move || LyricsStore::app().save(&song, &text)).await;
         }
     }
     Ok(output.path.clone())
@@ -1230,7 +1232,7 @@ mod tests {
         };
         let (covers, http, song) = (Covers::default(), reqwest::Client::new(), track(format!("{base}/a.jpg")));
         assert!(covers.get(&http, &song).await.is_none());
-        let all = futures::future::join_all((0..20).map(|_| covers.get(&http, &song))).await;
+        let all = futures_util::future::join_all((0..20).map(|_| covers.get(&http, &song))).await;
         assert!(all.iter().all(|c| c.as_ref().is_some_and(|c| c.as_slice() == b"cover")));
         assert_eq!(asked.load(Ordering::Relaxed), 2, "a failure is not remembered, a cover is");
         for i in 0..40 {

@@ -1,11 +1,15 @@
 //! SHA-256 checks for the tools Phazmo downloads and runs. A file that does not match is never saved
 //! under its final name, so the version that worked before stays in place.
 
+use crate::storage::json_file::write_atomic;
+use crate::universal::read_body;
 use reqwest::{Client, Response};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const YTDLP_RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+/// The largest one, yt-dlp.exe, has about 24 MB.
+const MAX_TOOL_BYTES: usize = 200 * 1024 * 1024;
 const YTDLP_SUMS: &str = "SHA2-256SUMS";
 
 pub fn hex(digest: &[u8]) -> String {
@@ -25,16 +29,21 @@ pub async fn get(http: &Client, url: &str) -> Result<Response, String> {
         .map_err(|e| format!("Network error: {}", e))
 }
 
-/// The hash of `file` in a published list ("<hash>  <file>" lines) or in a file with one bare hash.
-fn find_sum(list: &str, file: &str) -> Option<String> {
-    let is_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let bare = Some(list.trim()).filter(|s| is_hash(s));
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The hash of exactly `file` in a published list ("<hash>  <file>" lines).
+pub fn listed_sum(list: &str, file: &str) -> Option<String> {
     list.lines()
         .filter_map(|line| line.trim().split_once(char::is_whitespace))
         .find(|(hash, name)| is_hash(hash) && name.trim_start().trim_start_matches('*') == file)
-        .map(|(hash, _)| hash)
-        .or(bare)
-        .map(str::to_ascii_lowercase)
+        .map(|(hash, _)| hash.to_ascii_lowercase())
+}
+
+/// Like `listed_sum`, but also reads a file with one bare hash.
+fn find_sum(list: &str, file: &str) -> Option<String> {
+    listed_sum(list, file).or_else(|| Some(list.trim()).filter(|s| is_hash(s)).map(str::to_ascii_lowercase))
 }
 
 pub async fn published_sum(http: &Client, sums_url: &str, file: &str) -> Result<String, String> {
@@ -44,11 +53,11 @@ pub async fn published_sum(http: &Client, sums_url: &str, file: &str) -> Result<
 
 /// Download a small tool into memory and return it only if its hash is right.
 pub async fn download(http: &Client, url: &str, sha256: &str) -> Result<Vec<u8>, String> {
-    let bytes = get(http, url).await?.bytes().await.map_err(|e| format!("Network error: {}", e))?;
+    let bytes = read_body(get(http, url).await?, MAX_TOOL_BYTES).await?;
     if sha256_hex(&bytes) != sha256 {
         return Err("The downloaded file does not match its checksum, so it was not used".into());
     }
-    Ok(bytes.into())
+    Ok(bytes)
 }
 
 /// `file` from the latest yt-dlp release, checked against the list published with it.
@@ -58,19 +67,9 @@ pub async fn download_ytdlp(http: &Client, release: &str, file: &str) -> Result<
 }
 
 /// Put a checked file in place through a temp file, so a failed write leaves the old one alone.
-pub async fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let res = match tokio::fs::write(&tmp, bytes).await {
-        Ok(()) => tokio::fs::rename(&tmp, path).await,
-        Err(e) => Err(e),
-    };
-    if res.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    res.map_err(|e| e.to_string())
+pub async fn replace_file(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || write_atomic(&path, bytes)).await.map_err(|e| e.to_string())?
 }
 
 /// Serves fixed files on this PC, so tests can hand out a wrong checksum.

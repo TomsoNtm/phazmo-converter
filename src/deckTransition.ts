@@ -26,7 +26,7 @@ const TAU = Math.PI * 2;
 /** What fades in and out as one piece. */
 const ITEMS = [
   ".idle-title", ".idle-sub", ".btn-browse-local", ".recent-head", ".recent-item",
-  ".preview-art-wrap", ".preview-title", ".preview-artist", ".preview-stats-row", ".signal-row",
+  ".preview-art-wrap", ".preview-title", ".preview-artist", ".preview-stats-row",
   ".trim-bar", ".waveform-wrap", ".dj-row", ".trim-foot", ".meta-editor-bar", ".meta-field",
   ".playlist-counts", ".playlist-filter", ".playlist-actions", ".track-item-wrap", ".tracklist > .lib-empty",
 ].join();

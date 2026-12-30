@@ -5,10 +5,10 @@ import { syncCustomSelects } from "./customSelect";
 import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
 import { createAudioBlobUrl, createStreamedAudio, decodePeaks, PLAY_AGAIN_SEC, shouldStream } from "./localAudio";
-import { formatMs } from "./text";
+import { formatTrimTime } from "./text";
 import { bindTimeEdit, clampEnd, clampStart, fadeGain, fadeLengths, isTrimmed, nudgeSeconds } from "./trim";
-import type { LibraryTrack, SpectralWave } from "./types";
-import { checkSpectral, drawFade, drawPlayhead, drawWave, withoutSilence } from "./waveform";
+import type { LibraryTrack, SpectralWave, TrackStructure } from "./types";
+import { beatGrid, checkSpectral, clipText, drawBeatGrid, drawFade, drawPlayhead, drawTimeAxis, drawWave, withoutSilence } from "./waveform";
 
 interface TrimHost {
   showToast(msg: string, opts?: { type?: "error" }): void;
@@ -16,6 +16,8 @@ interface TrimHost {
   /** Gain for an audio element, 0-1 */
   volume(): number;
   pauseOtherPlayers(): void;
+  /** DJ Tools are on: the beats are drawn too. */
+  isDj(): boolean;
   /** The file is going to be replaced. */
   releaseFile(path: string): void;
   /** `newStartSec` is what was cut off at the start of a file that was overwritten; null for a copy. */
@@ -50,6 +52,8 @@ let audio: HTMLAudioElement | null = null;
 let audioUrl: string | null = null;
 let bars: number[] = [];
 let spectral: SpectralWave | null = null;
+let bpm: number | null = null;
+let beats: number[] = [];
 let isLooping = false;
 let total = 0;
 let start = 0;
@@ -94,8 +98,11 @@ function draw() {
   ctx.clearRect(0, 0, w, h);
   const now = scrubSec ?? audio?.currentTime ?? start;
   const dur = Math.max(0.1, total);
+  const view = { start: 0, end: dur, total: dur };
   const shown = bars.length > 0 ? bars : Array<number>(120).fill(32);
-  drawWave(canvas, { bars: shown, spectral }, { start: 0, end: dur, total: dur }, { start, end, now });
+  drawWave(canvas, { bars: shown, spectral }, view, { start, end, now });
+  if (host.isDj()) drawBeatGrid(canvas, beats, view);
+  drawTimeAxis(canvas, view);
   const fades = fadeLengths(start, end, Number(fadeIn.value), Number(fadeOut.value));
   if (fades.fadeIn) drawFade(canvas, (start / dur) * w, ((start + fades.fadeIn) / dur) * w, true);
   if (fades.fadeOut) drawFade(canvas, ((end - fades.fadeOut) / dur) * w, (end / dur) * w, false);
@@ -104,10 +111,10 @@ function draw() {
   handleStart.style.left = `${(start / dur) * 100}%`;
   handleEnd.style.left = `${(end / dur) * 100}%`;
   // Do not remove the input of a time that is being typed
-  if (!startLabel.querySelector("input")) setText(startLabel, formatMs(start));
-  if (!endLabel.querySelector("input")) setText(endLabel, formatMs(end));
-  setText(playhead, formatMs(now));
-  setText(clipDuration, `Clip: ${formatMs(Math.max(0, end - start))}`);
+  if (!startLabel.querySelector("input")) setText(startLabel, formatTrimTime(start, true));
+  if (!endLabel.querySelector("input")) setText(endLabel, formatTrimTime(end, true));
+  setText(playhead, formatTrimTime(now, true));
+  setText(clipDuration, clipText(Math.max(0, end - start), bpm));
   const trimmed = isTrimmed(start, end, dur);
   clipDuration.classList.toggle("hidden", !trimmed);
   btnReset.classList.toggle("is-off", !trimmed && fadeIn.value === "0" && fadeOut.value === "0");
@@ -168,6 +175,8 @@ export async function openTrimWindow(item: LibraryTrack) {
   lastHandle = "start";
   bars = [];
   spectral = null;
+  bpm = item.bpm ?? null;
+  beats = [];
   modal.classList.remove("hidden");
   requestAnimationFrame(draw);
 
@@ -234,6 +243,16 @@ export async function openTrimWindow(item: LibraryTrack) {
         draw();
       })
       .catch(() => {}); // the plain bars stay
+    if (host.isDj()) {
+      invoke<TrackStructure>("analyze_track_structure", { path: item.path })
+        .then((structure) => {
+          if (isStale() || !structure) return;
+          bpm = structure.bpm || bpm;
+          beats = beatGrid(structure.beatTimesSec ?? [], structure.bpm, structure.firstBeatSec, total);
+          draw();
+        })
+        .catch(() => {}); // only the lines are missing then
+    }
     let peaks = await invoke<number[]>("compute_waveform_peaks", { path: item.path, trackId: null }).catch(() => []);
     if (isStale()) return;
     if (peaks.length === 0) peaks = await decodePeaks((await readBuf()).slice(0), 140);
@@ -263,7 +282,7 @@ export function handleTrimWindowKey(e: KeyboardEvent) {
     draw();
   } else if ((key === "i" || key === "o") && total > 0) {
     moveHandle(key === "i" ? "start" : "end", audio.currentTime);
-    host.showToast(key === "i" ? `START set to ${formatMs(start)}` : `END set to ${formatMs(end)}`);
+    host.showToast(key === "i" ? `START set to ${formatTrimTime(start, true)}` : `END set to ${formatTrimTime(end, true)}`);
   } else return;
   e.preventDefault();
 }

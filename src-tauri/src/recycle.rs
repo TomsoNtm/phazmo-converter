@@ -5,6 +5,15 @@ use std::path::{Path, PathBuf};
 /// Returned when the drive has no Recycle Bin (network share, USB stick, bin turned off).
 pub const NO_RECYCLE_BIN: &str = "NO_RECYCLE_BIN";
 
+/// The path without the `\\?\` that `canonicalize` adds and that the shell does not know.
+pub(crate) fn plain_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else { return path.to_string() };
+    match rest.split_at_checked(4) {
+        Some((unc, share)) if unc.eq_ignore_ascii_case(r"UNC\") => format!(r"\\{share}"),
+        _ => rest.to_string(),
+    }
+}
+
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     recycle(path).map(|_| ())
 }
@@ -67,11 +76,7 @@ pub fn recycle(path: &Path) -> Result<Option<PathBuf>, String> {
     }
 
     // The shell does not accept the \\?\ prefix that canonicalize() adds
-    let raw = path.to_string_lossy().replace('/', "\\"); // the shell API takes no forward slashes
-    let plain = match raw.strip_prefix(r"\\?\UNC\") {
-        Some(rest) => format!(r"\\{rest}"),
-        None => raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string(),
-    };
+    let plain = plain_path(&path.to_string_lossy().replace('/', "\\")); // the shell API takes no forward slashes
 
     let no_bin = Arc::new(AtomicBool::new(false));
     let in_bin = Arc::new(Mutex::new(None));
@@ -119,6 +124,19 @@ pub fn restore(in_bin: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "windows"))]
 pub fn recycle(_: &Path) -> Result<Option<PathBuf>, String> {
     Err(NO_RECYCLE_BIN.into())
+}
+
+#[test]
+fn plain_paths_have_no_prefix() {
+    for (path, plain) in [
+        (r"\\?\C:\Music\a.mp3", r"C:\Music\a.mp3"),
+        (r"\\?\UNC\nas\Music", r"\\nas\Music"),
+        (r"\\?\unc\nas\Music", r"\\nas\Music"),
+        (r"\\nas\Music", r"\\nas\Music"),
+        (r"\\?\ż:", "ż:"),
+    ] {
+        assert_eq!(plain_path(path), plain);
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]

@@ -319,16 +319,28 @@ fn analyze_pcm_in_range(pcm: &[f32], sr: f32, range: (f64, f64)) -> TrackMusical
     }
 }
 
+/// Plenty for BPM and key, and quick even for a set of an hour.
+const MUSICAL_SECONDS: f64 = 90.0;
+
 /// Fast (~120ms) FFmpeg 11025 Hz mono PCM decode + Pure-Rust BPM / Camelot Key / Beat extraction.
 pub async fn analyze_track_musical(
     ffmpeg_path: &str,
     path: &Path,
 ) -> Result<TrackMusicalAnalysis, String> {
+    analyze_part_musical(ffmpeg_path, path, None, MUSICAL_SECONDS).await
+}
+
+/// Like `analyze_track_musical`, for a part of the file. Beat times count from its start.
+pub async fn analyze_part_musical(
+    ffmpeg_path: &str,
+    path: &Path,
+    start: Option<f64>,
+    seconds: f64,
+) -> Result<TrackMusicalAnalysis, String> {
     if !path.exists() {
         return Err("Audio file not found.".into());
     }
-    // Up to the first 90 s: plenty for BPM and key, and quick even for a set of an hour
-    let samples = decode_mono(ffmpeg_path, path, None, 90, 11025)
+    let samples = decode_mono(ffmpeg_path, path, start, seconds.min(MUSICAL_SECONDS), 11025)
         .await
         .map_err(|e| format!("Musical analysis FFmpeg failed: {}", e))?;
     if samples.is_empty() {
@@ -699,25 +711,6 @@ mod tests {
         assert_eq!(riff_len, out.len() - 8);
     }
 
-    /// The method used before, kept to compare results on the same signals.
-    fn old_bpm(pcm: &[f32], sr: f32) -> f64 {
-        let frame_rate = sr / 128.0;
-        let level: Vec<f32> =
-            pcm.chunks_exact(128).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / 128.0).sqrt()).collect();
-        let onset = rises(&level);
-        let min_lag = ((frame_rate * 60.0) / 180.0).floor().max(12.0) as usize;
-        let max_lag = ((frame_rate * 60.0) / 70.0).ceil() as usize;
-        let score = |lag: usize| {
-            let corr: f32 = onset.iter().zip(&onset[lag..]).map(|(a, b)| a * b).sum();
-            let bpm = (frame_rate * 60.0) / lag as f32;
-            corr / (onset.len() - lag) as f32 * (0.75 + 0.25 * (-0.5 * ((bpm - 122.0) / 38.0).powi(2)).exp())
-        };
-        let best = (min_lag..=max_lag).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
-        let (y0, y1, y2) = (score(best - 1), score(best), score(best + 1));
-        let lag = best as f32 + 0.5 * (y0 - y2) / (y0 - 2.0 * y1 + y2);
-        ((frame_rate * 60.0 / lag * 2.0).round() / 2.0) as f64
-    }
-
     const SR: f32 = 11025.0;
     /// Beat of the first hit in every test signal, in seconds.
     const START: f64 = 0.2;
@@ -803,7 +796,7 @@ mod tests {
         }
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(6);
         let chunk = cases.len().div_ceil(workers);
-        // (tempo in range, old result, new result, distance of the grid from the real beats)
+        // (tempo in range, result, distance of the grid from the real beats)
         let results: Vec<_> = std::thread::scope(|scope| {
             let running: Vec<_> = cases
                 .chunks(chunk)
@@ -817,7 +810,7 @@ mod tests {
                                 let beat = 60.0 / expected;
                                 let last = *new.beat_times_sec.last().unwrap() as f64;
                                 let off = ((last - START + beat / 2.0).rem_euclid(beat) - beat / 2.0).abs();
-                                (style, noise, bpm, expected, old_bpm(&pcm, SR), new.bpm, off)
+                                (style, noise, bpm, expected, new.bpm, off)
                             })
                             .collect::<Vec<_>>()
                     })
@@ -826,18 +819,11 @@ mod tests {
             running.into_iter().flat_map(|t| t.join().unwrap()).collect()
         });
 
-        let count = |limit: f64, pick: &dyn Fn(f64, f64) -> f64| {
-            results.iter().filter(|r| (pick(r.4, r.5) - r.3).abs().min((pick(r.4, r.5) - r.2).abs()) <= limit).count()
-        };
-        println!(
-            "{} signals | within 0.1 BPM: old {}, new {} | within 1 BPM: old {}, new {}",
-            results.len(), count(0.1, &|o, _| o), count(0.1, &|_, n| n), count(1.0, &|o, _| o), count(1.0, &|_, n| n),
-        );
-        let wrong: Vec<_> = results.iter().filter(|r| (r.5 - r.3).abs() > 0.05).collect();
+        let wrong: Vec<_> = results.iter().filter(|r| (r.4 - r.3).abs() > 0.05).collect();
         println!("wrong: {wrong:?}");
-        println!("largest grid error: {:.0} ms", results.iter().map(|r| r.6).fold(0.0, f64::max) * 1000.0);
+        println!("largest grid error: {:.0} ms", results.iter().map(|r| r.5).fold(0.0, f64::max) * 1000.0);
         assert!(wrong.is_empty(), "{wrong:?}");
-        assert!(results.iter().all(|r| r.6 < 0.035), "beats drift: {results:?}");
+        assert!(results.iter().all(|r| r.5 < 0.035), "beats drift: {results:?}");
     }
 
     #[test]

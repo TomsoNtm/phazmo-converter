@@ -1,6 +1,7 @@
 package com.ghostrip.downloader.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -9,6 +10,10 @@ import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.ghostrip.downloader.engine.AudioFormat
 import java.io.File
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 data class LibraryTrackItem(
     val id: String,
@@ -17,7 +22,13 @@ data class LibraryTrackItem(
     val mimeType: String,
     val sizeBytes: Long,
     val dateModifiedSec: Long,
+    /** The tags as the media index of Android has them; null when it does not know them or was not asked. */
+    val indexed: TrackInfo? = null,
 )
+
+/** The index writes "<unknown>" for a missing artist and the file name for a missing title, so without an artist it knows nothing. */
+internal fun indexedInfo(title: String?, artist: String?, fileName: String): TrackInfo? =
+    if (artist.isNullOrBlank() || artist == MediaStore.UNKNOWN_STRING) null else trackInfo(title, artist, fileName)
 
 class AppPrefs(context: Context) {
     private val appContext = context.applicationContext
@@ -65,6 +76,23 @@ class AppPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_SHOW_LYRICS, show).apply()
     }
 
+    /** On at first: music over mobile data can cost money. */
+    fun getWifiOnly(): Boolean = prefs.getBoolean(KEY_WIFI_ONLY, true)
+
+    fun setWifiOnly(wifiOnly: Boolean) {
+        prefs.edit().putBoolean(KEY_WIFI_ONLY, wifiOnly).apply()
+    }
+
+    /** The choice now and every change of it, so that a running download can follow. */
+    fun wifiOnly(): Flow<Boolean> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_WIFI_ONLY) trySend(getWifiOnly())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(getWifiOnly())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
+
     /** The queue as text, see UnfinishedJob. */
     fun getUnfinishedJobs(): String = prefs.getString(KEY_UNFINISHED_JOBS, null).orEmpty()
 
@@ -105,7 +133,8 @@ class AppPrefs(context: Context) {
                 MediaStore.Audio.Media.MIME_TYPE,
                 MediaStore.Audio.Media.SIZE,
                 MediaStore.Audio.Media.DATE_MODIFIED,
-                MediaStore.Audio.Media.RELATIVE_PATH,
+                MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
             )
             val selection = "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
             val selectionArgs = arrayOf("%Phazmo%", "%PhanTone%")
@@ -123,6 +152,8 @@ class AppPrefs(context: Context) {
                     val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
                     val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
                     val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED)
+                    val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                    val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
                         val name = cursor.getString(nameCol) ?: continue
@@ -135,6 +166,7 @@ class AppPrefs(context: Context) {
                                 mimeType = cursor.getString(mimeCol) ?: guessMime(name),
                                 sizeBytes = cursor.getLong(sizeCol),
                                 dateModifiedSec = cursor.getLong(dateCol),
+                                indexed = indexedInfo(cursor.getString(titleCol), cursor.getString(artistCol), name),
                             ),
                         )
                     }
@@ -213,6 +245,7 @@ class AppPrefs(context: Context) {
         private const val KEY_FOLDER_LABEL = "custom_folder_label"
         private const val KEY_FILENAME_TEMPLATE = "filename_template"
         private const val KEY_SHOW_LYRICS = "show_lyrics"
+        private const val KEY_WIFI_ONLY = "wifi_only"
         private const val KEY_UNFINISHED_JOBS = "unfinished_jobs"
         private const val KEY_UPDATE_CHECKED_AT = "update_checked_at"
         private const val KEY_SKIPPED_UPDATE = "skipped_update"

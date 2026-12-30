@@ -1,6 +1,7 @@
 /** Edit Tags window: one file after another, with BPM and key. */
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { setDetails } from "./details";
 import { $ } from "./dom";
 import { friendlyError } from "./errors";
 import { formatBpm, parseBpm, TapTempo } from "./tempo";
@@ -110,7 +111,7 @@ function showFile(): Promise<void> {
   const dot = item.filename.lastIndexOf(".");
   filename.value = dot > 0 ? item.filename.slice(0, dot) : item.filename;
   filenameExt.textContent = dot > 0 ? item.filename.slice(dot) : item.ext ? `.${item.ext}` : "";
-  fileSub.textContent = fileSub.title = `${item.filename} · lossless in-place update`;
+  fileSub.textContent = `${item.filename} · lossless in-place update`;
   counter.textContent = `${index + 1} / ${list.length}`;
   counter.classList.toggle("hidden", list.length < 2);
   btnNext.classList.toggle("hidden", list.length < 2);
@@ -145,7 +146,8 @@ async function readFile(path: string) {
     genre.value = tags.genre;
     comment.value = tags.comment;
     sourceNote.classList.toggle("hidden", !tags.sourceLink);
-    sourceNote.textContent = sourceNote.title = tags.sourceLink ? `Source link stays: ${tags.sourceLink}` : "";
+    sourceNote.textContent = tags.sourceLink ? `Source link stays: ${tags.sourceLink}` : "";
+    setDetails(sourceNote, tags.sourceLink);
     setBpm(tags.bpm ?? null);
     key.value = tags.initialKey ?? "";
     if (tags.artworkDataUrl) art.src = tags.artworkDataUrl;

@@ -3,6 +3,7 @@
 use crate::downloader::metadata::{edit_tags, read_tag_values, TagEdit};
 use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
+use crate::storage::config::app_config_dir;
 use crate::tag_journal::{self, FileChange};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -429,7 +430,11 @@ fn apply_in(dir: &Path, paths: &[String], op: &BatchOp) -> Result<BatchReport, S
 async fn finish(state: &AppState, report: &BatchReport) {
     let renamed = report.files.iter().filter(|f| f.path != f.new_path);
     let moved: Vec<(PathBuf, PathBuf)> = renamed.map(|f| (PathBuf::from(&f.path), PathBuf::from(&f.new_path))).collect();
-    let _ = tokio::task::spawn_blocking(move || crate::audio_undo::files_moved(&moved)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::audio_undo::files_moved(&moved);
+        crate::library::files_moved(&app_config_dir(), &moved);
+    })
+    .await;
     let paths: Vec<String> = report.files.iter().flat_map(|f| [f.path.clone(), f.new_path.clone()]).collect();
     state.forget_library_entries(&paths).await;
 }

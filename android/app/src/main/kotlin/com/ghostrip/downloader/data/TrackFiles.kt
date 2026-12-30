@@ -26,12 +26,6 @@ sealed interface DeleteResult {
 /** What can be done with a saved file outside the player. */
 object TrackFiles {
     /** False when no app could be opened. */
-    suspend fun share(context: Context, uri: Uri, mimeType: String?): Boolean =
-        start(context, uri, R.string.track_share) { shared ->
-            Intent(Intent.ACTION_SEND).setType(mimeType ?: "audio/*").putExtra(Intent.EXTRA_STREAM, shared)
-        }
-
-    /** False when no app could be opened. */
     suspend fun openInOtherApp(context: Context, uri: Uri, mimeType: String?): Boolean =
         start(context, uri, R.string.chooser_listen) { shared ->
             Intent(Intent.ACTION_VIEW).setDataAndType(shared, mimeType ?: "audio/*")

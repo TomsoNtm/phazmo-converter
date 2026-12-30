@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Phazmo</title>
     <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/library.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -28,30 +29,30 @@
         </nav>
 
         <div class="header-right">
-          <button id="btn-update-pill" type="button" class="update-pill hidden" title="New Phazmo update available">
+          <button id="btn-update-pill" type="button" class="update-pill hidden">
             <span id="update-pill-text">Update</span>
           </button>
-          <button id="btn-cmd-open" type="button" class="cmd-trigger-btn" title="Command Palette (Ctrl+K)">
+          <button id="btn-cmd-open" type="button" class="cmd-trigger-btn" aria-label="Command Palette">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"></circle><path d="m21 21-4.6-4.6"></path></svg>
             <kbd>Ctrl K</kbd>
           </button>
-          <button id="btn-queue-drawer" type="button" class="queue-toggle-btn" title="Download Queue">
+          <button id="btn-queue-drawer" type="button" class="queue-toggle-btn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
               <path d="M9 5.5h12M9 12h12M9 18.5h12"></path>
               <g fill="currentColor" stroke="none"><circle cx="3.7" cy="5.5" r="2.1"></circle><circle cx="3.7" cy="12" r="2.1"></circle><circle cx="3.7" cy="18.5" r="2.1"></circle></g>
             </svg>
-            <span id="queue-label" class="queue-label">Queue</span>
+            <span id="queue-label" class="queue-label">Downloads</span>
             <span id="queue-badge" class="queue-badge hidden">0</span>
-            <span id="queue-error-badge" class="queue-badge is-error hidden" title="Failed downloads">0</span>
+            <span id="queue-error-badge" class="queue-badge is-error hidden">0</span>
             <span id="queue-pill-bar" class="queue-pill-bar hidden" aria-hidden="true"><span id="queue-pill-fill"></span></span>
           </button>
           <div class="win-controls">
-            <button id="btn-win-min" type="button" class="win-btn" title="Minimize" aria-label="Minimize">
+            <button id="btn-win-min" type="button" class="win-btn" aria-label="Minimize">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
                 <line x1="5" y1="12" x2="19" y2="12"></line>
               </svg>
             </button>
-            <button id="btn-win-max" type="button" class="win-btn" title="Maximize" aria-label="Maximize">
+            <button id="btn-win-max" type="button" class="win-btn" aria-label="Maximize">
               <svg id="win-icon-max" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="4" y="4" width="16" height="16" rx="2"></rect>
               </svg>
@@ -60,7 +61,7 @@
                 <path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"></path>
               </svg>
             </button>
-            <button id="btn-win-close" type="button" class="win-btn win-btn-close" title="Close" aria-label="Close">
+            <button id="btn-win-close" type="button" class="win-btn win-btn-close" aria-label="Close">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
                 <line x1="6" y1="6" x2="18" y2="18"></line>
                 <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -94,21 +95,21 @@
               autocomplete="off"
               spellcheck="false"
             />
-            <button id="btn-url-clear" type="button" class="url-clear-btn hidden" title="Clear URL" aria-label="Clear URL">
+            <button id="btn-url-clear" type="button" class="url-clear-btn hidden" aria-label="Clear URL">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
                 <line x1="6" y1="6" x2="18" y2="18"></line>
                 <line x1="18" y1="6" x2="6" y2="18"></line>
               </svg>
             </button>
-            <button id="btn-paste" type="button" class="btn-sec btn-url" title="Paste from the clipboard and open. The clipboard is read only when you click">
+            <button id="btn-paste" type="button" class="btn-sec btn-url">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4.5" width="14" height="17" rx="2.5"></rect><path d="M9 4.5a3 3 0 0 1 6 0V7H9z" fill="currentColor"></path></svg>
               Paste
             </button>
-            <button id="btn-quick-dl" type="button" class="btn-sec btn-url hidden" title="Download at once with the current format (Ctrl+Enter)">
+            <button id="btn-quick-dl" type="button" class="btn-sec btn-url hidden">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3 5 13.5h6L10 21l8.5-11H12z"></path></svg>
               Quick Download
             </button>
-            <button id="btn-resolve" class="btn-analyze" title="Open the link or search for the song name">
+            <button id="btn-resolve" class="btn-analyze">
               <span id="resolve-arrow">ANALYZE</span>
               <span id="resolve-spinner" class="spinner hidden"></span>
             </button>
@@ -123,8 +124,8 @@
                 <div class="panel-head-left">
                   <button id="btn-back-playlist" type="button" class="btn-back-pl hidden">← Playlist</button>
                   <span id="pl-step" class="pl-step hidden">
-                    <button id="btn-prev-track" type="button" class="btn-back-pl" title="Previous track" aria-label="Previous track">‹</button>
-                    <button id="btn-next-track" type="button" class="btn-back-pl" title="Next track" aria-label="Next track">›</button>
+                    <button id="btn-prev-track" type="button" class="btn-back-pl" aria-label="Previous track">‹</button>
+                    <button id="btn-next-track" type="button" class="btn-back-pl" aria-label="Next track">›</button>
                   </span>
                   <span>SIGNAL &amp; TRIM DECK</span>
                 </div>
@@ -151,7 +152,7 @@
               <!-- Loaded Preview State -->
               <div id="preview-section" class="preview-body hidden">
                 <div class="preview-header">
-                  <div id="preview-art-wrap" class="preview-art-wrap" title="Click to change cover art">
+                  <div id="preview-art-wrap" class="preview-art-wrap">
                     <img id="preview-art" class="preview-art" alt="Cover" />
                     <span class="preview-art-edit">EDIT</span>
                   </div>
@@ -160,31 +161,30 @@
                     <p id="preview-artist" class="preview-artist"></p>
                     <div class="preview-stats-row">
                       <div id="preview-stats" class="preview-stats"></div>
-                      <button id="btn-switch-source" type="button" class="text-btn source-switch-btn hidden" title="Pick a different YouTube audio match">Switch Source</button>
+                      <!-- Where the sound comes from and what the export does to it -->
+                      <div id="signal-row" class="signal-row hidden">
+                        <span id="signal-path" class="signal-path"></span>
+                        <span id="audio-metrics" class="metrics-pill hidden"></span>
+                        <span id="fake-lossless" class="metrics-pill is-fake hidden" role="button" tabindex="0" data-details="A lossless file, but its sound ends at or below 16.5 kHz like in a lossy one. It was probably made from an MP3 or a stream">FAKE LOSSLESS</span>
+                        <span id="live-ab" class="live-ab hidden"></span>
+                      </div>
+                      <button id="btn-switch-source" type="button" class="text-btn source-switch-btn hidden">Switch Source</button>
                     </div>
                   </div>
-                </div>
-
-                <!-- Where the sound comes from and what the export does to it -->
-                <div id="signal-row" class="signal-row hidden">
-                  <span id="signal-path" class="signal-path"></span>
-                  <span id="audio-metrics" class="metrics-pill hidden"></span>
-                  <span id="fake-lossless" class="metrics-pill is-fake hidden" title="A lossless file, but its sound ends at or below 16.5 kHz like in a lossy one. It was probably made from an MP3 or a stream">FAKE LOSSLESS</span>
-                  <span id="live-ab" class="live-ab hidden"></span>
                 </div>
 
                 <!-- Single-Track Zoomable Waveform Trim -->
                 <div id="trim-panel" class="trim-panel hidden">
                   <div class="trim-bar">
                     <div class="trim-play-group">
-                      <button id="btn-play-preview" type="button" class="play-btn" title="Play / Pause (Space)">
+                      <button id="btn-play-preview" type="button" class="play-btn" aria-label="Play / Pause">
                         <svg id="icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
                         <svg id="icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
                         <span id="play-spinner" class="spinner spinner-xs hidden"></span>
                       </button>
                       <span id="trim-playhead" class="trim-time">0:00</span>
                     </div>
-                    <button id="btn-trim-loop" type="button" class="mini-icon-btn" title="Loop selection (L)" aria-label="Loop selection" aria-pressed="false">
+                    <button id="btn-trim-loop" type="button" class="mini-icon-btn" aria-label="Loop selection" aria-pressed="false">
                       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <polyline points="17 1 21 5 17 9"></polyline>
                         <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
@@ -192,8 +192,8 @@
                         <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
                       </svg>
                     </button>
-                    <div class="vol-control" id="trim-vol-wrap" title="Volume (scroll to adjust)">
-                      <button id="btn-trim-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
+                    <div class="vol-control" id="trim-vol-wrap">
+                      <button id="btn-trim-mute" type="button" class="vol-mute-btn" aria-label="Mute">
                         <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
                           <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
                           <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path>
@@ -204,11 +204,11 @@
                           <line x1="17" y1="9" x2="23" y2="15"></line>
                         </svg>
                       </button>
-                      <input id="trim-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
+                      <input id="trim-vol" class="vol-slider" aria-label="Volume" type="range" min="0" max="1" step="0.01" value="0.6" />
                       <span id="trim-vol-tip" class="vol-tip">60%</span>
                     </div>
                     <div class="trim-actions">
-                      <label class="fade-pill" title="Fade In duration">
+                      <label class="fade-pill">
                         <span>FADE IN</span>
                         <select id="select-fade-in" class="fade-select">
                           <option value="0">0s</option>
@@ -219,7 +219,7 @@
                           <option value="5">5s</option>
                         </select>
                       </label>
-                      <label class="fade-pill" title="Fade Out duration">
+                      <label class="fade-pill">
                         <span>FADE OUT</span>
                         <select id="select-fade-out" class="fade-select">
                           <option value="0">0s</option>
@@ -230,8 +230,8 @@
                           <option value="5">5s</option>
                         </select>
                       </label>
-                      <button id="btn-drag-slice" type="button" class="text-btn drag-slice-btn dj-only" title="Click to save the selection as WAV, then drag this button into your DAW or a folder">Make WAV Slice</button>
-                      <button id="btn-chapters" type="button" class="text-btn hidden" title="Trim to a chapter, or save a whole set as separate files">Chapters</button>
+                      <button id="btn-drag-slice" type="button" class="text-btn drag-slice-btn dj-only">Make WAV Slice</button>
+                      <button id="btn-chapters" type="button" class="text-btn hidden">Chapters</button>
                       <button id="btn-reset-trim" type="button" class="text-btn trim-reset-btn is-off">Reset</button>
                       <button id="btn-auto-trim" type="button" class="text-btn">Trim Silence</button>
                     </div>
@@ -249,40 +249,40 @@
                     </div>
                     <span id="zoom-badge" class="zoom-badge hidden">4.5× ZOOM</span>
                     <span id="waveform-hud" class="waveform-hud hidden">0:00.00</span>
-                    <div id="trim-handle-start" class="trim-handle trim-handle-start" title="Hold to zoom or drag (Hotkey: I) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
+                    <div id="trim-handle-start" class="trim-handle trim-handle-start">
                       <span class="trim-grip"></span>
                     </div>
-                    <div id="trim-handle-end" class="trim-handle trim-handle-end" title="Hold to zoom or drag (Hotkey: O) · Alt+←/→ moves it by 10 ms, with Shift by 100 ms">
+                    <div id="trim-handle-end" class="trim-handle trim-handle-end">
                       <span class="trim-grip"></span>
                     </div>
-                    <div id="fade-handle-in" class="fade-handle" title="Drag to set Fade In"></div>
-                    <div id="fade-handle-out" class="fade-handle" title="Drag to set Fade Out"></div>
-                    <div id="wave-zoom-track" class="wave-zoom-track hidden" title="Drag to move the zoomed view"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
+                    <div id="fade-handle-in" class="fade-handle"></div>
+                    <div id="fade-handle-out" class="fade-handle"></div>
+                    <div id="wave-zoom-track" class="wave-zoom-track hidden"><div id="wave-zoom-thumb" class="wave-zoom-thumb"></div></div>
                   </div>
 
                   <div class="dj-row dj-only">
-                    <button id="btn-snap" type="button" class="lib-toggle" aria-pressed="false" title="Trim points and cues jump to the closest beat (Hotkey: S)">Snap to Beat</button>
+                    <button id="btn-snap" type="button" class="lib-toggle" aria-pressed="false">Snap to Beat</button>
                     <span class="dj-group" role="group" aria-label="Clip length in bars">
-                      <button type="button" class="filter-pill" data-bars="4" title="Clip of 4 bars from START">4</button>
-                      <button type="button" class="filter-pill" data-bars="8" title="Clip of 8 bars from START">8</button>
-                      <button type="button" class="filter-pill" data-bars="16" title="Clip of 16 bars from START">16</button>
+                      <button type="button" class="filter-pill" data-bars="4">4</button>
+                      <button type="button" class="filter-pill" data-bars="8">8</button>
+                      <button type="button" class="filter-pill" data-bars="16">16</button>
                       <span class="mono-dim">bars</span>
                     </span>
                     <span id="hot-cues" class="dj-group" role="group" aria-label="Hot cues"></span>
-                    <button id="btn-auto-cues" type="button" class="text-btn hidden" title="Fill the empty hot cues with the intro, drop and outro found in the audio">Auto Cues</button>
+                    <button id="btn-auto-cues" type="button" class="text-btn hidden">Auto Cues</button>
                   </div>
 
                   <div class="trim-foot">
-                    <span class="time-edit-wrap" title="Click to edit start time">START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
-                    <span id="trim-clip-duration" class="trim-clip-pill hidden" title="Selected clip duration">Clip: 0:00</span>
-                    <span class="time-edit-wrap" title="Click to edit end time">END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
+                    <span>START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
+                    <span id="trim-clip-duration" class="trim-clip-pill hidden">Clip: 0:00</span>
+                    <span>END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
                   </div>
                 </div>
 
                 <!-- Single-Track Live Metadata Editor -->
                 <div id="meta-editor" class="meta-editor hidden">
                   <div class="meta-editor-bar">
-                    <span class="mono-label">METADATA TAGS</span>
+                    <span class="mono-label">METADATA TAGS <span class="meta-wav-note">WAV — no tags</span></span>
                     <div class="meta-editor-actions">
                       <button id="btn-swap-meta" type="button" class="text-btn">⇄ Swap</button>
                       <button id="btn-use-uploader" type="button" class="text-btn">Use Uploader</button>
@@ -317,8 +317,8 @@
                     </div>
                     <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
                     <div class="playlist-actions">
-                      <button id="btn-pl-hide-long" type="button" class="text-btn" title="Hide tracks longer than 10 minutes">Hide &gt;10m</button>
-                      <button id="btn-watch-playlist" type="button" class="text-btn" title="Watch this playlist. Use Sync Now to get new tracks">Watch</button>
+                      <button id="btn-pl-hide-long" type="button" class="text-btn">Hide &gt;10m</button>
+                      <button id="btn-watch-playlist" type="button" class="text-btn">Watch</button>
                       <button id="btn-select-new" class="text-btn">New Only</button>
                       <button id="btn-select-all" class="text-btn">Select All</button>
                       <button id="btn-select-none" class="text-btn">None</button>
@@ -339,11 +339,11 @@
               <!-- Format: one row, and one line about the chosen one -->
               <div class="fmt-pick">
                 <div class="fmt-seg" role="group" aria-label="Audio format">
-                  <button type="button" class="fmt-btn active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best"><span class="fmt-name">M4A</span></button>
-                  <button type="button" class="fmt-btn" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320"><span class="fmt-name">MP3</span></button>
-                  <button type="button" class="fmt-btn" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best"><span class="fmt-name">FLAC</span></button>
-                  <button type="button" class="fmt-btn" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best"><span class="fmt-name">OPUS</span></button>
-                  <button type="button" class="fmt-btn" title="24-bit, 48 kHz uncompressed PCM. Saved without a title, artist or cover" data-fmt="wav" data-q="best"><span class="fmt-name">WAV</span></button>
+                  <button type="button" class="fmt-btn active" data-fmt="m4a" data-q="best"><span class="fmt-name">M4A</span></button>
+                  <button type="button" class="fmt-btn" data-fmt="mp3" data-q="320"><span class="fmt-name">MP3</span></button>
+                  <button type="button" class="fmt-btn" data-fmt="flac" data-q="best"><span class="fmt-name">FLAC</span></button>
+                  <button type="button" class="fmt-btn" data-fmt="opus" data-q="best"><span class="fmt-name">OPUS</span></button>
+                  <button type="button" class="fmt-btn" data-fmt="wav" data-q="best"><span class="fmt-name">WAV</span></button>
                 </div>
                 <p id="fmt-line" class="fmt-desc"></p>
               </div>
@@ -365,19 +365,11 @@
                   <option value="5" selected>5 · Balanced (Recommended)</option>
                   <option value="8">8 · Smallest file (Max compression)</option>
                 </select>
-                <!-- Hidden format mirror for JS persistence -->
-                <select id="select-format" class="hidden">
-                  <option value="m4a">m4a</option>
-                  <option value="mp3">mp3</option>
-                  <option value="flac">flac</option>
-                  <option value="opus">opus</option>
-                  <option value="wav">wav</option>
-                </select>
               </div>
 
               <!-- Optional 3.4: Premiere Pro / Audition WAV Beat Markers (shown ONLY when WAV is selected) -->
               <div id="wav-markers-row" class="normalize-row hidden">
-                <label class="check-row" title="Append native RIFF cue beat markers for Premiere Pro &amp; Adobe Audition">
+                <label class="check-row">
                   <input id="chk-wav-markers" type="checkbox" />
                   <span class="check-box"></span>
                   <span>Embed Beat Markers <span class="mono-dim">(Premiere / Audition)</span></span>
@@ -389,7 +381,7 @@
 
               <!-- Loudness Normalization Toggle -->
               <div class="normalize-row">
-                <label class="check-row" title="Equalize perceived loudness across YouTube, SoundCloud, and local files">
+                <label class="check-row">
                   <input id="chk-normalize" type="checkbox" />
                   <span class="check-box"></span>
                   <span>Same Volume for All Songs <span class="mono-dim">(-14 LUFS)</span></span>
@@ -401,7 +393,7 @@
                 <div class="field-label-row">
                   <label class="mono-label" for="folder-input">SAVE DIRECTORY</label>
                   <span class="folder-links">
-                    <button id="btn-open-slices" type="button" class="text-btn dj-only hidden" title="Open the folder with your WAV slices">Slices</button>
+                    <button id="btn-open-slices" type="button" class="text-btn dj-only hidden">Slices</button>
                     <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
                   </span>
                 </div>
@@ -457,13 +449,13 @@
                     </span>
                   </button>
                 </div>
-                <button id="btn-reveal-saved" type="button" class="btn-reveal-saved hidden" title="Open folder &amp; highlight saved file">
+                <button id="btn-reveal-saved" type="button" class="btn-reveal-saved hidden">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                   </svg>
                   <span>Folder</span>
                 </button>
-                <button id="btn-open-in-library" type="button" class="btn-reveal-saved hidden" title="Open saved file in Library">
+                <button id="btn-open-in-library" type="button" class="btn-reveal-saved hidden">
                   <span>Library</span>
                 </button>
               </div>
@@ -474,57 +466,88 @@
 
       <!-- TAB 2: LIBRARY -->
       <div id="view-library" class="tab-view hidden">
-        <div class="tab-scroll">
-          <div class="view-header">
-            <div>
-              <div class="lib-title-row">
-                <h2 class="view-title">Library</h2>
-                <span id="lib-summary" class="lib-summary hidden" title="Tracks in this view: count, total length and size"></span>
-              </div>
-              <div class="lib-path-bar">
-                <button id="btn-lib-back" type="button" class="lib-back-btn hidden" title="Go up one folder (Backspace)">← Back</button>
-                <nav id="lib-crumbs" class="lib-crumbs" aria-label="Folder"></nav>
-                <button id="btn-lib-folder" type="button" class="text-btn lib-folder-change" title="Click to change default Library folder">Change</button>
-              </div>
-            </div>
-            <div class="view-header-actions">
-              <button id="btn-beam-lib" type="button" class="btn-sec" title="Send tracks to your phone over the local Wi-Fi with a QR code (Phazmo Beam)">Send to Phone<span class="bulk-long"> (Wi-Fi)</span></button>
-              <button id="btn-export-playlist" type="button" class="btn-sec" title="Export visible or selected tracks to .m3u8 or Rekordbox XML">Export…</button>
-              <button id="btn-auto-flow" type="button" class="btn-sec dj-only" title="Put the visible or selected tracks into a playing order by tempo and key">Auto-Flow…</button>
-              <button id="btn-batch-tags" type="button" class="btn-sec" title="Mp3tag-style batch metadata &amp; filename tools">Batch Tags</button>
-              <button id="btn-lib-refresh" type="button" class="btn-sec">Refresh</button>
-            </div>
+        <!-- Its lists are filled by librarySidebar.ts -->
+        <aside id="lib-sidebar" class="lib-sidebar" aria-label="Library sidebar">
+          <div class="side-top">
+            <span class="side-title">Library</span>
+            <button id="btn-side-collapse" type="button" class="side-btn" aria-label="Show only icons"></button>
           </div>
-
-          <!-- Library Filter Pills & Sort Controls -->
-          <div id="lib-controls-bar" class="lib-controls-bar">
-            <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
-            <div class="lib-filter-pills" id="lib-filter-pills">
-              <button type="button" class="filter-pill active" data-ext="all">ALL</button>
-              <button type="button" class="filter-pill" data-ext="m4a">M4A</button>
-              <button type="button" class="filter-pill" data-ext="mp3">MP3</button>
-              <button type="button" class="filter-pill" data-ext="flac">FLAC</button>
-              <button type="button" class="filter-pill" data-ext="opus">OPUS</button>
-              <button type="button" class="filter-pill" data-ext="wav">WAV</button>
-              <button type="button" id="pill-dups" class="filter-pill filter-pill-dup hidden" data-ext="dups">DUPS <span id="lib-dup-count">0</span></button>
-              <button type="button" id="pill-harmonic" class="filter-pill filter-pill-harmonic hidden" title="Clear harmonic Camelot filter"></button>
+          <div class="side-scroll">
+            <div id="side-main"></div>
+            <div class="side-head"><span class="side-title">FOLDERS</span><button id="btn-new-folder" type="button" class="side-btn" aria-label="New Folder"></button></div>
+            <div id="side-folders"></div>
+            <div class="side-head"><span class="side-title">COLLECTIONS</span></div>
+            <div id="side-collections"></div>
+          </div>
+          <footer class="side-foot">
+            <div class="side-root-row">
+              <span id="side-root" class="side-root"></span>
+              <button id="btn-lib-folder" type="button" class="text-btn" aria-label="Change the Library folder">Change</button>
             </div>
-            <div class="lib-sort-group">
-              <div id="lib-density" class="lib-filter-pills" role="group" aria-label="Row height">
-                <button type="button" class="filter-pill" data-density="comfortable" title="Rows with more space">Comfortable</button>
-                <button type="button" class="filter-pill" data-density="compact" title="Lower rows, more tracks on the screen">Compact</button>
+            <span id="side-stats" class="side-stats"></span>
+          </footer>
+        </aside>
+        <div id="lib-stage" class="lib-stage">
+        <div class="tab-scroll">
+          <header id="lib-hero" class="lib-hero">
+            <div id="lib-hero-art" class="lib-hero-art"></div>
+            <div class="lib-hero-text">
+              <div class="lib-hero-path">
+                <button id="btn-lib-back" type="button" class="lib-back-btn">← Back</button>
+                <nav id="lib-crumbs" class="lib-crumbs" aria-label="Folder"></nav>
+                <span id="lib-hero-kind" class="mono-label"></span>
               </div>
-              <button id="btn-lib-subfolders" type="button" class="lib-toggle" title="Show tracks from all subfolders in one list">Include subfolders</button>
-              <span id="lib-sort-label" class="mono-label">SORT</span>
-              <select id="lib-sort" class="studio-select">
-                <option value="newest">Newest</option>
-                <option value="name">Name</option>
-                <option value="artist">Artist</option>
-                <option value="bpm">BPM</option>
-                <option value="key">Key</option>
-                <option value="size">Size</option>
-              </select>
-              <div id="lib-tempo-range" class="lib-filter-pills hidden" role="group" aria-label="Tempo range"></div>
+              <h2 id="lib-hero-name" class="lib-hero-name">All Tracks</h2>
+              <span id="lib-summary" class="lib-summary"></span>
+            </div>
+            <div class="lib-hero-actions">
+              <button id="btn-hero-play" type="button" class="hero-play"></button>
+              <button id="btn-hero-shuffle" type="button" class="hero-shuffle"></button>
+              <button id="btn-hero-more" type="button" class="hero-more" aria-label="More"></button>
+            </div>
+          </header>
+
+          <!-- Search, filters, order and view in one line; Tools open a second one -->
+          <div id="lib-controls-bar" class="lib-controls-bar">
+            <div class="lib-toolbar">
+              <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
+              <button id="btn-lib-filter" type="button" class="tool-btn" aria-haspopup="true" aria-expanded="false">
+                <span>Filter</span><i id="lib-filter-dot" class="dup-dot hidden"></i>
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+              </button>
+              <div id="lib-chips" class="lib-chips">
+                <button type="button" id="chip-ext" class="filter-pill active hidden"></button>
+                <button type="button" id="chip-subfolders" class="filter-pill active hidden"></button>
+                <button type="button" id="pill-harmonic" class="filter-pill filter-pill-harmonic hidden"></button>
+              </div>
+              <div class="lib-sort-group">
+                <select id="lib-sort" class="studio-select">
+                  <option value="newest">Newest</option>
+                  <option value="name">Name</option>
+                  <option value="artist">Artist</option>
+                  <option value="bpm">BPM</option>
+                  <option value="key">Key</option>
+                  <option value="size">Size</option>
+                </select>
+                <div id="lib-tempo-range" class="lib-filter-pills hidden" role="group" aria-label="Tempo range"></div>
+              </div>
+              <label id="lib-tile-size-wrap" class="lib-tile-size hidden">
+                <input id="lib-tile-size" class="vol-slider" type="range" min="96" max="200" step="4" value="144" aria-label="Size of the covers" />
+              </label>
+              <div id="lib-density" class="lib-views" role="group" aria-label="View">
+                <button type="button" data-density="comfortable" aria-label="Comfortable"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"></rect><rect x="3" y="14" width="18" height="6" rx="1.5"></rect></svg></button>
+                <button type="button" data-density="compact" aria-label="Compact"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3 5h18M3 9.7h18M3 14.3h18M3 19h18"></path></svg></button>
+                <button type="button" data-density="table" aria-label="Table"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M3 9.5h18M10 9.5V20"></path></svg></button>
+                <button type="button" data-density="grid" aria-label="Grid"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"></rect><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"></rect><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"></rect><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"></rect></svg></button>
+              </div>
+              <button id="btn-lib-tools" type="button" class="tool-btn" aria-controls="lib-tools" aria-expanded="false">Tools</button>
+            </div>
+            <div id="lib-tools" class="lib-tools hidden">
+              <button id="btn-beam-lib" type="button" class="btn-sec btn-xs">Phazmo Beam</button>
+              <button id="btn-export-playlist" type="button" class="btn-sec btn-xs">Export…</button>
+              <button id="btn-batch-tags" type="button" class="btn-sec btn-xs">Batch Tags</button>
+              <button id="btn-auto-flow" type="button" class="btn-sec btn-xs dj-only">Auto-Flow…</button>
+              <button id="btn-lib-refresh" type="button" class="btn-sec btn-xs">Refresh</button>
             </div>
           </div>
 
@@ -532,21 +555,24 @@
           <div id="lib-bulk-bar" class="lib-bulk-bar hidden">
             <div class="lib-bulk-actions">
               <span id="lib-bulk-count" class="mono-dim">0 selected</span>
-              <button id="btn-bulk-all" type="button" class="text-btn hidden" title="Select every track of this list (Ctrl+A)">Select All</button>
+              <button id="btn-bulk-all" type="button" class="text-btn hidden">Select All</button>
               <button id="btn-bulk-clear" type="button" class="text-btn hidden">Clear Selection</button>
             </div>
             <div class="lib-bulk-actions">
-              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden" title="Auto-select lower-quality duplicates to remove">Keep Best<span class="bulk-long"> Quality</span></button>
-              <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden" title="Analyze BPM &amp; Camelot Key for all selected files">Analyze<span class="bulk-long"> BPM/Key</span></button>
-              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden" title="Load selected files into Downloader for batch conversion">Convert…</button>
-              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize all selected files to -14 LUFS (preserves tags &amp; cover art)">Normalize<span class="bulk-long"> -14 LUFS</span></button>
-              <button id="btn-bulk-flow" type="button" class="btn-sec btn-sm dj-only hidden" title="Put the selected tracks into a playing order by tempo and key">Auto-Flow…</button>
-              <button id="btn-bulk-usb" type="button" class="btn-sec btn-sm hidden" title="Copy the selected files with a playlist to a USB drive">Copy to USB…</button>
+              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden">Keep Best<span class="bulk-long"> Quality</span></button>
+              <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden">Analyze<span class="bulk-long"> BPM/Key</span></button>
+              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden">Convert…</button>
+              <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden">Normalize<span class="bulk-long"> -14 LUFS</span></button>
+              <button id="btn-bulk-flow" type="button" class="btn-sec btn-sm dj-only hidden">Auto-Flow…</button>
+              <button id="btn-bulk-playlist" type="button" class="btn-sec btn-sm hidden"><span class="bulk-long">Add to </span>Folder…</button>
+              <button id="btn-bulk-unlist" type="button" class="btn-sec btn-sm hidden">Remove<span class="bulk-long"> from Folder</span></button>
+              <button id="btn-bulk-usb" type="button" class="btn-sec btn-sm hidden">Copy to USB…</button>
               <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete<span class="bulk-long"> Selected</span></button>
             </div>
           </div>
 
           <div id="lib-list" class="lib-list-full"></div>
+        </div>
         </div>
       </div>
 
@@ -693,6 +719,8 @@
               <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
               <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
               <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
+              <label class="check-row"><input id="chk-colorful-deck" type="checkbox" /><span class="check-box"></span><span>Colorful deck badges <span class="mono-dim">(colored BPM &amp; Camelot key on the deck; off keeps it calm)</span></span></label>
+              <label class="check-row"><input id="chk-cover-accents" type="checkbox" checked /><span class="check-box"></span><span>Album &amp; playlist cover accents <span class="mono-dim">(show vinyl edge on albums and card stack on playlists)</span></span></label>
               <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(beat grid, hot cues, WAV slices &amp; Auto-Flow sets)</span></span></label>
             </div>
           </details>
@@ -707,7 +735,7 @@
             </summary>
             <div class="settings-acc-body">
               <div class="inline-setting-row" style="border-top:none; padding-top:0;">
-                <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.7.2</span></span>
+                <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.7.5</span></span>
                 <div class="update-row-right">
                   <span id="dep-update-state" class="mono-teal"></span>
                   <button id="btn-check-update" type="button" class="btn-sec">Check Updates</button>
@@ -752,24 +780,28 @@
             <div class="spek-title">Lyrics</div>
             <div id="lyrics-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-lyrics-close" type="button" class="win-btn" title="Close" aria-label="Close lyrics"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-lyrics-dock" type="button" class="win-btn lyrics-dock-btn" aria-label="Dock beside the Library list">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M15 4h3.5A2.5 2.5 0 0 1 21 6.5v11a2.5 2.5 0 0 1-2.5 2.5H15z" fill="currentColor"></path></svg>
+          </button>
+          <button id="btn-lyrics-close" type="button" class="win-btn" aria-label="Close lyrics"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="lyrics-lines" class="lyrics-lines"></div>
       </section>
 
       <!-- Global Full-Width Docked Bottom Player Bar (visible across all tabs) -->
       <div id="mini-player" class="docked-player hidden">
-        <div id="dock-left-locate" class="dock-left dock-left-clickable" title="Click to locate playing track in Library">
+        <div id="dock-left-locate" class="dock-left dock-left-clickable">
           <img id="mini-art" class="mini-art hidden" alt="" />
           <div class="mini-meta">
             <div id="mini-title" class="mini-title"></div>
             <div id="mini-artist" class="mini-artist"></div>
           </div>
+          <button id="btn-mini-heart" type="button" class="mini-icon-btn heart-btn" aria-label="Add to Favorites" aria-pressed="false"></button>
         </div>
 
         <div class="dock-center">
           <div class="mini-controls">
-            <button id="btn-mini-shuffle" type="button" class="mini-icon-btn" title="Shuffle (no repeats until full queue finishes)">
+            <button id="btn-mini-shuffle" type="button" class="mini-icon-btn" aria-label="Shuffle">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="16 3 21 3 21 8"></polyline>
                 <line x1="4" y1="20" x2="21" y2="3"></line>
@@ -778,18 +810,17 @@
                 <line x1="4" y1="4" x2="9" y2="9"></line>
               </svg>
             </button>
-            <button id="btn-mini-prev" type="button" class="mini-icon-btn" title="Previous">
+            <button id="btn-mini-prev" type="button" class="mini-icon-btn" aria-label="Previous">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M18.8 6.4v11.2L10.2 12z"></path><path d="M5 5.8v12.4"></path></svg>
             </button>
-            <button id="btn-mini-play" type="button" class="play-btn" title="Play / Pause (Space)">
+            <button id="btn-mini-play" type="button" class="play-btn" aria-label="Play / Pause">
               <svg id="mini-icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
               <svg id="mini-icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
             </button>
-            <button id="btn-mini-next" type="button" class="mini-icon-btn mini-loop-btn" title="Next">
+            <button id="btn-mini-next" type="button" class="mini-icon-btn" aria-label="Next">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 6.4v11.2L13.8 12z"></path><path d="M19 5.8v12.4"></path></svg>
-              <span id="mini-up-next" class="loop-one-badge hidden">0</span>
             </button>
-            <button id="btn-mini-loop" type="button" class="mini-icon-btn mini-loop-btn" title="Loop: Off">
+            <button id="btn-mini-loop" type="button" class="mini-icon-btn" aria-label="Loop: Off">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="17 1 21 5 17 9"></polyline>
                 <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
@@ -801,7 +832,7 @@
           </div>
           <div class="mini-seek-group">
             <span id="mini-time-cur" class="mini-time">0:00</span>
-            <div id="mini-seek-track" class="mini-progress-track" title="Click or drag to seek">
+            <div id="mini-seek-track" class="mini-progress-track">
               <div id="mini-progress-fill" class="mini-progress-fill"></div>
               <div id="mini-seek-thumb" class="mini-seek-thumb"></div>
               <span id="mini-seek-tip" class="mini-seek-tip hidden">0:00</span>
@@ -811,17 +842,15 @@
         </div>
 
         <div class="dock-right">
-          <button id="btn-mini-lyrics" type="button" class="mini-icon-btn" title="Lyrics" aria-label="Lyrics" aria-pressed="false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="14" y2="12"></line><line x1="4" y1="18" x2="17" y2="18"></line></svg>
+          <button id="btn-mini-listening" type="button" class="mini-icon-btn" aria-label="Cover and lyrics">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13"></path></svg>
           </button>
-          <button id="btn-mini-spek" type="button" class="mini-icon-btn" title="Mini-Spek spectrum of playing track">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"><line x1="4" y1="20" x2="4" y2="14"></line><line x1="9" y1="20" x2="9" y2="8"></line><line x1="14" y1="20" x2="14" y2="4"></line><line x1="19" y1="20" x2="19" y2="11"></line></svg>
+          <button id="btn-mini-queue" type="button" class="mini-icon-btn" aria-label="Up Next" aria-pressed="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h9M4 18h9"></path><path d="M17 12.6v6.8l5-3.4z" fill="currentColor" stroke-width="1.6"></path></svg>
+            <span id="up-next-badge" class="up-next-badge hidden">0</span>
           </button>
-          <button id="btn-mini-trim" type="button" class="mini-icon-btn" title="Quick trim playing track">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>
-          </button>
-          <div class="vol-control" id="mini-vol-wrap" title="Volume (scroll to adjust)">
-            <button id="btn-mini-mute" type="button" class="vol-mute-btn" title="Mute / Unmute" aria-label="Mute">
+          <div class="vol-control" id="mini-vol-wrap">
+            <button id="btn-mini-mute" type="button" class="vol-mute-btn" aria-label="Mute">
               <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path>
                 <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path>
@@ -832,12 +861,101 @@
                 <line x1="17" y1="9" x2="23" y2="15"></line>
               </svg>
             </button>
-            <input id="mini-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.55" />
+            <input id="mini-vol" class="vol-slider" aria-label="Volume" type="range" min="0" max="1" step="0.01" value="0.6" />
             <span id="mini-vol-tip" class="vol-tip">60%</span>
           </div>
-          <button id="btn-mini-close" type="button" class="win-btn" title="Stop"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-mini-fullscreen" type="button" class="mini-icon-btn" aria-label="Full screen">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"></path></svg>
+          </button>
+          <button id="btn-mini-close" type="button" class="win-btn" aria-label="Stop"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
       </div>
+
+      <!-- Listening mode: the playing song over the window or the whole screen -->
+      <section id="listening" class="listening hidden" data-mode="showcase" aria-label="Listening mode">
+        <img id="ls-backdrop" class="ls-backdrop" alt="" />
+        <div class="ls-vignette" aria-hidden="true"></div>
+        <header class="ls-top" data-tauri-drag-region>
+          <span id="ls-top-title" class="ls-top-title" data-tauri-drag-region></span>
+          <div id="ls-modes" class="ls-modes" role="group" aria-label="View">
+            <button type="button" class="filter-pill" data-mode="showcase">Showcase</button>
+            <button type="button" class="filter-pill" data-mode="spectrum">Equalizer</button>
+            <button type="button" class="filter-pill" data-mode="lyrics">Lyrics</button>
+          </div>
+          <div class="ls-top-right">
+            <button id="btn-ls-fullscreen" type="button" class="win-btn" aria-label="Full screen" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"></path></svg></button>
+            <button id="btn-ls-close" type="button" class="win-btn" aria-label="Back to Phazmo"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          </div>
+        </header>
+        <div class="ls-stage">
+          <div class="ls-card">
+            <div class="ls-cover-wrap">
+              <svg class="ls-cover-empty" width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5.4l11.5-2V16"></path><circle cx="6" cy="18" r="3"></circle><circle cx="17.5" cy="16" r="3"></circle></svg>
+              <img id="ls-cover" class="ls-cover" alt="" />
+            </div>
+            <div class="ls-names">
+              <h2 id="ls-title" class="ls-title"></h2>
+              <p id="ls-artist" class="ls-artist"></p>
+            </div>
+          </div>
+          <canvas id="ls-eq" class="ls-eq" aria-hidden="true"></canvas>
+          <div id="ls-lyrics" class="lyrics-lines ls-lyrics"></div>
+        </div>
+        <footer class="ls-bottom">
+          <div class="ls-seek-row">
+            <span id="ls-time-cur" class="mini-time">0:00</span>
+            <div id="ls-seek" class="mini-progress-track ls-seek" role="slider" aria-label="Position" aria-valuemin="0" aria-valuemax="100">
+              <div id="ls-seek-fill" class="mini-progress-fill"></div>
+            </div>
+            <span id="ls-time-dur" class="mini-time">0:00</span>
+          </div>
+          <div class="ls-transport">
+            <button id="btn-ls-shuffle" type="button" class="mini-icon-btn" aria-label="Shuffle">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"></path></svg>
+            </button>
+            <button id="btn-ls-prev" type="button" class="mini-icon-btn" aria-label="Previous">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.8 6.4v11.2L10.2 12z"></path><path d="M5 5.8v12.4"></path></svg>
+            </button>
+            <button id="btn-ls-play" type="button" class="play-btn" aria-label="Play / Pause">
+              <svg class="ls-icon-play" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
+              <svg class="ls-icon-pause hidden" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
+            </button>
+            <button id="btn-ls-next" type="button" class="mini-icon-btn" aria-label="Next">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 6.4v11.2L13.8 12z"></path><path d="M19 5.8v12.4"></path></svg>
+            </button>
+            <button id="btn-ls-loop" type="button" class="mini-icon-btn" aria-label="Loop">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 1 4 4-4 4"></path><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><path d="m7 23-4-4 4-4"></path><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+              <span id="ls-loop-one" class="loop-one-badge hidden">1</span>
+            </button>
+            <!-- The first two stand where the bottom player has them, so the same click leads in and out -->
+            <div class="ls-side">
+              <button id="btn-ls-listening" type="button" class="mini-icon-btn active" aria-label="Cover and lyrics" aria-pressed="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13"></path></svg>
+              </button>
+              <button id="btn-ls-queue" type="button" class="mini-icon-btn" aria-label="Up Next" aria-pressed="false">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h9M4 18h9"></path><path d="M17 12.6v6.8l5-3.4z" fill="currentColor" stroke-width="1.6"></path></svg>
+                <span id="ls-queue-badge" class="up-next-badge hidden">0</span>
+              </button>
+              <div id="ls-vol-wrap" class="vol-control ls-vol">
+                <button id="btn-ls-mute" type="button" class="vol-mute-btn" aria-label="Mute">
+                <svg class="vol-icon-on" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"></path></svg>
+                <svg class="vol-icon-off hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"></path><path d="m23 9-6 6M17 9l6 6"></path></svg>
+                </button>
+                <input id="ls-vol" class="vol-slider" type="range" min="0" max="1" step="0.01" value="0.6" aria-label="Volume" />
+              </div>
+            </div>
+          </div>
+        </footer>
+      </section>
+
+      <!-- What plays next, over the right side of the window -->
+      <aside id="up-next-drawer" class="up-next hidden" aria-label="Up Next">
+        <div class="un-top">
+          <span class="spek-title">Up Next</span>
+          <button id="btn-up-next-close" type="button" class="win-btn" aria-label="Close Up Next"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+        </div>
+        <div id="up-next-list" class="up-next-list"></div>
+      </aside>
     </div>
 
     <!-- In-App Mini-Spek Spectrum Modal -->
@@ -849,9 +967,9 @@
             <div id="spek-meta" class="spek-meta">Analyzing…</div>
           </div>
           <div class="spek-head-right">
-            <button id="btn-spek-normalize" type="button" class="btn-sec btn-sm hidden" title="Normalize this file to -14 LUFS (preserves tags & cover art)">Normalize -14 LUFS</button>
+            <button id="btn-spek-normalize" type="button" class="btn-sec btn-sm hidden">Normalize -14 LUFS</button>
             <span id="spek-dot" class="spek-dot hidden" data-tip=""></span>
-            <button id="btn-spek-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+            <button id="btn-spek-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
           </div>
         </div>
         <div id="spek-body" class="spek-body">
@@ -866,8 +984,8 @@
               </div>
               <div class="spek-img-wrap">
                 <img id="spek-img" class="spek-img" alt="Audio Spectrogram" />
-                <div class="spek-guide spek-guide-20k" title="20 kHz (TRUE HQ)"></div>
-                <div class="spek-guide spek-guide-16k" title="16 kHz (Lossy cutoff)"></div>
+                <div class="spek-guide spek-guide-20k"></div>
+                <div class="spek-guide spek-guide-16k"></div>
               </div>
               <div class="spek-db-scale" aria-hidden="true">
                 <div class="spek-db-bar"></div>
@@ -894,12 +1012,12 @@
           </div>
           <div class="spek-head-right">
             <span id="tags-counter" class="mono-dim tags-counter hidden"></span>
-            <button id="btn-tags-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+            <button id="btn-tags-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
           </div>
         </div>
         <div class="tags-body">
           <div class="tags-cover-row">
-            <div id="tags-art-wrap" class="preview-art-wrap editable" title="Click to change cover art">
+            <div id="tags-art-wrap" class="preview-art-wrap editable">
               <img id="tags-art" class="preview-art" alt="Cover" />
               <span class="preview-art-edit">EDIT</span>
             </div>
@@ -907,7 +1025,7 @@
               <div class="mono-label">COVER ART &amp; AUTO-ID</div>
               <div class="update-row-right">
                 <button id="btn-tags-cover" type="button" class="btn-sec btn-sm">Change Cover…</button>
-                <button id="btn-tags-autoid" type="button" class="btn-sec btn-sm" title="Acoustic fingerprint &amp; smart catalog lookup to auto-fill Title, Artist, Album, Year">Auto-ID</button>
+                <button id="btn-tags-autoid" type="button" class="btn-sec btn-sm">Auto-ID</button>
               </div>
             </div>
           </div>
@@ -939,9 +1057,9 @@
               <label for="tags-bpm">BPM</label>
               <div class="tags-bpm-row">
                 <input id="tags-bpm" class="studio-in" type="text" maxlength="6" inputmode="decimal" autocomplete="off" />
-                <button id="btn-tags-bpm-half" type="button" class="lib-action-btn" title="Half tempo">÷2</button>
-                <button id="btn-tags-bpm-double" type="button" class="lib-action-btn" title="Double tempo">×2</button>
-                <button id="btn-tags-tap" type="button" class="lib-action-btn" title="Tap to the beat with the mouse or Space">Tap</button>
+                <button id="btn-tags-bpm-half" type="button" class="lib-action-btn" aria-label="Half tempo">÷2</button>
+                <button id="btn-tags-bpm-double" type="button" class="lib-action-btn" aria-label="Double tempo">×2</button>
+                <button id="btn-tags-tap" type="button" class="lib-action-btn">Tap</button>
               </div>
             </div>
             <div class="meta-field">
@@ -961,7 +1079,7 @@
           <div id="tags-source" class="spek-meta tags-source hidden"></div>
           <div class="tags-actions">
             <button id="btn-tags-cancel" type="button" class="btn-sec">Cancel</button>
-            <button id="btn-tags-next" type="button" class="btn-sec hidden" title="Save and open the next file (Ctrl+Enter)">Save &amp; Next</button>
+            <button id="btn-tags-next" type="button" class="btn-sec hidden">Save &amp; Next</button>
             <button id="btn-tags-save" type="button" class="btn-analyze">SAVE TAGS</button>
           </div>
         </div>
@@ -976,17 +1094,17 @@
             <div id="lt-title" class="spek-title">Trim Audio</div>
             <div id="lt-sub" class="spek-meta">Preserves original tags &amp; cover art</div>
           </div>
-          <button id="btn-lt-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-lt-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
 
         <div class="trim-bar">
           <div class="trim-play-group">
-            <button id="btn-lt-play" type="button" class="play-btn" title="Play / Pause (Space)">
+            <button id="btn-lt-play" type="button" class="play-btn" aria-label="Play / Pause">
               <svg id="lt-icon-play" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.6v12.8L18.6 12z"></path></svg>
               <svg id="lt-icon-pause" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="4.6" y="3.8" width="5.4" height="16.4" rx="1.9"></rect><rect x="14" y="3.8" width="5.4" height="16.4" rx="1.9"></rect></svg>
             </button>
             <span id="lt-playhead" class="trim-time">0:00</span>
-            <button id="btn-lt-loop" type="button" class="mini-icon-btn" title="Loop selection (L)" aria-label="Loop selection" aria-pressed="false">
+            <button id="btn-lt-loop" type="button" class="mini-icon-btn" aria-label="Loop selection" aria-pressed="false">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="17 1 21 5 17 9"></polyline>
                 <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
@@ -997,13 +1115,13 @@
           </div>
           <div class="trim-actions">
             <button id="btn-lt-reset" type="button" class="text-btn is-off">Reset</button>
-            <label class="fade-pill" title="Fade In duration">
+            <label class="fade-pill">
               <span>FADE IN</span>
               <select id="lt-fade-in" class="fade-select">
                 <option value="0">0s</option><option value="0.5">0.5s</option><option value="1">1s</option><option value="2">2s</option><option value="3">3s</option><option value="5">5s</option>
               </select>
             </label>
-            <label class="fade-pill" title="Fade Out duration">
+            <label class="fade-pill">
               <span>FADE OUT</span>
               <select id="lt-fade-out" class="fade-select">
                 <option value="0">0s</option><option value="0.5">0.5s</option><option value="1">1s</option><option value="2">2s</option><option value="3">3s</option><option value="5">5s</option>
@@ -1020,9 +1138,9 @@
         </div>
 
         <div class="trim-foot">
-          <span title="Click to edit start time. I sets it to the playhead, Alt+←→ moves it by 10 ms">START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong></span>
-          <span id="lt-clip-duration" class="trim-clip-pill hidden" title="Selected clip duration">Clip: 0:00</span>
-          <span title="Click to edit end time. O sets it to the playhead, Alt+←→ moves it by 10 ms">END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
+          <span>START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong></span>
+          <span id="lt-clip-duration" class="trim-clip-pill hidden">Clip: 0:00</span>
+          <span>END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
         </div>
 
         <div class="tags-actions">
@@ -1044,7 +1162,7 @@
               <p class="view-sub">Choose where your music goes and in what format. You can change it later.</p>
             </div>
           </div>
-          <button id="btn-ob-close" type="button" class="win-btn" title="Close without saving" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-ob-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
 
         <div class="field-block">
@@ -1058,23 +1176,23 @@
         <div class="field-block">
           <span class="mono-label">AUDIO FORMAT</span>
           <div class="fmt-grid">
-            <button type="button" class="fmt-btn ob-fmt active" title="AAC. Copied without re-encoding when the source is AAC and is not trimmed or normalized" data-fmt="m4a" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt active" data-fmt="m4a" data-q="best">
               <span class="fmt-name">M4A</span>
               <span class="fmt-desc">Compatible AAC · Recommended</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" title="MP3 with ID3v2.3 tags. Always re-encoded" data-fmt="mp3" data-q="320">
+            <button type="button" class="fmt-btn ob-fmt" data-fmt="mp3" data-q="320">
               <span class="fmt-name">MP3 · 320k</span>
               <span class="fmt-desc">Plays everywhere</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" title="Lossless. Useful only for lossless sources such as local WAV or FLAC files" data-fmt="flac" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt" data-fmt="flac" data-q="best">
               <span class="fmt-name">FLAC</span>
               <span class="fmt-desc">Large · no gain from streams</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt" title="Opus. Copied without re-encoding when the source is Opus and is not trimmed or normalized" data-fmt="opus" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt" data-fmt="opus" data-q="best">
               <span class="fmt-name">OPUS</span>
               <span class="fmt-desc">Original · smallest files</span>
             </button>
-            <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" title="24-bit, 48 kHz uncompressed PCM. Saved without a title, artist or cover" data-fmt="wav" data-q="best">
+            <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" data-fmt="wav" data-q="best">
               <span class="fmt-name">WAV · 24-bit</span>
               <span class="fmt-desc">For DAWs · largest files · no tags</span>
             </button>
@@ -1124,19 +1242,26 @@
       <div class="onboard-card beam-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Send to Phone (Wi-Fi)</div>
-            <div id="beam-sub" class="spek-meta">Scan QR with your phone on the same Wi-Fi</div>
+            <div class="spek-title">Phazmo Beam</div>
+            <div id="beam-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-beam-close" type="button" class="win-btn" title="Stop Beam &amp; Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-beam-close" type="button" class="win-btn" aria-label="Stop Beam &amp; Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="beam-addresses" class="beam-addresses hidden"></div>
-        <div id="beam-qr-wrap" class="beam-qr-wrap"></div>
-        <div class="beam-info-row">
-          <span id="beam-url" class="mono-dim"></span>
-          <span id="beam-pin" class="mono-teal"></span>
+        <div class="beam-scan">
+          <div class="beam-frame">
+            <span class="beam-corner"></span><span class="beam-corner"></span><span class="beam-corner"></span><span class="beam-corner"></span>
+            <div id="beam-qr-wrap" class="beam-qr-wrap"></div>
+          </div>
         </div>
-        <div id="beam-status" class="spek-meta" role="status">Waiting for phone</div>
-        <div id="beam-hint" class="spek-meta hidden">Nothing connected yet. Check that the phone is on the same Wi-Fi and that Windows Firewall allows Phazmo on this network.</div>
+        <p class="beam-how">Scan the code with your phone on the same Wi-Fi, or type the address and the PIN in its browser.</p>
+        <div class="beam-pin-row">
+          <span class="mono-label">PIN</span>
+          <strong id="beam-pin" class="beam-pin"></strong>
+        </div>
+        <div id="beam-url" class="beam-url"></div>
+        <div id="beam-status" class="beam-status" role="status" data-state="waiting"><span class="beam-status-dot" aria-hidden="true"></span><span id="beam-status-text">Waiting for phone</span></div>
+        <div id="beam-hint" class="spek-meta beam-hint hidden">Nothing connected yet. Check that the phone is on the same Wi-Fi and that Windows Firewall allows Phazmo on this network.</div>
       </div>
     </div>
 
@@ -1161,7 +1286,7 @@
             <div class="spek-title">Chapters</div>
             <div id="chapters-sub" class="spek-meta">Trim to a chapter or save many</div>
           </div>
-          <button id="btn-chapters-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-chapters-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div class="chapters-bar">
           <span id="chapters-tools" class="chapters-tools">
@@ -1187,7 +1312,7 @@
             <div id="source-modal-title" class="spek-title">Switch Audio Source</div>
             <div id="source-modal-sub" class="spek-meta">Pick a different YouTube match for this track</div>
           </div>
-          <button id="btn-source-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-source-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="source-list" class="source-list"></div>
       </div>
@@ -1201,12 +1326,18 @@
             <div id="update-modal-title" class="spek-title">Update Available</div>
             <div id="update-modal-sub" class="spek-meta">New release ready on GitHub</div>
           </div>
-          <button id="btn-update-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-update-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="update-changelog-body" class="update-changelog-box"></div>
+        <div id="update-progress" class="update-progress hidden" role="status">
+          <div id="update-progress-text" class="update-progress-text"></div>
+          <div id="update-progress-track" class="progress-track"><div id="update-progress-fill" class="progress-fill"></div></div>
+        </div>
         <div class="tags-actions">
+          <button id="btn-update-github" type="button" class="update-github-link">Open on GitHub</button>
           <button id="btn-update-later" type="button" class="btn-sec">Later</button>
-          <button id="btn-update-download" type="button" class="btn-analyze">Download Update →</button>
+          <button id="btn-update-cancel" type="button" class="btn-sec hidden">Cancel</button>
+          <button id="btn-update-now" type="button" class="btn-analyze">Update now</button>
         </div>
       </div>
     </div>
@@ -1219,7 +1350,7 @@
             <div class="spek-title">Batch Tag Tools</div>
             <div id="bt-sub" class="spek-meta">Mp3tag-style lossless batch tagging &amp; renaming</div>
           </div>
-          <button id="btn-bt-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-bt-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
 
         <div class="bt-tabs">
@@ -1228,7 +1359,7 @@
           <button type="button" class="bt-tab" data-mode="tag2fn">Tags → Filename</button>
           <button type="button" class="bt-tab" data-mode="common">Set Common</button>
           <button type="button" class="bt-tab" data-mode="clean">Clean Titles</button>
-          <button type="button" class="bt-tab" data-mode="undo" title="Take back an earlier batch change">Undo</button>
+          <button type="button" class="bt-tab" data-mode="undo">Undo</button>
         </div>
 
         <div id="bt-clean-section" class="field-block hidden">
@@ -1272,6 +1403,28 @@
       </div>
     </div>
 
+    <!-- New Folder, Rename Folder and Add to Folder -->
+    <div id="playlist-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
+      <div class="onboard-card playlist-card">
+        <div class="spek-head">
+          <div>
+            <div id="pls-title" class="spek-title">New Folder</div>
+            <div id="pls-sub" class="spek-meta"></div>
+          </div>
+          <button id="btn-pls-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+        </div>
+        <div id="pls-list" class="playlist-pick hidden"></div>
+        <div class="field-block">
+          <label id="pls-name-label" class="mono-label" for="pls-name">NAME</label>
+          <input id="pls-name" class="studio-in" type="text" maxlength="80" placeholder="Folder name" spellcheck="false" autocomplete="off" />
+        </div>
+        <div class="tags-actions">
+          <button id="btn-pls-cancel" type="button" class="btn-sec">Cancel</button>
+          <button id="btn-pls-save" type="button" class="btn-analyze">CREATE</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Copy to USB Modal -->
     <!-- Set Architect (DJ Tools) -->
     <div id="set-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
@@ -1281,7 +1434,7 @@
             <div class="spek-title">Set Architect</div>
             <div id="set-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-set-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-set-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="set-profiles" class="lib-filter-pills" role="group" aria-label="Kind of set"></div>
         <div id="set-list" class="set-list"></div>
@@ -1299,7 +1452,7 @@
             <div class="spek-title">Copy to USB</div>
             <div id="usb-sub" class="spek-meta"></div>
           </div>
-          <button id="btn-usb-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-usb-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="usb-form" class="usb-form">
           <div class="field-block">
@@ -1313,7 +1466,7 @@
             <label class="mono-label" for="usb-name">NEW FOLDER &amp; PLAYLIST NAME</label>
             <input id="usb-name" class="studio-in" type="text" maxlength="80" spellcheck="false" autocomplete="off" />
           </div>
-          <div id="usb-opus-row" class="inline-setting-row" title="Most DJ players cannot read OPUS files">
+          <div id="usb-opus-row" class="inline-setting-row">
             <span id="usb-opus-label"></span>
             <select id="usb-opus-to" class="studio-select">
               <option value="mp3">To MP3 320k</option>
@@ -1342,7 +1495,7 @@
       <div class="onboard-card shortcuts-card">
         <div class="spek-head">
           <div class="spek-title">Keyboard Shortcuts</div>
-          <button id="btn-shortcuts-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-shortcuts-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="shortcuts-list" class="shortcuts-list"></div>
       </div>
@@ -1350,21 +1503,21 @@
 
     <!-- Slide-Over Download Queue Drawer -->
     <div id="queue-backdrop" class="queue-backdrop hidden"></div>
-    <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Download Queue">
+    <aside id="queue-drawer" class="queue-drawer hidden" aria-label="Downloads">
       <div class="queue-head">
         <div class="queue-item-top">
           <div class="queue-item-meta">
-            <div class="spek-title">Download Queue</div>
+            <div class="spek-title">Downloads</div>
             <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
           </div>
-          <button id="btn-queue-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-queue-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="queue-head-actions" class="queue-head-actions">
           <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
-          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs" title="Retry all failed downloads">Retry Failed</button>
+          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs">Retry Failed</button>
           <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
-          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs" title="Remove failed items from the list">Clear Failed</button>
-          <button id="btn-queue-filter-failed" type="button" class="filter-pill" title="Show failed items only">Failed</button>
+          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs">Clear Failed</button>
+          <button id="btn-queue-filter-failed" type="button" class="filter-pill">Failed</button>
         </div>
       </div>
       <div id="queue-resume-banner" class="queue-resume-banner hidden">
@@ -1387,11 +1540,11 @@
       </div>
       <div id="queue-analyze" class="queue-resume-banner hidden">
         <span id="queue-analyze-text" class="mono-dim"></span>
-        <button id="btn-queue-analyze-stop" type="button" class="text-btn" title="Stop measuring BPM &amp; Key">Stop</button>
+        <button id="btn-queue-analyze-stop" type="button" class="text-btn">Stop</button>
       </div>
       <div id="queue-summaries" class="queue-summaries"></div>
       <div id="queue-list" class="queue-list"></div>
-      <div id="queue-usage" class="queue-usage hidden" title="Processor and memory used by Phazmo and the tools it runs"></div>
+      <div id="queue-usage" class="queue-usage hidden"></div>
     </aside>
 
     <!-- Darkmatter Confirm Modal (replaces native window.confirm) -->
@@ -1402,7 +1555,7 @@
             <div id="confirm-title" class="spek-title">Confirm Action</div>
             <div id="confirm-detail" class="spek-meta"></div>
           </div>
-          <button id="btn-confirm-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-confirm-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div class="tags-actions">
           <button id="btn-confirm-cancel" type="button" class="btn-sec">Cancel</button>
@@ -1419,7 +1572,7 @@
             <div class="spek-title">Copy Report</div>
             <div class="spek-meta">Titles, artists, links and your name are left out. Nothing is sent.</div>
           </div>
-          <button id="btn-report-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-report-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <pre id="report-text" class="report-text" tabindex="0"></pre>
         <div class="tags-actions">
@@ -1437,7 +1590,7 @@
             <div class="spek-title">Ghost Sync Manager</div>
             <div id="gs-sub" class="spek-meta">Watched playlists &amp; sync status</div>
           </div>
-          <button id="btn-gs-close" type="button" class="win-btn" title="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-gs-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
         <div id="gs-list" class="source-list"></div>
       </div>
@@ -1445,6 +1598,24 @@
 
     <!-- Darkmatter Library Right-Click Context Menu -->
     <div id="lib-ctx-menu" class="dm-select-menu lib-ctx-menu hidden" role="menu"></div>
+
+    <!-- Folders for the + of a Library row -->
+    <div id="folder-popover" class="dm-select-menu folder-popover hidden" role="group" aria-label="Add to Folder"></div>
+
+    <!-- Filters of the Library -->
+    <div id="lib-filter-pop" class="dm-select-menu lib-filter-pop hidden" role="group" aria-label="Filter">
+      <span class="mono-label">FORMAT</span>
+      <div class="lib-filter-pills" id="lib-filter-pills">
+        <button type="button" class="filter-pill active" data-ext="all">ALL</button>
+        <button type="button" class="filter-pill" data-ext="m4a">M4A</button>
+        <button type="button" class="filter-pill" data-ext="mp3">MP3</button>
+        <button type="button" class="filter-pill" data-ext="flac">FLAC</button>
+        <button type="button" class="filter-pill" data-ext="opus">OPUS</button>
+        <button type="button" class="filter-pill" data-ext="wav">WAV</button>
+        <button type="button" id="pill-dups" class="filter-pill filter-pill-dup hidden" data-ext="dups"><i class="dup-dot"></i>DUPS <span id="lib-dup-count">0</span></button>
+      </div>
+      <button id="btn-lib-subfolders" type="button" class="lib-toggle">Include subfolders</button>
+    </div>
 
     <!-- Semantic Toast Stack (max 3, supports Undo action) -->
     <div id="toast-stack" class="toast-stack"></div>

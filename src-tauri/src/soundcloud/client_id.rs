@@ -1,4 +1,4 @@
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use reqwest::Client;
 use thiserror::Error;

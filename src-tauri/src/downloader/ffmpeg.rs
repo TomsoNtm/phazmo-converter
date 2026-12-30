@@ -1,7 +1,7 @@
 use crate::models::{AudioFormat, AudioQuality, FfmpegDownloadEvent, FfmpegStatus, StreamCodec};
 use crate::temp_files::TempFile;
 use crate::universal::checksum;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -26,19 +26,25 @@ pub fn background_ffmpeg(ffmpeg_path: &str) -> Command {
 }
 
 /// Up to `seconds` of a file as mono samples. Empty when FFmpeg cannot read the file.
-pub async fn decode_mono(ffmpeg_path: &str, path: &Path, start: Option<f64>, seconds: u32, rate: u32) -> std::io::Result<Vec<f32>> {
+pub async fn decode_mono(ffmpeg_path: &str, path: &Path, start: Option<f64>, seconds: f64, rate: u32) -> std::io::Result<Vec<f32>> {
     let mut cmd = background_ffmpeg(ffmpeg_path);
     cmd.args(["-loglevel", "error", "-threads", "2"]);
     if let Some(start) = start {
-        cmd.args(["-ss", &format!("{:.1}", start)]);
+        cmd.args(["-ss", &format!("{:.3}", start)]);
     }
-    cmd.args(["-t", &seconds.to_string(), "-i"]).arg(path);
+    cmd.args(["-t", &format!("{seconds:.3}"), "-i"]).arg(path);
     cmd.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"]);
     let out = cmd.output().await?;
     if !out.status.success() {
         return Ok(Vec::new());
     }
     Ok(out.stdout.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+/// Seconds from what FFmpeg prints after "Duration:": `00:02:00.11, start: ...`. None for `N/A`.
+pub fn clock_seconds(text: &str) -> Option<f64> {
+    let clock = text.split(',').next()?.trim();
+    clock.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|v| sum * 60.0 + v))
 }
 
 #[derive(Debug, Error)]
@@ -359,9 +365,7 @@ fn read_input_report(log: &str) -> InputReport {
             break;
         }
         if let Some(clock) = text.strip_prefix("Duration: ") {
-            let clock = clock.split(',').next().unwrap_or_default();
-            report.duration_sec =
-                clock.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|v| sum * 60.0 + v));
+            report.duration_sec = clock_seconds(clock);
         } else if text.starts_with("Stream #0:") && text.contains(": Video:") && !text.contains("(attached pic)") {
             report.has_video = true;
         }

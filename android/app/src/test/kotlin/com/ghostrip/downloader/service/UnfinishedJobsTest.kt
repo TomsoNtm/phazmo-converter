@@ -1,6 +1,7 @@
 package com.ghostrip.downloader.service
 
 import com.ghostrip.downloader.engine.AudioFormat
+import com.ghostrip.downloader.engine.LinkPreview
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,5 +78,36 @@ class UnfinishedJobsTest {
 
         assertTrue(listOf(one).hasActive(url, one.format, picked))
         assertFalse(listOf(one).hasActive(url, one.format, picked.take(1)))
+    }
+
+    @Test
+    fun theTitleAndTheLengthOfAListSurvive() {
+        val one = job("a", JobStatus.PAUSED).copy(title = "Rock", artist = "Queen", coverUrl = "https://x/y.jpg", total = 100)
+        val restored = UnfinishedJob.decode(UnfinishedJob.encode(UnfinishedJob.of(listOf(one)))).single().toPausedJob("s")
+        assertEquals(listOf("Rock", "Queen", "https://x/y.jpg", 100), restored.run { listOf(title, artist, coverUrl, total) })
+        // Saved by a version that did not know them
+        val old = """[{"id":"a","url":"u","title":"t","format":"MP3","savedIds":[],"isBeam":false}]"""
+        assertEquals(listOf(null, null, null), UnfinishedJob.decode(old).single().run { listOf(artist, coverUrl, total) })
+    }
+
+    @Test
+    fun theQueueStartsWithWhatRuns() {
+        // The newest first, like the list itself
+        val jobs = listOf(
+            job("next2", JobStatus.QUEUED), job("done", JobStatus.DONE), job("next1", JobStatus.QUEUED),
+            job("broken", JobStatus.ERROR), job("paused", JobStatus.PAUSED), job("runs", JobStatus.RUNNING),
+        )
+        assertEquals(listOf("runs", "next1", "next2", "paused", "broken", "done"), jobs.inQueueOrder().map { it.id })
+    }
+
+    @Test
+    fun aPreviewDoesNotShrinkAListThatIsAlreadyCounted() {
+        val url = "https://youtu.be/a"
+        val fresh = job("a", JobStatus.QUEUED).copy(title = url)
+        assertEquals(null, fresh.name)
+        val named = fresh.with(LinkPreview("The Chain", "Fleetwood Mac", null, 90))
+        assertEquals("Fleetwood Mac - The Chain", named.fullName)
+        assertEquals(90, named.total)
+        assertEquals(87, fresh.copy(total = 87).with(LinkPreview("x", songCount = 90)).total)
     }
 }

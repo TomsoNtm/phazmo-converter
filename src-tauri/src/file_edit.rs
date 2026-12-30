@@ -5,19 +5,19 @@ use crate::downloader::engine::detect_downloaded_codec;
 use crate::downloader::ffmpeg::{background_ffmpeg, build_audio_filters, detect_ffmpeg, effective_trim, plain_wav_header, process_audio, FfmpegError};
 use crate::downloader::metadata::{
     carry_over_id3v2, comment_with_note, edit_tags, format_for_ext, link_in_comment, musical_tags, open_tagged, read_comment,
-    read_existing_tags, read_source_info, split_comment, update_metadata, ExistingTags, MetadataError, TagEdit,
+    read_existing_tags, read_source_info, split_comment, update_metadata, ExistingTags, MetadataError, TagEdit, MAX_COVER_BYTES,
 };
 use crate::downloader::musical_key;
 use crate::downloader::workfiles::{publish, work_path};
 use crate::models::{AudioFormat, AudioQuality, StreamCodec};
 use crate::soundcloud::api::sanitize_filename;
+use crate::storage::config::app_config_dir;
 use crate::temp_files::TempFile;
 use crate::{audio_undo, data_url, library, path_ext_lower, preview, tag_journal, AppState};
 use std::path::{Path, PathBuf};
 use tauri::State;
 
 const NOT_FOUND: &str = "Audio file not found.";
-const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 
 /// The first name from `name(1)`, `name(2)`... that no other file in `dir` has.
 pub(crate) fn free_path(dir: &Path, name: impl Fn(u32) -> String) -> PathBuf {
@@ -134,12 +134,11 @@ pub async fn save_file_tags(
         if let Some(genre) = genre {
             track.genre = Some(genre.trim().to_string());
         }
-        update_metadata(&file, &track, artwork.as_deref()).map_err(|e| e.to_string())?;
-        if let Some(note) = comment {
-            save_note(&file, &note).map_err(|e| e.to_string())?;
-        }
+        let comment = comment.and_then(|note| changed_comment(&file, &note));
+        // One edit, because every one writes the whole file
+        edit_tags(&file, &TagEdit { cover: artwork, comment, ..TagEdit::from_track(&track) }).map_err(|e| e.to_string())?;
         match new_filename {
-            Some(name) => rename(file, &sanitize_filename(name.trim()), &ext),
+            Some(name) => rename(file, &sanitize_filename(name.trim()), &ext, &app_config_dir()),
             None => Ok(file),
         }
     })
@@ -151,15 +150,20 @@ pub async fn save_file_tags(
 
 /// Change the user's part of the comment. The link that Sync and Switch Source need stays.
 fn save_note(file: &Path, note: &str) -> Result<(), MetadataError> {
-    let old = read_comment(file);
-    if split_comment(&old).1.trim() == note.trim() {
-        return Ok(());
+    match changed_comment(file, note) {
+        Some(comment) => edit_tags(file, &TagEdit { comment: Some(comment), ..Default::default() }),
+        None => Ok(()),
     }
-    edit_tags(file, &TagEdit { comment: Some(comment_with_note(&old, note)), ..Default::default() })
+}
+
+/// The whole comment with a new note of the user. None when the file has this note already.
+fn changed_comment(file: &Path, note: &str) -> Option<String> {
+    let old = read_comment(file);
+    (split_comment(&old).1.trim() != note.trim()).then(|| comment_with_note(&old, note))
 }
 
 /// Rename a file in its folder; ` (2)` and so on when another file has the name.
-fn rename(file: PathBuf, new_stem: &str, ext: &str) -> Result<PathBuf, String> {
+fn rename(file: PathBuf, new_stem: &str, ext: &str, data_dir: &Path) -> Result<PathBuf, String> {
     let Some(dir) = file.parent().filter(|_| file.file_stem() != Some(new_stem.as_ref())) else {
         return Ok(file);
     };
@@ -179,7 +183,7 @@ fn rename(file: PathBuf, new_stem: &str, ext: &str) -> Result<PathBuf, String> {
         tag_journal::files_moved(&tag_journal::app_dir(), "", &moved);
     }
     audio_undo::files_moved(&moved);
-    library::move_lyrics(&moved);
+    library::files_moved(data_dir, &moved);
     Ok(target)
 }
 
@@ -446,49 +450,45 @@ mod tests {
 
     #[test]
     fn a_renamed_file_never_takes_the_name_of_another() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let file = |name: &str| dir.path().join(name);
         for name in ["Song.mp3", "Other.mp3", "Other (2).mp3"] {
             std::fs::write(file(name), name).unwrap();
         }
         // Only another letter case, also outside ASCII
-        let path = rename(file("Song.mp3"), "SONG Ż", "mp3").unwrap();
-        let path = rename(path, "song ż", "mp3").unwrap();
+        let path = rename(file("Song.mp3"), "SONG Ż", "mp3", data.path()).unwrap();
+        let path = rename(path, "song ż", "mp3", data.path()).unwrap();
         assert_eq!(path, file("song ż.mp3"));
         let names = || std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect::<Vec<_>>();
         assert!(names().contains(&"song ż.mp3".to_string()), "{:?}", names());
 
-        assert_eq!(rename(path, "Other", "mp3").unwrap(), file("Other (3).mp3"));
+        assert_eq!(rename(path, "Other", "mp3", data.path()).unwrap(), file("Other (3).mp3"));
         // Its wanted name is taken, so the numbered one it has is already right
-        assert_eq!(rename(file("Other (2).mp3"), "Other", "mp3").unwrap(), file("Other (2).mp3"));
+        assert_eq!(rename(file("Other (2).mp3"), "Other", "mp3", data.path()).unwrap(), file("Other (2).mp3"));
         assert_eq!(std::fs::read(file("Other.mp3")).unwrap(), b"Other.mp3");
     }
 
     #[test]
-    fn lyrics_follow_a_renamed_file() {
-        let dir = tempfile::tempdir().unwrap();
+    fn lyrics_and_playlists_follow_a_renamed_file() {
+        use crate::{lyrics_store::LyricsStore, playlists::PlaylistStore};
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let file = |name: &str| dir.path().join(name);
-        for name in ["a.mp3", "a.lrc", "b.lrc", "two.mp3", "two.flac", "two.lrc"] {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        for name in ["a.mp3", "a.lrc", "b.mp3"] {
             std::fs::write(file(name), name).unwrap();
         }
-        let read = |name: &str| std::fs::read_to_string(file(name)).ok();
-        let path = rename(file("a.mp3"), "A", "mp3").unwrap();
-        let path = rename(path, "new", "mp3").unwrap();
-        assert_eq!((read("new.lrc"), read("a.lrc")), (Some("a.lrc".into()), None));
-        // Lyrics of another song are never replaced
-        rename(path, "b", "mp3").unwrap();
-        assert_eq!((read("b.lrc"), read("new.lrc")), (Some("b.lrc".into()), Some("a.lrc".into())));
-        // Another format of the same song still needs its lyrics
-        rename(file("two.mp3"), "three", "mp3").unwrap();
-        assert_eq!((read("three.lrc"), read("two.lrc")), (Some("two.lrc".into()), Some("two.lrc".into())));
-        // A batch where one song takes the old name of another
-        for name in ["c.mp3", "d.mp3", "c.lrc", "d.lrc"] {
-            std::fs::write(file(name), name).unwrap();
-        }
-        std::fs::rename(file("d.mp3"), file("e.mp3")).unwrap();
-        std::fs::rename(file("c.mp3"), file("d.mp3")).unwrap();
-        library::move_lyrics(&[(file("c.mp3"), file("d.mp3")), (file("d.mp3"), file("e.mp3"))]);
-        assert_eq!((read("d.lrc"), read("e.lrc"), read("c.lrc")), (Some("c.lrc".into()), Some("d.lrc".into()), None));
+        let (lyrics, playlists) = (LyricsStore::in_data_dir(data.path()), PlaylistStore::in_data_dir(data.path()));
+        lyrics.save(&file("b.mp3"), "B").unwrap();
+        let id = playlists.create("Mix").unwrap().id;
+        playlists.add(&id, vec![text(&file("a.mp3")), text(&file("b.mp3"))]).unwrap();
+
+        let a = rename(file("a.mp3"), "A", "mp3", data.path()).unwrap();
+        let a = rename(a, "new", "mp3", data.path()).unwrap();
+        let b = rename(file("b.mp3"), "new", "mp3", data.path()).unwrap();
+        assert_eq!((&a, &b), (&file("new.mp3"), &file("new (2).mp3")));
+        assert_eq!((lyrics.read(&a).as_deref(), lyrics.read(&b).as_deref()), (Some("a.lrc"), Some("B")));
+        assert_eq!(playlists.list().unwrap()[0].tracks, [text(&a), text(&b)]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "only music is left");
     }
 
     #[test]

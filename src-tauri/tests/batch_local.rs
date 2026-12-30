@@ -130,3 +130,35 @@ async fn cancel_stops_a_running_conversion_at_once() {
     std::thread::sleep(Duration::from_millis(700));
     assert!(files_in(&out).is_empty(), "{:?}", files_in(&out));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cover_of_a_playlist_is_kept_outside_of_its_folder() {
+    use std::io::{Read, Write};
+    let Some((dir, input)) = setup(1).await else { return };
+    let out = dir.path().join("out");
+    let picture = dir.path().join("cover.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 0, 90])).save(&picture).unwrap();
+    let picture = std::fs::read(picture).unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut req = request(&input, &out, &["Song"]);
+    req.playlist_title = Some("Mix: 1".into());
+    req.playlist_cover = Some(format!("http://{}/cover", server.local_addr().unwrap()));
+    req.create_playlist_subfolder = true;
+    std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        let _ = client.read(&mut [0; 4096]);
+        let _ = write!(client, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", picture.len());
+        let _ = client.write_all(&picture);
+    });
+    run(req, vec![], |_| ()).await;
+
+    let index = PathBuf::from(std::env::var_os("PHAZMO_DATA_DIR").unwrap()).join("pictures/folders.json");
+    let started = Instant::now();
+    while !index.exists() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    assert_eq!(list[0]["dir"], out.join("Mix_ 1").to_string_lossy().as_ref());
+    assert!(index.with_file_name(list[0]["source"].as_str().unwrap()).exists() && list[0]["chosen"].is_null());
+    assert_eq!(files_in(&out.join("Mix_ 1")), ["Song.mp3"]);
+}

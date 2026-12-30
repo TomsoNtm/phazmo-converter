@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.text.format.DateFormat
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -23,30 +24,40 @@ import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamAddress
 import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.BeamPinException
+import com.ghostrip.downloader.engine.DownloadEvents
 import com.ghostrip.downloader.engine.DownloadOutcome
 import com.ghostrip.downloader.engine.DownloaderEngine
 import com.ghostrip.downloader.engine.ErrorKind
 import com.ghostrip.downloader.engine.NoSafeMatchException
 import com.ghostrip.downloader.engine.NotBeamException
+import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.engine.YtDlpErrors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.util.Date
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -56,6 +67,9 @@ private data class QueuedRequest(
     val format: AudioFormat,
     val updateEngineFirst: Boolean,
 )
+
+/** Only mobile data is left, and the user wants to download over Wi-Fi. */
+private class MobileDataException : IOException("Network is unreachable")
 
 class DownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -76,6 +90,7 @@ class DownloadService : Service() {
     private var lastStartId = -1
     private lateinit var wakeLock: PowerManager.WakeLock
     private lateinit var network: NetworkMonitor
+    private lateinit var prefs: AppPrefs
 
     /** Time that may still be spent waiting for a connection, shared by all jobs of one batch. */
     @Volatile
@@ -92,6 +107,7 @@ class DownloadService : Service() {
             .apply { setReferenceCounted(false) }
         engine = DownloadCoordinator.getEngine(this)
         network = NetworkMonitor(this)
+        prefs = AppPrefs(this)
         DownloadCoordinator.restoreUnfinishedJobs(this)
         ensureNotificationChannels(this)
         startWorkerLoop()
@@ -104,7 +120,13 @@ class DownloadService : Service() {
                 if (targetId != null) {
                     // A job that has just finished stays finished
                     DownloadCoordinator.updateActiveJob(targetId) {
-                        it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED)
+                        // The rest of a list can still be had without starting it all over
+                        it.copy(
+                            stage = getString(R.string.stage_cancelled),
+                            status = JobStatus.CANCELLED,
+                            canSkipWait = false,
+                            canRetry = it.total != null,
+                        )
                     }
                     cancelProcess(targetId)
                 }
@@ -120,7 +142,7 @@ class DownloadService : Service() {
                 val url = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
                 val fmtName = intent.getStringExtra(EXTRA_FORMAT)
                 val format = AudioFormat.entries.firstOrNull { it.name == fmtName }
-                    ?: AppPrefs(this).getDefaultFormat()
+                    ?: prefs.getDefaultFormat()
 
                 val retried = intent.getStringExtra(EXTRA_JOB_ID)?.let(DownloadCoordinator::findJob)
                 val beamPaths = intent.getStringArrayListExtra(EXTRA_BEAM_PATHS)
@@ -143,9 +165,13 @@ class DownloadService : Service() {
                         savedIds = retried?.savedIds.orEmpty(),
                         isBeam = isBeam,
                         beamPaths = beamPaths,
+                        artist = retried?.artist,
+                        coverUrl = retried?.coverUrl,
+                        total = retried?.total,
                     )
                     if (retried?.status == JobStatus.PAUSED) notifManager.cancel(NOTIF_ID_PAUSED)
                     if (retried != null) DownloadCoordinator.updateJob(jobId) { job } else DownloadCoordinator.addJob(job)
+                    DownloadCoordinator.loadPreview(job)
                     val wasIdle = synchronized(batchLock) {
                         lastStartId = startId
                         val idle = pendingCount == 0
@@ -207,36 +233,55 @@ class DownloadService : Service() {
     private suspend fun runJob(req: QueuedRequest) {
         val beamAddress = BeamClient.parseAddress(req.url)
         val isBeam = beamAddress != null
-        val progress = JobProgress(req.jobId, title = if (isBeam) getString(R.string.beam_title) else req.url)
+        val progress = JobProgress(req.jobId)
         updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage, detail = null) }
         progress.notify(-1, force = true)
         try {
-            if (req.updateEngineFirst) updateEngine(progress)
+            var updatesEngine = req.updateEngineFirst
+            var wasBlocked = false
             val result = downloadWithNetworkRetry(
                 maxRetries = NETWORK_RETRY_PAUSES_MS.size,
                 // Beam reports no ids, but the number of the file it has got to grows in the same way
                 savedCount = { (DownloadCoordinator.findJob(req.jobId)?.savedIds?.size ?: 0) + progress.fileReached },
                 isNetworkFailure = { isNetworkFailure(it, isBeam) },
                 waitForNetwork = { retry -> waitForNetwork(req.jobId, retry, isBeam, progress) },
+                maxBlockRetries = if (isBeam) 0 else BLOCK_PAUSES_MS.size,
+                isBlock = { !isBeam && isBlock(it) },
+                waitForBlock = { error, retry ->
+                    wasBlocked = true
+                    waitForBlock(req, error, BLOCK_PAUSES_MS[retry], progress)
+                },
             ) {
-                updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage) }
-                if (beamAddress != null) receive(req, beamAddress, progress) else download(req, progress)
+                updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage, canSkipWait = false) }
+                if (beamAddress != null) {
+                    receive(req, beamAddress, progress)
+                } else {
+                    offMobileData(req.jobId) { hasLeftWifi ->
+                        if (updatesEngine) updateEngine(progress)
+                        updatesEngine = false
+                        download(req, progress, wasBlocked, hasLeftWifi)
+                    }
+                }
             }
-            if (result.networkLost) {
+            if (result.isBlocked) {
                 countSaved(result.outcome, isBeam, progress.title)
-                if (!stoppedByTimeLimit) pauseQueue(R.string.paused_no_network)
+                if (!stoppedByTimeLimit) pauseQueue(R.string.paused_blocked)
+            } else if (result.networkLost) {
+                countSaved(result.outcome, isBeam, progress.title)
+                if (!stoppedByTimeLimit) pauseQueue(if (!isBeam && isMobileForbidden()) R.string.paused_no_wifi else R.string.paused_no_network)
             } else {
                 showOutcome(req.jobId, result.outcome, isBeam, progress.title)
             }
         } catch (_: CancellationException) {
             // Not the user's cancel when the service itself is going away
             currentCoroutineContext().ensureActive()
-            updateActive(req.jobId) { it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED) }
+            updateActive(req.jobId) { it.copy(stage = getString(R.string.stage_cancelled), status = JobStatus.CANCELLED, current = null) }
         } catch (e: Throwable) {
             updateActive(req.jobId) {
                 it.copy(
                     stage = getString(R.string.stage_error),
                     status = JobStatus.ERROR,
+                    current = null,
                     detail = describeError(e, isBeam),
                     canRetry = e !is NoSafeMatchException,
                     // Offered once: after an update the same button would change nothing
@@ -258,16 +303,53 @@ class DownloadService : Service() {
     /** A failure that a new try can solve once the connection is back. */
     private fun isNetworkFailure(error: Throwable, isBeam: Boolean): Boolean {
         if (error is NoSafeMatchException || error is BeamPinException || error is NotBeamException) return false
+        if (error is MobileDataException) return true
         val kind = YtDlpErrors.classify(error.message.orEmpty())
         return when {
             kind == ErrorKind.NO_SPACE -> false
             // With the Wi-Fi up it is the PC that does not answer, and BeamClient has already tried several times
-            isBeam -> !network.isOnline(lan = true)
+            isBeam -> !network.isOnline(NetworkNeed.LAN)
             kind == ErrorKind.NETWORK -> true
             // Some messages do not say why, e.g. "Could not read this link"
-            else -> kind == ErrorKind.OTHER && !network.isOnline(lan = false)
+            else -> kind == ErrorKind.OTHER && !network.isOnline(NetworkNeed.INTERNET)
         }
     }
+
+    private fun isMobileForbidden() = prefs.getWifiOnly() && network.isMobile()
+
+    /**
+     * Runs [work] only while the network is allowed. When the phone leaves the Wi-Fi halfway, the download stops
+     * at once instead of going on over mobile data, and counts as one that lost its connection.
+     */
+    private suspend fun offMobileData(jobId: String, work: suspend (hasLeftWifi: () -> Boolean) -> DownloadOutcome): DownloadOutcome {
+        if (isMobileForbidden()) throw MobileDataException()
+        val hasLeft = AtomicBoolean(false)
+        fun isInterrupted() = hasLeft.get() && !isStopped(jobId)
+        return coroutineScope {
+            val guard = launch {
+                combine(prefs.wifiOnly(), network.mobile()) { wifiOnly, isMobile -> wifiOnly && isMobile }.first { it }
+                hasLeft.set(true)
+                engine.cancel(jobId)
+            }
+            try {
+                val outcome = work(hasLeft::get)
+                if (isInterrupted()) outcome.copy(error = MobileDataException()) else outcome
+            } catch (e: Exception) {
+                throw if (isInterrupted()) MobileDataException() else e
+            } finally {
+                guard.cancel()
+            }
+        }
+    }
+
+    /** The connection a job may use, also after the user changes the setting. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun allowedNetwork(isBeam: Boolean): Flow<Boolean> =
+        if (isBeam) {
+            network.online(NetworkNeed.LAN)
+        } else {
+            prefs.wifiOnly().flatMapLatest { network.online(if (it) NetworkNeed.WIFI_INTERNET else NetworkNeed.INTERNET) }
+        }
 
     /**
      * Waits for a usable connection, for a limited time: this service may only run 6 hours a day, and waiting
@@ -276,7 +358,7 @@ class DownloadService : Service() {
     private suspend fun waitForNetwork(jobId: String, retry: Int, isBeam: Boolean, progress: JobProgress): NetworkWait {
         if (isStopped(jobId)) return NetworkWait.CANCELLED
         val stage = progress.stage
-        progress.stage = getString(R.string.stage_waiting_network)
+        progress.stage = getString(if (!isBeam && isMobileForbidden()) R.string.stage_waiting_wifi else R.string.stage_waiting_network)
         updateActive(jobId) { it.copy(status = JobStatus.WAITING_NETWORK, stage = progress.stage, progress = 0f) }
         progress.notify(-1, force = true)
 
@@ -289,7 +371,7 @@ class DownloadService : Service() {
         val result = withTimeoutOrNull(limit) {
             val online = flow {
                 delay(pause)
-                emitAll(network.online(lan = isBeam).filter { it })
+                emitAll(allowedNetwork(isBeam).filter { it })
             }.map { NetworkWait.ONLINE }
             // Cancel, or a pause by the time limit of Android
             val stopped = DownloadCoordinator.jobs
@@ -298,6 +380,37 @@ class DownloadService : Service() {
             merge(online, stopped).first()
         } ?: NetworkWait.TIMED_OUT
         networkWaitLeftMs = (networkWaitLeftMs - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(0L)
+        progress.stage = stage
+        return result
+    }
+
+    /** The site wants a break. Asking again right away would only make it longer. */
+    private fun isBlock(error: Throwable): Boolean =
+        error !is NoSafeMatchException &&
+            YtDlpErrors.classify(error.message.orEmpty()) in setOf(ErrorKind.BOT_CHECK, ErrorKind.RATE_LIMIT)
+
+    /** The whole queue waits, until the time is over or the user does not want to wait any longer. */
+    private suspend fun waitForBlock(req: QueuedRequest, error: Throwable, pauseMs: Long, progress: JobProgress): NetworkWait {
+        val jobId = req.jobId
+        if (isStopped(jobId)) return NetworkWait.CANCELLED
+        val isOtherSite = UrlResolver.detectSupportedSourceKey(req.url) in setOf("soundcloud", "bandcamp") &&
+            YtDlpErrors.classify(error.message.orEmpty()) != ErrorKind.BOT_CHECK
+        val time = DateFormat.getTimeFormat(this).format(Date(System.currentTimeMillis() + pauseMs))
+        val stage = progress.stage
+        progress.stage = getString(if (isOtherSite) R.string.stage_waiting_site else R.string.stage_waiting_youtube, time)
+        updateActive(jobId) {
+            it.copy(status = JobStatus.WAITING_NETWORK, stage = progress.stage, progress = 0f, current = null, canSkipWait = true)
+        }
+        progress.notify(-1, force = true)
+        // Without it the phone may sleep through the end of the wait
+        wakeLock.acquire(pauseMs + MIN_NETWORK_WAIT_MS)
+        val result = withTimeoutOrNull(pauseMs) {
+            val skipped = DownloadCoordinator.skippedWaits.filter { it == jobId }.map { NetworkWait.ONLINE }
+            val stopped = DownloadCoordinator.jobs
+                .filter { DownloadCoordinator.findJob(jobId)?.status != JobStatus.WAITING_NETWORK }
+                .map { NetworkWait.CANCELLED }
+            merge(skipped, stopped).first()
+        } ?: NetworkWait.ONLINE
         progress.stage = stage
         return result
     }
@@ -321,19 +434,28 @@ class DownloadService : Service() {
             isCancelled = { isStopped(req.jobId) },
         )
 
-    private suspend fun download(req: QueuedRequest, progress: JobProgress): DownloadOutcome =
+    private suspend fun download(req: QueuedRequest, progress: JobProgress, wasBlocked: Boolean, hasLeftWifi: () -> Boolean): DownloadOutcome =
         engine.download(
             processId = req.jobId,
             rawUrl = req.url,
             format = req.format,
             alreadySaved = DownloadCoordinator.findJob(req.jobId)?.savedIds.orEmpty(),
-            onStage = progress::showStage,
-            onProgress = progress::showFraction,
-            onTitle = progress::showTitle,
-            onSaved = { archiveId ->
-                DownloadCoordinator.updateJob(req.jobId) { it.copy(savedIds = it.savedIds + archiveId) }
-            },
-            isCancelled = { isStopped(req.jobId) },
+            notFound = DownloadCoordinator.findJob(req.jobId)?.notFoundIds.orEmpty(),
+            isCareful = wasBlocked,
+            events = DownloadEvents(
+                onStage = progress::showStage,
+                onProgress = progress::showFraction,
+                onTitle = progress::showTitle,
+                onTotal = { total -> updateActive(req.jobId) { it.copy(total = total) } },
+                onItem = { title -> updateActive(req.jobId) { it.copy(current = title) } },
+                onSaved = { archiveId ->
+                    DownloadCoordinator.updateJob(req.jobId) { it.copy(savedIds = it.savedIds + archiveId) }
+                },
+                onNotFound = { archiveId ->
+                    DownloadCoordinator.updateJob(req.jobId) { it.copy(notFoundIds = it.notFoundIds + archiveId) }
+                },
+                isCancelled = { hasLeftWifi() || isStopped(req.jobId) },
+            ),
         )
 
     private fun isStopped(jobId: String) = stoppedByTimeLimit || DownloadCoordinator.isCancelled(jobId)
@@ -344,7 +466,9 @@ class DownloadService : Service() {
     }
 
     /** Shows how far one job is, on the screen and in the notification. */
-    private inner class JobProgress(private val jobId: String, var title: String) {
+    private inner class JobProgress(private val jobId: String) {
+        /** What the user knows the job by; never the bare address. */
+        val title: String get() = DownloadCoordinator.findJob(jobId)?.fullName ?: getString(R.string.notif_downloading_title)
         var stage = getString(R.string.stage_downloading)
         /** The last Beam file that was worked on; stays 0 for other downloads. */
         var fileReached = 0
@@ -356,9 +480,9 @@ class DownloadService : Service() {
             notify(-1, force = true)
         }
 
+        /** Only when the link itself has not told a better one. */
         fun showTitle(text: String) {
-            title = text
-            updateActive(jobId) { it.copy(title = text) }
+            updateActive(jobId) { if (it.name == null) it.copy(title = text) else it }
         }
 
         fun showFraction(fraction: Float) {
@@ -385,6 +509,7 @@ class DownloadService : Service() {
             when {
                 // Cancelled halfway: the finished tracks are kept
                 it.status == JobStatus.CANCELLED -> it.copy(
+                    current = null,
                     detail = getString(R.string.cancelled_saved, saved.size),
                     savedUri = first?.uri,
                     savedMime = first?.mimeType,
@@ -393,6 +518,7 @@ class DownloadService : Service() {
                     stage = getString(R.string.stage_done),
                     progress = 1f,
                     status = JobStatus.DONE,
+                    current = null,
                     detail = summary,
                     savedUri = first?.uri,
                     savedMime = first?.mimeType,
@@ -653,6 +779,8 @@ class DownloadService : Service() {
 
         /** One try per pause; the length of the list is the number of tries. */
         private val NETWORK_RETRY_PAUSES_MS = longArrayOf(2_000L, 10_000L, 30_000L)
+        /** How long the queue rests each time a site refuses. */
+        private val BLOCK_PAUSES_MS = longArrayOf(5 * 60 * 1_000L, 15 * 60 * 1_000L, 30 * 60 * 1_000L)
         private const val SINGLE_NETWORK_WAIT_MS = 10 * 60 * 1_000L
         private const val BATCH_NETWORK_WAIT_MS = 20 * 60 * 1_000L
         private const val MIN_NETWORK_WAIT_MS = 30 * 1_000L

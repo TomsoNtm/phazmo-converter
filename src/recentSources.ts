@@ -32,7 +32,6 @@ function render() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "recent-item";
-    btn.title = source.url;
     const title = document.createElement("span");
     title.className = "recent-title";
     title.textContent = source.title;

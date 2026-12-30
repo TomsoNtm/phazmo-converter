@@ -2,7 +2,9 @@
 const dmSelectRefreshers: Array<() => void> = [];
 let activeDmMenu: { el: HTMLDivElement; btn: HTMLButtonElement } | null = null;
 
-function closeActiveDmMenu() {
+export const isSelectOpen = () => activeDmMenu !== null;
+
+export function closeActiveDmMenu() {
   if (!activeDmMenu) return;
   activeDmMenu.el.remove();
   activeDmMenu.btn.classList.remove("is-open");

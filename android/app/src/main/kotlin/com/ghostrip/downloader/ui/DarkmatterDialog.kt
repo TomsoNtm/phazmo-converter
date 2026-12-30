@@ -19,7 +19,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
@@ -51,6 +53,11 @@ internal fun DarkmatterDialog(
     confirmColor: Color = AccentOrange,
     /** For labels too long for half of the dialog: the buttons go one under the other. */
     stackButtons: Boolean = false,
+    /** Width of the confirm button next to the other one, for a label that is longer. */
+    confirmWeight: Float = 1f,
+    /** A quiet third choice, centred below the buttons. */
+    skipText: String? = null,
+    onSkip: () -> Unit = {},
     /** False when the content has a list that scrolls by itself. */
     scrolls: Boolean = true,
     content: @Composable () -> Unit,
@@ -67,7 +74,8 @@ internal fun DarkmatterDialog(
                 .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.82f).dp)
                 .fillMaxWidth(),
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            // The quiet choice brings its own space with its touch target
+            Column(modifier = Modifier.padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = if (skipText != null) 8.dp else 20.dp)) {
                 Text(text = title, color = FgBright, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
                 Column(
@@ -85,7 +93,13 @@ internal fun DarkmatterDialog(
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         DismissButton(dismissText, onDismiss, Modifier.weight(1f))
-                        ConfirmButton(confirmText, onConfirm, confirmEnabled, confirmColor, Modifier.weight(1f))
+                        ConfirmButton(confirmText, onConfirm, confirmEnabled, confirmColor, Modifier.weight(confirmWeight))
+                    }
+                }
+                if (skipText != null) {
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(onClick = onSkip, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                        Text(text = skipText, color = FgMuted, fontSize = 13.sp)
                     }
                 }
             }

@@ -190,13 +190,18 @@ fn save_soon() {
     }
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        SAVE_PENDING.store(false, Ordering::Relaxed);
-        let _ = tokio::task::spawn_blocking(|| {
-            let snapshot = store().to_disk();
-            json_file::save_atomic(&file_path(), &snapshot, false)
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(save_pending).await;
     });
+}
+
+/// Writes what `save_soon` still holds back. When this returns, everything is on the disk.
+pub fn save_pending() {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if SAVE_PENDING.swap(false, Ordering::Relaxed) {
+        let snapshot = store().to_disk();
+        let _ = json_file::save_atomic(&file_path(), &snapshot, false);
+    }
 }
 
 pub fn set_enabled(on: bool) {

@@ -131,7 +131,8 @@ pub fn save_atomic<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result
     write_atomic(path, &json)
 }
 
-pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+/// Replace a file at once: it always has the whole old or the whole new content.
+pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> Result<(), String> {
     if is_unread(path) {
         return Err(format!("{} could not be read, so it was not replaced", file_name(path)));
     }
@@ -141,7 +142,7 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     // On the disk before it gets its name, or a power cut could leave an empty file under that name
     std::fs::File::create(&tmp)
-        .and_then(|mut file| file.write_all(text.as_bytes()).and_then(|_| file.sync_all()))
+        .and_then(|mut file| file.write_all(content.as_ref()).and_then(|_| file.sync_all()))
         .and_then(|_| {
             let mut waits = WRITE_WAITS_MS.iter();
             loop {

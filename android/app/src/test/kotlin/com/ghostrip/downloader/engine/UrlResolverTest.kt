@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.Reader
 
 class UrlResolverTest {
     @Test
@@ -219,5 +220,92 @@ class UrlResolverTest {
             "https://music.apple.com/pl/album/xyz/123",
             "https://youtube.com/playlist?list=abc",
         )) assertNull(url, UrlResolver.spotifyCollectionRef(url))
+    }
+
+    @Test
+    fun readsAPageOfALongSpotifyPlaylist() {
+        val page = UrlResolver.parseSpotifyPage(
+            """{"data":{"playlistV2":{"content":{"totalCount":10000,"items":[
+              {"itemV2":{"data":{"uri":"spotify:track:aaa","name":"Under Pressure","trackDuration":{"totalMilliseconds":248440},
+                "artists":{"items":[{"profile":{"name":"Queen"}},{"profile":{"name":"David Bowie"}}]}}}},
+              {"itemV2":{"data":{"uri":"spotify:episode:eee","name":"A podcast"}}},
+              {"itemV2":{"data":{"__typename":"NotFound"}}}]}}}}""",
+        )!!
+        assertEquals(10_000, page.totalCount)
+        assertEquals(3, page.rowCount)
+        assertEquals(
+            listOf(
+                SpotifyEntry("aaa", CatalogTrack("Queen, David Bowie - Under Pressure", "Queen, David Bowie", "Under Pressure", 248.44)),
+            ),
+            page.entries,
+        )
+        assertNull(UrlResolver.parseSpotifyPage("""{"errors":[{"message":"no"}]}"""))
+        assertNull(UrlResolver.parseSpotifyPage("<html>"))
+    }
+
+    @Test
+    fun findsWhatOpensTheRestOfASpotifyList() {
+        val list = UrlResolver.parseSpotifyEmbed(
+            """<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{
+              "settings":{"session":{"accessToken":"BQabc"}},
+              "data":{"entity":{"name":"Mix","trackList":[],"coverArt":{"sources":[{"url":"https://i.scdn.co/image/x"}]}}}}}}}</script>""",
+        )!!
+        assertEquals("BQabc", list.accessToken)
+        assertEquals("https://i.scdn.co/image/x", list.coverUrl)
+    }
+
+    @Test
+    fun knowsAYouTubePlaylist() {
+        assertEquals("PLabc_-1", UrlResolver.youtubePlaylistId("https://www.youtube.com/playlist?list=PLabc_-1&si=x"))
+        assertEquals("OLAK5", UrlResolver.youtubePlaylistId("https://music.youtube.com/playlist?si=x&list=OLAK5"))
+        // The song that was opened from a list, not all of the list
+        assertNull(UrlResolver.youtubePlaylistId("https://www.youtube.com/watch?v=abc&list=PLabc"))
+        assertNull(UrlResolver.youtubePlaylistId("https://youtu.be/abc?list=PLabc"))
+    }
+
+    @Test
+    fun readsTheSongsOfAYouTubePlaylist() {
+        val list = UrlResolver.parseYouTubeList(
+            """
+            WARNING: something
+            {"id": "one", "title": "Queen - Bohemian Rhapsody", "uploader": "Queen Official", "channel": null, "playlist_title": "Rock"}
+            {"id": "two", "title": "The Chain", "uploader": null, "channel": "Fleetwood Mac - Topic", "playlist_title": "Rock"}
+            {"id": "gone", "title": "[Deleted video]", "uploader": null, "channel": null, "playlist_title": "Rock"}
+            {"id": "one", "title": "Queen - Bohemian Rhapsody", "uploader": "Queen Official", "channel": null, "playlist_title": "Rock"}
+            """.trimIndent(),
+        )!!
+        assertEquals("Rock", list.name)
+        assertEquals(
+            listOf(
+                ListItem("youtube one", "Queen - Bohemian Rhapsody", url = "https://www.youtube.com/watch?v=one"),
+                ListItem("youtube two", "Fleetwood Mac - The Chain", url = "https://www.youtube.com/watch?v=two"),
+            ),
+            list.items,
+        )
+        assertNull(UrlResolver.parseYouTubeList(""))
+    }
+
+    @Test
+    fun knowsASetOfAnotherSite() {
+        assertTrue(UrlResolver.isTrackSet("https://soundcloud.com/a/sets/b"))
+        assertTrue(UrlResolver.isTrackSet("https://a.bandcamp.com/album/b"))
+        assertFalse(UrlResolver.isTrackSet("https://soundcloud.com/a/b"))
+    }
+
+    @Test
+    fun stopsReadingAnEndlessPage() {
+        var given = 0
+        val endless = object : Reader() {
+            override fun read(buffer: CharArray, offset: Int, length: Int): Int {
+                buffer.fill('a', offset, offset + length)
+                given += length
+                return length
+            }
+
+            override fun close() = Unit
+        }
+        assertEquals(20_000, UrlResolver.readUpTo(endless, 20_000).length)
+        assertEquals(20_000, given)
+        assertEquals("abc", UrlResolver.readUpTo("abc".reader(), 20_000))
     }
 }

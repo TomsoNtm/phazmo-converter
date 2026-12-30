@@ -7,7 +7,7 @@ use crate::downloader::metadata::{edit_tags, read_existing_tags, TagEdit};
 use crate::downloader::musical_key::MusicalKey;
 use crate::models::LibraryTrack;
 use crate::AppState;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,8 +72,8 @@ async fn analyze_list(
     let cancelled = || CANCELS.load(Ordering::Relaxed) != started;
     let total = paths.len();
     let mut report = AnalyzeReport::default();
-    let mut work = futures::stream::iter(paths)
-        .take_while(|_| futures::future::ready(!cancelled()))
+    let mut work = futures_util::stream::iter(paths)
+        .take_while(|_| std::future::ready(!cancelled()))
         .map(|path| async move {
             if skip_tagged {
                 let file = PathBuf::from(&path);

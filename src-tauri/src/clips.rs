@@ -1,6 +1,6 @@
 //! Short parts cut out of the track on the deck.
 
-use crate::downloader::analysis::{analyze_track_musical, TrackMusicalAnalysis};
+use crate::downloader::analysis::{analyze_part_musical, TrackMusicalAnalysis};
 use crate::downloader::ffmpeg::{detect_ffmpeg, process_audio};
 use crate::downloader::workfiles::{publish, work_path};
 use crate::file_edit::{free_path, Cut};
@@ -74,11 +74,8 @@ pub async fn analyze_clip_musical(
 ) -> Result<TrackMusicalAnalysis, String> {
     let src = deck_audio(track_id, local_source_path)?;
     let ff = detect_ffmpeg().await.path.ok_or_else(|| "FFmpeg not installed.".to_string())?;
-    let part = TempFile::in_temp_dir("clip", "wav").map_err(|e| e.to_string())?;
-    // The analysis itself looks at 90 seconds at most
-    let end = end_sec.min(start_sec + 90.0);
-    cut_wav(&src, part.path(), Cut { start: Some(start_sec), end: Some(end), total: end, ..Default::default() }).await?;
-    analyze_track_musical(&ff, part.path()).await
+    let start = start_sec.max(0.0);
+    analyze_part_musical(&ff, &src, Some(start), (end_sec - start).max(0.0)).await
 }
 
 #[cfg(test)]

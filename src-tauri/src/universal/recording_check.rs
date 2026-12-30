@@ -5,6 +5,7 @@ use crate::identify::raw_fingerprint;
 use crate::temp_files::TempFile;
 use crate::trace;
 use crate::universal::matches::SourceMatch;
+use crate::universal::read_body;
 use crate::universal::catalog::{self, Service, Song};
 use crate::universal::ytdlp::{extract_spotify_track_id, OTHER_PERFORMER};
 use reqwest::{Client, StatusCode};
@@ -108,8 +109,11 @@ fn get(http: &Client, url: &str) -> reqwest::RequestBuilder {
     http.get(url).header("User-Agent", "Mozilla/5.0").timeout(Duration::from_secs(5))
 }
 
+/// 30 seconds take up to about 1 MB.
+const MAX_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+
 async fn fingerprint_of(http: &Client, ffmpeg: &str, url: &str) -> Option<Vec<u32>> {
-    let sample = get(http, url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    let sample = read_body(get(http, url).send().await.ok()?.error_for_status().ok()?, MAX_SAMPLE_BYTES).await.ok()?;
     let ext = if url.contains(".m4a") { "m4a" } else { "mp3" };
     let file = TempFile::in_temp_dir("sample", ext).ok()?;
     tokio::fs::write(file.path(), &sample).await.ok()?;

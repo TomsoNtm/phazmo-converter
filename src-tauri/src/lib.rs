@@ -9,26 +9,33 @@ pub mod lan;
 pub mod library;
 pub mod library_export;
 pub mod local_media;
+pub mod lyrics_store;
 pub mod models;
 pub(crate) mod parallel;
+pub mod pictures;
+pub mod playlists;
 pub mod preview;
 pub mod recycle;
 pub mod report;
+pub mod smtc;
 pub mod soundcloud;
 pub mod storage;
 pub mod tag_journal;
 pub mod temp_files;
 pub mod tempo_key;
+#[cfg(target_os = "windows")]
+mod toast;
 pub mod trace;
 pub mod tracklist;
 pub mod universal;
+pub mod updater;
 pub mod usage;
 pub mod usb_export;
 
 use crate::downloader::control::QueueControl;
 use crate::downloader::engine::run_download_batch;
-use crate::downloader::ffmpeg::{background_ffmpeg, detect_ffmpeg, download_ffmpeg};
-use crate::downloader::metadata::{musical_tags, open_tagged};
+use crate::downloader::ffmpeg::{background_ffmpeg, clock_seconds, detect_ffmpeg, download_ffmpeg};
+use crate::downloader::metadata::{detect_mime_type, musical_tags, open_tagged, MAX_COVER_BYTES};
 use crate::downloader::musical_key;
 use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
@@ -40,7 +47,7 @@ use crate::soundcloud::api::SoundCloudClient;
 use crate::storage::config::{load_config, save_config};
 use crate::storage::dedup::DuplicateArchive;
 use crate::universal::daemon::WarmYtDlpDaemon;
-use crate::universal::ytdlp::{is_soundcloud_url, resolve_universal};
+use crate::universal::ytdlp::{hash_str_to_u64, is_soundcloud_url, resolve_universal};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,7 +124,7 @@ fn show_main_window(app: &AppHandle) {
 }
 
 /// Let the UI save its queue, then stop downloads and the Python worker before exiting.
-fn quit_app(app: AppHandle) {
+pub(crate) fn quit_app(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let _ = app.emit("app-quitting", ());
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -129,55 +136,14 @@ fn quit_app(app: AppHandle) {
             let archive = st.archive.read().await.clone();
             let _ = tokio::task::spawn_blocking(move || archive.save()).await;
         }
+        let beam = st.beam.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            universal::matches::save_pending();
+            beam.save_pending();
+        })
+        .await;
         st.daemon.shutdown().await;
         app.exit(0);
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn show_tray_background_notification() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
-
-    std::thread::spawn(|| {
-        // Persist bundled Phazmo icon once so Windows Toast header shows Phazmo's own mascot & name
-        let icon_path = dirs::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Phazmo")
-            .join("phazmo-toast-icon.png");
-        if let Some(parent) = icon_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if !icon_path.exists() {
-            let _ = std::fs::write(&icon_path, TRAY_ICON_PNG);
-        }
-        let icon_escaped = icon_path.to_string_lossy().replace('\'', "''");
-
-        let script = format!(
-            r#"
-try {{
-  $appId = 'com.phazmo.desktop'
-  $regPath = "HKCU:\Software\Classes\AppUserModelId\$appId"
-  if (-not (Test-Path $regPath)) {{ New-Item -Path $regPath -Force | Out-Null }}
-  Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'Phazmo' -Force
-  Set-ItemProperty -Path $regPath -Name 'IconUri' -Value '{icon}' -Force
-  Set-ItemProperty -Path $regPath -Name 'IconBackgroundColor' -Value '0' -Force
-
-  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-  $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>Running in the background</text><text>Minimized to the system tray. Right-click the tray icon to quit.</text></binding></visual></toast>')
-  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
-}} catch {{}}
-"#,
-            icon = icon_escaped
-        );
-        let _ = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
     });
 }
 
@@ -546,7 +512,7 @@ fn data_url(mime: &str, data: &[u8]) -> String {
     format!("data:{};base64,{}", mime, encode_base64(data))
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -621,9 +587,8 @@ fn read_local_tags(path: &std::path::Path) -> LocalTags {
 async fn ffmpeg_duration_ms(path: &std::path::Path) -> Option<u64> {
     let out = background_ffmpeg(&detect_ffmpeg().await.path?).arg("-i").arg(path).output().await.ok()?;
     let text = String::from_utf8_lossy(&out.stderr);
-    let found = regex::Regex::new(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)").ok()?.captures(&text)?;
-    let number = |i: usize| found[i].parse::<u64>().unwrap_or(0);
-    Some((number(1) * 3600 + number(2) * 60 + number(3)) * 1000 + number(4) * 10)
+    let seconds = text.lines().find_map(|line| clock_seconds(line.trim_start().strip_prefix("Duration:")?))?;
+    Some((seconds * 1000.0).round() as u64)
 }
 
 #[tauri::command]
@@ -667,12 +632,6 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
         _ => StreamCodec::Original,
     };
 
-    let mut id_hash: u64 = 14695981039346656037;
-    for b in p.to_string_lossy().as_bytes() {
-        id_hash ^= *b as u64;
-        id_hash = id_hash.wrapping_mul(1099511628211);
-    }
-
     let stream = StreamCandidate {
         kind: StreamKind::Original,
         protocol: StreamProtocol::Progressive,
@@ -684,7 +643,7 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
     };
 
     let track = TrackInfo {
-        id: id_hash,
+        id: hash_str_to_u64(&p.to_string_lossy()),
         title: title.clone(),
         raw_title: stem,
         artist: artist.clone(),
@@ -746,23 +705,16 @@ async fn read_local_image_data_url(path: String) -> Result<String, String> {
     if !IMAGE_EXTS.contains(&ext.as_str()) {
         return Err(format!("Unsupported image format (.{}).", ext));
     }
+    if meta.len() > MAX_COVER_BYTES as u64 {
+        return Err("Image is larger than 8 MB.".into());
+    }
     let bytes = tokio::fs::read(&p)
         .await
         .map_err(|e| format!("Failed to read image: {}", e))?;
     if bytes.is_empty() {
         return Err("Image file is empty.".into());
     }
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err("Image is larger than 8 MB.".into());
-    }
-    let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        "image/png"
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "image/jpeg"
-    };
-    Ok(data_url(mime, &bytes))
+    Ok(data_url(detect_mime_type(&bytes).as_str(), &bytes))
 }
 
 #[derive(serde::Serialize)]
@@ -794,8 +746,8 @@ async fn get_core_dependencies() -> CoreDepsInfo {
 #[tauri::command]
 async fn get_problem_report(state: State<'_, AppState>) -> Result<String, String> {
     let cfg = state.config.read().await.clone();
-    let (deps, windows) = tokio::join!(get_core_dependencies(), report::windows_version());
-    let versions = report::Versions { windows, ffmpeg: deps.ffmpeg_version, ytdlp: deps.ytdlp_version };
+    let deps = get_core_dependencies().await;
+    let versions = report::Versions { windows: report::windows_version(), ffmpeg: deps.ffmpeg_version, ytdlp: deps.ytdlp_version };
     tokio::task::spawn_blocking(move || report::collect(&cfg, &versions)).await.map_err(|e| e.to_string())
 }
 
@@ -829,14 +781,6 @@ async fn start_file_drag(window: tauri::WebviewWindow, path: String) -> Result<(
         })
         .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())?
-}
-
-/// Whether this is the portable `.exe`. Only a build with the `portable` feature says so; until the
-/// project defines that feature the answer is always no.
-#[tauri::command]
-#[allow(unexpected_cfgs)]
-fn is_portable_build() -> bool {
-    cfg!(feature = "portable")
 }
 
 #[tauri::command]
@@ -1086,14 +1030,8 @@ async fn open_folder(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let raw_win = canonical.to_string_lossy();
-        let win_arg = if let Some(unc) = raw_win.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{}", unc)
-        } else {
-            raw_win.strip_prefix(r"\\?\").unwrap_or(&raw_win).to_string()
-        };
         std::process::Command::new("explorer")
-            .arg(&win_arg)
+            .arg(recycle::plain_path(&canonical.to_string_lossy()))
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -1213,6 +1151,7 @@ pub fn run() {
             }
 
             build_tray(app)?;
+            smtc::start(app.handle());
 
             // Tell the UI why the queue waits (no internet, full disk) and when it goes on
             let handle = app.handle().clone();
@@ -1237,23 +1176,20 @@ pub fn run() {
                 tell_page_shown(window.app_handle(), !window.is_minimized().unwrap_or(false));
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.app_handle().state::<AppState>();
-                let minimize_to_tray = st
-                    .config
-                    .try_read()
-                    .map(|c| c.minimize_to_tray)
-                    .unwrap_or(true);
                 api.prevent_close();
                 let _ = window.hide();
                 tell_page_shown(window.app_handle(), false);
-                if minimize_to_tray {
-                    #[cfg(target_os = "windows")]
-                    if !st.tray_notified.swap(true, Ordering::Relaxed) {
-                        show_tray_background_notification();
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app.state::<AppState>();
+                    // Waits when the settings are being saved right now, so the last change counts
+                    if !st.config.read().await.minimize_to_tray {
+                        quit_app(app.clone());
+                    } else if !st.tray_notified.swap(true, Ordering::Relaxed) {
+                        #[cfg(target_os = "windows")]
+                        toast::show_running_in_background();
                     }
-                } else {
-                    quit_app(window.app_handle().clone());
-                }
+                });
             }
         })
         .manage(state)
@@ -1284,6 +1220,7 @@ pub fn run() {
             preview::load_audio_preview,
             preview::discard_preview_cache,
             library::list_library,
+            library::list_library_folders,
             read_local_audio,
             library::reveal_in_explorer,
             resolve_local_file,
@@ -1296,7 +1233,22 @@ pub fn run() {
             library::get_library_track,
             library::read_lyrics,
             library::fetch_lyrics,
-            library::move_lyrics_files,
+            playlists::list_local_playlists,
+            playlists::create_local_playlist,
+            playlists::rename_local_playlist,
+            playlists::delete_local_playlist,
+            playlists::set_local_playlist_picture,
+            pictures::save_playlist_cover,
+            pictures::get_library_picture,
+            pictures::set_folder_picture,
+            playlists::add_tracks_to_local_playlist,
+            playlists::remove_tracks_from_local_playlist,
+            playlists::add_collections_to_local_playlist,
+            playlists::remove_collection_from_local_playlist,
+            playlists::toggle_favorite_track,
+            smtc::smtc_set_metadata,
+            smtc::smtc_set_playback,
+            smtc::smtc_clear,
             file_edit::replace_library_audio,
             confirm_match,
             clear_matches,
@@ -1339,7 +1291,9 @@ pub fn run() {
             stage_dropped_local_file,
             library::find_local_file_in_library,
             check_app_update,
-            is_portable_build,
+            updater::is_portable_build,
+            updater::install_app_update,
+            updater::cancel_app_update,
             open_external_url,
             open_folder,
         ])

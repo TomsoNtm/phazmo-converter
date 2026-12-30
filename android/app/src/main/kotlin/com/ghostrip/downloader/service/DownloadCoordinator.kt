@@ -5,15 +5,21 @@ import android.net.Uri
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.data.LibraryTrackItem
+import com.ghostrip.downloader.data.LinkPreviews
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.DownloaderEngine
 import com.ghostrip.downloader.engine.EngineVersion
+import com.ghostrip.downloader.engine.LinkPreview
+import com.ghostrip.downloader.engine.UrlResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -56,7 +62,23 @@ data class DownloadJobUi(
     val isBeam: Boolean = false,
     /** The files picked from the list of the PC, see BeamFile.downloadPath; null means all of them. */
     val beamPaths: List<String>? = null,
+    val artist: String? = null,
+    val coverUrl: String? = null,
+    /** How many songs the list has; null for a single song. */
+    val total: Int? = null,
+    /** The song of a list that is worked on now. */
+    val current: String? = null,
+    /** Songs of the list that are not on YouTube. */
+    val notFoundIds: Set<String> = emptySet(),
+    /** Waits because the site refuses for now, which the user may cut short. */
+    val canSkipWait: Boolean = false,
 ) {
+    /** The title of the link; null while only its address is known. */
+    val name: String? get() = title.takeIf { it != url }
+
+    /** "Artist - Title" for places with a single line. */
+    val fullName: String? get() = name?.let { UrlResolver.displayTitle(artist.orEmpty(), it) }
+
     val isActive: Boolean get() = status == JobStatus.RUNNING || status == JobStatus.QUEUED
 
     /** Still going to run without the user doing anything. */
@@ -66,10 +88,29 @@ data class DownloadJobUi(
 /** Every job that would still run on its own, stopped so that the user can resume it. */
 internal fun List<DownloadJobUi>.pausePending(stage: String, detail: String): List<DownloadJobUi> = map {
     if (it.isPending) {
-        it.copy(status = JobStatus.PAUSED, stage = stage, detail = detail, progress = 0f, canRetry = true)
+        it.copy(status = JobStatus.PAUSED, stage = stage, detail = detail, progress = 0f, canRetry = true, current = null, canSkipWait = false)
     } else {
         it
     }
+}
+
+internal fun DownloadJobUi.with(preview: LinkPreview) =
+    copy(title = preview.title, artist = preview.artist, coverUrl = preview.coverUrl, total = total ?: preview.songCount)
+
+/** The way the queue is read: what runs, what is next, what waits for the user, and the finished jobs at the end. */
+internal fun List<DownloadJobUi>.inQueueOrder(): List<DownloadJobUi> {
+    val groups = groupBy {
+        when (it.status) {
+            JobStatus.RUNNING, JobStatus.WAITING_NETWORK -> 0
+            JobStatus.QUEUED -> 1
+            JobStatus.PAUSED -> 2
+            JobStatus.ERROR -> 3
+            JobStatus.DONE, JobStatus.CANCELLED -> 4
+        }
+    }
+    // The list itself holds the newest job first, but the oldest one is the next to run
+    return groups[0].orEmpty() + groups[1].orEmpty().asReversed() + groups[2].orEmpty().asReversed() +
+        groups[3].orEmpty() + groups[4].orEmpty()
 }
 
 /** The paused jobs in the order in which they were added; the list itself holds the newest first. */
@@ -102,6 +143,10 @@ object DownloadCoordinator {
 
     private val _jobs = MutableStateFlow<List<DownloadJobUi>>(emptyList())
     val jobs: StateFlow<List<DownloadJobUi>> = _jobs.asStateFlow()
+
+    /** Ids of the jobs that should not wait any longer. */
+    private val _skippedWaits = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val skippedWaits: SharedFlow<String> = _skippedWaits.asSharedFlow()
 
     private var unfinishedJobsRestored = false
 
@@ -206,10 +251,27 @@ object DownloadCoordinator {
         val stage = context.getString(R.string.stage_paused)
         val known = jobId?.let(::findJob)
         if (known?.isPending == true) return
-        val job = known?.copy(status = JobStatus.PAUSED, stage = stage, detail = reason, progress = 0f, canRetry = true)
+        val job = known?.copy(status = JobStatus.PAUSED, stage = stage, detail = reason, progress = 0f, canRetry = true, current = null)
             ?: UnfinishedJob(UUID.randomUUID().toString(), url, url, format, emptyList(), BeamClient.parseAddress(url) != null, beamPaths)
                 .toPausedJob(stage, reason)
         if (known != null) updateJob(known.id) { job } else addJob(job)
+        loadPreview(job)
+    }
+
+    /** Puts a title and a cover in the place of the address, as soon as the site has told them. */
+    fun loadPreview(job: DownloadJobUi) {
+        if (job.isBeam || job.name != null) return
+        LinkPreviews.cached(job.url)?.let { preview ->
+            updateJob(job.id) { it.with(preview) }
+            return
+        }
+        scope.launch {
+            LinkPreviews.load(job.url)?.let { preview -> updateJob(job.id) { it.with(preview) } }
+        }
+    }
+
+    fun skipWait(jobId: String) {
+        _skippedWaits.tryEmit(jobId)
     }
 
     fun updateJob(jobId: String, transform: (DownloadJobUi) -> DownloadJobUi) {
@@ -225,8 +287,13 @@ object DownloadCoordinator {
         _jobs.update { it.pausePending(stage, detail) }
     }
 
+    /** Paused jobs stay: half of a long list may still have to be downloaded. */
     fun clearFinishedJobs() {
-        _jobs.update { list -> list.filter { it.isPending } }
+        _jobs.update { list -> list.filter { it.isPending || it.status == JobStatus.PAUSED } }
+    }
+
+    fun removeJob(jobId: String) {
+        _jobs.update { list -> list.filter { it.id != jobId || it.isPending } }
     }
 
     fun findJob(jobId: String): DownloadJobUi? = _jobs.value.firstOrNull { it.id == jobId }

@@ -1,5 +1,7 @@
 use crate::lan;
 use crate::local_media::{parse_range, ByteRange};
+use crate::lyrics_store::LyricsStore;
+use crate::report;
 use crate::storage::{config::app_config_dir, json_file};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -95,12 +97,13 @@ struct SentHistory {
     path: PathBuf,
     keys: StdMutex<BTreeSet<String>>,
     writing: StdMutex<()>,
+    is_unsaved: AtomicBool,
 }
 
 impl SentHistory {
     fn load(path: PathBuf) -> Self {
         let keys = json_file::load_json(&path).value().unwrap_or_default();
-        Self { path, keys: StdMutex::new(keys), writing: StdMutex::new(()) }
+        Self { path, keys: StdMutex::new(keys), writing: StdMutex::new(()), is_unsaved: AtomicBool::new(false) }
     }
 
     fn contains(&self, key: &str) -> bool {
@@ -118,14 +121,20 @@ impl SentHistory {
         if !added {
             return;
         }
+        self.is_unsaved.store(true, Ordering::Release);
         let history = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _writing = lock(&history.writing);
-            // Taken only now, so the last one to write has everything
-            let keys = lock(&history.keys).clone();
+        tokio::task::spawn_blocking(move || history.save_pending());
+    }
+
+    /// Returns when everything recorded so far is on the disk.
+    fn save_pending(&self) {
+        let _writing = lock(&self.writing);
+        // Taken only now, so the last one to write has everything
+        if self.is_unsaved.swap(false, Ordering::AcqRel) {
+            let keys = lock(&self.keys).clone();
             // When it cannot be saved, the tracks only count as new again after a restart
-            let _ = json_file::save_atomic(&history.path, &keys, false);
-        });
+            let _ = json_file::save_atomic(&self.path, &keys, false);
+        }
     }
 }
 
@@ -140,6 +149,7 @@ struct Session {
     progress: StdMutex<Vec<Progress>>,
     shutdown: watch::Sender<bool>,
     history: Arc<SentHistory>,
+    lyrics: LyricsStore,
     /// `None` when nothing on the PC takes links.
     receiver: Option<LinkReceiver>,
 }
@@ -222,6 +232,14 @@ impl BeamServerState {
         }));
     }
 
+    /// Before the app closes: finish writing which tracks were sent.
+    pub fn save_pending(&self) {
+        let history = lock(&self.history).clone();
+        if let Some(history) = history {
+            history.save_pending();
+        }
+    }
+
     pub async fn stop(&self) {
         self.replace(None).await;
     }
@@ -253,7 +271,7 @@ impl BeamServerState {
             return Err("No Wi-Fi network found. Connect this PC to Wi-Fi or a network cable and try again.".into());
         }
         let receiver = lock(&self.receiver).clone();
-        let (port, session) = serve(files, history, receiver).await?;
+        let (port, session) = serve(files, history, LyricsStore::app(), receiver).await?;
         let addresses = adapters
             .iter()
             .map(|a| {
@@ -298,6 +316,7 @@ fn qr_svg(url: &str) -> String {
 async fn serve(
     files: Vec<BeamFile>,
     history: Arc<SentHistory>,
+    lyrics: LyricsStore,
     receiver: Option<LinkReceiver>,
 ) -> Result<(u16, Arc<Session>), String> {
     let listener = TcpListener::bind("0.0.0.0:0")
@@ -312,6 +331,7 @@ async fn serve(
         progress: StdMutex::new(vec![Progress::default(); files.len()]),
         shutdown: tx,
         history,
+        lyrics,
         receiver,
         files,
     });
@@ -541,6 +561,13 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
     session.connected.store(true, Ordering::Relaxed);
 
     if request.path == "/api/manifest" {
+        let reader = session.clone();
+        let has_lyrics = tokio::task::spawn_blocking(move || {
+            let songs: Vec<&Path> = reader.files.iter().map(|f| f.path.as_path()).collect();
+            reader.lyrics.which_have(&songs)
+        })
+        .await
+        .unwrap_or_default();
         let items: Vec<serde_json::Value> = session
             .files
             .iter()
@@ -551,6 +578,8 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
                     "filename": f.filename,
                     "sizeBytes": f.size_bytes,
                     "downloadPath": format!("/file/{}?token={}", i, session.pin),
+                    // The text is at /lyrics/{id}
+                    "hasLyrics": has_lyrics.get(i).copied().unwrap_or(false),
                 })
             })
             .collect();
@@ -575,6 +604,17 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
             }
         }
         return respond(&mut stream, &request, "404 Not Found", TEXT, "", "File not found").await;
+    }
+
+    if let Some(id) = request.path.strip_prefix("/lyrics/") {
+        let reader = session.clone();
+        let idx = id.parse::<usize>().ok().filter(|i| *i < session.files.len());
+        let text = match idx {
+            Some(idx) => tokio::task::spawn_blocking(move || reader.lyrics.read(&reader.files[idx].path)).await.ok().flatten(),
+            None => None,
+        };
+        let (status, body) = text.as_deref().map_or(("404 Not Found", "No lyrics"), |text| ("200 OK", text));
+        return respond(&mut stream, &request, status, TEXT, "", body).await;
     }
 
     if request.path == "/all.zip" {
@@ -662,40 +702,10 @@ struct ZipEntry {
     modified: (u16, u16),
 }
 
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            bit += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
-/// Starts with `u32::MAX`; the checksum is the inverse of the last value.
-fn crc_add(crc: u32, bytes: &[u8]) -> u32 {
-    bytes.iter().fold(crc, |c, b| CRC_TABLE[((c ^ *b as u32) & 0xFF) as usize] ^ (c >> 8))
-}
-
 /// UTC, as far as the format goes: it starts in 1980.
 fn dos_time(time: SystemTime) -> (u16, u16) {
     let secs = time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    // Days since 1970 to a calendar date (Howard Hinnant, "civil_from_days")
-    let z = (secs / 86_400) as i64 + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = report::civil_date((secs / 86_400) as i64);
     if !(1980..=2107).contains(&year) {
         return (0, 0x21);
     }
@@ -826,7 +836,7 @@ fn zip_end(count: usize, directory_start: u64, directory_size: u64) -> Vec<u8> {
 async fn pass_file(path: &Path, size: u64, mut stream: Option<&mut TcpStream>) -> std::io::Result<u32> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut buffer = vec![0u8; 64 * 1024];
-    let mut crc = u32::MAX;
+    let mut crc = crc32fast::Hasher::new();
     let mut left = size;
     while left > 0 {
         let want = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -834,13 +844,13 @@ async fn pass_file(path: &Path, size: u64, mut stream: Option<&mut TcpStream>) -
         if n == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-        crc = crc_add(crc, &buffer[..n]);
+        crc.update(&buffer[..n]);
         if let Some(stream) = stream.as_deref_mut() {
             write_all(stream, &buffer[..n]).await?;
         }
         left -= n as u64;
     }
-    Ok(!crc)
+    Ok(crc.finalize())
 }
 
 /// Every file of the session in one download, or with `only_new=1` those no phone has yet.
@@ -996,7 +1006,7 @@ mod tests {
             let received = Arc::new(StdMutex::new(Vec::new()));
             let links = received.clone();
             let receiver: LinkReceiver = Arc::new(move |url| lock(&links).push(url));
-            let (port, session) = serve(files, history(dir.path()), Some(receiver)).await.unwrap();
+            let (port, session) = serve(files, history(dir.path()), store(dir.path()), Some(receiver)).await.unwrap();
             Self { base: format!("http://127.0.0.1:{port}"), session, received, dir }
         }
 
@@ -1036,6 +1046,10 @@ mod tests {
 
     fn history(dir: &Path) -> Arc<SentHistory> {
         Arc::new(SentHistory::load(dir.join("beam_sent.json")))
+    }
+
+    fn store(dir: &Path) -> LyricsStore {
+        LyricsStore::in_data_dir(&dir.join("data"))
     }
 
     fn content(size: usize) -> Vec<u8> {
@@ -1117,6 +1131,41 @@ mod tests {
         assert_eq!((manifest["count"].as_u64(), manifest["files"][0]["filename"].as_str()), (Some(2), Some(NAME)));
         assert_eq!(manifest["files"][0]["downloadPath"].as_str(), Some(beam.file(0).as_str()));
         assert_eq!(beam.get(&format!("/file/9?token={}", beam.session.pin), &[]).await.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn lyrics_go_with_their_songs() {
+        let dir = tempfile::tempdir().unwrap();
+        let songs = ["kept.mp3", "old.mp3", "none.mp3"].map(|name| dir.path().join(name));
+        for song in &songs {
+            std::fs::write(song, b"audio").unwrap();
+        }
+        let words = "[00:01.00]<00:01.00>Zażó<00:01.50>łć <00:02.00>go";
+        store(dir.path()).save(&songs[0], words).unwrap();
+        std::fs::write(dir.path().join("old.lrc"), "\u{feff}[00:01.00]Hej\r\n").unwrap();
+        let files = songs.iter().map(|song| BeamFile::new(song.to_string_lossy().into_owned()).unwrap()).collect();
+        let (port, session) = serve(files, history(dir.path()), store(dir.path()), None).await.unwrap();
+        let get = |path: String| Client::new().get(format!("http://127.0.0.1:{port}{path}")).send();
+        let pin = &session.pin;
+
+        let manifest = get(format!("/api/manifest?token={pin}")).await.unwrap().text().await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!([0, 1, 2].map(|i| manifest["files"][i]["hasLyrics"].as_bool()), [Some(true), Some(true), Some(false)]);
+
+        let kept = get(format!("/lyrics/0?token={pin}")).await.unwrap();
+        assert_eq!((kept.status().as_u16(), header(&kept, "content-type").as_str()), (200, TEXT));
+        assert_eq!(kept.text().await.unwrap(), words);
+        assert_eq!(get(format!("/lyrics/1?token={pin}")).await.unwrap().text().await.unwrap(), "[00:01.00]Hej");
+        for missing in ["2", "9", "x", ""] {
+            assert_eq!(get(format!("/lyrics/{missing}?token={pin}")).await.unwrap().status(), 404, "{missing}");
+        }
+        assert_eq!(session.status().sent, 0, "lyrics are not a song");
+
+        for denied in ["/lyrics/0", "/lyrics/0?token=000000"] {
+            let answer = get(denied.into()).await.unwrap();
+            assert_eq!(answer.status(), 403);
+            assert!(!answer.text().await.unwrap().contains("go"));
+        }
     }
 
     #[tokio::test]
@@ -1207,7 +1256,7 @@ mod tests {
         let mut taken = HashSet::new();
         let names = ["a.mp3", "A.mp3", "a.mp3", "b"].map(|n| unique_name(n, &mut taken));
         assert_eq!(names, ["a.mp3", "A (2).mp3", "a (3).mp3", "b"]);
-        assert_eq!(!crc_add(u32::MAX, b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32fast::hash(b"123456789"), 0xCBF4_3926);
         // 2026-12-29 13:45:30 UTC
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_551_930);
         assert_eq!(dos_time(time), ((13 << 11) | (45 << 5) | 15, (46 << 9) | (12 << 5) | 29));
@@ -1235,7 +1284,7 @@ mod tests {
         let file = BeamFile { filename: "set.wav".into(), path, size_bytes: size, key: "set".into() };
 
         for url in ["file/0", "all.zip"] {
-            let (port, session) = serve(vec![file.clone()], history(dir.path()), None).await.unwrap();
+            let (port, session) = serve(vec![file.clone()], history(dir.path()), store(dir.path()), None).await.unwrap();
             let state = BeamServerState::default();
             state.replace(Some(session.clone())).await;
             let url = format!("http://127.0.0.1:{port}/{url}?token={}", session.pin);
@@ -1310,7 +1359,7 @@ mod tests {
         let mut files = beam.session.files.clone();
         std::fs::write(&files[1].path, b"changed").unwrap();
         files[1] = BeamFile::new(files[1].path.to_string_lossy().into_owned()).unwrap();
-        let (_, next) = serve(files, history(beam.dir.path()), None).await.unwrap();
+        let (_, next) = serve(files, history(beam.dir.path()), store(beam.dir.path()), None).await.unwrap();
         assert_eq!((next.is_new(0), next.is_new(1)), (false, true));
     }
 
@@ -1377,7 +1426,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_window_no_link_is_offered() {
         let beam = Beam::new().await;
-        let (port, session) = serve(beam.session.files.clone(), history(beam.dir.path()), None).await.unwrap();
+        let (port, session) = serve(beam.session.files.clone(), history(beam.dir.path()), store(beam.dir.path()), None).await.unwrap();
         let base = format!("http://127.0.0.1:{port}");
         let list = Client::new().get(format!("{base}/?token={}", session.pin)).send().await.unwrap();
         assert!(!list.text().await.unwrap().contains("/api/beam-in"));

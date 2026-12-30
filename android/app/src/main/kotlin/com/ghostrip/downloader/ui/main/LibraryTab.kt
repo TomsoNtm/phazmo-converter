@@ -4,7 +4,10 @@ import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,22 +35,28 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -55,6 +64,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -76,7 +87,6 @@ import com.ghostrip.downloader.ui.Panel
 import com.ghostrip.downloader.ui.Pause
 import com.ghostrip.downloader.ui.PlayArrow
 import com.ghostrip.downloader.ui.pressScale
-import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.AccentOrangeSoft
 import com.ghostrip.downloader.ui.theme.BorderHighlight
@@ -89,6 +99,7 @@ import com.ghostrip.downloader.ui.theme.FgNormal
 import com.ghostrip.downloader.ui.theme.Inter
 import com.ghostrip.downloader.ui.theme.JetBrainsMono
 import com.ghostrip.downloader.ui.theme.RecessedDark
+import kotlin.math.sin
 
 @Composable
 internal fun LibraryTab(tracks: List<LibraryTrackItem>, folderLabel: String, viewModel: MainScreenViewModel) {
@@ -176,15 +187,21 @@ internal fun LibraryTab(tracks: List<LibraryTrackItem>, folderLabel: String, vie
     }
 }
 
-/** The tags of the whole library are read only when somebody searches; until then the file names have to do. */
+/**
+ * Files whose tags the media index of Android does not know are opened only when somebody searches; until then their
+ * names have to do. What was read stays for the next search.
+ */
 @Composable
 private fun searchTracks(tracks: List<LibraryTrackItem>, query: String): List<LibraryTrackItem> {
-    if (query.isEmpty()) return tracks
     val context = LocalContext.current
-    val infos by produceState(emptyMap<String, TrackInfo>(), tracks) {
-        value = tracks.associate { it.id to TrackTags.info(context, it.uri, it.sizeBytes, it.displayName) }
+    val isSearching = query.isNotEmpty()
+    val read by produceState(emptyMap<String, TrackInfo>(), tracks, isSearching) {
+        if (!isSearching) return@produceState
+        value = tracks.filter { it.indexed == null }
+            .associate { it.id to TrackTags.info(context, it.uri, it.sizeBytes, it.displayName) }
     }
-    return remember(tracks, query, infos) { tracks.filter { matchesSearch(query, infos[it.id], it.displayName) } }
+    if (!isSearching) return tracks
+    return remember(tracks, query, read) { tracks.filter { matchesSearch(query, it.indexed ?: read[it.id], it.displayName) } }
 }
 
 @Composable
@@ -245,7 +262,6 @@ internal fun LibraryTrackCard(
     val player = viewModel.player
     val info = rememberTrackInfo(track.uri, track.sizeBytes, track.displayName)
     val isCurrent = player.current?.uri == track.uri
-    val isPlaying = isCurrent && player.isPlaying
     val onClick = { if (isCurrent) player.togglePlaying() else viewModel.play(track, list) }
 
     Panel(modifier = modifier, borderColor = if (isCurrent) AccentOrange else BorderSubtle) {
@@ -278,25 +294,74 @@ internal fun LibraryTrackCard(
                     maxLines = 1,
                 )
             }
-            PlayPauseButton(isPlaying, onClick)
+            PlayPauseButton(isCurrent, player.isPlaying, onClick)
             TrackMenu(track, info, viewModel)
         }
     }
 }
 
-/** The Play tile of a card, lit while its track plays. */
+/** The Play tile of a card. The current track has an equalizer there: the bar above the tabs already shows a big Pause. */
 @Composable
-internal fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
-    PlayTile(
-        isPlaying = isPlaying,
-        onClick = onClick,
-        touchSize = 44.dp,
-        size = 36.dp,
-        corner = 10.dp,
-        iconSize = 20.dp,
-        background = if (isPlaying) AccentOrange else AccentOrangeSoft,
-        tint = if (isPlaying) AccentOnOrange else AccentOrange,
-    )
+internal fun PlayPauseButton(isCurrent: Boolean, isPlaying: Boolean, onClick: () -> Unit) {
+    Tile(onClick, touchSize = 44.dp, size = 36.dp, corner = 10.dp, background = AccentOrangeSoft) {
+        if (isCurrent) {
+            MiniEqualizer(isPlaying)
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = stringResource(R.string.cd_play),
+                tint = AccentOrange,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/** Three bars that move while the music plays and rest low while it is paused. */
+@Composable
+internal fun MiniEqualizer(isPlaying: Boolean, color: Color = AccentOrange) {
+    val description = stringResource(if (isPlaying) R.string.cd_pause else R.string.cd_play)
+    val level = animateFloatAsState(if (isPlaying) 1f else 0f, tween(EQ_SETTLE_MS), label = "eqLevel")
+    // Read only while drawing. Stays where it was on pause, so the bars never jump
+    var seconds by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(isPlaying) {
+        // The user turned the animations of the system off
+        if (!isPlaying || coroutineContext[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+        var last = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { now ->
+                seconds += (now - last) / 1_000_000_000f
+                last = now
+            }
+        }
+    }
+    Canvas(
+        Modifier
+            .size(width = 16.dp, height = 16.dp)
+            .semantics { contentDescription = description },
+    ) {
+        val bar = size.width / 4f
+        val gap = bar / 2f
+        for (i in 0 until EQ_BARS) {
+            val height = size.height * equalizerBar(i, seconds, level.value)
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(i * (bar + gap), size.height - height),
+                size = Size(bar, height),
+                cornerRadius = CornerRadius(bar / 2f),
+            )
+        }
+    }
+}
+
+private const val EQ_BARS = 3
+private const val EQ_SETTLE_MS = 260
+
+/** Height of a bar from 0 to 1. Each one mixes two waves of its own, so they do not move together; [level] is 0 on pause. */
+internal fun equalizerBar(bar: Int, seconds: Float, level: Float): Float {
+    val rest = if (bar == 1) 0.5f else 0.32f
+    val wave = 0.5f + 0.3f * sin(seconds * (6.1f + bar * 1.7f) + bar * 2.1f) + 0.2f * sin(seconds * (10.3f - bar * 1.3f) + bar)
+    return rest + (0.25f + 0.75f * wave - rest) * level
 }
 
 /** Play or Pause on a tile with the shape of the logo. */
@@ -311,6 +376,18 @@ internal fun PlayTile(
     background: Color,
     tint: Color,
 ) {
+    Tile(onClick, touchSize, size, corner, background) {
+        Icon(
+            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+            contentDescription = stringResource(if (isPlaying) R.string.cd_pause else R.string.cd_play),
+            tint = tint,
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
+private fun Tile(onClick: () -> Unit, touchSize: Dp, size: Dp, corner: Dp, background: Color, content: @Composable () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     IconButton(onClick = onClick, interactionSource = interactionSource, modifier = Modifier.size(touchSize)) {
         Box(
@@ -320,14 +397,7 @@ internal fun PlayTile(
                 .clip(RoundedCornerShape(corner))
                 .background(background),
             contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = stringResource(if (isPlaying) R.string.cd_pause else R.string.cd_play),
-                tint = tint,
-                modifier = Modifier.size(iconSize),
-            )
-        }
+        ) { content() }
     }
 }
 
@@ -355,10 +425,6 @@ private fun TrackMenu(track: LibraryTrackItem, info: TrackInfo, viewModel: MainS
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.dp, BorderHighlight),
         ) {
-            MenuItem(stringResource(R.string.track_share), Icons.Rounded.Share, FgNormal) {
-                isOpen = false
-                viewModel.share(track.uri, track.mimeType)
-            }
             MenuItem(stringResource(R.string.track_open_with), Icons.Rounded.MusicNote, FgNormal) {
                 isOpen = false
                 viewModel.openInOtherApp(track.uri, track.mimeType)

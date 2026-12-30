@@ -1,144 +1,318 @@
-/** Lyrics panel over the bottom player: shows the `.lrc` file next to the playing song. */
+/** Lyrics of the playing song: the panel of the Library, and the list that the listening mode shows too. */
 import { invoke } from "@tauri-apps/api/core";
 import { $ } from "./dom";
 import { friendlyError } from "./errors";
-import { lineAt, parseLrc, type LyricLine } from "./lrc";
+import { lineSoonAt, parseLrc, wordProgress, type LrcWord, type LyricLine } from "./lrc";
 import type { LibraryTrack } from "./types";
 
-interface LyricsHost {
+export interface LyricsHost {
   track(): LibraryTrack | null;
   positionSec(): number;
+  isPlaying(): boolean;
   seek(sec: number): void;
 }
-let host: LyricsHost;
-
-const panel = $<HTMLElement>("lyrics-panel");
-const sub = $<HTMLDivElement>("lyrics-sub");
-const list = $<HTMLDivElement>("lyrics-lines");
-const btnToggle = $<HTMLButtonElement>("btn-mini-lyrics");
 
 /** The line stands out a moment before it is sung. */
 const LEAD_SEC = 0.2;
-/** After scrolling by hand the panel waits this long before it follows the song again. */
+/** After scrolling by hand the list waits this long before it follows the song again. */
 const READ_MS = 4000;
+/** The same in the listening mode, which then goes back to the sung line by itself. */
+const BROWSE_MS = 3500;
+const GLIDE_MS = 520;
 
-let shownPath: string | null = null;
-let loadSeq = 0;
-let lines: LyricLine[] = [];
-let lineEls: HTMLElement[] = [];
-let active = -1;
-let scrolledAt = -Infinity;
+interface WordView {
+  word: LrcWord;
+  el: HTMLElement;
+  /** What the element shows now, from 0 to 1. */
+  progress: number;
+}
+
+/** Lines of one song in a scrolling element. */
+export class LyricsList {
+  private shownPath: string | null = null;
+  private loadSeq = 0;
+  private lines: LyricLine[] = [];
+  private lineEls: HTMLElement[] = [];
+  /** Words by line; empty when only the lines have times. */
+  private words: WordView[][] = [];
+  private active = -1;
+  private scrolledAt = -Infinity;
+
+  private browseTimer: number | undefined;
+  private glideFrame = 0;
+  private wordFrame: number | null = null;
+
+  constructor(private readonly list: HTMLElement, private readonly host: LyricsHost, private readonly isListeningMode = false) {
+    for (const type of ["wheel", "pointerdown"]) {
+      list.addEventListener(type, () => { this.scrolledAt = performance.now(); }, { passive: true });
+    }
+    if (isListeningMode) list.addEventListener("wheel", () => this.browse(), { passive: true });
+  }
+
+  /** While the list is scrolled by hand all its lines are sharp. */
+  private browse() {
+    cancelAnimationFrame(this.glideFrame);
+    clearTimeout(this.browseTimer);
+    this.list.classList.add("is-browsing");
+    this.browseTimer = setTimeout(() => {
+      this.follow();
+      this.center("smooth");
+    }, BROWSE_MS);
+  }
+
+  /** Ends the scrolling by hand. */
+  private follow() {
+    clearTimeout(this.browseTimer);
+    this.list.classList.remove("is-browsing");
+    this.scrolledAt = -Infinity;
+  }
+
+  /** Shows the playing song. Does nothing when it is already here, unless `isForced`. */
+  async show(isForced = false) {
+    const track = this.host.track();
+    if (!track || (!isForced && track.path === this.shownPath)) return;
+    const seq = ++this.loadSeq;
+    this.shownPath = track.path;
+    this.showMessage("Loading…");
+    const text = await invoke<string | null>("read_lyrics", { path: track.path }).catch(() => null);
+    if (seq !== this.loadSeq) return;
+    if (text) this.showText(text);
+    else this.showMessage("No lyrics saved for this song.", { label: "Find Lyrics Online", run: () => this.find(track) });
+  }
+
+  /** The next `show` reads the lyrics again. */
+  forget() {
+    this.loadSeq++;
+    this.shownPath = null;
+  }
+
+  private async find(track: LibraryTrack) {
+    const seq = ++this.loadSeq;
+    this.showMessage("Searching lrclib.net…");
+    try {
+      const { path, artist, title, durationSec } = track;
+      const text = await invoke<string>("fetch_lyrics", { path, artist, title, durationSec });
+      if (seq === this.loadSeq) this.showText(text);
+    } catch (err) {
+      if (seq === this.loadSeq) this.showMessage(friendlyError(err).text, { label: "Try Again", run: () => this.find(this.host.track() ?? track) });
+    }
+  }
+
+  private showMessage(text: string, button?: { label: string; run: () => void }) {
+    const el = document.createElement("div");
+    el.className = "lib-empty";
+    el.textContent = text;
+    if (button) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-sec btn-xs";
+      btn.textContent = button.label;
+      btn.addEventListener("click", button.run);
+      el.appendChild(btn);
+    }
+    this.lines = [];
+    this.lineEls = [];
+    this.words = [];
+    this.follow();
+    this.list.classList.remove("is-plain");
+    this.list.classList.add("is-message");
+    this.list.replaceChildren(el);
+  }
+
+  private showText(text: string) {
+    const { lines: found, hasWordSync } = parseLrc(text);
+    if (!found.some((l) => l.text)) return this.showMessage("The lyrics file of this song is empty.");
+    this.lines = found;
+    this.active = -1;
+    this.follow();
+    this.words = [];
+    this.lineEls = found.map((line, i) => {
+      const { sec } = line;
+      const el = document.createElement(sec === null ? "p" : "button");
+      el.className = "lyrics-line";
+      if (hasWordSync) this.words[i] = [];
+      if (line.words) this.addWords(el, line.words, this.words[i]);
+      else el.textContent = line.text || "♪";
+      if (el instanceof HTMLButtonElement && sec !== null) {
+        el.type = "button";
+        el.addEventListener("click", (e) => {
+          const wordEl = (e.target as Element).closest<HTMLElement>(".lrc-word");
+          const to = wordEl ? Number(wordEl.dataset.time) : sec;
+          this.follow();
+          this.host.seek(to);
+          this.sync(to);
+          this.center("smooth");
+        });
+      }
+      return el;
+    });
+    this.list.classList.remove("is-message");
+    this.list.replaceChildren(...this.lineEls);
+    this.list.classList.toggle("is-plain", found[0].sec === null);
+    cancelAnimationFrame(this.glideFrame);
+    this.list.scrollTop = 0;
+    this.sync(this.host.positionSec());
+    if (this.isListeningMode) this.center(); // opened in the middle of a song: no ride through all the lines
+  }
+
+  private addWords(line: HTMLElement, words: LrcWord[], views: WordView[]) {
+    for (const word of words) {
+      const el = document.createElement("span");
+      el.className = "lrc-word";
+      el.dataset.time = String(word.time);
+      el.textContent = word.text.trimEnd();
+      line.append(el, word.text.slice(el.textContent.length));
+      views.push({ word, el, progress: 0 });
+    }
+  }
+
+  /** Follows the player. Called a few times a second; the words then move by themselves. */
+  sync(sec: number) {
+    this.syncLine(sec);
+    this.paintWords(sec);
+    this.runWords();
+  }
+
+  /** Fills the words of the sung line. */
+  private paintWords(sec: number) {
+    for (const view of this.words[this.active] ?? []) {
+      const progress = wordProgress(view.word, sec);
+      view.el.classList.toggle("is-now", sec >= view.word.time && progress < 1);
+      if (progress === view.progress) continue;
+      view.progress = progress;
+      view.el.style.setProperty("--wp", `${(progress * 100).toFixed(2)}%`);
+      view.el.classList.toggle("is-sung", progress === 1);
+    }
+  }
+
+  /** Every frame, but only while a song with timed words plays and the list can be seen. */
+  private runWords() {
+    if (this.wordFrame !== null || !this.canRunWords()) return;
+    const step = () => {
+      this.wordFrame = null;
+      if (!this.canRunWords()) return;
+      const sec = this.host.positionSec();
+      this.syncLine(sec);
+      this.paintWords(sec);
+      this.wordFrame = requestAnimationFrame(step);
+    };
+    this.wordFrame = requestAnimationFrame(step);
+  }
+
+  /** The panel of the Library is inert while the listening mode covers it. */
+  private canRunWords() {
+    return this.words.length > 0 && this.host.isPlaying() && this.list.checkVisibility() && !this.list.closest("[inert]");
+  }
+
+  /** The list was closed. */
+  stop() {
+    if (this.wordFrame !== null) cancelAnimationFrame(this.wordFrame);
+    this.wordFrame = null;
+  }
+
+  private syncLine(sec: number) {
+    if (this.lines.length === 0 || this.lines[0].sec === null) return;
+    const now = lineSoonAt(this.lines, sec, LEAD_SEC);
+    if (now === this.active) return;
+    const was = this.active;
+    this.lineEls[was]?.classList.remove("active");
+    this.active = now;
+    this.lineEls[now]?.classList.add("active");
+    // Only the lines between the old and the new one change their side
+    for (let i = Math.max(0, Math.min(was, now)); i < Math.max(was, now); i++) this.lineEls[i].classList.toggle("is-past", i < now);
+    if (performance.now() - this.scrolledAt >= (this.isListeningMode ? BROWSE_MS : READ_MS)) this.center("smooth");
+  }
+
+  /** Brings the sung line to its place, for example after the size of the text has changed: the middle, or `--lyrics-anchor` of the height. */
+  center(behavior: ScrollBehavior = "instant") {
+    if (this.lines[0]?.sec === null) return; // read by hand
+    const el = this.lineEls[this.active];
+    const anchor = parseFloat(getComputedStyle(this.list).getPropertyValue("--lyrics-anchor")) || 0.5;
+    const top = el ? el.offsetTop + el.offsetHeight / 2 - this.list.clientHeight * anchor : 0;
+    cancelAnimationFrame(this.glideFrame);
+    if (this.isListeningMode && behavior === "smooth") this.glide(top);
+    else this.list.scrollTo({ top, behavior });
+  }
+
+  /** The smooth scrolling of the browser is a jump when animations are off in Windows. */
+  private glide(top: number) {
+    const from = this.list.scrollTop;
+    const to = Math.max(0, Math.min(top, this.list.scrollHeight - this.list.clientHeight));
+    if (Math.abs(to - from) < 1) return;
+    let startMs: number | null = null;
+    const step = (now: number) => {
+      startMs ??= now;
+      const k = Math.min(1, (now - startMs) / GLIDE_MS);
+      this.list.scrollTop = from + (to - from) * (1 - (1 - k) ** 4);
+      if (k < 1) this.glideFrame = requestAnimationFrame(step);
+    };
+    this.glideFrame = requestAnimationFrame(step);
+  }
+}
+
+let host: LyricsHost;
+let lyrics: LyricsList;
+
+const panel = $<HTMLElement>("lyrics-panel");
+const sub = $<HTMLDivElement>("lyrics-sub");
+const btnDock = $<HTMLButtonElement>("btn-lyrics-dock");
+
+const DOCK_KEY = "phazmo_lyrics_dock";
+/** Docked: a column beside the Library list, which gets narrower. Floating: a window over it. */
+let isDocked = localStorage.getItem(DOCK_KEY) !== "0";
 
 export const isLyricsOpen = () => !panel.classList.contains("hidden");
 
+function syncDock() {
+  document.body.classList.toggle("lyrics-docked", isDocked && isLyricsOpen());
+  btnDock.classList.toggle("active", isDocked);
+  btnDock.setAttribute("aria-pressed", String(isDocked));
+  btnDock.setAttribute("aria-label", isDocked ? "Float over the window" : "Dock beside the Library list");
+}
+
 export function closeLyrics() {
   panel.classList.add("hidden");
-  btnToggle.classList.remove("active");
-  btnToggle.setAttribute("aria-pressed", "false");
+  lyrics.stop();
+  syncDock();
 }
 
 function openLyrics() {
   panel.classList.remove("hidden");
-  btnToggle.classList.add("active");
-  btnToggle.setAttribute("aria-pressed", "true");
-  showLyrics();
+  syncDock();
+  // The listening mode may have found lyrics online since then
+  lyrics.forget();
+  showTrack();
+}
+
+export const toggleLyrics = () => (isLyricsOpen() ? closeLyrics() : openLyrics());
+
+function showTrack() {
+  const track = host.track();
+  if (!track) return;
+  sub.textContent = [track.title, track.artist].filter(Boolean).join(" · ");
+  lyrics.show();
 }
 
 /** The player started another file, or its name changed. */
 export function syncLyricsTrack() {
-  const path = host.track()?.path ?? null;
-  if (path === null) closeLyrics();
-  else if (isLyricsOpen() && path !== shownPath) showLyrics();
-}
-
-function showMessage(text: string, button?: { label: string; run: () => void }) {
-  const el = document.createElement("div");
-  el.className = "lib-empty";
-  el.textContent = text;
-  if (button) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn-sec btn-xs";
-    btn.textContent = button.label;
-    btn.addEventListener("click", button.run);
-    el.appendChild(btn);
-  }
-  lines = [];
-  lineEls = [];
-  list.replaceChildren(el);
-}
-
-async function showLyrics() {
-  const track = host.track();
-  if (!track) return;
-  const seq = ++loadSeq;
-  shownPath = track.path;
-  sub.textContent = sub.title = [track.title, track.artist].filter(Boolean).join(" · ");
-  showMessage("Loading…");
-  const text = await invoke<string | null>("read_lyrics", { path: track.path }).catch(() => null);
-  if (seq !== loadSeq) return;
-  if (text) showText(text);
-  else showMessage("No lyrics saved for this song.", { label: "Find Lyrics Online", run: () => findLyrics(track) });
-}
-
-async function findLyrics(track: LibraryTrack) {
-  const seq = ++loadSeq;
-  showMessage("Searching lrclib.net…");
-  try {
-    const { path, artist, title, durationSec } = track;
-    const text = await invoke<string>("fetch_lyrics", { path, artist, title, durationSec });
-    if (seq === loadSeq) showText(text);
-  } catch (err) {
-    if (seq === loadSeq) showMessage(friendlyError(err).text, { label: "Try Again", run: () => findLyrics(host.track() ?? track) });
-  }
-}
-
-function showText(text: string) {
-  const found = parseLrc(text);
-  if (!found.some((l) => l.text)) return showMessage("The lyrics file of this song is empty.");
-  lines = found;
-  active = -1;
-  scrolledAt = -Infinity;
-  lineEls = lines.map((line) => {
-    const { sec } = line;
-    const el = document.createElement(sec === null ? "p" : "button");
-    el.className = "lyrics-line";
-    el.textContent = line.text || "♪";
-    if (el instanceof HTMLButtonElement && sec !== null) {
-      el.type = "button";
-      el.addEventListener("click", () => {
-        scrolledAt = -Infinity;
-        host.seek(sec);
-      });
-    }
-    return el;
-  });
-  list.replaceChildren(...lineEls);
-  list.classList.toggle("is-plain", lines[0].sec === null);
-  list.scrollTop = 0;
-  syncLyricsTime(host.positionSec());
+  if (!host.track()) closeLyrics();
+  else if (isLyricsOpen()) showTrack();
 }
 
 /** Follow the player. Called a few times a second. */
 export function syncLyricsTime(sec: number) {
-  if (!isLyricsOpen() || lines.length === 0 || lines[0].sec === null) return;
-  const now = lineAt(lines, sec + LEAD_SEC);
-  if (now === active) return;
-  lineEls[active]?.classList.remove("active");
-  active = now;
-  const el = lineEls[now];
-  el?.classList.add("active");
-  if (performance.now() - scrolledAt < READ_MS) return;
-  const isCalm = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const top = el ? el.offsetTop - (list.clientHeight - el.offsetHeight) / 2 : 0;
-  list.scrollTo({ top, behavior: isCalm ? "auto" : "smooth" });
+  if (isLyricsOpen()) lyrics.sync(sec);
 }
 
 export function bindLyrics(lyricsHost: LyricsHost) {
   host = lyricsHost;
-  btnToggle.addEventListener("click", () => (isLyricsOpen() ? closeLyrics() : openLyrics()));
+  lyrics = new LyricsList($<HTMLDivElement>("lyrics-lines"), host);
   $<HTMLButtonElement>("btn-lyrics-close").addEventListener("click", closeLyrics);
-  for (const type of ["wheel", "pointerdown"]) {
-    list.addEventListener(type, () => { scrolledAt = performance.now(); }, { passive: true });
-  }
+  btnDock.addEventListener("click", () => {
+    isDocked = !isDocked;
+    localStorage.setItem(DOCK_KEY, isDocked ? "1" : "0");
+    syncDock();
+    lyrics.center();
+  });
+  syncDock();
 }

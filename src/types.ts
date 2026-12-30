@@ -164,11 +164,28 @@ export interface LibraryTrack {
   fromStream?: boolean;
 }
 
+/** A folder kept by Phazmo, only as a list; `tracks` are paths in playing order. */
+export interface LocalPlaylist {
+  id: string;
+  name: string;
+  tracks: string[];
+  /** Whole folders of the disk, by full path */
+  collections: string[];
+  /** Chosen by the user: a file of the engine */
+  picture?: string;
+  updatedMs: number;
+}
+
 export interface LibraryFolder {
   path: string;
   name: string;
   trackCount: number;
   modifiedMs: number;
+  kind: "album" | "playlist" | "folder";
+  /** Up to 4 songs with a cover, for the picture of the folder */
+  coverPaths: string[];
+  /** Shown instead of the picture made from the songs. `isChosen`: by the user, otherwise the cover from the source. */
+  picture?: { file: string; isChosen: boolean } | null;
 }
 
 export interface LibraryBrowseResult {
@@ -239,6 +256,13 @@ export interface UpdateCheckResult {
   releaseNotes?: string;
 }
 
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "installing";
+  downloaded: number;
+  /** 0 when the server does not tell the size. */
+  total: number;
+}
+
 export interface EditableFileTags {
   title: string;
   artist: string;
@@ -288,6 +312,8 @@ export interface BgQueueItem {
   fadeInSec: number | null;
   fadeOutSec: number | null;
   playlistTitle: string | null;
+  /** Address of the playlist's own cover */
+  playlistCover?: string | null;
   outputDir: string;
   format: AudioFormat;
   quality: AudioQuality;

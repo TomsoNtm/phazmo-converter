@@ -94,4 +94,17 @@ class PlayQueueTest {
         assertEquals(PlayQueue(list, 2), PlayQueue(list, 2).without(2))
         assertEquals(PlayQueue(list, 2), PlayQueue(list, 2).without(-1))
     }
+
+    @Test
+    fun theShownOrderIsTheOrderOfPlaying() {
+        assertEquals(list, PlayQueue(list, 2).inOrder)
+        val shuffled = PlayQueue(list, 2).shuffled(Random(5))
+        assertEquals(playedToTheEnd(shuffled), shuffled.inOrder)
+        for (position in list.indices) {
+            val jumped = shuffled.at(position)
+            assertEquals(shuffled.inOrder[position], jumped.current)
+            assertEquals(position, jumped.position)
+            assertEquals(shuffled.inOrder, jumped.inOrder)
+        }
+    }
 }

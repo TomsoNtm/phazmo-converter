@@ -158,8 +158,12 @@ fn word(value: &str) -> String {
 
 /// `2026-12-28 14:03:59 UTC` for crash.log.
 pub fn utc_stamp(unix_secs: u64) -> String {
-    let (days, secs) = ((unix_secs / 86_400) as i64, unix_secs % 86_400);
-    // Days to a calendar date, counted in years that start in March
+    let ((year, month, day), secs) = (civil_date((unix_secs / 86_400) as i64), unix_secs % 86_400);
+    format!("{year}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// Year, month and day of a number of days since 1970, counted in years that start in March.
+pub(crate) fn civil_date(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z % 146_097;
@@ -167,8 +171,7 @@ pub fn utc_stamp(unix_secs: u64) -> String {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", secs / 3600, secs / 60 % 60, secs % 60)
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
 fn build(cfg: &AppConfig, versions: &Versions, log: &str, crash: &str, now_ms: u64, accounts: &[String]) -> String {
@@ -269,15 +272,32 @@ pub fn collect(cfg: &AppConfig, versions: &Versions) -> String {
     )
 }
 
-/// `10.0.26300.1` from the answer of `ver`, whose words depend on the language of Windows.
-pub async fn windows_version() -> String {
-    let mut cmd = tokio::process::Command::new("cmd");
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = cmd.args(["/C", "ver"]).output().await.map(|o| o.stdout).unwrap_or_default();
-    let text = String::from_utf8_lossy(&out).into_owned();
-    let version: String = text.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    if version.is_empty() { "?".into() } else { version }
+/// `10.0.26300.1`
+#[cfg(target_os = "windows")]
+pub fn windows_version() -> String {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let number = |name: PCWSTR| {
+        let (mut value, mut size) = (0u32, 4u32);
+        let data = Some(&mut value as *mut u32 as *mut _);
+        unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, None, data, Some(&mut size)) }.ok().ok()?;
+        Some(value.to_string())
+    };
+    let build = || {
+        let mut text = [0u16; 16];
+        let mut size = std::mem::size_of_val(&text) as u32;
+        let data = Some(text.as_mut_ptr() as *mut _);
+        unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, data, Some(&mut size)) }.ok().ok()?;
+        Some(String::from_utf16_lossy(&text).trim_end_matches('\0').to_string())
+    };
+    let parts = [number(w!("CurrentMajorVersionNumber")), number(w!("CurrentMinorVersionNumber")), build(), number(w!("UBR"))];
+    parts.into_iter().collect::<Option<Vec<_>>>().map_or_else(|| "?".into(), |parts| parts.join("."))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn windows_version() -> String {
+    "?".into()
 }
 
 #[cfg(test)]
@@ -373,6 +393,14 @@ mod tests {
         assert_eq!(read_tail(&path, 15), "second\nthird\n");
         assert_eq!(read_tail(&path, 1000), "first żółw\nsecond\nthird\n");
         assert_eq!(read_tail(&dir.path().join("none"), 10), "");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_version_has_all_parts() {
+        let version = windows_version();
+        let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(parts.len() == 4 && parts[0] >= 10 && parts[2] >= 10_000, "{version}");
     }
 
     #[test]

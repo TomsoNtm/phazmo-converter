@@ -6,10 +6,13 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.Lyrics
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
@@ -50,6 +53,21 @@ data class DownloadOutcome(
 
 /** [total] is null when the real length is not known. */
 data class ListLimit(val taken: Int, val total: Int?)
+
+/** What a download tells about itself while it runs. */
+class DownloadEvents(
+    val onStage: (String) -> Unit,
+    val onProgress: (Float) -> Unit,
+    val onTitle: (String) -> Unit,
+    /** A list has this many songs. */
+    val onTotal: (Int) -> Unit,
+    /** The song of a list that is worked on now. */
+    val onItem: (title: String) -> Unit,
+    val onSaved: (archiveId: String) -> Unit,
+    /** This song of a list is not on YouTube, so a later run does not have to look for it. */
+    val onNotFound: (archiveId: String) -> Unit,
+    val isCancelled: () -> Boolean,
+)
 
 /** Nothing on YouTube is surely the wanted song. */
 class NoSafeMatchException(val query: String) : Exception("No safe match")
@@ -139,71 +157,73 @@ class DownloaderEngine(private val appContext: Context) {
     /**
      * Downloads one link, which may be a playlist. Every track is saved as soon as it is ready, so one dead
      * track, a cancel or a crash never loses the finished ones.
-     * [alreadySaved] holds the ids reported by [onSaved] in an earlier try; those tracks are skipped.
+     * [alreadySaved] holds the ids reported by [DownloadEvents.onSaved] in an earlier try, [notFound] those of
+     * [DownloadEvents.onNotFound]; both are skipped. [isCareful] makes the pauses in a list longer.
      */
     suspend fun download(
         processId: String,
         rawUrl: String,
         format: AudioFormat,
         alreadySaved: List<String>,
-        onStage: (String) -> Unit,
-        onProgress: (Float) -> Unit,
-        onTitle: (String) -> Unit,
-        onSaved: (archiveId: String) -> Unit,
-        isCancelled: () -> Boolean,
+        notFound: Set<String>,
+        isCareful: Boolean,
+        events: DownloadEvents,
     ): DownloadOutcome = withContext(Dispatchers.IO) {
         ensureInitialized()
         ytDlpMutex.withLock {
-            runDownload(processId, rawUrl, format, alreadySaved, onStage, onProgress, onTitle, onSaved, isCancelled)
+            events.stopIfCancelled()
+            val cleanUrl = UrlResolver.extractUrl(rawUrl)
+                ?.let(UrlResolver::expandShortLink)
+                ?: throw IllegalArgumentException("Invalid URL")
+            val list = readList(cleanUrl, processId, events)
+            if (list != null) {
+                downloadList(processId, list, format, alreadySaved.toSet(), notFound, isCareful, events)
+            } else {
+                downloadLink(processId, cleanUrl, format, alreadySaved, events)
+            }
         }
     }
 
-    private suspend fun runDownload(
+    private fun DownloadEvents.stopIfCancelled() {
+        if (isCancelled()) throw CancellationException("Cancelled")
+    }
+
+    /** One yt-dlp run for a song, or for a list of a site other than YouTube. */
+    private suspend fun downloadLink(
         processId: String,
-        rawUrl: String,
+        cleanUrl: String,
         format: AudioFormat,
         alreadySaved: List<String>,
-        onStage: (String) -> Unit,
-        onProgress: (Float) -> Unit,
-        onTitle: (String) -> Unit,
-        onSaved: (archiveId: String) -> Unit,
-        isCancelled: () -> Boolean,
+        events: DownloadEvents,
     ): DownloadOutcome {
-        fun stopIfCancelled() {
-            if (isCancelled()) throw CancellationException("Cancelled")
-        }
-        stopIfCancelled()
-
-        val cleanUrl = UrlResolver.extractUrl(rawUrl)
-            ?.let(UrlResolver::expandShortLink)
-            ?: throw IllegalArgumentException("Invalid URL")
-
-        UrlResolver.spotifyCollectionRef(cleanUrl)?.let { (kind, id) ->
-            return downloadCollection(
-                processId, kind, id, format, alreadySaved, onStage, onProgress, onTitle, onSaved, isCancelled,
-            )
-        }
-
         val target = if (UrlResolver.isDrmCatalogUrl(cleanUrl)) {
-            onStage(appContext.getString(R.string.stage_matching))
+            events.onStage(appContext.getString(R.string.stage_matching))
             val track = readCatalogTrack(cleanUrl)
-            onTitle(track.displayTitle)
-            stopIfCancelled()
+            events.onTitle(track.displayTitle)
+            events.stopIfCancelled()
             findOnYouTube(track, processId).url
         } else {
             cleanUrl
         }
-        stopIfCancelled()
+        events.stopIfCancelled()
 
         val stagingDir = stagingDir(processId)
         try {
-            onStage(appContext.getString(R.string.stage_downloading))
+            events.onStage(appContext.getString(R.string.stage_downloading))
             val result = fetchAndSave(
-                processId, target, format, stagingDir, alreadySaved, onStage, onProgress, onTitle, onSaved, isCancelled,
+                processId, target, format, stagingDir, alreadySaved,
+                onStage = events.onStage,
+                onProgress = events.onProgress,
+                onTitle = { title ->
+                    events.onTitle(title)
+                    if (UrlResolver.isTrackSet(target)) events.onItem(title)
+                },
+                onSaved = events.onSaved,
+                isCancelled = events.isCancelled,
             )
             val saved = result.saved
-            if (saved.isEmpty()) stopIfCancelled()
-            if (isCancelled()) return DownloadOutcome(savedTracks = saved)
+            if (saved.isEmpty()) events.stopIfCancelled()
+            if (events.isCancelled()) return DownloadOutcome(savedTracks = saved)
             val error = result.saveError ?: result.failure
             if (saved.isEmpty()) {
                 if (error != null) throw error
@@ -219,113 +239,145 @@ class DownloaderEngine(private val appContext: Context) {
         }
     }
 
+    /** The songs behind a Spotify or YouTube list; null for any other link. */
+    private suspend fun readList(url: String, processId: String, events: DownloadEvents): TrackList? {
+        val spotify = UrlResolver.spotifyCollectionRef(url)
+        val youtube = UrlResolver.youtubePlaylistId(url)
+        if (spotify == null && youtube == null) return null
+        events.onStage(appContext.getString(R.string.stage_reading_list))
+        val list = if (spotify != null) {
+            readSpotifyList(spotify.first, spotify.second, events)
+        } else {
+            readYouTubeList("https://www.youtube.com/playlist?list=$youtube", processId)
+        } ?: throw IOException(appContext.getString(R.string.error_read_link))
+        events.stopIfCancelled()
+        if (list.items.isEmpty()) throw IOException(appContext.getString(R.string.error_collection_empty))
+        events.onTitle(list.name)
+        events.onTotal(list.items.size)
+        return list
+    }
+
+    private suspend fun readSpotifyList(kind: String, id: String, events: DownloadEvents): TrackList? {
+        val collection = UrlResolver.readSpotifyCollection(kind, id) { read, total ->
+            events.onStage(appContext.getString(R.string.stage_reading_list_part, read, total))
+        } ?: return null
+        return TrackList(
+            name = collection.name,
+            items = collection.entries.map { ListItem("spotify:${it.id}", it.track.displayTitle, track = it.track) },
+            limit = if (collection.isCut) ListLimit(collection.listedCount, collection.totalCount) else null,
+        )
+    }
+
+    private fun readYouTubeList(url: String, processId: String): TrackList? {
+        val request = YoutubeDLRequest(url).apply {
+            addOption("--flat-playlist")
+            addCommands(listOf("--print", UrlResolver.YOUTUBE_LIST_FIELDS))
+        }
+        val response = try {
+            YoutubeDL.getInstance().execute(request, processId)
+        } catch (_: YoutubeDL.CanceledException) {
+            throw CancellationException("Cancelled")
+        }
+        return UrlResolver.parseYouTubeList(response.out)
+    }
+
     /**
-     * Downloads a Spotify playlist or album song by song. A song that cannot be found or downloaded is counted
-     * and the next one goes on. [onSaved] reports "spotify:<id>", so a new try skips the search as well.
+     * Downloads a list song by song, with a pause in between: YouTube takes a phone that asks without a break
+     * for a bot. [DownloadEvents.onSaved] reports the id of the list item, so a new try skips the search as well.
      */
-    private suspend fun downloadCollection(
+    private suspend fun downloadList(
         processId: String,
-        kind: String,
-        collectionId: String,
+        list: TrackList,
         format: AudioFormat,
-        alreadySaved: List<String>,
-        onStage: (String) -> Unit,
-        onProgress: (Float) -> Unit,
-        onTitle: (String) -> Unit,
-        onSaved: (archiveId: String) -> Unit,
-        isCancelled: () -> Boolean,
+        alreadySaved: Set<String>,
+        notFound: Set<String>,
+        isCareful: Boolean,
+        events: DownloadEvents,
     ): DownloadOutcome {
-        onStage(appContext.getString(R.string.stage_reading_list))
-        val collection = UrlResolver.readSpotifyCollection(kind, collectionId)
-            ?: throw IOException(appContext.getString(R.string.error_read_link))
-        if (collection.entries.isEmpty()) throw IOException(appContext.getString(R.string.error_collection_empty))
-        onTitle(collection.name)
-
-        val entries = collection.entries
+        val count = list.items.size
+        val numbers = list.items.withIndex().associate { (index, item) -> item.archiveId to index + 1 }
         val saved = mutableListOf<SavedTrack>()
-        var failed = 0
-        var notFound = 0
-        var done = 0
-        var networkFailuresInARow = 0
-        var error: Throwable? = null
+        var settled = 0
         val stagingDir = stagingDir(processId)
-        try {
-            for ((index, entry) in entries.withIndex()) {
-                if (isCancelled()) break
-                val archiveId = "spotify:${entry.id}"
-                if (archiveId in alreadySaved) {
-                    done++
-                    continue
-                }
-                fun report(fraction: Float) = onProgress((index + fraction) / entries.size)
 
-                var problem: Throwable? = null
-                var stop = false
-                try {
-                    onStage(appContext.getString(R.string.stage_matching_item, index + 1, entries.size))
-                    report(0f)
-                    val match = findOnYouTube(entry.track, processId)
-                    if (isCancelled()) break
-                    val stage = appContext.getString(R.string.stage_downloading_item, index + 1, entries.size)
-                    onStage(stage)
-                    val trackDir = File(stagingDir, index.toString()).apply { mkdirs() }
-                    val result = fetchAndSave(
-                        processId, match.url, format, trackDir, emptyList(),
-                        onStage = { onStage(stage) },
-                        onProgress = ::report,
-                        onTitle = {},
-                        onSaved = { onSaved(archiveId) },
-                        isCancelled = isCancelled,
-                    )
-                    saved += result.saved
-                    trackDir.deleteRecursively()
-                    // The phone cannot take the file, so it could not take the next one either
-                    stop = result.saveError != null
-                    problem = result.saveError ?: result.failure?.takeIf { result.saved.isEmpty() }
-                    if (problem == null && result.saved.isEmpty() && !isCancelled()) {
-                        problem = IOException(appContext.getString(R.string.error_no_file))
-                    }
-                    if (problem == null) networkFailuresInARow = 0
-                } catch (_: NoSafeMatchException) {
-                    notFound++
-                    networkFailuresInARow = 0
-                } catch (_: CancellationException) {
-                    break
-                } catch (e: Exception) {
-                    problem = e
-                }
-                if (isCancelled()) break
-                done++
+        suspend fun fetch(item: ListItem): ItemResult {
+            val number = numbers.getValue(item.archiveId)
+            fun report(fraction: Float) = events.onProgress((settled + fraction) / count)
 
-                if (problem != null) {
-                    failed++
-                    val kindOfProblem = YtDlpErrors.classify(problem.message.orEmpty())
-                    networkFailuresInARow = if (kindOfProblem == ErrorKind.NETWORK) networkFailuresInARow + 1 else 0
-                    // A network problem stays the reason, because it is the one a new try can solve
-                    if (error == null || kindOfProblem == ErrorKind.NETWORK) error = problem
-                    // One song may time out on its own, two in a row mean the connection is gone
-                    if (stop || kindOfProblem in STOPS_A_LIST || networkFailuresInARow >= 2) {
-                        failed += entries.drop(index + 1).count { "spotify:${it.id}" !in alreadySaved }
-                        break
-                    }
-                }
+            events.onItem(item.title)
+            report(0f)
+            val target = item.url ?: try {
+                events.onStage(appContext.getString(R.string.stage_matching_item, number, count))
+                findOnYouTube(item.track!!, processId).url
+            } catch (e: NoSafeMatchException) {
+                events.onNotFound(item.archiveId)
+                throw e
             }
+            events.stopIfCancelled()
+            val stage = appContext.getString(R.string.stage_downloading_item, number, count)
+            events.onStage(stage)
+            val trackDir = File(stagingDir, number.toString()).apply { mkdirs() }
+            val result = fetchAndSave(
+                processId, target, format, trackDir, emptyList(),
+                onStage = { events.onStage(stage) },
+                onProgress = ::report,
+                onTitle = {},
+                onSaved = { events.onSaved(item.archiveId) },
+                isCancelled = events.isCancelled,
+            )
+            saved += result.saved
+            trackDir.deleteRecursively()
+            val saveError = result.saveError
+            return when {
+                // The phone cannot take the file, so it could not take the next one either
+                saveError != null -> ItemResult.Failed(saveError, stopsList = true)
+                result.saved.isNotEmpty() -> ItemResult.Saved
+                else -> ItemResult.Failed(result.failure ?: IOException(appContext.getString(R.string.error_no_file)))
+            }
+        }
+
+        val run = try {
+            runTrackList(
+                items = list.items,
+                alreadySaved = alreadySaved,
+                notFoundBefore = notFound,
+                isCancelled = events.isCancelled,
+                onSettled = {
+                    settled = it
+                    events.onProgress(it.toFloat() / count)
+                },
+                pause = { next ->
+                    events.onStage(appContext.getString(R.string.stage_pause_item, numbers.getValue(next.archiveId), count))
+                    takeBreath(if (isCareful) CAREFUL_PAUSE_MS else SONG_PAUSE_MS, events.isCancelled)
+                },
+                fetch = ::fetch,
+            )
         } finally {
             stagingDir.deleteRecursively()
         }
 
         if (saved.isEmpty()) {
-            if (isCancelled()) throw CancellationException("Cancelled")
-            error?.let { throw it }
-            if (notFound > 0 && notFound == done) throw IOException(appContext.getString(R.string.error_collection_no_match))
+            events.stopIfCancelled()
+            run.error?.let { throw it }
+            if (run.notFoundCount == count) throw IOException(appContext.getString(R.string.error_collection_no_match))
         }
         return DownloadOutcome(
             savedTracks = saved,
-            failedCount = if (isCancelled()) 0 else failed,
-            error = error.takeUnless { isCancelled() },
-            notFoundCount = notFound,
-            listLimit = if (collection.isCut) ListLimit(collection.listedCount, collection.totalCount) else null,
+            failedCount = run.failedCount,
+            error = run.error,
+            notFoundCount = run.notFoundCount,
+            listLimit = list.limit,
         )
+    }
+
+    /** Never twice the same time, and a cancel does not have to wait for the end of it. */
+    private suspend fun takeBreath(range: LongRange, isCancelled: () -> Boolean) {
+        val end = SystemClock.elapsedRealtime() + range.random()
+        while (!isCancelled()) {
+            val left = end - SystemClock.elapsedRealtime()
+            if (left <= 0) return
+            delay(left.coerceAtMost(CANCEL_CHECK_MS))
+        }
     }
 
     private fun stagingDir(processId: String) = File(appContext.cacheDir, STAGING_PREFIX + processId).apply {
@@ -510,7 +562,8 @@ class DownloaderEngine(private val appContext: Context) {
             if (isCancelled()) throw CancellationException("Cancelled")
             throw e
         }
-        val savedNamesBySize = BeamClient.namesBySize(prefs.loadLibraryTracks())
+        val library = prefs.loadLibraryTracks()
+        val savedNamesBySize = BeamClient.namesBySize(library)
             .mapValues { it.value.toMutableList() }
             .toMutableMap()
         val totalBytes = files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
@@ -531,12 +584,15 @@ class DownloaderEngine(private val appContext: Context) {
                     failed++
                 } else if (BeamClient.isAlreadySaved(name, file.sizeBytes, savedNamesBySize)) {
                     skipped++
+                    receiveLyrics(address, file, BeamClient.savedCopies(file, library).map { it.uri }, signal)
                 } else {
                     report(0L)
                     try {
                         BeamClient.download(address, file, tempFile, isCancelled = isCancelled, signal = signal, onBytes = ::report)
-                        saved += saveAudioFile(tempFile, name)
+                        val track = saveAudioFile(tempFile, name)
+                        saved += track
                         savedNamesBySize.getOrPut(file.sizeBytes) { mutableListOf() } += name
+                        receiveLyrics(address, file, listOfNotNull(track.uri), signal)
                     } catch (e: BeamHttpException) {
                         // Only this file is gone from the PC
                         failed++
@@ -557,6 +613,17 @@ class DownloaderEngine(private val appContext: Context) {
         if (isCancelled() && saved.isEmpty()) throw CancellationException("Cancelled")
         if (saved.isEmpty() && skipped == 0) throw error ?: IOException(appContext.getString(R.string.error_no_file))
         return DownloadOutcome(savedTracks = saved, failedCount = failed, skippedCount = skipped, error = error)
+    }
+
+    /** The song is on the phone already, so without its lyrics nothing has failed. */
+    private fun receiveLyrics(address: BeamAddress, file: BeamFile, tracks: List<Uri>, signal: BeamCancelSignal) {
+        if (!file.hasLyrics || tracks.isEmpty()) return
+        try {
+            val text = BeamClient.fetchLyrics(address, file, signal) ?: return
+            tracks.forEach { Lyrics.received(appContext).save(it.toString(), text) }
+        } catch (e: IOException) {
+            Log.w("PhazmoBeam", "Lyrics not received", e)
+        }
     }
 
     fun cancel(processId: String) {
@@ -654,6 +721,11 @@ class DownloaderEngine(private val appContext: Context) {
 
     private companion object {
         const val REJECTED_SESSION_PAUSE_MS = 3_000L
+        val SONG_PAUSE_MS = 5_000L..10_000L
+
+        /** After YouTube has asked once whether this is a bot. */
+        val CAREFUL_PAUSE_MS = 15_000L..25_000L
+        const val CANCEL_CHECK_MS = 250L
 
         /**
          * The client the PC uses too. It needs no JavaScript, which takes a phone about 17 seconds per track.
@@ -666,8 +738,5 @@ class DownloaderEngine(private val appContext: Context) {
 
         const val STAGING_PREFIX = "phazmo_"
         const val BEAM_PREFIX = "beam_"
-
-        /** Problems the next song of a list would run into as well. */
-        val STOPS_A_LIST = setOf(ErrorKind.NO_SPACE, ErrorKind.BOT_CHECK, ErrorKind.RATE_LIMIT)
     }
 }

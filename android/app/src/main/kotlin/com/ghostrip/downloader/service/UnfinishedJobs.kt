@@ -14,6 +14,9 @@ internal data class UnfinishedJob(
     val savedIds: List<String>,
     val isBeam: Boolean,
     val beamPaths: List<String>? = null,
+    val artist: String? = null,
+    val coverUrl: String? = null,
+    val total: Int? = null,
 ) {
     fun toPausedJob(stage: String, detail: String? = null) = DownloadJobUi(
         id = id,
@@ -28,11 +31,21 @@ internal data class UnfinishedJob(
         canRetry = true,
         isBeam = isBeam,
         beamPaths = beamPaths,
+        artist = artist,
+        coverUrl = coverUrl,
+        total = total,
     )
 
     companion object {
         fun of(jobs: List<DownloadJobUi>): List<UnfinishedJob> = jobs.filter { it.isPending || it.status == JobStatus.PAUSED }
-            .map { UnfinishedJob(it.id, it.url, it.title, it.format, it.savedIds, it.isBeam, it.beamPaths) }
+            .map {
+                UnfinishedJob(
+                    it.id, it.url, it.title, it.format, it.savedIds, it.isBeam, it.beamPaths,
+                    artist = it.artist,
+                    coverUrl = it.coverUrl,
+                    total = it.total,
+                )
+            }
 
         fun encode(jobs: List<UnfinishedJob>): String = JSONArray(
             jobs.map {
@@ -44,6 +57,9 @@ internal data class UnfinishedJob(
                     .put("savedIds", JSONArray(it.savedIds))
                     .put("isBeam", it.isBeam)
                     .put("beamPaths", it.beamPaths?.let(::JSONArray))
+                    .put("artist", it.artist)
+                    .put("coverUrl", it.coverUrl)
+                    .put("total", it.total)
             },
         ).toString()
 
@@ -59,6 +75,10 @@ internal data class UnfinishedJob(
                     savedIds = strings(item.getJSONArray("savedIds")),
                     isBeam = item.getBoolean("isBeam"),
                     beamPaths = item.optJSONArray("beamPaths")?.let(::strings),
+                    // Not there in a queue saved by an older version
+                    artist = UrlResolver.text(item, "artist"),
+                    coverUrl = UrlResolver.text(item, "coverUrl"),
+                    total = item.optInt("total").takeIf { it > 0 },
                 )
             }
         }.getOrDefault(emptyList())

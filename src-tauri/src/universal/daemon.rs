@@ -456,7 +456,7 @@ impl WarmYtDlpDaemon {
             return;
         }
         let Ok(bytes) = Self::download_ytdlp_zipapp(http).await else { return };
-        let _ = checksum::replace_file(&zip, &bytes).await;
+        let _ = checksum::replace_file(&zip, bytes).await;
     }
 
     /// One-time background bootstrap of official Windows Embedded Python (~10.5 MB) + yt-dlp wheel (~3.5 MB)

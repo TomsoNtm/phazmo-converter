@@ -1,7 +1,7 @@
 export const NOT_A_LINK = "This is not a link. Paste a full address starting with https://";
 
 export interface FriendlyError {
-  /** Short sentence for the screen. The raw text belongs in the tooltip. */
+  /** Short sentence for the screen. The raw text belongs in `setDetails`. */
   text: string;
   isAgeGate: boolean;
 }

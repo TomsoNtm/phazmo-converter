@@ -124,7 +124,6 @@ function createRow(cand: SourceCandidate, opts: SourcePickerOptions): HTMLDivEle
   const play = document.createElement("button");
   play.type = "button";
   play.className = "track-play-btn source-play";
-  play.title = "Listen before you choose";
   play.setAttribute("aria-label", `Play ${cand.title}`);
   setPlayState(play, "play");
   play.addEventListener("click", () => togglePreview(cand, play));
@@ -133,7 +132,6 @@ function createRow(cand: SourceCandidate, opts: SourcePickerOptions): HTMLDivEle
   pick.type = "button";
   pick.className = "source-pick";
   pick.disabled = isCurrent;
-  pick.title = isCurrent ? "This recording is used now" : "Use this recording";
   const thumb = document.createElement("img");
   thumb.className = "source-thumb";
   thumb.alt = "";
@@ -154,7 +152,6 @@ function createRow(cand: SourceCandidate, opts: SourcePickerOptions): HTMLDivEle
     const badge = document.createElement("span");
     badge.className = `length-badge${isSame ? "" : " is-off"}`;
     badge.textContent = off === 0 ? "Same length" : `${off > 0 ? "+" : "−"}${Math.abs(off)} s`;
-    badge.title = isSame ? "As long as the song you want" : "Another length: this may be a different version";
     pick.appendChild(badge);
   }
   pick.addEventListener("click", () => {

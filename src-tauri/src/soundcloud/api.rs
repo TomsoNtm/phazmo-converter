@@ -3,7 +3,7 @@ use crate::models::{
     TrackInfo,
 };
 use crate::soundcloud::client_id::{fetch_fresh_client_id, ClientIdError};
-use futures::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::Client;
 use serde_json::Value;

@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -40,12 +41,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.data.LinkPreviews
 import com.ghostrip.downloader.engine.AudioFormat
 import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.UrlResolver
@@ -53,6 +56,7 @@ import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadService
 import com.ghostrip.downloader.ui.Download
 import com.ghostrip.downloader.ui.FormatPicker
+import com.ghostrip.downloader.ui.main.LinkCover
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.BorderSubtle
@@ -60,6 +64,7 @@ import com.ghostrip.downloader.ui.theme.DialogDark
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.GhostRipTheme
+import com.ghostrip.downloader.ui.theme.Inter
 import com.ghostrip.downloader.ui.theme.JetBrainsMono
 
 class ShareSheetActivity : ComponentActivity() {
@@ -137,6 +142,8 @@ private fun ShareBottomSheetContent(
     onStartDownload: (AudioFormat) -> Unit,
 ) {
     var selectedFormat by remember { mutableStateOf(initialFormat) }
+    // The title comes while the user still picks the format
+    val preview by produceState(LinkPreviews.cached(url), url) { value = LinkPreviews.load(url) }
 
     Box(
         modifier = Modifier
@@ -179,26 +186,34 @@ private fun ShareBottomSheetContent(
                 Spacer(Modifier.height(14.dp))
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(
-                        painter = painterResource(id = R.drawable.ic_ghostrip),
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(7.dp)),
-                    )
+                    if (preview?.coverUrl != null) {
+                        LinkCover(preview?.coverUrl, 44.dp)
+                    } else {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_ghostrip),
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                    }
                     Spacer(Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.share_title),
+                            text = preview?.title ?: stringResource(R.string.share_title),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = FgBright,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = url,
+                            text = preview?.let { listOfNotNull(it.artist, it.songCount?.let { n -> pluralStringResource(R.plurals.song_count, n, n) }).joinToString(" · ") }
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: url,
                             color = FgMuted,
                             fontSize = 12.sp,
-                            fontFamily = JetBrainsMono,
+                            fontFamily = if (preview == null) JetBrainsMono else Inter,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

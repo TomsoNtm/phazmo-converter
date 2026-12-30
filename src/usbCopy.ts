@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { setDetails } from "./details";
 import { $ } from "./dom";
 import { friendlyError, resultText } from "./errors";
 import { formatBytes } from "./text";
@@ -134,6 +135,7 @@ export function openUsbCopy(set?: LibraryTrack[]) {
     const opus = tracks.filter(isOpus).length;
     opusRow.classList.toggle("hidden", opus === 0);
     opusLabel.textContent = `Convert ${opus} OPUS ${opus === 1 ? "File" : "Files"}`;
+    setDetails(opusLabel, "Most DJ players cannot read OPUS files");
     updateSpace();
   }
   syncCopying();

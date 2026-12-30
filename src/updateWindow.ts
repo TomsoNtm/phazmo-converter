@@ -1,9 +1,12 @@
 /** "What's New" window, the update pill and the check for a new version. */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { $ } from "./dom";
-import type { UpdateCheckResult } from "./types";
+import { friendlyError } from "./errors";
+import { updateStatusText } from "./text";
+import type { UpdateCheckResult, UpdateProgress } from "./types";
 
-type ShowToast = (msg: string) => void;
+type ShowToast = (msg: string, opts?: { type?: "error" }) => void;
 let showToast: ShowToast;
 
 const btnUpdatePill = $<HTMLButtonElement>("btn-update-pill");
@@ -14,16 +17,22 @@ const updateModalSub = $<HTMLDivElement>("update-modal-sub");
 const updateChangelogBody = $<HTMLDivElement>("update-changelog-body");
 const btnUpdateClose = $<HTMLButtonElement>("btn-update-close");
 const btnUpdateLater = $<HTMLButtonElement>("btn-update-later");
-const btnUpdateDownload = $<HTMLButtonElement>("btn-update-download");
+const btnUpdateCancel = $<HTMLButtonElement>("btn-update-cancel");
+const btnUpdateGithub = $<HTMLButtonElement>("btn-update-github");
+const btnUpdateNow = $<HTMLButtonElement>("btn-update-now");
+const updateProgress = $<HTMLDivElement>("update-progress");
+const updateProgressText = $<HTMLDivElement>("update-progress-text");
+const updateProgressTrack = $<HTMLDivElement>("update-progress-track");
+const updateProgressFill = $<HTMLDivElement>("update-progress-fill");
 const btnCheckUpdate = $<HTMLButtonElement>("btn-check-update");
 const depUpdateState = $<HTMLSpanElement>("dep-update-state");
 const depAppVer = $<HTMLSpanElement>("dep-app-ver");
 let latestUpdateUrl: string | null = null;
 let latestUpdateInfo: UpdateCheckResult | null = null;
-/** An installer must never be run for the portable Phazmo.exe, so a later one-click update asks this first. */
 let isPortable = false;
+/** The download goes on when the window is closed. */
+let isUpdating = false;
 
-/** False also while the backend has no such command. */
 async function detectPortableBuild() {
   try {
     isPortable = (await invoke<boolean>("is_portable_build")) === true;
@@ -65,7 +74,7 @@ function openUpdateModal(info: UpdateCheckResult) {
   const raw = (info.releaseNotes || "").trim();
   if (!raw) {
     const p = document.createElement("div");
-    p.textContent = "A new version of Phazmo is ready to download from GitHub Releases.";
+    p.textContent = "A new version of Phazmo is ready to install.";
     updateChangelogBody.appendChild(p);
   } else {
     for (const rawLine of raw.split(/\r?\n/)) {
@@ -89,6 +98,48 @@ function openUpdateModal(info: UpdateCheckResult) {
     }
   }
   updateModal.classList.remove("hidden");
+}
+
+function showUpdateState(state: "idle" | "busy" | "error", text = "") {
+  const isBusy = state === "busy";
+  updateProgress.classList.toggle("hidden", state === "idle");
+  updateProgress.classList.toggle("is-error", state === "error");
+  updateProgressTrack.classList.toggle("hidden", !isBusy);
+  updateProgressText.textContent = text;
+  btnUpdateNow.classList.toggle("hidden", isBusy);
+  btnUpdateNow.textContent = state === "error" ? "Retry" : "Update now";
+  btnUpdateLater.classList.toggle("hidden", isBusy);
+  btnUpdateGithub.classList.toggle("hidden", isBusy);
+  btnUpdateCancel.classList.toggle("hidden", !isBusy);
+  btnUpdateCancel.disabled = false;
+}
+
+function showProgress(p: UpdateProgress) {
+  if (!isUpdating) return;
+  const percent = p.stage !== "downloading" ? 100 : p.total > 0 ? Math.min(100, (p.downloaded / p.total) * 100) : 0;
+  updateProgressText.textContent = updateStatusText(p);
+  updateProgressFill.style.width = `${percent}%`;
+  updatePillText.textContent = p.stage === "downloading" ? `Updating ${Math.floor(percent)}%` : "Updating…";
+  btnUpdateCancel.classList.toggle("hidden", p.stage !== "downloading");
+}
+
+async function installUpdate() {
+  if (!latestUpdateInfo || isUpdating) return;
+  const version = latestUpdateInfo.latestVersion;
+  isUpdating = true;
+  updateProgressFill.style.width = "0%";
+  showUpdateState("busy", "Connecting to GitHub…");
+  try {
+    // After `true` the app closes by itself, so the window stays as it is
+    if (await invoke<boolean>("install_app_update", { version })) return;
+    showUpdateState("idle");
+  } catch (err) {
+    const { text } = friendlyError(err);
+    showUpdateState("error", text);
+    if (!isUpdateWindowOpen()) showToast(`Update failed: ${text}`, { type: "error" });
+  }
+  isUpdating = false;
+  updatePillText.textContent = `Update v${version}`;
 }
 
 async function runAppUpdateCheck(manual = false) {
@@ -135,11 +186,16 @@ export function bindUpdateWindow(toast: ShowToast) {
   updateModal.addEventListener("click", (e) => {
     if (e.target === updateModal) updateModal.classList.add("hidden");
   });
-  btnUpdateDownload.addEventListener("click", () => {
+  btnUpdateNow.addEventListener("click", installUpdate);
+  btnUpdateCancel.addEventListener("click", () => {
+    btnUpdateCancel.disabled = true;
+    invoke("cancel_app_update").catch(() => {});
+  });
+  btnUpdateGithub.addEventListener("click", () => {
     const url = latestUpdateInfo?.releaseUrl || latestUpdateUrl;
     if (url) invoke("open_external_url", { url }).catch(() => {});
-    updateModal.classList.add("hidden");
   });
+  listen<UpdateProgress>("update-progress", (ev) => showProgress(ev.payload));
   btnUpdatePill.addEventListener("click", () => {
     if (latestUpdateInfo) openUpdateModal(latestUpdateInfo);
     else if (latestUpdateUrl) invoke("open_external_url", { url: latestUpdateUrl }).catch(() => {});

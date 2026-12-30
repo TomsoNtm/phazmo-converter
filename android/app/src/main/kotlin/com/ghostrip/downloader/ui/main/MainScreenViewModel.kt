@@ -16,6 +16,8 @@ import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.data.AppUpdate
 import com.ghostrip.downloader.data.DeleteResult
 import com.ghostrip.downloader.data.LibraryTrackItem
+import com.ghostrip.downloader.data.LinkPreviews
+import com.ghostrip.downloader.data.Lyrics
 import com.ghostrip.downloader.data.TrackFiles
 import com.ghostrip.downloader.data.isNewerVersion
 import com.ghostrip.downloader.data.openInBrowser
@@ -26,6 +28,7 @@ import com.ghostrip.downloader.engine.BeamClient
 import com.ghostrip.downloader.engine.BeamFile
 import com.ghostrip.downloader.engine.BeamPinException
 import com.ghostrip.downloader.engine.EngineVersion
+import com.ghostrip.downloader.engine.LinkPreview
 import com.ghostrip.downloader.engine.NotBeamException
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadCoordinator
@@ -33,10 +36,14 @@ import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.DownloadService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -45,6 +52,7 @@ import org.json.JSONException
 import java.io.IOException
 
 private const val UPDATE_CHECK_EVERY_MS = 24 * 60 * 60 * 1_000L
+private const val TYPING_PAUSE_MS = 300L
 private const val UPDATE_CHECK_DELAY_MS = 1_800L // after the start animation
 
 enum class AppTab { DOWNLOADER, LIBRARY, SETTINGS }
@@ -83,7 +91,11 @@ data class MainUiState(
     val filenameTemplate: String = AppPrefs.DEFAULT_FILENAME_TEMPLATE,
     val customFolderLabel: String? = null,
     val showLyrics: Boolean = false,
+    val wifiOnly: Boolean = true,
     val clipboardSuggestion: ClipboardSuggestion? = null,
+    /** What the link in the field points at. */
+    val linkPreview: LinkPreview? = null,
+    val isReadingLink: Boolean = false,
     val showEngineDialog: Boolean = false,
     val engineVersion: EngineVersion? = null,
     val beam: BeamUiState? = null,
@@ -115,36 +127,48 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
             filenameTemplate = prefs.getFilenameTemplate(),
             customFolderLabel = prefs.getCustomFolderLabel(),
             showLyrics = prefs.getShowLyrics(),
+            wifiOnly = prefs.getWifiOnly(),
         ),
     )
 
     val uiState: StateFlow<MainUiState> = combine(
-        localState,
-        DownloadCoordinator.engineReady,
-        DownloadCoordinator.engineError,
-        DownloadCoordinator.updatingYtDlp,
+        combine(
+            localState,
+            DownloadCoordinator.engineReady,
+            DownloadCoordinator.engineError,
+            DownloadCoordinator.updatingYtDlp,
+            DownloadCoordinator.engineVersion,
+        ) { state, isReady, error, isUpdating, version ->
+            state.copy(engineReady = isReady, engineInitError = error, updatingYtDlp = isUpdating, engineVersion = version)
+        },
         DownloadCoordinator.statusBanner,
         DownloadCoordinator.jobs,
         DownloadCoordinator.libraryTracks,
-        DownloadCoordinator.engineVersion,
         DownloadCoordinator.customFolderAvailable,
-    ) { values ->
-        @Suppress("UNCHECKED_CAST")
-        (values[0] as MainUiState).copy(
-            engineReady = values[1] as Boolean,
-            engineInitError = values[2] as String?,
-            updatingYtDlp = values[3] as Boolean,
-            statusBanner = values[4] as String?,
-            jobs = values[5] as List<DownloadJobUi>,
-            libraryTracks = values[6] as List<LibraryTrackItem>,
-            engineVersion = values[7] as EngineVersion?,
-            customFolderAvailable = values[8] as Boolean,
-        )
+    ) { state, banner, jobs, tracks, isFolderAvailable ->
+        state.copy(statusBanner = banner, jobs = jobs, libraryTracks = tracks, customFolderAvailable = isFolderAvailable)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), localState.value)
 
     init {
         DownloadCoordinator.warmUp(appContext)
         checkAppUpdateQuietly()
+        viewModelScope.launch { previewLinks() }
+    }
+
+    /** Asks for the title while the user still picks the format, so it is there when the download starts. */
+    private suspend fun previewLinks() {
+        var before = ""
+        localState.map { it.urlInput.trim() }.distinctUntilChanged().collectLatest { url ->
+            val wasTyped = before.isNotEmpty() && url.isNotEmpty()
+            before = url
+            val known = LinkPreviews.cached(url)
+            val canAsk = known == null && BeamClient.parseAddress(url) == null && UrlResolver.detectSupportedSourceKey(url) != null
+            localState.update { it.copy(linkPreview = known, isReadingLink = canAsk) }
+            if (!canAsk) return@collectLatest
+            if (wasTyped) delay(TYPING_PAUSE_MS)
+            val preview = LinkPreviews.load(url)
+            localState.update { it.copy(linkPreview = preview, isReadingLink = false) }
+        }
     }
 
     /** At most once a day, and without a word when there is no connection or nothing new. */
@@ -241,6 +265,11 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         localState.update { it.copy(showLyrics = show) }
     }
 
+    fun onWifiOnlyChange(wifiOnly: Boolean) {
+        prefs.setWifiOnly(wifiOnly)
+        localState.update { it.copy(wifiOnly = wifiOnly) }
+    }
+
     fun onCustomFolderSelected(treeUri: Uri) {
         runCatching {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -325,12 +354,6 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    internal fun share(uri: Uri, mimeType: String?) {
-        viewModelScope.launch {
-            if (!TrackFiles.share(appContext, uri, mimeType)) toast(R.string.share_failed)
-        }
-    }
-
     /** [askUser] shows the question Android asks before it lets the app delete a file it did not save itself. */
     internal fun deleteTrack(track: LibraryTrackItem, askUser: (IntentSender) -> Unit) {
         viewModelScope.launch {
@@ -349,6 +372,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun onTrackDeleted(track: LibraryTrackItem) {
         player.forget(track.uri)
+        Lyrics.received(appContext).delete(track.uri.toString())
         refreshLibrary()
     }
 
@@ -421,7 +445,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch(Dispatchers.IO) {
             val answer = try {
                 val files = BeamClient.fetchManifest(address, signal)
-                val saved = BeamClient.namesBySize(prefs.loadLibraryTracks())
+                val library = prefs.loadLibraryTracks()
+                updateLyrics(address, files, library)
+                val saved = BeamClient.namesBySize(library)
                 val items = files.map { file ->
                     BeamListItem(file, isOnPhone = file.filename?.let { BeamClient.isAlreadySaved(it, file.sizeBytes, saved) } == true)
                 }
@@ -436,6 +462,23 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
             }
             // The user may have closed the dialog or changed the address in the meantime
             updateBeam { if (it == asked) answer else it }
+        }
+    }
+
+    /** Songs that are on the phone already cannot be picked, but the PC may have new lyrics for them. */
+    private fun updateLyrics(address: BeamAddress, files: List<BeamFile>, library: List<LibraryTrackItem>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                for (file in files.filter { it.hasLyrics }) {
+                    ensureActive()
+                    val copies = BeamClient.savedCopies(file, library)
+                    if (copies.isEmpty()) continue
+                    val text = BeamClient.fetchLyrics(address, file) ?: continue
+                    copies.forEach { Lyrics.received(appContext).save(it.uri.toString(), text) }
+                }
+            } catch (_: IOException) {
+                // The PC is gone; the next Beam tries again
+            }
         }
     }
 
@@ -479,6 +522,15 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun updateBeam(transform: (BeamUiState) -> BeamUiState) {
         localState.update { state -> state.copy(beam = state.beam?.let(transform)) }
+    }
+
+    fun removeJob(jobId: String) {
+        DownloadCoordinator.removeJob(jobId)
+    }
+
+    /** Asks the site again now instead of at the time on the card. */
+    fun skipWait(jobId: String) {
+        DownloadCoordinator.skipWait(jobId)
     }
 
     fun clearFinishedJobs() {

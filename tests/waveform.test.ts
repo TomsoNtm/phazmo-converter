@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { beatGrid, checkSpectral, endAfterBars, hotCueAt, levelBetween, nearestBeat, silhouette, snapToBeat, withoutSilence } from "../src/waveform.ts";
+import { barsText, beatGrid, beatStride, checkSpectral, clipText, endAfterBars, hotCueAt, levelBetween, nearestBeat, silhouette, snapToBeat, timeTickStep, withoutSilence } from "../src/waveform.ts";
 
 test("silence at both ends is cut with a short margin", () => {
   const bars = [0, 2, 50, 80, 6, 40, 3, 0, 0, 0];
@@ -70,4 +70,26 @@ test("a click on the flag of a hot cue finds it", () => {
   assert.equal(at(102, 60), undefined); // The line alone is not a button
   assert.equal(at(495, 80), 2); // At the end the flag stands on the left side of the line
   assert.equal(at(102, 80, { start: 50, end: 100, total: 100 }), undefined);
+});
+
+test("times under the waveform stand on round values and get closer in a zoomed view", () => {
+  assert.equal(timeTickStep(210, 800), 30);
+  assert.equal(timeTickStep(600, 640), 60);
+  assert.equal(timeTickStep(10, 800), 1);
+  assert.equal(timeTickStep(7200, 500), 900);
+  assert.equal(timeTickStep(400_000, 300) % 3600, 0);
+});
+
+test("beat lines never crowd", () => {
+  assert.equal(beatStride(20), 1);
+  assert.equal(beatStride(5), 4);
+  assert.equal(beatStride(1.5), 16);
+  assert.ok(beatStride(0.1) * 0.1 >= 16);
+});
+
+test("a clip tells its length in bars", () => {
+  assert.equal(clipText(15, 128), "Clip: 8 bars · 0:15.000");
+  assert.equal(barsText(2, 120), "1 bar");
+  assert.equal(barsText(15.5, 120), "7.8 bars");
+  assert.equal(clipText(3.25, null), "Clip: 0:03.250");
 });

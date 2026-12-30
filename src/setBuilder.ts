@@ -3,10 +3,10 @@ import { parseCamelotLabel } from "./camelot.ts";
 import { matchTempo } from "./tempo.ts";
 
 export type SetProfile = "warmup" | "peak" | "harmonic";
-export const SET_PROFILES: { id: SetProfile; label: string; hint: string }[] = [
-  { id: "warmup", label: "Warm-up", hint: "Tempo rises slowly from the first track to the last" },
-  { id: "peak", label: "Peak-time", hint: "Tempo builds to a peak at about 70% of the set, then lets go a little" },
-  { id: "harmonic", label: "Harmonic Flow", hint: "Keys match first, tempo changes stay small" },
+export const SET_PROFILES: { id: SetProfile; label: string }[] = [
+  { id: "warmup", label: "Warm-up" },
+  { id: "peak", label: "Peak-time" },
+  { id: "harmonic", label: "Harmonic Flow" },
 ];
 
 export interface SetTrack { bpm?: number | null; initialKey?: string | null }

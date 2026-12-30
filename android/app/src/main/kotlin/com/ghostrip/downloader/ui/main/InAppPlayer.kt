@@ -41,6 +41,10 @@ internal class InAppPlayer private constructor(private val context: Context) {
         private set
     var currentPositionMs by mutableLongStateOf(0L)
         private set
+
+    /** The place in the music for something drawn every frame; [currentPositionMs] only changes a few times a second. */
+    val smoothPositionMs: Long
+        get() = if (isPlaying && isLoaded) clock.positionAt(System.nanoTime()).coerceAtMost(durationMs) else currentPositionMs
     var durationMs by mutableLongStateOf(0L)
         private set
     var queue by mutableStateOf<PlayQueue<PlayerItem>?>(null)
@@ -55,6 +59,7 @@ internal class InAppPlayer private constructor(private val context: Context) {
     val hasNext: Boolean get() = queue?.hasNext == true
     val hasPrevious: Boolean get() = queue?.hasPrevious == true
 
+    private val clock = PlaybackClock()
     private var player: MediaPlayer? = null
     private var isLoaded = false
     private var startWhenReady = true
@@ -125,6 +130,12 @@ internal class InAppPlayer private constructor(private val context: Context) {
         queue?.previous()?.let { advance(it, forward = false) }
     }
 
+    /** Plays the track on [position] of the queue; the current one is only started again when it is paused. */
+    fun jumpTo(position: Int) {
+        val queue = queue ?: return
+        if (position == queue.position) resume() else advance(queue.at(position), forward = position > queue.position)
+    }
+
     fun toggleShuffle() {
         shuffle = !shuffle
         queue = queue?.let { if (shuffle) it.shuffled() else it.inListOrder() }
@@ -143,6 +154,7 @@ internal class InAppPlayer private constructor(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) mp.seekTo(target, MediaPlayer.SEEK_CLOSEST) else mp.seekTo(target.toInt())
         }
         currentPositionMs = target
+        clock.start(target, System.nanoTime())
         session.update()
     }
 
@@ -254,6 +266,7 @@ internal class InAppPlayer private constructor(private val context: Context) {
         isInterrupted = false
         if (!requestFocus()) return false
         mp.setVolume(volume, volume)
+        clock.start(currentPositionMs, System.nanoTime())
         return runCatching { mp.start() }.isSuccess
     }
 
@@ -311,6 +324,7 @@ internal class InAppPlayer private constructor(private val context: Context) {
     fun updatePosition() {
         val mp = player?.takeIf { isLoaded } ?: return
         currentPositionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(currentPositionMs)
+        clock.correct(currentPositionMs, System.nanoTime())
     }
 
     companion object {

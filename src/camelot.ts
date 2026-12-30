@@ -1,3 +1,5 @@
+import { formatBpm } from "./tempo.ts";
+
 // Official 12-hue harmonic Camelot Wheel palette (1A/1B .. 12A/12B)
 const CAMELOT_WHEEL_RGB: Record<number, [number, number, number]> = {
   1: [45, 212, 191],   // Teal
@@ -58,6 +60,25 @@ export function applyPillPalette(el: HTMLElement, p: PillPalette) {
   el.style.setProperty("--pill-fg", p.fg);
   el.style.setProperty("--pill-bg", p.bg);
   el.style.setProperty("--pill-bd", p.bd);
+}
+
+/** The colored tempo of the Library, the deck and Set Architect. */
+export function createBpmPill(bpm: number): HTMLElement {
+  const pill = document.createElement("span");
+  pill.className = "musical-pill";
+  applyPillPalette(pill, getBpmPalette(bpm));
+  pill.textContent = `${formatBpm(bpm)} BPM`;
+  return pill;
+}
+
+/** The colored key, "8A · Am". */
+export function createKeyPill(rawKey: string, tag: "span" | "button" = "span"): HTMLElement {
+  const { camelot, shortLabel } = parseCamelotLabel(rawKey);
+  const pill = document.createElement(tag);
+  pill.className = "musical-pill";
+  applyPillPalette(pill, getCamelotPalette(camelot));
+  pill.textContent = shortLabel;
+  return pill;
 }
 
 export function getHarmonicCompatibleKeys(camelot: string): Set<string> {

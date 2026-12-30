@@ -322,6 +322,9 @@ pub struct DownloadTrackRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadBatchRequest {
     pub playlist_title: Option<String>,
+    /// Address of the cover that the playlist itself has at its source
+    #[serde(default)]
+    pub playlist_cover: Option<String>,
     pub tracks: Vec<DownloadTrackRequest>,
     pub output_dir: String,
     pub format: AudioFormat,
@@ -344,10 +347,6 @@ pub struct DownloadBatchRequest {
     pub sponsorblock_enabled: bool,
     #[serde(default)]
     pub embed_wav_markers: bool,
-    #[serde(default = "default_true")]
-    pub auto_bpm_key: bool,
-    #[serde(default)]
-    pub watched_playlists: Vec<WatchedPlaylist>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,4 +403,7 @@ pub struct LibraryTrack {
     /// The comment tag has a page link, so the sound comes from a (nearly always lossy) stream.
     #[serde(default)]
     pub from_stream: bool,
+    /// Known after the first look for a cover, only inside the app.
+    #[serde(skip)]
+    pub has_cover: std::sync::OnceLock<bool>,
 }

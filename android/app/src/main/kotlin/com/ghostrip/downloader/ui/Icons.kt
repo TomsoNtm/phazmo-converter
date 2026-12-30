@@ -78,6 +78,11 @@ val Icons.Rounded.MusicNote: ImageVector by roundedIcon(
 
 val Icons.Rounded.Lyrics: ImageVector by lineIcon(Line("M4,6.5h16M4,12h11M4,17.5h7", 2.5f))
 
+val Icons.Rounded.Queue: ImageVector by lineIcon(
+    Line("M4,6.5h16M4,12h7.5M4,17.5h7.5", 2.5f),
+    Line("M16,12.5L20.5,15.25L16,18Z", 2.5f, isFilled = true),
+)
+
 val Icons.Rounded.PlayArrow: ImageVector by lineIcon(Line("M8.5,5.75L19,12L8.5,18.25Z", 3.5f, isFilled = true))
 
 val Icons.Rounded.Pause: ImageVector by lineIcon(

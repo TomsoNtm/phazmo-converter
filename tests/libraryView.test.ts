@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { duplicateGroups, lowerQualityDuplicates, mixNoteFor, visibleTracks, type LibraryView } from "../src/libraryView.ts";
+import { duplicateGroups, folderColumns, lowerQualityDuplicates, mixNoteFor, visibleTracks, type LibraryView } from "../src/libraryView.ts";
 import type { LibraryTrack } from "../src/types.ts";
 
 let made = 0;
@@ -63,4 +63,19 @@ test("a lossless file made from a stream does not replace the native one", () =>
   assert.deepEqual(worse([wav, m4a]), []);
   assert.deepEqual(worse([wav, mp3]), [mp3.path]);
   assert.deepEqual(worse([wav, track("Song", { ext: "m4a" })]).length, 1);
+});
+
+test("a playlist keeps its own order", () => {
+  const list = [track("Second"), track("Alpha"), track("Third", { ext: "wav" })];
+  assert.deepEqual(show(list, { sort: "manual" }), ["Second", "Alpha", "Third"]);
+  assert.deepEqual(show(list, { sort: "manual", ext: "mp3" }), ["Second", "Alpha"]);
+});
+
+test("no folder stands alone in the last row", () => {
+  assert.equal(folderColumns(5, 900), 3);
+  assert.equal(folderColumns(5, 1412), 7);
+  assert.equal(folderColumns(9, 900), 3);
+  assert.equal(folderColumns(8, 900), 4);
+  assert.equal(folderColumns(3, 150), 1);
+  for (let n = 2; n < 40; n++) assert.notEqual(n % folderColumns(n, 1100) === 1 && n > folderColumns(n, 1100) && folderColumns(n, 1100) > 2, true, String(n));
 });

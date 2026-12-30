@@ -28,6 +28,9 @@ internal data class PlayQueue<T>(
 
     /** Place of the current track in the order of playing. */
     val position: Int get() = shuffledOrder?.indexOf(index) ?: index
+
+    /** The tracks in the order of playing; [position] is a place in this list. */
+    val inOrder: List<T> get() = shuffledOrder?.map(items::get) ?: items
     private val wraps: Boolean get() = repeatMode != RepeatMode.OFF && items.size > 1
     val hasNext: Boolean get() = wraps || position < items.lastIndex
     val hasPrevious: Boolean get() = wraps || position > 0
@@ -44,7 +47,8 @@ internal data class PlayQueue<T>(
         else -> next()
     }
 
-    private fun at(position: Int): PlayQueue<T> {
+    /** The queue at the track on [position] of [inOrder]. */
+    fun at(position: Int): PlayQueue<T> {
         val wrapped = position.mod(items.size)
         return copy(index = shuffledOrder?.get(wrapped) ?: wrapped)
     }

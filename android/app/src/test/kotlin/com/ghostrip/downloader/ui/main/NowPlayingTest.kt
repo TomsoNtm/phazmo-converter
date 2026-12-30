@@ -1,5 +1,7 @@
 package com.ghostrip.downloader.ui.main
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -28,5 +30,20 @@ class NowPlayingTest {
     fun aGreyCoverHasNoColor() {
         assertNull(coverColor(IntArray(100) { 0xFF777777.toInt() }))
         assertNull(coverColor(IntArray(0)))
+    }
+
+    @Test
+    fun aFewColourfulPixelsDoNotCount() {
+        assertNull(coverColor(IntArray(7000) { if (it < 70) 0xFFFF0000.toInt() else 0xFF222222.toInt() }))
+    }
+
+    @Test
+    fun theAccentIsAlwaysReadableAndKeepsItsHue() {
+        for (color in listOf(Color(0xFF0000D2), Color(0xFFD20000), Color(0xFF6000D2), Color.Black)) {
+            assertTrue("$color", readableAccent(color).luminance() >= 0.2f)
+        }
+        val blue = readableAccent(Color(0xFF0000D2))
+        assertTrue(blue.blue > blue.red + 0.2f)
+        assertEquals(Color(0xFFE78A53), readableAccent(Color(0xFFE78A53)))
     }
 }

@@ -1,7 +1,7 @@
 use crate::trace;
 use crate::temp_files::create_scratch;
 use crate::universal::cancelled;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use reqwest::{Client, Response};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -443,20 +443,23 @@ where
     }
 
     let file = create_scratch(dest_path).await.map_err(|e| e.to_string())?;
-    let is_single = ranges.len() == 1;
-    if !is_single {
+    if ranges.len() > 1 {
         let _ = file.set_len(content_length).await;
     }
-    drop(file);
     let report = &report;
     // The first range that cannot be completed ends the whole transfer
     let got: Vec<u64> = stream::iter(ranges)
-        .map(|range| async move { fetch_range(http, source, dest_path, range, is_single, &|n| report(n, content_length)).await })
+        .map(|range| async move { fetch_range(http, source, dest_path, range, range.1 + 1 == content_length, &|n| report(n, content_length)).await })
         .buffer_unordered(4)
         .try_collect()
         .await?;
-    if got.iter().sum::<u64>() < 4096 {
+    let total = got.iter().sum::<u64>();
+    if total < 4096 {
         return Err(TOO_SMALL.into());
+    }
+    if total < content_length {
+        // Only the last range may be short, so this cuts off the empty rest
+        file.set_len(total).await.map_err(|e| e.to_string())?;
     }
     on_progress(100.0, 0.0);
     Ok(())
@@ -495,7 +498,8 @@ fn file_writer(file: tokio::fs::File) -> tokio::io::BufWriter<tokio::fs::File> {
 }
 
 /// Writes one range to its place in the file and returns its size. When it breaks off, only what is missing is
-/// asked for again. `may_be_short`: the length of the file was only an estimate.
+/// asked for again. `may_be_short`: the last range, because the length of
+/// the file may be only an estimate.
 async fn fetch_range(
     http: &Client,
     source: &RangeSource<'_>,
@@ -612,7 +616,7 @@ mod tests {
                     let range = request.split("range=").nth(1).unwrap().split(' ').next().unwrap();
                     let (start, end) = range.split_once('-').unwrap();
                     let (start, end) = (start.parse::<u64>().unwrap(), end.parse::<u64>().unwrap());
-                    let part = &body[start as usize..=end as usize];
+                    let part = &body[start as usize..body.len().min(end as usize + 1)];
                     let status = if bad == Some(start) { "403 Forbidden" } else { "200 OK" };
                     let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", part.len());
                     let _ = stream.write_all(head.as_bytes()).await;
@@ -642,6 +646,21 @@ mod tests {
             fetch(&url, len as u64, &dest, &AtomicBool::new(false)).await.unwrap();
             assert!(std::fs::read(&dest).unwrap() == body, "{len}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_file_shorter_than_announced_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.raw");
+        for len in [100_000, 5_000_000, 20_000_000] {
+            let body: Vec<u8> = (0..len as u64).map(|i| (i * 31 % 251) as u8).collect();
+            let url = serve_ranges(body.clone(), None, None).await;
+            fetch(&url, len as u64 + 700, &dest, &AtomicBool::new(false)).await.unwrap();
+            assert!(std::fs::read(&dest).unwrap() == body, "{len}");
+        }
+        // Too short by more than the last range: something is missing
+        let url = serve_ranges(vec![7; 2_000_000], None, None).await;
+        assert!(fetch(&url, 5_000_000, &dest, &AtomicBool::new(false)).await.is_err());
     }
 
     #[tokio::test]
@@ -751,12 +770,12 @@ mod tests {
     async fn test_tracks_that_start_together_share_one_session() {
         let yt = FakeYouTube::start(|path, n, _| if path == PLAYER { playable("https://x", 1) } else { session(n) }).await;
         let (client, http) = (Arch6Client::with_base_url(&yt.base), Client::new());
-        let all = futures::future::join_all((0..8).map(|_| client.extract_visionos(&http, VIDEO, false))).await;
+        let all = futures_util::future::join_all((0..8).map(|_| client.extract_visionos(&http, VIDEO, false))).await;
         assert!(all.iter().all(|r| r.as_ref().is_ok_and(|s| s.visitor == "CgSession0%3D%3D" && s.user_agent == UA_VISIONOS)));
         assert_eq!(yt.requests("/sw.js_data").len(), 1);
 
         // The same after a refusal of that session
-        futures::future::join_all((0..8).map(|_| async {
+        futures_util::future::join_all((0..8).map(|_| async {
             client.discard_visitor_data("CgSession0%3D%3D").await;
             assert_eq!(client.get_or_fetch_visitor_data(&http).await.as_deref(), Some("CgSession1%3D%3D"));
         }))
@@ -766,7 +785,7 @@ mod tests {
         // Nor does everybody wait for its own answer of a server that gives none
         let silent = FakeYouTube::start(|_, _, _| answer("403 Forbidden", "", "")).await;
         let client = Arch6Client::with_base_url(&silent.base);
-        let all = futures::future::join_all((0..8).map(|_| client.get_or_fetch_visitor_data(&http))).await;
+        let all = futures_util::future::join_all((0..8).map(|_| client.get_or_fetch_visitor_data(&http))).await;
         assert!(all.iter().all(Option::is_none));
         assert_eq!(silent.requests("/sw.js_data").len(), 1);
     }

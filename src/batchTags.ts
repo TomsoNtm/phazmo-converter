@@ -1,5 +1,6 @@
 /** Batch Tag Tools window. The preview comes from the same code that later changes the files. */
 import { invoke } from "@tauri-apps/api/core";
+import { setDetails } from "./details";
 import { $ } from "./dom";
 import { friendlyError, resultText, type ResultCounts } from "./errors";
 import type { LibraryTrack } from "./types";
@@ -113,7 +114,7 @@ function previewRow(file: PlannedFile): HTMLDivElement {
     .filter(([field]) => file.new[field] !== undefined)
     .map(([field, label]) => `${label}: ${file.old[field] || "(empty)"} → ${file.new[field]}`);
   if (file.newName) details.push(`${file.name} → ${file.newName}`);
-  row.title = changes ? details.join("\n") : `${file.name}\n${file.reason ?? ""}`;
+  setDetails(row, changes ? details.join("\n") : `${file.name}\n${file.reason ?? ""}`);
   return row;
 }
 

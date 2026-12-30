@@ -6,8 +6,13 @@ use crate::downloader::musical_key;
 use crate::downloader::workfiles::WORK_PREFIX;
 use crate::local_media::modified_ms;
 use crate::models::LibraryTrack;
+use crate::lyrics_store::{sidecar, sidecar_shared, LyricsStore};
+use crate::pictures::{Picture, PictureStore};
+use crate::playlists::PlaylistStore;
+use crate::storage::config::app_config_dir;
 use crate::{data_url, parallel, path_ext_lower, recycle, AppState};
-use std::collections::HashMap;
+use lofty::prelude::TaggedFileExt;
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,14 +25,31 @@ pub type LibraryCache = Arc<RwLock<HashMap<String, Arc<LibraryTrack>>>>;
 
 const MAX_CACHE_ENTRIES: usize = 20_000;
 const MAX_DEPTH: u32 = 8;
+/// So many songs of a folder tell what kind of folder it is.
+const KIND_SAMPLE: usize = 8;
+const MAX_FOLDER_COVERS: usize = 4;
 
 #[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct LibraryFolder {
+pub struct LibraryFolder {
     path: String,
     name: String,
     track_count: usize,
     modified_ms: u64,
+    /// "album", "playlist" or "folder"
+    kind: &'static str,
+    /// Up to 4 songs with a cover, for the picture of the folder
+    cover_paths: Vec<String>,
+    /// Shown instead of the picture made from the songs
+    picture: Option<Picture>,
+}
+
+/// A subfolder and what is needed to tell its kind.
+struct FoundFolder {
+    folder: LibraryFolder,
+    subfolders: usize,
+    /// Its first songs by name
+    sample: FoundFiles,
 }
 
 #[derive(serde::Serialize)]
@@ -43,16 +65,17 @@ pub struct LibraryBrowseResult {
 pub async fn list_library(state: State<'_, AppState>, dir: String, recursive: Option<bool>) -> Result<LibraryBrowseResult, String> {
     let is_default = dir == state.config.read().await.output_dir;
     let cache = state.library_cache.clone();
+    let recursive = recursive.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         let root = Path::new(&dir);
         let (folders, files) = if is_default && !root.exists() {
             Default::default() // made by the first download
         } else {
-            read_folder(root, recursive.unwrap_or(false))?
+            read_folder(root, recursive)?
         };
         Ok(LibraryBrowseResult {
             parent_dir: root.parent().map(|p| p.to_string_lossy().to_string()).filter(|s| !s.is_empty()),
-            folders,
+            folders: if recursive { Vec::new() } else { with_pictures(root, describe_folders(folders, &cache)) },
             tracks: read_tracks(files, &cache),
             current_dir: dir,
         })
@@ -61,10 +84,26 @@ pub async fn list_library(state: State<'_, AppState>, dir: String, recursive: Op
     .map_err(|e| e.to_string())?
 }
 
+/// The folders directly in `dir`, for the sidebar. A recursive `list_library` has none.
+#[tauri::command]
+pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Result<Vec<LibraryFolder>, String> {
+    let is_default = dir == state.config.read().await.output_dir;
+    let cache = state.library_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = Path::new(&dir);
+        if is_default && !root.exists() {
+            return Ok(Vec::new()); // made by the first download
+        }
+        Ok(with_pictures(root, describe_folders(read_folder(root, false)?.0, &cache)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 type FoundFiles = Vec<(PathBuf, Metadata)>;
 
 /// Subfolders and audio files. A recursive list has all files below `root` and no folders.
-fn read_folder(root: &Path, recursive: bool) -> Result<(Vec<LibraryFolder>, FoundFiles), String> {
+fn read_folder(root: &Path, recursive: bool) -> Result<(Vec<FoundFolder>, FoundFiles), String> {
     let entries = std::fs::read_dir(root).map_err(|e| e.to_string())?;
     let (mut folders, mut files) = (Vec::new(), Vec::new());
     if recursive {
@@ -78,17 +117,94 @@ fn read_folder(root: &Path, recursive: bool) -> Result<(Vec<LibraryFolder>, Foun
         if meta.is_file() && is_library_file(&path) {
             files.push((path, meta));
         } else if meta.is_dir() && !name.starts_with('.') {
-            let is_track = |e: &DirEntry| is_library_file(&e.path()) && e.file_type().is_ok_and(|t| !t.is_dir());
-            folders.push(LibraryFolder {
-                track_count: std::fs::read_dir(&path).map_or(0, |sub| sub.flatten().filter(is_track).count()),
-                path: path.to_string_lossy().to_string(),
-                name,
-                modified_ms: modified_ms(&meta),
+            let (subfolders, mut songs): (Vec<DirEntry>, Vec<DirEntry>) = std::fs::read_dir(&path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| is_library_file(&e.path()) || e.file_type().is_ok_and(|t| t.is_dir()))
+                .partition(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+            songs.sort_by_cached_key(DirEntry::file_name);
+            let sample = songs.iter().take(KIND_SAMPLE);
+            folders.push(FoundFolder {
+                subfolders: subfolders.iter().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count(),
+                sample: sample.filter_map(|e| Some((e.path(), entry_file_meta(e).filter(Metadata::is_file)?))).collect(),
+                folder: LibraryFolder {
+                    track_count: songs.len(),
+                    path: path.to_string_lossy().to_string(),
+                    name,
+                    modified_ms: modified_ms(&meta),
+                    kind: "folder",
+                    cover_paths: Vec::new(),
+                    picture: None,
+                },
             });
         }
     }
-    folders.sort_by_key(|f| std::cmp::Reverse(f.modified_ms));
+    folders.sort_by_key(|f| std::cmp::Reverse(f.folder.modified_ms));
     Ok((folders, files))
+}
+
+/// Fill in the kind and the covers. Only a few songs of each folder are read, and only once.
+fn describe_folders(mut found: Vec<FoundFolder>, cache: &LibraryCache) -> Vec<LibraryFolder> {
+    let samples: Vec<FoundFiles> = found.iter_mut().map(|f| std::mem::take(&mut f.sample)).collect();
+    let paths: Vec<Vec<String>> =
+        samples.iter().map(|files| files.iter().map(|(path, _)| path.to_string_lossy().into_owned()).collect()).collect();
+    // All folders at once, so the reading is spread over the threads
+    let tracks: HashMap<String, Arc<LibraryTrack>> =
+        read_tracks(samples.into_iter().flatten().collect(), cache).into_iter().map(|t| (t.path.clone(), t)).collect();
+    let songs: Vec<Vec<Arc<LibraryTrack>>> =
+        paths.iter().map(|paths| paths.iter().filter_map(|p| tracks.get(p).cloned()).collect()).collect();
+    let covers = parallel::map(&songs, |songs| {
+        songs.iter().filter(|t| has_cover(t)).take(MAX_FOLDER_COVERS).map(|t| t.path.clone()).collect::<Vec<_>>()
+    });
+    found
+        .into_iter()
+        .zip(songs)
+        .zip(covers)
+        .map(|((found, songs), cover_paths)| {
+            let mut folder = found.folder;
+            folder.kind = folder_kind(&folder.name, found.subfolders, folder.track_count, &songs);
+            folder.cover_paths = cover_paths;
+            folder
+        })
+        .collect()
+}
+
+/// `folders` are all folders in `parent`.
+fn with_pictures(parent: &Path, mut folders: Vec<LibraryFolder>) -> Vec<LibraryFolder> {
+    let dirs: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
+    let pictures = PictureStore::in_data_dir(&app_config_dir()).of_folders(parent, &dirs);
+    folders.iter_mut().zip(pictures).for_each(|(folder, picture)| folder.picture = picture);
+    folders
+}
+
+fn folder_kind(name: &str, subfolders: usize, track_count: usize, songs: &[Arc<LibraryTrack>]) -> &'static str {
+    if name.eq_ignore_ascii_case("slices") || subfolders > track_count || songs.len() < 2 {
+        return "folder";
+    }
+    let different = |tag: fn(&LibraryTrack) -> &str| {
+        songs.iter().map(|t| tag(t).trim().to_lowercase()).filter(|s| !s.is_empty()).collect::<HashSet<_>>().len()
+    };
+    let (albums, artists) = (different(|t| t.album.as_deref().unwrap_or("")), different(|t| &t.artist));
+    if albums == 1 {
+        "album"
+    } else if albums > 1 || artists > 1 {
+        "playlist"
+    } else {
+        "folder"
+    }
+}
+
+/// Reads the file at the first call only: the answer stays with the cached track.
+fn has_cover(track: &LibraryTrack) -> bool {
+    *track.has_cover.get_or_init(|| {
+        let read = || {
+            let (file, _) = open_tagged(Path::new(&track.path), lofty::config::ParseOptions::new().read_properties(false)).ok()?;
+            Some(!file.primary_tag().or_else(|| file.first_tag())?.pictures().is_empty())
+        };
+        // One damaged file that crashes the reader must not hide the whole Library
+        std::panic::catch_unwind(read).ok().flatten().unwrap_or(false)
+    })
 }
 
 /// Tags of all files, newest file first. Only new and changed files are opened.
@@ -107,16 +223,26 @@ fn read_tracks(files: FoundFiles, cache: &LibraryCache) -> Vec<Arc<LibraryTrack>
     if !to_read.is_empty() {
         let fresh = parallel::map(&to_read, |(path, meta)| Arc::new(read_library_track(path, meta)));
         let mut known = cache.blocking_write();
-        if known.len() + fresh.len() > MAX_CACHE_ENTRIES.max(tracks.len() + fresh.len()) {
-            // Keep what is on the screen and forget the other folders
-            known.clear();
-            known.extend(tracks.iter().map(|t| (t.path.clone(), t.clone())));
-        }
+        make_room(&mut known, &tracks, fresh.len(), MAX_CACHE_ENTRIES);
         known.extend(fresh.iter().map(|t| (t.path.clone(), t.clone())));
         tracks.extend(fresh);
     }
     tracks.sort_by_key(|t| std::cmp::Reverse(t.modified_ms));
     tracks
+}
+
+/// Forget as many songs as `added` new ones need to stay within `max`, but none of those on the screen.
+fn make_room(known: &mut HashMap<String, Arc<LibraryTrack>>, shown: &[Arc<LibraryTrack>], added: usize, max: usize) {
+    let mut extra = (known.len() + added).saturating_sub(max);
+    if extra == 0 {
+        return;
+    }
+    let shown: HashSet<&str> = shown.iter().map(|t| t.path.as_str()).collect();
+    known.retain(|path, _| {
+        let is_kept = extra == 0 || shown.contains(path.as_str());
+        extra -= usize::from(!is_kept);
+        is_kept
+    });
 }
 
 fn read_library_track(p: &Path, meta: &Metadata) -> LibraryTrack {
@@ -138,6 +264,7 @@ fn read_library_track(p: &Path, meta: &Metadata) -> LibraryTrack {
         bpm: None,
         initial_key: None,
         from_stream: false,
+        has_cover: Default::default(),
     };
     // Covers are loaded separately (`get_library_cover`), only for rows that are on screen.
     // One damaged file that crashes the reader must not hide the whole Library.
@@ -161,7 +288,7 @@ fn read_library_track(p: &Path, meta: &Metadata) -> LibraryTrack {
 }
 
 /// Audio files shown in the Library; Phazmo's own unfinished work files are left out.
-fn is_library_file(p: &Path) -> bool {
+pub(crate) fn is_library_file(p: &Path) -> bool {
     matches!(path_ext_lower(p).as_str(), "m4a" | "mp3" | "flac" | "opus" | "wav" | "ogg")
         && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(WORK_PREFIX))
 }
@@ -301,7 +428,7 @@ fn find_file(root: PathBuf, lowercase_name: &str, size_bytes: u64) -> Option<Str
     None
 }
 
-const DELETABLE_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
+pub(crate) const DELETABLE_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
 
 fn is_path_within_dir(file: &Path, dir: &Path) -> bool {
     #[cfg(target_os = "windows")]
@@ -323,14 +450,14 @@ fn is_path_within_dir(file: &Path, dir: &Path) -> bool {
 pub async fn delete_library_file(state: State<'_, AppState>, path: String, permanent: Option<bool>) -> Result<(), String> {
     let output_dir = state.config.read().await.output_dir.clone();
     let file = path.trim().to_string();
-    tokio::task::spawn_blocking(move || delete_file(&file, &output_dir, permanent.unwrap_or(false)))
+    tokio::task::spawn_blocking(move || delete_file(&file, &output_dir, permanent.unwrap_or(false), &app_config_dir()))
         .await
         .map_err(|e| e.to_string())??;
     state.forget_library_entries(&[path]).await;
     Ok(())
 }
 
-fn delete_file(path: &str, output_dir: &str, permanent: bool) -> Result<(), String> {
+fn delete_file(path: &str, output_dir: &str, permanent: bool, data_dir: &Path) -> Result<(), String> {
     let file = std::fs::canonicalize(path).map_err(|_| "File does not exist.".to_string())?;
     if !file.is_file() {
         return Err("Target path is not a regular file.".into());
@@ -351,71 +478,29 @@ fn delete_file(path: &str, output_dir: &str, permanent: bool) -> Result<(), Stri
         }
     };
     remove(&file)?;
-    let lyrics = file.with_extension("lrc");
-    if lyrics.is_file() && !lyrics_shared(&file, &[]) {
-        let _ = remove(&lyrics); // the song itself is gone, so this is no reason to report a failure
+    // The song itself is gone, so lyrics that stay are no reason to report a failure
+    let _ = LyricsStore::in_data_dir(data_dir).forget(Path::new(path));
+    let old_lyrics = sidecar(&file);
+    if old_lyrics.is_file() && !sidecar_shared(&file, &[]) {
+        let _ = remove(&old_lyrics);
     }
     Ok(())
 }
 
-/// Another file of the same song (`song.flac` next to `song.mp3`) uses the same lyrics.
-fn lyrics_shared(song: &Path, except: &[&Path]) -> bool {
-    DELETABLE_EXTS.iter().map(|ext| song.with_extension(ext)).any(|p| p != song && !except.contains(&p.as_path()) && p.is_file())
+/// Songs got new names: their lyrics and the user's playlists have to follow. Call it once per rename.
+pub(crate) fn files_moved(data_dir: &Path, moved: &[(PathBuf, PathBuf)]) {
+    LyricsStore::in_data_dir(data_dir).files_moved(moved);
+    let _ = PlaylistStore::in_data_dir(data_dir).files_moved(moved); // the files have their new names already
 }
 
-/// Give the `.lrc` files of renamed songs their new names. Never replaces other lyrics.
-pub(crate) fn move_lyrics(moved: &[(PathBuf, PathBuf)]) {
-    let new_names: Vec<&Path> = moved.iter().map(|(_, to)| to.as_path()).collect();
-    let mut left: Vec<_> = moved.iter().map(|(from, to)| (from, from.with_extension("lrc"), to.with_extension("lrc"))).collect();
-    left.retain(|(_, from, to)| from != to && from.is_file());
-    // One song may take the old name of another, whose lyrics have to go first
-    loop {
-        let before = left.len();
-        left.retain(|(song, from, to)| {
-            let same_file = from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase();
-            if to.exists() && !same_file {
-                return true;
-            }
-            let _ = if lyrics_shared(song, &new_names) { std::fs::copy(from, to).map(|_| ()) } else { std::fs::rename(from, to) };
-            false
-        });
-        if left.is_empty() || left.len() == before {
-            return;
-        }
-    }
-}
-
-/// Songs renamed by the batch tools: old and new path.
-#[tauri::command]
-pub async fn move_lyrics_files(moved: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let ok = |(from, to): &(PathBuf, PathBuf)| is_library_file(from) && is_library_file(to) && to.is_file() && from.parent() == to.parent();
-        move_lyrics(&moved.into_iter().filter(ok).collect::<Vec<_>>());
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-const MAX_LYRICS_BYTES: u64 = 1024 * 1024;
-
-fn lyrics_text(song: &Path) -> Option<String> {
-    let file = song.with_extension("lrc");
-    if !is_library_file(song) || std::fs::metadata(&file).ok()?.len() > MAX_LYRICS_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(file).ok()?;
-    let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-
-/// Text of the `.lrc` file next to a song.
+/// Saved lyrics of a song.
 #[tauri::command]
 pub async fn read_lyrics(path: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || lyrics_text(Path::new(&path))).await.map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || LyricsStore::app().read(Path::new(&path))).await.map_err(|e| e.to_string())
 }
 
 /// Lyrics from one LRCLIB answer: with times when it has them. The flag tells which.
-fn lrclib_lyrics(json: &serde_json::Value) -> Option<(bool, String)> {
+pub(crate) fn lrclib_lyrics(json: &serde_json::Value) -> Option<(bool, String)> {
     let text = |key: &str| json[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     text("syncedLyrics").map(|t| (true, t)).or_else(|| text("plainLyrics").map(|t| (false, t)))
 }
@@ -429,7 +514,7 @@ fn best_lyrics(results: &[serde_json::Value], duration_sec: u64) -> Option<Strin
     found.iter().find(|(synced, _)| *synced).or_else(|| found.first()).map(|(_, text)| text.clone())
 }
 
-/// Get lyrics from the free public LRCLIB database and keep them next to the song.
+/// Get lyrics from the free public LRCLIB database and keep them in the app data folder.
 #[tauri::command]
 pub async fn fetch_lyrics(
     state: State<'_, AppState>,
@@ -480,8 +565,12 @@ pub async fn fetch_lyrics(
             found.or(exact.map(|(_, text)| text)).ok_or("No lyrics found for this song.")?
         }
     };
-    tokio::fs::write(song.with_extension("lrc"), &text).await.map_err(|e| format!("Could not save the lyrics: {e}"))?;
-    Ok(text)
+    tokio::task::spawn_blocking(move || {
+        LyricsStore::app().save(&song, &text).map_err(|e| format!("Could not save the lyrics: {e}"))?;
+        Ok(text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn format_explorer_select_arg(path: &str) -> String {
@@ -524,12 +613,67 @@ mod tests {
         assert_eq!(names, ["a.mp3", "b.flac"]);
 
         let (folders, files) = read_folder(dir.path(), false).unwrap();
-        assert_eq!((folders.len(), folders[0].name.as_str(), folders[0].track_count, files.len()), (1, "Playlist", 1, 1));
+        let folder = &folders[0].folder;
+        assert_eq!((folders.len(), folder.name.as_str(), folder.track_count, files.len()), (1, "Playlist", 1, 1));
 
         let before = folder_signature(dir.path(), true);
         assert_eq!(before, folder_signature(dir.path(), true));
         std::fs::write(sub.join("d.mp3"), b"xy").unwrap();
         assert_ne!(before, folder_signature(dir.path(), true));
+    }
+
+    #[test]
+    fn folder_kinds_follow_the_tags() {
+        let song = |album: &str, artist: &str| {
+            let mut track = read_library_track(Path::new("missing.mp3"), &std::fs::metadata(".").unwrap());
+            (track.album, track.artist) = (Some(album.to_string()), artist.to_string());
+            Arc::new(track)
+        };
+        let kind = |name: &str, subfolders, songs: &[(&str, &str)]| {
+            let songs: Vec<_> = songs.iter().map(|(album, artist)| song(album, artist)).collect();
+            folder_kind(name, subfolders, songs.len(), &songs)
+        };
+        assert_eq!(kind("x", 0, &[("One", "A"), ("one ", "B"), ("", "A")]), "album");
+        assert_eq!(kind("x", 0, &[("One", "A"), ("Two", "A")]), "playlist");
+        assert_eq!(kind("x", 0, &[("", "A"), ("", "B")]), "playlist");
+        assert_eq!(kind("x", 0, &[("", "A"), ("", "A")]), "folder");
+        assert_eq!(kind("x", 0, &[("One", "A")]), "folder");
+        assert_eq!(kind("x", 0, &[]), "folder");
+        assert_eq!(kind("x", 3, &[("One", "A"), ("One", "A")]), "folder", "mostly subfolders");
+        assert_eq!(kind("SLICES", 0, &[("One", "A"), ("One", "A")]), "folder");
+    }
+
+    #[test]
+    fn folders_are_described_from_their_files() {
+        use crate::downloader::metadata::{edit_tags, tests::{make_sine, small_jpeg}, TagEdit};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.flac");
+        if !make_sine(&source, &["-c:a", "flac"]) {
+            return; // no FFmpeg here
+        }
+        let add = |folder: &str, name: &str, album: &str, cover: bool| {
+            let song = dir.path().join(folder).join(name);
+            std::fs::create_dir_all(song.parent().unwrap()).unwrap();
+            std::fs::copy(&source, &song).unwrap();
+            let cover = cover.then(|| small_jpeg(9));
+            edit_tags(&song, &TagEdit { album: Some(album.into()), cover, ..Default::default() }).unwrap();
+        };
+        add("Album", "1.flac", "One", false);
+        for name in ["2", "3", "4", "5", "6"] {
+            add("Album", &format!("{name}.flac"), "One", true);
+        }
+        add("Mix", "a.flac", "One", true);
+        add("Mix", "b.flac", "Two", false);
+        std::fs::create_dir(dir.path().join("Empty")).unwrap();
+
+        let cache = LibraryCache::default();
+        let mut folders = describe_folders(read_folder(dir.path(), false).unwrap().0, &cache);
+        folders.sort_by(|a, b| a.name.cmp(&b.name));
+        let got: Vec<_> = folders.iter().map(|f| (f.name.as_str(), f.kind, f.track_count, f.cover_paths.len())).collect();
+        assert_eq!(got, [("Album", "album", 6, 4), ("Empty", "folder", 0, 0), ("Mix", "playlist", 2, 1)]);
+        assert!(folders[0].cover_paths[0].ends_with("2.flac"));
+        let json = serde_json::to_value(&folders[2]).unwrap();
+        assert!(json["coverPaths"].is_array() && json["trackCount"] == 2 && json["kind"] == "playlist");
     }
 
     #[test]
@@ -550,6 +694,19 @@ mod tests {
     }
 
     #[test]
+    fn a_full_cache_forgets_only_what_it_must() {
+        let meta = std::fs::metadata(".").unwrap();
+        let songs: Vec<_> = (0..10).map(|n| Arc::new(read_library_track(Path::new(&format!("{n}.mp3")), &meta))).collect();
+        let full = || songs.iter().map(|t| (t.path.clone(), t.clone())).collect::<HashMap<_, _>>();
+        for (added, max, left) in [(2, 20, 10), (2, 10, 8), (9, 10, 3)] {
+            let mut known = full();
+            make_room(&mut known, &songs[..3], added, max);
+            assert_eq!(known.len(), left, "{added} of {max}");
+            assert!(songs[..3].iter().all(|t| known.contains_key(&t.path)));
+        }
+    }
+
+    #[test]
     fn test_dropped_file_is_found_by_name_and_size() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("Mix")).unwrap();
@@ -562,7 +719,7 @@ mod tests {
 
     #[test]
     fn test_only_audio_in_the_library_is_deleted() {
-        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, other, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (song, note, outside) = (dir.path().join("a.mp3"), dir.path().join("a.txt"), other.path().join("a.mp3"));
         for path in [&song, &note, &outside] {
             std::fs::write(path, b"x").unwrap();
@@ -570,36 +727,32 @@ mod tests {
         let library = dir.path().to_string_lossy();
         let sneaky = dir.path().join("..").join(other.path().file_name().unwrap()).join("a.mp3");
         for path in [&note, &outside, &sneaky, &dir.path().to_path_buf()] {
-            assert!(delete_file(&path.to_string_lossy(), &library, true).is_err());
+            assert!(delete_file(&path.to_string_lossy(), &library, true, data.path()).is_err());
         }
         assert!(note.exists() && outside.exists());
-        delete_file(&song.to_string_lossy(), &library, true).unwrap();
+        delete_file(&song.to_string_lossy(), &library, true, data.path()).unwrap();
         assert!(!song.exists());
     }
 
     #[test]
     fn lyrics_are_deleted_with_the_last_file_of_a_song() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = LyricsStore::in_data_dir(data.path());
         let file = |name: &str| dir.path().join(name);
         for name in ["a.mp3", "a.flac", "a.lrc", "b.lrc"] {
             std::fs::write(file(name), b"x").unwrap();
         }
-        let delete = |name: &str| delete_file(&file(name).to_string_lossy(), &dir.path().to_string_lossy(), true).unwrap();
+        let delete = |name: &str| delete_file(&file(name).to_string_lossy(), &dir.path().to_string_lossy(), true, data.path()).unwrap();
+        store.save(&file("a.mp3"), "saved").unwrap();
         delete("a.mp3");
+        assert_eq!(store.read(&file("a.mp3")).as_deref(), Some("x"), "only the old file is left");
         assert!(file("a.lrc").exists());
         delete("a.flac");
         assert!(!file("a.lrc").exists() && file("b.lrc").exists());
     }
 
     #[test]
-    fn lyrics_are_read_and_picked_by_length() {
-        let dir = tempfile::tempdir().unwrap();
-        let song = dir.path().join("a.mp3");
-        assert_eq!(lyrics_text(&song), None);
-        std::fs::write(dir.path().join("a.lrc"), "\u{feff}[00:01.00]Hej\r\n").unwrap();
-        assert_eq!(lyrics_text(&song).as_deref(), Some("[00:01.00]Hej"));
-        assert_eq!(lyrics_text(&dir.path().join("a.txt")), None);
-
+    fn lyrics_are_picked_by_length() {
         let results = [
             serde_json::json!({ "duration": 300.0, "syncedLyrics": "[00:01.00]extended" }),
             serde_json::json!({ "duration": 200.0, "plainLyrics": "plain", "syncedLyrics": null }),

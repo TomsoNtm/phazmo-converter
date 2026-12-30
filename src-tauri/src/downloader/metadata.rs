@@ -14,6 +14,7 @@ use lofty::probe::Probe;
 use lofty::tag::items::Timestamp;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 use lofty::TextEncoding;
+use crate::universal::read_body;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -80,6 +81,9 @@ fn crop_wide_artwork_to_square(bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Spotify mobile sync rejects larger ones.
+pub(crate) const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+
 /// Fetch best available cover artwork bytes (supports local custom covers `local::<path>` and HTTP/HTTPS URLs).
 pub async fn fetch_artwork_bytes(http: &Client, track: &TrackInfo) -> Option<Vec<u8>> {
     let urls = [
@@ -87,42 +91,35 @@ pub async fn fetch_artwork_bytes(http: &Client, track: &TrackInfo) -> Option<Vec
         track.artwork_url.as_deref(),
     ];
 
-    for url_opt in urls {
-        let Some(raw) = url_opt else { continue };
-        let url = raw.trim();
-        if url.is_empty() {
-            continue;
-        }
+    for url in urls.into_iter().flatten().map(str::trim) {
         if let Some(local_path) = url.strip_prefix("local::") {
-            if let Ok(bytes) = tokio::fs::read(local_path).await {
-                if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
+            let size = tokio::fs::metadata(local_path).await.map_or(0, |m| m.len());
+            if (1..=MAX_COVER_BYTES as u64).contains(&size) {
+                if let Ok(bytes) = tokio::fs::read(local_path).await {
                     return Some(bytes);
                 }
             }
             continue;
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            continue;
-        }
-        if let Ok(resp) = http.get(url).send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    // Keep artwork under 8 MB so Spotify mobile sync doesn't reject it
-                    if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
-                        let raw_vec = bytes.to_vec();
-                        let cropped = tokio::task::spawn_blocking(move || crop_wide_artwork_to_square(raw_vec))
-                            .await
-                            .unwrap_or_else(|_| bytes.to_vec());
-                        return Some(cropped);
-                    }
-                }
-            }
+        if let Some(cover) = fetch_cover(http, url).await {
+            return Some(cover);
         }
     }
     None
 }
 
-fn detect_mime_type(bytes: &[u8]) -> MimeType {
+/// A cover from the web, cut to a square.
+pub async fn fetch_cover(http: &Client, url: &str) -> Option<Vec<u8>> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let resp = http.get(url).send().await.ok().filter(|r| r.status().is_success())?;
+    let bytes = read_body(resp, MAX_COVER_BYTES).await.ok().filter(|b| !b.is_empty())?;
+    let raw = bytes.clone();
+    Some(tokio::task::spawn_blocking(move || crop_wide_artwork_to_square(raw)).await.unwrap_or(bytes))
+}
+
+pub(crate) fn detect_mime_type(bytes: &[u8]) -> MimeType {
     if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
         MimeType::Png
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
@@ -218,7 +215,7 @@ pub struct TagEdit {
 }
 
 impl TagEdit {
-    fn from_track(track: &TrackInfo) -> Self {
+    pub(crate) fn from_track(track: &TrackInfo) -> Self {
         let text = |v: &Option<String>| Some(v.as_deref().unwrap_or_default().trim().to_string());
         Self {
             title: Some(track.title.clone()),
