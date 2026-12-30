@@ -3,7 +3,7 @@
 use crate::batch_tags::FileResult;
 use crate::downloader::analysis::{analyze_track_musical, TrackMusicalAnalysis};
 use crate::downloader::ffmpeg::detect_ffmpeg;
-use crate::downloader::metadata::{edit_tags, read_existing_tags, TagEdit};
+use crate::downloader::metadata::{edit_tags, lock_tags, read_existing_tags, TagEdit};
 use crate::downloader::musical_key::MusicalKey;
 use crate::models::LibraryTrack;
 use crate::AppState;
@@ -199,13 +199,14 @@ pub async fn scale_bpm(state: State<'_, AppState>, paths: Vec<String>, factor: f
 }
 
 fn scale_file(path: &str, factor: f64) -> ScaledBpm {
+    let tags = lock_tags(Path::new(path));
     let now = read_existing_tags(Path::new(path)).track.bpm;
     let skipped = |reason: &str| ScaledBpm { result: FileResult::new(path, "skipped", Some(reason.into())), bpm: now };
     let Some(bpm) = now.map(|b| b * factor) else { return skipped("The file has no BPM.") };
     if !BPM_LIMITS.contains(&bpm) {
         return skipped("BPM has to be between 20 and 400.");
     }
-    let result = edit_tags(Path::new(path), &TagEdit { bpm: Some(bpm), ..Default::default() });
+    let result = tags.edit(&TagEdit { bpm: Some(bpm), ..Default::default() });
     ScaledBpm { bpm: if result.is_ok() { Some(bpm) } else { now }, result: FileResult::from_result(path, result.map_err(|e| e.to_string())) }
 }
 

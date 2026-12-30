@@ -4,7 +4,7 @@
 use crate::downloader::engine::detect_downloaded_codec;
 use crate::downloader::ffmpeg::{background_ffmpeg, build_audio_filters, detect_ffmpeg, effective_trim, plain_wav_header, process_audio, FfmpegError};
 use crate::downloader::metadata::{
-    carry_over_id3v2, comment_with_note, edit_tags, format_for_ext, link_in_comment, musical_tags, open_tagged, read_comment,
+    carry_over_id3v2, comment_with_note, edit_tags, format_for_ext, link_in_comment, lock_tags, musical_tags, open_tagged, read_comment,
     read_existing_tags, read_source_info, split_comment, update_metadata, ExistingTags, MetadataError, TagEdit, MAX_COVER_BYTES,
 };
 use crate::downloader::musical_key;
@@ -118,6 +118,8 @@ pub async fn save_file_tags(
         if format_for_ext(&ext).is_none_or(|f| f == AudioFormat::Wav) {
             return Err(format!("Lossless tag editing is not supported for .{ext} files."));
         }
+        // The analysis of BPM and key may write to the same file in the background
+        let tags = lock_tags(&file);
         // Keeps genre, track numbers, BPM/key and the current cover unless replaced below
         let ExistingTags { mut track, mut artwork, .. } = read_existing_tags(&file);
         if let Some(cover) = custom_cover_path {
@@ -136,7 +138,8 @@ pub async fn save_file_tags(
         }
         let comment = comment.and_then(|note| changed_comment(&file, &note));
         // One edit, because every one writes the whole file
-        edit_tags(&file, &TagEdit { cover: artwork, comment, ..TagEdit::from_track(&track) }).map_err(|e| e.to_string())?;
+        tags.edit(&TagEdit { cover: artwork, comment, ..TagEdit::from_track(&track) }).map_err(|e| e.to_string())?;
+        drop(tags); // `rename` locks the file again
         match new_filename {
             Some(name) => rename(file, &sanitize_filename(name.trim()), &ext, &app_config_dir()),
             None => Ok(file),
@@ -176,7 +179,10 @@ fn rename(file: PathBuf, new_stem: &str, ext: &str, data_dir: &Path) -> Result<P
     if target == file {
         return Ok(file);
     }
-    std::fs::rename(&file, &target).map_err(|e| format!("Tags saved, but rename failed (stop playback first): {}", e))?;
+    {
+        let _tags = lock_tags(&file);
+        std::fs::rename(&file, &target).map_err(|e| format!("Tags saved, but rename failed (stop playback first): {}", e))?;
+    }
     let moved = [(file, target.clone())];
     {
         let _lock = tag_journal::lock();
@@ -301,6 +307,7 @@ fn wav_pcm_codec(path: &Path) -> &'static str {
 
 /// Swap the original for the finished file. The original can be brought back with Undo.
 fn replace_original(work: TempFile, original: &Path, action: Action) -> Result<(), String> {
+    let _tags = lock_tags(original);
     let res = audio_undo::replace_with_undo(work.path(), original, action.name());
     // If the original could not be put back the new file has to stay
     if res.is_err() && !original.exists() {

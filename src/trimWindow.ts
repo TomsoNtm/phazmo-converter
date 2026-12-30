@@ -1,6 +1,6 @@
 /** Quick Trim window: cuts one Library file, as a copy or in place. */
 import { invoke } from "@tauri-apps/api/core";
-import { fitCanvas } from "./canvas";
+import { fitCanvas, type SharpCanvas } from "./canvas";
 import { syncCustomSelects } from "./customSelect";
 import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
@@ -8,7 +8,7 @@ import { createAudioBlobUrl, createStreamedAudio, decodePeaks, PLAY_AGAIN_SEC, s
 import { formatTrimTime } from "./text";
 import { bindTimeEdit, clampEnd, clampStart, fadeGain, fadeLengths, isTrimmed, nudgeSeconds } from "./trim";
 import type { LibraryTrack, SpectralWave, TrackStructure } from "./types";
-import { beatGrid, checkSpectral, clipText, drawBeatGrid, drawFade, drawPlayhead, drawTimeAxis, drawWave, withoutSilence } from "./waveform";
+import { beatGrid, checkSpectral, clipText, drawBeatGrid, drawFade, drawPlayhead, drawTimeAxis, drawWave, playedEdge, withoutSilence } from "./waveform";
 
 interface TrimHost {
   showToast(msg: string, opts?: { type?: "error" }): void;
@@ -78,9 +78,16 @@ export function pauseTrimWindow() {
   syncPlayIcon();
 }
 
+/** An empty `src` would be loaded as the address of the page. */
+function unload(el: HTMLAudioElement) {
+  el.pause();
+  el.removeAttribute("src");
+  el.load();
+}
+
 function stopAudio() {
   if (frame !== null) { cancelAnimationFrame(frame); frame = null; }
-  if (audio) { audio.pause(); audio.src = ""; audio = null; }
+  if (audio) { unload(audio); audio = null; }
   if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
   syncPlayIcon();
 }
@@ -91,6 +98,30 @@ export function closeTrimWindow() {
   modal.classList.add("hidden");
 }
 
+const NO_BARS = Array<number>(120).fill(32);
+/** The picture without the playhead, once with all bars played and once with none, so a playing song only copies them. */
+const playedLayer = document.createElement("canvas").getContext("2d")!;
+const restLayer = document.createElement("canvas").getContext("2d")!;
+let layersOf: readonly unknown[] = [];
+
+function syncLayers({ w, h, dpr }: SharpCanvas, dur: number) {
+  const grid = host.isDj() ? beats : null;
+  const wanted = [w, h, dpr, dur, start, end, bars, spectral, grid, fadeIn.value, fadeOut.value];
+  if (wanted.every((value, i) => value === layersOf[i])) return;
+  layersOf = wanted;
+  const view = { start: 0, end: dur, total: dur };
+  const fades = fadeLengths(start, end, Number(fadeIn.value), Number(fadeOut.value));
+  for (const [ctx, now] of [[playedLayer, dur], [restLayer, -1]] as const) {
+    Object.assign(ctx.canvas, { width: w, height: h }); // also clears it
+    const layer = { ctx, w, h, dpr };
+    drawWave(layer, { bars: bars.length > 0 ? bars : NO_BARS, spectral }, view, { start, end, now });
+    if (grid) drawBeatGrid(layer, grid, view);
+    drawTimeAxis(layer, view);
+    if (fades.fadeIn) drawFade(layer, (start / dur) * w, ((start + fades.fadeIn) / dur) * w, true);
+    if (fades.fadeOut) drawFade(layer, ((end - fades.fadeOut) / dur) * w, (end / dur) * w, false);
+  }
+}
+
 function draw() {
   const canvas = fitCanvas(waveCanvas, waveWrap);
   if (!canvas) return;
@@ -98,14 +129,10 @@ function draw() {
   ctx.clearRect(0, 0, w, h);
   const now = scrubSec ?? audio?.currentTime ?? start;
   const dur = Math.max(0.1, total);
-  const view = { start: 0, end: dur, total: dur };
-  const shown = bars.length > 0 ? bars : Array<number>(120).fill(32);
-  drawWave(canvas, { bars: shown, spectral }, view, { start, end, now });
-  if (host.isDj()) drawBeatGrid(canvas, beats, view);
-  drawTimeAxis(canvas, view);
-  const fades = fadeLengths(start, end, Number(fadeIn.value), Number(fadeOut.value));
-  if (fades.fadeIn) drawFade(canvas, (start / dur) * w, ((start + fades.fadeIn) / dur) * w, true);
-  if (fades.fadeOut) drawFade(canvas, ((end - fades.fadeOut) / dur) * w, (end / dur) * w, false);
+  syncLayers(canvas, dur);
+  const edge = playedEdge(canvas, spectral !== null, now, dur);
+  if (edge > 0) ctx.drawImage(playedLayer.canvas, 0, 0, edge, h, 0, 0, edge, h);
+  if (edge < w) ctx.drawImage(restLayer.canvas, edge, 0, w - edge, h, edge, 0, w - edge, h);
   drawPlayhead(canvas, (now / dur) * w);
 
   handleStart.style.left = `${(start / dur) * 100}%`;
@@ -197,7 +224,7 @@ export async function openTrimWindow(item: LibraryTrack) {
         throw e;
       }
       if (isStale()) {
-        el.src = "";
+        unload(el);
         if (blobUrl) URL.revokeObjectURL(blobUrl);
         return null;
       }

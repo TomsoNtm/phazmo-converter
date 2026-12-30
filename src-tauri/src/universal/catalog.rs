@@ -5,7 +5,7 @@ use crate::models::{ResolveResult, TrackInfo};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,14 +222,16 @@ fn tidal_song(html: &str) -> Option<TrackInfo> {
 
 /// The schema.org descriptions inside a page.
 fn linked_data(html: &str) -> Vec<Value> {
-    let Ok(re) = Regex::new(r#"(?s)<script[^>]*application/ld\+json[^>]*>(.*?)</script>"#) else { return vec![] };
-    re.captures_iter(html).filter_map(|c| serde_json::from_str(c[1].trim()).ok()).collect()
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?s)<script[^>]*application/ld\+json[^>]*>(.*?)</script>"#).unwrap());
+    RE.captures_iter(html).filter_map(|c| serde_json::from_str(c[1].trim()).ok()).collect()
 }
 
 /// Length written as "PT6M10S" or "P00H03M25S".
 fn seconds(v: &Value) -> Option<f64> {
-    let re = Regex::new(r"^P(?:\d+D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$").ok()?;
-    let found = re.captures(v.as_str()?)?;
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^P(?:\d+D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$").unwrap());
+    let found = RE.captures(v.as_str()?)?;
     let part = |i: usize| found.get(i).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0);
     Some(part(1) * 3600.0 + part(2) * 60.0 + part(3)).filter(|s| *s > 0.0)
 }

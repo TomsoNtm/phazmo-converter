@@ -1,14 +1,13 @@
 /** Up Next drawer: what plays now, what the user has added, and the rest of the list. */
-import { whenSeen, type CoverLoader } from "./containerArt";
-import { $ } from "./dom";
+import { $, setText } from "./dom";
 import { CLOSE_ICON, DOWN_ICON, NOTE_ICON, UP_ICON } from "./icons";
+import { createThumb, thumbUrl } from "./localAudio";
 import type { PlayQueue } from "./playQueue";
 import { formatSec } from "./text";
 import type { LibraryTrack } from "./types";
 
 interface UpNextHost {
   queue: PlayQueue;
-  loadCover: CoverLoader;
   isPlaying(): boolean;
   /** `take` moves the queue to the track that was clicked. */
   jump(take: () => LibraryTrack | null): void;
@@ -60,40 +59,29 @@ function smallButton(icon: string, name: string, run: () => void): HTMLButtonEle
   return b;
 }
 
-function trackRow(track: LibraryTrack, onClick: (() => void) | null): HTMLElement {
-  const row = document.createElement("div");
-  row.className = "un-item";
-  const pick = document.createElement(onClick ? "button" : "div");
-  pick.className = "un-pick";
+type RowKind = "now" | "added" | "next";
+/** A row on the screen. Its place may change, so its buttons read `index` at the click. */
+interface Row {
+  el: HTMLElement;
+  art: HTMLElement;
+  kind: RowKind;
+  /** Everything it shows besides its place */
+  signature: string;
+  cover: string;
+  index: number;
+  /** Brings the arrows up to date; only rows added by hand have them. */
+  syncPlace?: (count: number) => void;
+}
+let rows = new Map<string, Row[]>();
+
+function createCover(track: LibraryTrack): HTMLElement {
   const art = document.createElement("span");
   art.className = "un-art";
-  art.innerHTML = NOTE_ICON;
-  whenSeen(art, async () => {
-    const src = await host.loadCover(track.path);
-    if (!src) return;
-    const img = document.createElement("img");
-    img.src = src;
-    img.alt = "";
-    img.draggable = false;
-    art.replaceChildren(img);
-  });
-  const names = document.createElement("span");
-  names.className = "un-names";
-  for (const [className, text] of [["un-title", track.title], ["un-artist", track.artist || track.ext.toUpperCase()]]) {
-    const el = document.createElement("span");
-    el.className = className;
-    el.textContent = text;
-    names.append(el);
-  }
-  const time = document.createElement("span");
-  time.className = "un-time";
-  time.textContent = track.durationSec > 0 ? formatSec(track.durationSec) : "";
-  pick.append(art, names, time);
-  if (onClick) {
-    pick.addEventListener("click", onClick);
-  }
-  row.append(pick);
-  return row;
+  const showNote = () => { art.innerHTML = NOTE_ICON; };
+  const img = createThumb(track, showNote);
+  if (img) art.append(img);
+  else showNote();
+  return art;
 }
 
 function change(edit: () => unknown) {
@@ -101,43 +89,108 @@ function change(edit: () => unknown) {
   host.onChange();
 }
 
-function upNextRow(track: LibraryTrack, index: number, count: number): HTMLElement {
+/** `art` comes from another row of the same song, so its cover does not load again. */
+function createRow(track: LibraryTrack, kind: RowKind, signature: string, art = createCover(track)): Row {
   const { queue } = host;
-  const row = trackRow(track, () => host.jump(() => queue.jumpToUpNext(index)));
-  row.dataset.index = String(index);
-  row.draggable = true;
-  row.addEventListener("dragstart", (e) => {
-    e.dataTransfer!.setData(DRAG_TYPE, String(index));
-    e.dataTransfer!.effectAllowed = "copyMove";
-    row.classList.add("is-dragged");
-  });
-  row.addEventListener("dragend", () => { row.classList.remove("is-dragged"); markDrop(null); });
-  const buttons = document.createElement("span");
-  buttons.className = "un-buttons";
-  const up = smallButton(UP_ICON, "Move up", () => change(() => queue.moveUpNext(index, index - 1)));
-  const down = smallButton(DOWN_ICON, "Move down", () => change(() => queue.moveUpNext(index, index + 1)));
-  up.disabled = index === 0;
-  down.disabled = index === count - 1;
-  buttons.append(up, down, smallButton(CLOSE_ICON, "Remove from Up Next", () => change(() => queue.removeUpNext(index))));
-  row.append(buttons);
+  const el = document.createElement("div");
+  el.className = `un-item${kind === "now" ? " is-now" : ""}`;
+  const row: Row = { el, art, kind, signature, cover: thumbUrl(track), index: 0 };
+  const pick = document.createElement(kind === "now" ? "div" : "button");
+  pick.className = "un-pick";
+  const names = document.createElement("span");
+  names.className = "un-names";
+  for (const [className, text] of [["un-title", track.title], ["un-artist", track.artist || track.ext.toUpperCase()]]) {
+    const name = document.createElement("span");
+    name.className = className;
+    name.textContent = text;
+    names.append(name);
+  }
+  const time = document.createElement("span");
+  time.className = "un-time";
+  time.textContent = track.durationSec > 0 ? formatSec(track.durationSec) : "";
+  pick.append(art, names, time);
+  if (kind !== "now") {
+    pick.addEventListener("click", () => host.jump(() => (kind === "added" ? queue.jumpToUpNext(row.index) : queue.jumpToUpcoming(row.index))));
+  }
+  el.append(pick);
+  if (kind === "added") makeMovable(row);
   return row;
 }
+
+function makeMovable(row: Row) {
+  const { queue } = host;
+  const { el } = row;
+  el.draggable = true;
+  el.addEventListener("dragstart", (e) => {
+    e.dataTransfer!.setData(DRAG_TYPE, String(row.index));
+    e.dataTransfer!.effectAllowed = "copyMove";
+    el.classList.add("is-dragged");
+  });
+  el.addEventListener("dragend", () => { el.classList.remove("is-dragged"); markDrop(null); });
+  const buttons = document.createElement("span");
+  buttons.className = "un-buttons";
+  const up = smallButton(UP_ICON, "Move up", () => change(() => queue.moveUpNext(row.index, row.index - 1)));
+  const down = smallButton(DOWN_ICON, "Move down", () => change(() => queue.moveUpNext(row.index, row.index + 1)));
+  buttons.append(up, down, smallButton(CLOSE_ICON, "Remove from Up Next", () => change(() => queue.removeUpNext(row.index))));
+  el.append(buttons);
+  row.syncPlace = (count) => {
+    el.dataset.index = String(row.index);
+    up.disabled = row.index === 0;
+    down.disabled = row.index === count - 1;
+  };
+}
+
+/** Makes `els` the content of `box`. Those already in place are not touched. */
+function place(box: HTMLElement, els: HTMLElement[]) {
+  const wanted = new Set<Element>(els);
+  for (const el of [...box.children]) if (!wanted.has(el)) el.remove();
+  let next = box.firstElementChild;
+  for (const el of els) {
+    if (el === next) next = next.nextElementSibling;
+    else box.insertBefore(el, next);
+  }
+}
+
+const added = document.createElement("div");
+added.id = "up-next-added";
 
 let shownSignature = "";
 /** Brings the badge and the open drawer up to date. */
 export function renderUpNext() {
-  const { current, upNext, upcoming, contextLabel } = host.queue.snapshot();
+  const addedCount = host.queue.upNext.length;
   for (const badge of badges) {
-    badge.textContent = String(upNext.length);
-    badge.classList.toggle("hidden", upNext.length === 0);
+    setText(badge, String(addedCount));
+    badge.classList.toggle("hidden", addedCount === 0);
   }
   if (!isUpNextOpen()) return;
   drawer.classList.toggle("is-playing", host.isPlaying());
-  // Play and pause must not build the list again, or a drag in it would be lost
-  const signature = JSON.stringify([current, upNext, upcoming.slice(0, UPCOMING_SHOWN), upcoming.length, contextLabel]);
+  const { current, upNext, upcoming, contextLabel } = host.queue.snapshot();
+  const shownUpcoming = upcoming.slice(0, UPCOMING_SHOWN);
+  // Play and pause must not touch the list, or a drag in it would be lost
+  const signature = JSON.stringify([current, upNext, shownUpcoming, upcoming.length, contextLabel]);
   if (signature === shownSignature) return;
   shownSignature = signature;
   const { scrollTop } = list;
+
+  // Rows of songs that stay are used again, so their covers neither load nor blink
+  const old = rows;
+  rows = new Map();
+  const rowsOf = (tracks: LibraryTrack[], kind: RowKind) => tracks.map((track, index) => {
+    const sig = JSON.stringify([track.title, track.artist, track.ext, track.durationSec, thumbUrl(track)]);
+    const known = old.get(track.path) ?? [];
+    const same = known.findIndex((row) => row.kind === kind && row.signature === sig);
+    let row = same >= 0 ? known.splice(same, 1)[0] : undefined;
+    if (!row) {
+      const other = known.findIndex(({ cover }) => cover === thumbUrl(track));
+      row = createRow(track, kind, sig, other >= 0 ? known.splice(other, 1)[0].art : undefined);
+    }
+    row.index = index;
+    row.syncPlace?.(tracks.length);
+    const kept = rows.get(track.path);
+    if (kept) kept.push(row);
+    else rows.set(track.path, [row]);
+    return row.el;
+  });
   const note = (text: string) => {
     const el = document.createElement("div");
     el.className = "un-note";
@@ -145,28 +198,19 @@ export function renderUpNext() {
     return el;
   };
   const els: HTMLElement[] = [];
-  if (current) {
-    const row = trackRow(current, null);
-    row.classList.add("is-now");
-    els.push(head("Now Playing"), row);
-  }
+  if (current) els.push(head("Now Playing"), ...rowsOf([current], "now"));
   const clear = document.createElement("button");
   clear.type = "button";
   clear.className = "text-btn";
   clear.textContent = "Clear";
   clear.addEventListener("click", () => change(() => host.queue.clearUpNext()));
-  const added = document.createElement("div");
-  added.id = "up-next-added";
-  added.append(...upNext.map((track, i) => upNextRow(track, i, upNext.length)));
+  place(added, rowsOf(upNext, "added"));
   els.push(head("Up Next", upNext.length > 0 ? clear : undefined), upNext.length > 0 ? added : note("Right-click a track and pick Play Next or Add to Up Next."));
   if (upcoming.length > 0) {
-    els.push(
-      head(contextLabel ? `Next from: ${contextLabel}` : "Next"),
-      ...upcoming.slice(0, UPCOMING_SHOWN).map((track, i) => trackRow(track, () => host.jump(() => host.queue.jumpToUpcoming(i)))),
-    );
+    els.push(head(contextLabel ? `Next from: ${contextLabel}` : "Next"), ...rowsOf(shownUpcoming, "next"));
     if (upcoming.length > UPCOMING_SHOWN) els.push(note(`+ ${upcoming.length - UPCOMING_SHOWN} more`));
   }
-  list.replaceChildren(...els);
+  place(list, els);
   list.scrollTop = scrollTop;
 }
 

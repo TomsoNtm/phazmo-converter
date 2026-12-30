@@ -13,13 +13,14 @@ export const libraryDrag = () => current;
 export function beginLibraryDrag(drag: LibraryDrag) {
   current = drag;
   document.body.classList.add("lib-dragging");
+  document.body.classList.toggle("lib-dragging-tracks", drag.paths.length > 0);
 }
 
 /** `drag`: ends only this one, when a newer one may have started since then. */
 export function endLibraryDrag(drag?: LibraryDrag) {
   if (drag && drag !== current) return;
   current = null;
-  document.body.classList.remove("lib-dragging");
+  document.body.classList.remove("lib-dragging", "lib-dragging-tracks");
 }
 
 const COLLECTION_TYPE = "application/x-phazmo-collection";

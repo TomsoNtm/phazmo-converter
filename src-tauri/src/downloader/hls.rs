@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -20,6 +20,21 @@ pub enum DownloadError {
     #[error("Download cancelled")]
     Cancelled,
 }
+
+impl DownloadError {
+    /// Another stream of the same track would fail too: cancelled, no connection, or the disk does not take the file.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::Http(e) => e.is_connect(),
+            Self::Io(e) => e.raw_os_error().is_some(),
+            Self::EmptyPlaylist => false,
+        }
+    }
+}
+
+/// Network chunks are small; the disk gets them in pieces of this size.
+const WRITE_BUFFER: usize = 256 * 1024;
 
 /// Breaks before the second and the third try.
 const RETRY_BREAKS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
@@ -48,7 +63,7 @@ where
     F: FnMut(f32, f32), // (percent 0..100, speed MB/s)
 {
     let save = async {
-        let mut file = create_scratch(dest_path).await?;
+        let mut file = BufWriter::with_capacity(WRITE_BUFFER, create_scratch(dest_path).await?);
         let start = Instant::now();
         let mut total: u64 = 0;
         let mut downloaded: u64 = 0;
@@ -66,8 +81,8 @@ where
                     && content_range(&resp).is_some_and(|(from, all)| from == downloaded && all.is_none_or(|all| all == total || total == 0));
                 if downloaded > 0 && !is_rest {
                     // This server only gives whole files
-                    file.set_len(0).await?;
                     file.rewind().await?;
+                    file.get_mut().set_len(0).await?;
                     downloaded = 0;
                     if resp.status() == StatusCode::PARTIAL_CONTENT {
                         return Ok(false);
@@ -125,13 +140,11 @@ pub async fn download_hls<F>(
 where
     F: Fn(f32, f32) + Send + Sync,
 {
-    let playlist_text = http
-        .get(m3u8_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
+    let playlist = async { http.get(m3u8_url).send().await?.error_for_status()?.text().await };
+    let playlist_text = tokio::select! {
+        res = playlist => res?,
+        _ = cancelled(&cancel) => return Err(DownloadError::Cancelled),
+    };
 
     let base_url = url::Url::parse(m3u8_url).ok();
     let mut segment_urls: Vec<String> = Vec::new();
@@ -193,7 +206,7 @@ where
             })
             .buffered(8)
             .boxed();
-        let mut file = create_scratch(dest_path).await?;
+        let mut file = BufWriter::with_capacity(WRITE_BUFFER, create_scratch(dest_path).await?);
         while let Some(bytes) = segments.next().await {
             file.write_all(&bytes?).await?;
         }
@@ -327,6 +340,8 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let res = download_progressive(&Client::new(), &url, &dir.path().join("a"), cancel, |_, _| {}).await;
         assert!(matches!(res, Err(DownloadError::Cancelled)));
+        let res = download_hls(&Client::new(), &url, &dir.path().join("a"), Arc::new(AtomicBool::new(true)), |_, _| {}).await;
+        assert!(matches!(res, Err(DownloadError::Cancelled)), "also while it waits for the playlist");
         assert!(started.elapsed().as_secs() < 3);
     }
 }

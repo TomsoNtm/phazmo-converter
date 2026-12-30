@@ -493,12 +493,12 @@ pub async fn analyze_track_structure(path: String) -> Result<TrackStructure, Str
     }
     let ff = detect_ffmpeg().await.path.ok_or("FFmpeg not installed.")?;
     let rate = STRUCTURE_RATE as usize;
-    let (mut head, mut curve, mut total) = (Vec::new(), BassCurve::default(), 0usize);
-    stream_mono(&ff, &path, STRUCTURE_RATE, |samples| {
+    let collected = (Vec::new(), BassCurve::default(), 0usize);
+    let (head, curve, total) = stream_mono(&ff, &path, STRUCTURE_RATE, collected, move |(head, curve, total), samples| {
         let wanted = (90 * rate - head.len()).min(samples.len());
         head.extend_from_slice(&samples[..wanted]);
         curve.push(samples);
-        total += samples.len();
+        *total += samples.len();
     })
     .await?;
     if total < 3 * rate {

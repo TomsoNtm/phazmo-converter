@@ -97,12 +97,14 @@ fn downsample_peak_blocks(blocks: &[u16], target_bars: usize) -> Vec<u8> {
 }
 
 /// Mono samples of the whole file at `rate`, handed over piece by piece so a long set never sits in memory.
-pub(crate) async fn stream_mono(
+/// `on_samples` collects its result in `state`. It runs on a thread for blocking work, because a long set keeps it busy.
+pub(crate) async fn stream_mono<S: Send + 'static>(
     ffmpeg_path: &str,
     input_path: &Path,
     rate: u32,
-    mut on_samples: impl FnMut(&[f32]),
-) -> Result<(), String> {
+    mut state: S,
+    mut on_samples: impl FnMut(&mut S, &[f32]) + Send + 'static,
+) -> Result<S, String> {
     let mut cmd = background_ffmpeg(ffmpeg_path);
     cmd.args(["-loglevel", "error", "-threads", "2", "-i"])
         .arg(input_path)
@@ -113,26 +115,31 @@ pub(crate) async fn stream_mono(
     let mut child = cmd.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
     let mut stdout = child.stdout.take().ok_or("FFmpeg output unavailable")?;
 
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut samples: Vec<f32> = Vec::with_capacity(buf.len() / 4);
-    let mut filled = 0; // a read may end in the middle of a sample
-    loop {
-        let n = stdout.read(&mut buf[filled..]).await.map_err(|e| format!("Could not read the audio: {e}"))?;
-        if n == 0 {
-            break;
+    let read_all = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut samples: Vec<f32> = Vec::with_capacity(buf.len() / 4);
+        let mut filled = 0; // a read may end in the middle of a sample
+        loop {
+            let n = stdout.read(&mut buf[filled..]).await.map_err(|e| format!("Could not read the audio: {e}"))?;
+            if n == 0 {
+                return Ok::<S, String>(state);
+            }
+            filled += n;
+            let (whole, rest) = buf[..filled].as_chunks::<4>();
+            samples.clear();
+            // A damaged float file can decode to NaN, which would stay in the filters forever
+            samples.extend(whole.iter().map(|b| f32::from_le_bytes(*b)).map(|s| if s.is_finite() { s } else { 0.0 }));
+            let (done, left) = (filled - rest.len(), rest.len());
+            on_samples(&mut state, &samples);
+            buf.copy_within(done..filled, 0);
+            filled = left;
         }
-        filled += n;
-        let (whole, rest) = buf[..filled].as_chunks::<4>();
-        samples.clear();
-        // A damaged float file can decode to NaN, which would stay in the filters forever
-        samples.extend(whole.iter().map(|b| f32::from_le_bytes(*b)).map(|s| if s.is_finite() { s } else { 0.0 }));
-        let (done, left) = (filled - rest.len(), rest.len());
-        on_samples(&samples);
-        buf.copy_within(done..filled, 0);
-        filled = left;
-    }
+    };
+    // `child` stays here: when nobody waits any more, FFmpeg stops and with it the reading
+    let runtime = tokio::runtime::Handle::current();
+    let state = tokio::task::spawn_blocking(move || runtime.block_on(read_all)).await.map_err(|e| e.to_string())??;
     let status = child.wait().await.map_err(|e| format!("FFmpeg failed: {e}"))?;
-    if status.success() { Ok(()) } else { Err("Could not decode the audio.".into()) }
+    if status.success() { Ok(state) } else { Err("Could not decode the audio.".into()) }
 }
 
 const SPECTRAL_RATE: u32 = 22_050;
@@ -275,8 +282,7 @@ pub async fn compute_spectral_waveform(path: String, bins: Option<usize>) -> Res
         return Err("Audio file not found for waveform".into());
     }
     let ff = detect_ffmpeg().await.path.ok_or("FFmpeg not installed")?;
-    let mut builder = SpectralBuilder::new();
-    stream_mono(&ff, &target, SPECTRAL_RATE, |samples| builder.push(samples)).await?;
+    let builder = stream_mono(&ff, &target, SPECTRAL_RATE, SpectralBuilder::new(), SpectralBuilder::push).await?;
     if builder.total < 2 {
         return Err("The file has no audio to draw.".into());
     }

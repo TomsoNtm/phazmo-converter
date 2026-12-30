@@ -24,8 +24,8 @@
 .side-item:hover { background: rgba(255, 255, 255, 0.055); color: var(--fg-bright); }
 .side-item.active { background: rgba(231, 138, 83, 0.13); color: var(--fg-bright); }
 .side-item.is-drop { background: rgba(231, 138, 83, 0.22); box-shadow: inset 0 0 0 1.5px var(--primary); color: var(--fg-bright); }
-/* Only folders of the user and Favorites take what is dragged */
-body.lib-dragging .side-item:not([data-drop]) { opacity: 0.38; }
+/* Whole collections go only to folders of the user and Favorites; tracks go everywhere */
+body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacity: 0.38; }
 .side-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .side-count { font-family: var(--mono); font-size: 10.5px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
 .side-icon { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--muted); }
@@ -227,15 +227,15 @@ body.lib-dragging .side-item:not([data-drop]) { opacity: 0.38; }
 .lib-row-actions .confirming { width: auto; padding: 0 10px; }
 .lib-row-actions:has(.confirming) > :not(.confirming) { display: none; }
 /* Name of the icon: over its upper edge, so it stays inside of the row */
-.lib-row-actions [data-tip]::after {
+:is(.lib-row-actions, .export-actions) [data-tip]::after {
   content: attr(data-tip); position: absolute; left: 50%; bottom: calc(100% - 3px); transform: translate(-50%, 2px); z-index: 1;
   height: 16px; padding: 0 6px; border-radius: 5px; background: #0c0c0f; border: 1px solid var(--border-hi);
   color: var(--fg-bright); font-size: 9.5px; font-weight: 600; line-height: 14px; white-space: nowrap;
   opacity: 0; pointer-events: none; transition: opacity 0.1s, transform 0.1s;
 }
-.lib-row-actions [data-tip]:last-child::after { left: auto; right: 0; transform: translate(0, 2px); }
-.lib-row-actions [data-tip]:hover::after, body.keyboard-nav .lib-row-actions [data-tip]:focus-visible::after { opacity: 1; transform: translate(-50%, 0); transition-delay: 0.1s; }
-.lib-row-actions [data-tip]:last-child:hover::after, body.keyboard-nav .lib-row-actions [data-tip]:last-child:focus-visible::after { transform: none; }
+:is(.lib-row-actions, .export-actions) [data-tip]:last-child::after { left: auto; right: 0; transform: translate(0, 2px); }
+:is(.lib-row-actions, .export-actions) [data-tip]:hover::after, body.keyboard-nav :is(.lib-row-actions, .export-actions) [data-tip]:focus-visible::after { opacity: 1; transform: translate(-50%, 0); transition-delay: 0.1s; }
+:is(.lib-row-actions, .export-actions) [data-tip]:last-child:hover::after, body.keyboard-nav :is(.lib-row-actions, .export-actions) [data-tip]:last-child:focus-visible::after { transform: none; }
 
 /* Compact: 38 px */
 .is-compact.lib-list-full:not(.is-grid) .lib-item { height: 38px; }
@@ -295,18 +295,20 @@ body.lib-dragging .side-item:not([data-drop]) { opacity: 0.38; }
 .is-grid .lib-art-wrap { width: 100%; height: auto; aspect-ratio: 1; border-radius: 10px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); }
 .is-grid .lib-art-wrap :is(.lib-art, .lib-art-placeholder) { border-radius: 10px; }
 .is-grid .lib-art-placeholder svg { width: 30%; height: 30%; opacity: 0.5; }
-.is-grid .lib-item:hover .lib-art { filter: brightness(0.72); }
-.is-grid .lib-art { transition: filter 0.16s; }
+/* Hover has no transitions: with a fast mouse the tiles left behind would still be fading. Not `contain: paint`, which would cut the ring and the shadow */
+.is-grid .lib-item { contain: layout; }
+.is-grid .lib-item:hover .lib-art-wrap { background: #000; }
+.is-grid .lib-item:hover .lib-art { opacity: 0.72; }
 .is-grid .lib-item.playing .lib-art-wrap { outline: 2px solid var(--primary); outline-offset: 2px; }
 .is-grid .lib-item.is-selected .lib-art-wrap { outline: 2px solid rgba(231, 138, 83, 0.7); outline-offset: 2px; }
 .is-grid .lib-eq-overlay { inset: auto auto 8px 8px; width: 34px; height: 28px; padding-bottom: 6px; border-radius: 7px; background: rgba(10, 10, 14, 0.78); }
 .is-grid .lib-tile-play {
-  position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; border-radius: 50%;
+  position: absolute; left: 50%; top: 50%; width: min(44px, 42%); aspect-ratio: 1; display: flex; align-items: center; justify-content: center; border-radius: 50%;
   background: var(--primary); color: var(--primary-fg); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  opacity: 0; transform: translate(-50%, -50%) scale(0.86); transition: opacity 0.16s, transform 0.16s var(--ease); pointer-events: none;
+  opacity: 0; transform: translate(-50%, -50%); pointer-events: none;
 }
-.is-grid .lib-tile-play svg { width: 18px; height: 18px; }
-.is-grid .lib-item:hover .lib-tile-play { opacity: 1; transform: translate(-50%, -50%); }
+.is-grid .lib-tile-play svg { width: 41%; height: 41%; }
+.is-grid .lib-item:hover .lib-tile-play { opacity: 1; }
 .is-grid .lib-lead { position: absolute; left: 8px; top: 8px; z-index: 4; width: 18px; height: 18px; }
 .is-grid .lib-lead::before { display: none; }
 .is-grid .lib-select-cb .check-box { background-color: rgba(10, 10, 14, 0.75); }

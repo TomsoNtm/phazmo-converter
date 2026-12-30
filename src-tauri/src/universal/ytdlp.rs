@@ -190,16 +190,23 @@ fn unescape_html(s: &str) -> String {
 }
 
 pub(super) fn extract_meta_tag(html: &str, name: &str) -> Option<String> {
-    let name = regex::escape(name);
-    // Attributes come in both orders: property="..." content="..." AND content="..." property="..."
-    [
-        format!(r#"<meta[^>]+(?:property|name)="{}"[^>]+content="([^"]+)""#, name),
-        format!(r#"<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{}""#, name),
-    ]
-    .iter()
-    .filter_map(|pattern| regex::Regex::new(pattern).ok()?.captures(html)?.get(1))
-    .map(|m| unescape_html(m.as_str()).trim().to_string())
-    .find(|v| !v.is_empty())
+    /// By name; the code asks for a few fixed ones only.
+    static RES: std::sync::Mutex<std::collections::BTreeMap<String, [regex::Regex; 2]>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let make = || {
+        let name = regex::escape(name);
+        // Attributes come in both orders: property="..." content="..." AND content="..." property="..."
+        [
+            format!(r#"<meta[^>]+(?:property|name)="{}"[^>]+content="([^"]+)""#, name),
+            format!(r#"<meta[^>]+content="([^"]+)"[^>]+(?:property|name)="{}""#, name),
+        ]
+        .map(|pattern| regex::Regex::new(&pattern).unwrap())
+    };
+    let res = RES.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()).or_insert_with(make).clone();
+    res.iter()
+        .filter_map(|re| re.captures(html)?.get(1))
+        .map(|m| unescape_html(m.as_str()).trim().to_string())
+        .find(|v| !v.is_empty())
 }
 
 use unicode_normalization::UnicodeNormalization;
@@ -724,7 +731,7 @@ impl SearchGate {
     /// After a pause only one request tries again. The others would hang together with it (3-4 s each), so
     /// they keep using the next source until it got its answer.
     fn may_ask(&self) -> bool {
-        let mut paused_until = self.0.lock().unwrap();
+        let mut paused_until = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if paused_until.is_some_and(|until| now < until) {
             return false;
@@ -736,7 +743,7 @@ impl SearchGate {
     }
 
     fn answered(&self, ok: bool) {
-        *self.0.lock().unwrap() = (!ok).then(|| Instant::now() + SEARCH_PAUSE);
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = (!ok).then(|| Instant::now() + SEARCH_PAUSE);
     }
 }
 
@@ -1304,8 +1311,10 @@ pub async fn resolve_ytmatch_on_album(
 }
 
 fn parse_spotify_kind_and_id(raw_url: &str) -> Option<(String, String)> {
-    let re = regex::Regex::new(r"open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|album|playlist)/([a-zA-Z0-9]+)").ok()?;
-    let caps = re.captures(raw_url)?;
+    static LINK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|album|playlist)/([a-zA-Z0-9]+)").unwrap()
+    });
+    let caps = LINK_RE.captures(raw_url)?;
     Some((caps.get(1)?.as_str().to_string(), caps.get(2)?.as_str().to_string()))
 }
 
@@ -1613,9 +1622,10 @@ async fn resolve_spotify_embed(http: &Client, kind: &str, id: &str) -> Result<Re
     let (html_res, page_album) = tokio::join!(embed_fut, track_album_fut);
     let html = html_res?;
 
-    let re = regex::Regex::new(r#"<script id="__NEXT_DATA__" type="application/json">(.+?)</script>"#)
-        .map_err(|e| e.to_string())?;
-    let json_str = re
+    static NEXT_DATA_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"<script id="__NEXT_DATA__" type="application/json">(.+?)</script>"#).unwrap()
+    });
+    let json_str = NEXT_DATA_RE
         .captures(&html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())

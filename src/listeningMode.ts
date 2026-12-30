@@ -1,7 +1,8 @@
 /** Listening mode: the playing song over the whole window or screen, as song card and lyrics, song card and equalizer, or lyrics only. */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { fitCanvas } from "./canvas";
+import { fitCanvas, type SharpCanvas } from "./canvas";
 import { accentOf, DEFAULT_ACCENT } from "./coverAccent";
 import { $, setText } from "./dom";
 import { LyricsList, type LyricsHost } from "./lyrics";
@@ -39,6 +40,7 @@ const cover = $<HTMLImageElement>("ls-cover");
 const titleEl = $<HTMLHeadingElement>("ls-title");
 const artistEl = $<HTMLParagraphElement>("ls-artist");
 const topTitle = $<HTMLSpanElement>("ls-top-title");
+const btnEqMirror = document.getElementById("lm-eq-mirror-btn");
 const eqCanvas = $<HTMLCanvasElement>("ls-eq");
 const btnPlay = $<HTMLButtonElement>("btn-ls-play");
 const btnShuffle = $<HTMLButtonElement>("btn-ls-shuffle");
@@ -59,6 +61,11 @@ let shownKey: string | null = null;
 let isSeeking = false;
 let frame: number | null = null;
 let currentAccent = DEFAULT_ACCENT;
+const MIRROR_KEY = "phazmo_lm_eq_mirror";
+/** The bars of the equalizer grow both ways from the middle; otherwise up from the lower edge. */
+let isEqMirrored = localStorage.getItem(MIRROR_KEY) !== "0";
+/** WebView2 calls the page visible even in the tray, so the window tells it. */
+let isWindowShown = true;
 
 function setAccent(color: string) {
   currentAccent = color;
@@ -67,11 +74,15 @@ function setAccent(color: string) {
 
 export const isListeningOpen = () => !root.classList.contains("hidden");
 
+/** What lies under this mode rests while it is open. */
+const tellOpen = (open: boolean) => window.dispatchEvent(new CustomEvent("phazmo:listening-mode", { detail: { open } }));
+
 /** Opens inside the window of Phazmo; with `fullscreen` it also takes the whole screen. */
 export function openListening(options?: { fullscreen?: boolean }): void {
   if (isListeningOpen() || !host.track()) return;
   root.classList.remove("hidden");
   setInert(true);
+  tellOpen(true);
   setFullscreenWanted(options?.fullscreen === true);
   hasMoved = false;
   wakeControls();
@@ -84,6 +95,7 @@ export function closeListening() {
   if (!isListeningOpen()) return;
   root.classList.add("hidden");
   setInert(false);
+  tellOpen(false);
   setFullscreenWanted(false);
   lyrics.stop();
   clearTimeout(idleTimer);
@@ -210,8 +222,19 @@ function syncMode() {
     b.classList.toggle("active", b.dataset.mode === mode);
     b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
   });
+  syncNoLyrics();
   if (mode === "spectrum") startEqualizer();
   else lyrics.center();
+}
+
+/** The showcase of a song without lyrics is only its cover and names. */
+function syncNoLyrics() {
+  root.classList.toggle("is-no-lyrics", mode === "showcase" && !lyrics.hasLyrics);
+}
+
+function syncEqMirror() {
+  btnEqMirror?.classList.toggle("active", isEqMirrored);
+  btnEqMirror?.setAttribute("aria-pressed", String(isEqMirrored));
 }
 
 /** Everything of the player that is not the time: another song, play, shuffle, loop and the volume. */
@@ -250,12 +273,15 @@ function showTrack(track: LibraryTrack, key: string) {
   artistEl.textContent = track.artist || track.ext.toUpperCase();
   topTitle.textContent = [track.title, track.artist].filter(Boolean).join(" — ");
   const isCurrent = () => shownKey === key && isListeningOpen();
+  let accent = Promise.resolve<string | null>(null);
   const showCover = (src: string | null) => {
     root.classList.toggle("has-cover", Boolean(src));
     if (!src) return void setAccent(DEFAULT_ACCENT);
     cover.src = src;
     backdrop.src = src;
-    readAccent(src).then((accent) => { if (isCurrent()) setAccent(accent); });
+    // The thumbnail and the real cover have the same color, so the second one is read only when the first could not be
+    accent = accent.then((color) => color ?? readAccent(src));
+    accent.then((color) => { if (isCurrent()) setAccent(color ?? DEFAULT_ACCENT); });
   };
   // The thumbnail of the list is too small for a picture of this size, so it only stands in for the real one
   let hasBig = false;
@@ -271,8 +297,8 @@ function showTrack(track: LibraryTrack, key: string) {
   syncMode();
 }
 
-/** The color of a cover, read from a tiny copy of it. */
-async function readAccent(src: string): Promise<string> {
+/** The color of a cover, read from a tiny copy of it. Null when it is not a picture that can be read. */
+async function readAccent(src: string): Promise<string | null> {
   try {
     const image = new Image();
     image.src = src;
@@ -284,7 +310,7 @@ async function readAccent(src: string): Promise<string> {
     ctx.drawImage(image, 0, 0, 16, 16);
     return accentOf(ctx.getImageData(0, 0, 16, 16).data);
   } catch {
-    return DEFAULT_ACCENT; // not a picture that can be read
+    return null;
   }
 }
 
@@ -307,25 +333,39 @@ function showTime(sec: number) {
 
 const meter = new SpectrumMeter();
 let meterMs = 0;
-/** Bars mirrored around the middle line; the loop ends when they have come to rest. */
+/** Fill and places of the bars, made again only for another size, color or direction. */
+let eqLook: { w: number; h: number; dpr: number; accent: string; isMirrored: boolean; fill: CanvasGradient; slots: ReturnType<typeof barSlots> } | null = null;
+function eqLookFor({ ctx, w, h, dpr }: SharpCanvas) {
+  const was = eqLook;
+  if (was && was.w === w && was.h === h && was.dpr === dpr && was.accent === currentAccent && was.isMirrored === isEqMirrored) return was;
+  const fill = ctx.createLinearGradient(0, 0, 0, h);
+  const stops: [number, string][] = isEqMirrored
+    ? [[0, "#ffffff"], [0.22, currentAccent], [0.5, "rgba(255, 255, 255, 0.28)"], [0.78, currentAccent], [1, "#ffffff"]]
+    : [[0, "#ffffff"], [0.44, currentAccent], [1, "rgba(255, 255, 255, 0.28)"]];
+  for (const [at, color] of stops) fill.addColorStop(at, color);
+  return (eqLook = { w, h, dpr, accent: currentAccent, isMirrored: isEqMirrored, fill, slots: barSlots(w, dpr, meter.levels.length) });
+}
+
+const canDrawEqualizer = () => isListeningOpen() && mode === "spectrum" && isWindowShown && !document.hidden;
+
+/** The loop ends when the bars have come to rest or cannot be seen. */
 function startEqualizer() {
-  if (frame !== null) return;
+  if (frame !== null || !canDrawEqualizer()) return;
   const draw = (now: number) => {
     frame = null;
-    if (!isListeningOpen() || mode !== "spectrum") return;
+    if (!canDrawEqualizer()) return;
     meter.update(host.isPlaying() ? host.spectrum() : null, Math.min(0.1, Math.max(0, now - meterMs) / 1000));
     meterMs = now;
     const canvas = fitCanvas(eqCanvas);
     if (canvas) {
       const { ctx, w, h, dpr } = canvas;
+      const { fill, slots } = eqLookFor(canvas);
       ctx.clearRect(0, 0, w, h);
-      const gradient = ctx.createLinearGradient(0, 0, 0, h);
-      [[0, "#ffffff"], [0.22, currentAccent], [0.5, "rgba(255, 255, 255, 0.28)"], [0.78, currentAccent], [1, "#ffffff"]].forEach(([at, color]) => gradient.addColorStop(at as number, color as string));
-      ctx.fillStyle = gradient;
-      barSlots(w, dpr, meter.levels.length).forEach(({ x, width }, i) => {
+      ctx.fillStyle = fill;
+      for (let i = 0; i < slots.length; i++) {
         const height = Math.max(2 * dpr, meter.levels[i] * h);
-        ctx.fillRect(x, (h - height) / 2, width, height);
-      });
+        ctx.fillRect(slots[i].x, isEqMirrored ? (h - height) / 2 : h - height, slots[i].width, height);
+      }
     }
     if (host.isPlaying() || meter.isMoving) frame = requestAnimationFrame(draw);
   };
@@ -334,8 +374,20 @@ function startEqualizer() {
 
 export function bindListening(listeningHost: ListeningHost) {
   host = listeningHost;
-  lyrics = new LyricsList($<HTMLDivElement>("ls-lyrics"), host, true);
+  lyrics = new LyricsList($<HTMLDivElement>("ls-lyrics"), host, true, syncNoLyrics);
   bindIdleControls();
+  syncEqMirror();
+  btnEqMirror?.addEventListener("click", () => {
+    isEqMirrored = !isEqMirrored;
+    localStorage.setItem(MIRROR_KEY, isEqMirrored ? "1" : "0");
+    syncEqMirror();
+    startEqualizer(); // paused, the bars would keep their old place
+  });
+  document.addEventListener("visibilitychange", startEqualizer);
+  listen<boolean>("window-shown", (e) => {
+    isWindowShown = e.payload;
+    startEqualizer();
+  }).catch(() => {}); // in a plain browser there is no window to ask
   $<HTMLButtonElement>("btn-mini-listening").addEventListener("click", () => openListening({ fullscreen: false }));
   for (const btn of [btnFullscreen, $<HTMLButtonElement>("btn-mini-fullscreen")]) btn.addEventListener("click", toggleListeningFullscreen);
   syncFullscreenButton();
@@ -378,6 +430,6 @@ export function bindListening(listeningHost: ListeningHost) {
   new ResizeObserver(() => {
     if (!isListeningOpen()) return;
     lyrics.center();
-    if (mode === "spectrum") startEqualizer(); // at rest it would stay stretched after a change of size
   }).observe(root);
+  new ResizeObserver(startEqualizer).observe(eqCanvas); // at rest it would stay stretched after a change of size
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NAV_HISTORY_LIMIT, NavHistory, isInsideRoot, parentInsideRoot, type NavPlace } from "../src/navigation.ts";
+import { NAV_HISTORY_LIMIT, NavHistory, folderBelow, isInsideRoot, parentInsideRoot, type NavPlace } from "../src/navigation.ts";
 
 const lib = (dir: string, extra: Partial<NavPlace> = {}): NavPlace => ({
   tab: "library", dir, playlistId: null, allTracks: false, ...extra,
@@ -110,4 +110,12 @@ test("Back stops at the library folder", () => {
   assert.equal(parentInsideRoot("\\\\nas\\share\\a", "\\\\nas\\share"), "\\\\nas\\share");
   assert.equal(parentInsideRoot("/music", "/"), "/");
   assert.equal(parentInsideRoot("/", "/"), null);
+});
+
+test("the collection of a track is told from the open folder", () => {
+  assert.equal(folderBelow("C:\\Music\\Hip Hop & Rap", "c:/music/"), "Hip Hop & Rap");
+  assert.equal(folderBelow("C:\\Music\\Techno\\2024", "C:\\Music"), "Techno / 2024");
+  assert.equal(folderBelow("C:\\Music\\Techno\\2024", "C:\\Music\\Techno"), "2024");
+  assert.equal(folderBelow("C:\\Music", "C:\\Music"), "");
+  assert.equal(folderBelow("D:\\Other", "C:\\Music"), "");
 });

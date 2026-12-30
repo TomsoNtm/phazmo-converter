@@ -92,16 +92,31 @@ export function drawSilhouette({ ctx, w, h, dpr }: SharpCanvas, bars: Silhouette
   });
 }
 
+/** Places of the bars on the waveform, in pixels of the canvas. */
+function waveBars(w: number, dpr: number, isSpectral: boolean) {
+  const gap = Math.max(1, Math.round((isSpectral ? 0.8 : 1.6) * dpr));
+  // Thin bars for three bands; the old picture keeps its 128 wide ones
+  const count = isSpectral ? Math.max(64, Math.floor(w / (Math.max(1, Math.round(2 * dpr)) + gap))) : 128;
+  return { gap, count, barW: Math.max(1, (w - gap * (count - 1)) / count) };
+}
+
+/** Where the played bars end: the pixel between the last played one and the next, for a view of the whole recording. */
+export function playedEdge({ w, dpr }: SharpCanvas, isSpectral: boolean, now: number, total: number): number {
+  const { gap, count, barW } = waveBars(w, dpr, isSpectral);
+  const played = Math.max(0, Math.min(count, Math.floor((now / Math.max(0.01, total)) * count + 0.5)));
+  return played === count ? w : Math.max(0, Math.round(played * (barW + gap) - gap / 2));
+}
+
 /** Draws the visible part. `reveal` scales bar `i` of `count` during the opening animation. */
 export function drawWave(canvas: SharpCanvas, src: WaveSource, view: WaveView, range: WaveRange, reveal?: (i: number, count: number) => number) {
   const { ctx, w, h, dpr } = canvas;
   const total = Math.max(0.01, view.total);
   const span = Math.max(0.01, view.end - view.start);
   const { spectral } = src;
-  const gap = Math.max(1, Math.round((spectral ? 0.8 : 1.6) * dpr));
-  // Thin bars for three bands; the old picture keeps its 128 wide ones
-  const count = spectral ? Math.max(64, Math.floor(w / (Math.max(1, Math.round(2 * dpr)) + gap))) : 128;
-  const barW = Math.max(1, (w - gap * (count - 1)) / count);
+  const { gap, count, barW } = waveBars(w, dpr, spectral !== null);
+  // Runs for every bar of every frame, so nothing in the loop makes an object
+  let from = 0, to = 0;
+  const level = (values: number[]) => levelBetween(values, (from / total) * values.length, (to / total) * values.length);
   const bar = (x: number, level: number, color: string, min = 0) => {
     const barH = Math.max(min, level * h * 0.8);
     if (barH <= 0) return;
@@ -109,26 +124,36 @@ export function drawWave(canvas: SharpCanvas, src: WaveSource, view: WaveView, r
     ctx.fillRect(x, (h - barH) / 2, barW, barH);
   };
   for (let i = 0; i < count; i++) {
-    const from = view.start + (i / count) * span;
-    const to = view.start + ((i + 1) / count) * span;
+    from = view.start + (i / count) * span;
+    to = view.start + ((i + 1) / count) * span;
     const sec = (from + to) / 2;
     const isOutside = sec < range.start || sec > range.end;
     const isPlayed = sec <= range.now;
     const scale = reveal ? reveal(i, count) : 1;
     const x = i * (barW + gap);
-    const level = (values: number[]) => levelBetween(values, (from / total) * values.length, (to / total) * values.length);
     if (!spectral) {
       const color = isOutside ? "rgba(255, 255, 255, 0.10)" : isPlayed ? BAND_COLORS.low : BAND_COLORS.high;
       bar(x, (Math.max(4, level(src.bars)) / 100) * scale, color, 2 * dpr);
       continue;
     }
     const peak = Math.min(1, Math.max(0.02, level(spectral.peak)));
-    const bands = (["low", "mid", "high"] as const).map((name) => ({ name, value: Math.max(0, level(spectral[name])) }));
-    const loudest = Math.max(1e-6, ...bands.map((b) => b.value));
+    const low = Math.max(0, level(spectral.low)), mid = Math.max(0, level(spectral.mid)), high = Math.max(0, level(spectral.high));
+    const loudest = Math.max(1e-6, low, mid, high);
+    const size = (peak * scale) / loudest;
+    const lowMin = low === loudest ? 2 * dpr : 0, midMin = mid === loudest ? 2 * dpr : 0, highMin = high === loudest ? 2 * dpr : 0;
     ctx.globalAlpha = isOutside ? 0.16 : isPlayed ? 1 : 0.6;
     // The strongest band gives the outline, the others stand in front of it
-    bands.sort((a, b) => b.value - a.value);
-    for (const { name, value } of bands) bar(x, peak * (value / loudest) * scale, BAND_COLORS[name], value === loudest ? 2 * dpr : 0);
+    if (high > low && high > mid) bar(x, high * size, BAND_COLORS.high, highMin);
+    if (low >= mid) {
+      bar(x, low * size, BAND_COLORS.low, lowMin);
+      if (high > mid && high <= low) bar(x, high * size, BAND_COLORS.high, highMin);
+      bar(x, mid * size, BAND_COLORS.mid, midMin);
+    } else {
+      bar(x, mid * size, BAND_COLORS.mid, midMin);
+      if (high > low && high <= mid) bar(x, high * size, BAND_COLORS.high, highMin);
+      bar(x, low * size, BAND_COLORS.low, lowMin);
+    }
+    if (high <= low && high <= mid) bar(x, high * size, BAND_COLORS.high, highMin);
     bar(x, Math.min(peak, Math.max(0, level(spectral.rms))) * scale * 0.7, RMS_COLOR);
   }
   ctx.globalAlpha = 1;

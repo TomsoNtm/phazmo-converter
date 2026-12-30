@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -213,7 +213,7 @@ async fn install_from_archive(
 
     let zip = TempFile::new(target_exe.with_file_name(format!("ffmpeg_download_{}.zip", uuid::Uuid::new_v4())));
     let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(zip.path()).await?;
+    let mut file = BufWriter::with_capacity(256 * 1024, tokio::fs::File::create(zip.path()).await?);
     let mut stream = resp.bytes_stream();
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;

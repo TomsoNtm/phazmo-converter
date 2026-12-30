@@ -46,6 +46,12 @@ function depthBelow(dir: string, root: string): number {
 /** True for the root itself and for every folder below it. */
 export const isInsideRoot = (dir: string, root: string): boolean => depthBelow(dir, root) >= 0;
 
+/** Folders between `root` and `dir`, as `Techno / 2024`; empty for the root itself and outside of it. */
+export const folderBelow = (dir: string, root: string): string => {
+  const depth = depthBelow(dir, root);
+  return depth > 0 ? splitPath(dir).names.slice(-depth).map((n) => n.text).join(" / ") : "";
+};
+
 /** The folder above `dir`; null when `dir` is the root or outside of it, so Back stays in the library. */
 export function parentInsideRoot(dir: string, root: string): string | null {
   if (depthBelow(dir, root) <= 0) return null;

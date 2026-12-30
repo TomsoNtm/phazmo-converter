@@ -2,6 +2,7 @@ use crate::downloader::ffmpeg::{background_ffmpeg, clock_seconds, decode_mono, d
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::path::Path;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +60,7 @@ pub fn parse_ebur128_summary(stderr: &str) -> (Option<f32>, Option<f32>) {
 /// Measure EBU R128 integrated loudness (LUFS) & true peak (dBTP) via fast FFmpeg `ebur128=peak=true`.
 async fn measure_loudness_lufs(ffmpeg_path: &str, path: &Path) -> (Option<f32>, Option<f32>) {
     let mut cmd = background_ffmpeg(ffmpeg_path);
-    cmd.args(["-threads", "2", "-i"]).arg(path).args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
+    cmd.args(["-threads", "2", "-i"]).arg(path).args(["-vn", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"]);
     match cmd.output().await {
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -69,10 +70,15 @@ async fn measure_loudness_lufs(ffmpeg_path: &str, path: &Path) -> (Option<f32>, 
     }
 }
 
-/// Goertzel single-frequency power detector on a Hann-windowed PCM slice.
-fn goertzel_power(samples: &[f32], sample_rate: f32, target_hz: f32) -> f64 {
-    let n = samples.len();
-    if n < 64 || target_hz >= sample_rate * 0.499 {
+const FRAME_LEN: usize = 2048;
+
+static HANN_2048: LazyLock<[f32; FRAME_LEN]> =
+    LazyLock::new(|| std::array::from_fn(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FRAME_LEN - 1) as f32).cos())));
+
+/// Goertzel single-frequency power detector on a Hann-windowed PCM frame.
+fn goertzel_power(samples: &[f32; FRAME_LEN], sample_rate: f32, target_hz: f32) -> f64 {
+    let n = FRAME_LEN;
+    if target_hz >= sample_rate * 0.499 {
         return 0.0;
     }
     let k = (0.5 + (n as f32 * target_hz) / sample_rate).floor();
@@ -81,9 +87,7 @@ fn goertzel_power(samples: &[f32], sample_rate: f32, target_hz: f32) -> f64 {
     let mut q0: f64;
     let mut q1: f64 = 0.0;
     let mut q2: f64 = 0.0;
-    let inv_n_minus_1 = 1.0 / (n - 1) as f32;
-    for (i, &s) in samples.iter().enumerate() {
-        let w = 0.5 * (1.0 - (2.0 * PI * i as f32 * inv_n_minus_1).cos());
+    for (&s, &w) in samples.iter().zip(HANN_2048.iter()) {
         q0 = coeff * q1 - q2 + (s * w) as f64;
         q2 = q1;
         q1 = q0;
@@ -94,17 +98,16 @@ fn goertzel_power(samples: &[f32], sample_rate: f32, target_hz: f32) -> f64 {
 
 /// Average spectral energy (dB) around a center frequency across multiple frames.
 fn band_db(pcm: &[f32], sample_rate: f32, center_hz: f32) -> f32 {
-    let frame_len = 2048usize;
-    if pcm.len() < frame_len {
+    if pcm.len() < FRAME_LEN {
         return -120.0;
     }
     let offsets = [-250.0_f32, 0.0, 250.0];
-    let step = (pcm.len() / 24).max(frame_len);
+    let step = (pcm.len() / 24).max(FRAME_LEN);
     let mut total_power = 0.0_f64;
     let mut count = 0usize;
     let mut pos = 0usize;
-    while pos + frame_len <= pcm.len() && count < 72 {
-        let frame = &pcm[pos..pos + frame_len];
+    while count < 72 {
+        let Some(frame) = pcm.get(pos..).and_then(|rest| rest.first_chunk()) else { break };
         for &df in &offsets {
             total_power += goertzel_power(frame, sample_rate, center_hz + df);
             count += 1;

@@ -1,21 +1,26 @@
 //! The Library tab: lists the audio files of a folder, watches it for changes, and finds, shows and
 //! deletes single files.
 
-use crate::downloader::metadata::{link_in_comment, musical_tags, open_tagged, read_cover_thumbnail};
+use crate::audio_undo::{self, path_key};
+use crate::batch_tags::{BatchReport, FileResult};
+use crate::downloader::metadata::{link_in_comment, lock_tags, musical_tags, open_tagged, read_cover_thumbnail};
 use crate::downloader::musical_key;
-use crate::downloader::workfiles::WORK_PREFIX;
+use crate::downloader::workfiles::{work_path, WORK_PREFIX};
 use crate::local_media::modified_ms;
 use crate::models::LibraryTrack;
 use crate::lyrics_store::{sidecar, sidecar_shared, LyricsStore};
 use crate::pictures::{Picture, PictureStore};
 use crate::playlists::PlaylistStore;
 use crate::storage::config::app_config_dir;
-use crate::{data_url, parallel, path_ext_lower, recycle, AppState};
+use crate::storage::json_file;
+use crate::temp_files::{temp_dir, TempFile};
+use crate::{data_url, parallel, path_ext_lower, recycle, tag_journal, AppState};
 use lofty::prelude::TaggedFileExt;
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::RwLock;
@@ -73,12 +78,15 @@ pub async fn list_library(state: State<'_, AppState>, dir: String, recursive: Op
         } else {
             read_folder(root, recursive)?
         };
-        Ok(LibraryBrowseResult {
+        load_saved_once(&cache);
+        let found = LibraryBrowseResult {
             parent_dir: root.parent().map(|p| p.to_string_lossy().to_string()).filter(|s| !s.is_empty()),
             folders: if recursive { Vec::new() } else { with_pictures(root, describe_folders(folders, &cache)) },
             tracks: read_tracks(files, &cache),
             current_dir: dir,
-        })
+        };
+        save_cache_soon(&cache);
+        Ok(found)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -94,10 +102,78 @@ pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Re
         if is_default && !root.exists() {
             return Ok(Vec::new()); // made by the first download
         }
-        Ok(with_pictures(root, describe_folders(read_folder(root, false)?.0, &cache)))
+        load_saved_once(&cache);
+        let folders = describe_folders(read_folder(root, false)?.0, &cache);
+        save_cache_soon(&cache);
+        Ok(with_pictures(root, folders))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Set when the cache knows more than its file.
+static CACHE_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// The cache on the disk. Another version of Phazmo may read tags in another way, so it starts anew.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedCache<T> {
+    version: String,
+    /// With the answer of `has_cover`, when it is known
+    tracks: Vec<(T, Option<bool>)>,
+}
+
+fn cache_path() -> PathBuf {
+    app_config_dir().join("library_cache.json")
+}
+
+/// The first list after the start takes the tags from the last session.
+fn load_saved_once(cache: &LibraryCache) {
+    static LOADED: Once = Once::new();
+    LOADED.call_once(|| load_cache_from(&cache_path(), cache));
+}
+
+fn load_cache_from(path: &Path, cache: &LibraryCache) {
+    let Some(text) = json_file::load(path).value() else { return };
+    let Ok(saved) = serde_json::from_str::<SavedCache<LibraryTrack>>(&text) else { return }; // written again after the next scan
+    if saved.version != env!("CARGO_PKG_VERSION") {
+        return;
+    }
+    let mut known = cache.blocking_write();
+    for (track, has_cover) in saved.tracks {
+        if let Some(has_cover) = has_cover {
+            let _ = track.has_cover.set(has_cover);
+        }
+        known.entry(track.path.clone()).or_insert_with(|| Arc::new(track));
+    }
+}
+
+/// Saves new tags after a moment, so many lists in a row are one write.
+fn save_cache_soon(cache: &LibraryCache) {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    if !CACHE_CHANGED.load(Ordering::Relaxed) || WAITING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let cache = cache.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        WAITING.store(false, Ordering::Relaxed);
+        let _ = tokio::task::spawn_blocking(move || save_cache(&cache)).await;
+    });
+}
+
+/// Does nothing when nothing changed. Blocking.
+pub(crate) fn save_cache(cache: &LibraryCache) {
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if CACHE_CHANGED.swap(false, Ordering::Relaxed) && save_cache_to(&cache_path(), cache).is_err() {
+        CACHE_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn save_cache_to(path: &Path, cache: &LibraryCache) -> Result<(), String> {
+    let known: Vec<_> = cache.blocking_read().values().cloned().collect();
+    let tracks = known.iter().map(|t| (t.as_ref(), t.has_cover.get().copied())).collect();
+    json_file::save_atomic(path, &SavedCache { version: env!("CARGO_PKG_VERSION").into(), tracks }, false)
 }
 
 type FoundFiles = Vec<(PathBuf, Metadata)>;
@@ -198,13 +274,19 @@ fn folder_kind(name: &str, subfolders: usize, track_count: usize, songs: &[Arc<L
 /// Reads the file at the first call only: the answer stays with the cached track.
 fn has_cover(track: &LibraryTrack) -> bool {
     *track.has_cover.get_or_init(|| {
-        let read = || {
-            let (file, _) = open_tagged(Path::new(&track.path), lofty::config::ParseOptions::new().read_properties(false)).ok()?;
-            Some(!file.primary_tag().or_else(|| file.first_tag())?.pictures().is_empty())
-        };
-        // One damaged file that crashes the reader must not hide the whole Library
-        std::panic::catch_unwind(read).ok().flatten().unwrap_or(false)
+        CACHE_CHANGED.store(true, Ordering::Relaxed);
+        has_pictures(Path::new(&track.path)).unwrap_or(false)
     })
+}
+
+/// `None` when the file cannot be read.
+fn has_pictures(path: &Path) -> Option<bool> {
+    let read = || {
+        let (file, _) = open_tagged(path, lofty::config::ParseOptions::new().read_properties(false)).ok()?;
+        Some(file.primary_tag().or_else(|| file.first_tag()).is_some_and(|tag| !tag.pictures().is_empty()))
+    };
+    // One damaged file that crashes the reader must not hide the whole Library
+    std::panic::catch_unwind(read).ok().flatten()
 }
 
 /// Tags of all files, newest file first. Only new and changed files are opened.
@@ -225,6 +307,7 @@ fn read_tracks(files: FoundFiles, cache: &LibraryCache) -> Vec<Arc<LibraryTrack>
         let mut known = cache.blocking_write();
         make_room(&mut known, &tracks, fresh.len(), MAX_CACHE_ENTRIES);
         known.extend(fresh.iter().map(|t| (t.path.clone(), t.clone())));
+        CACHE_CHANGED.store(true, Ordering::Relaxed);
         tracks.extend(fresh);
     }
     tracks.sort_by_key(|t| std::cmp::Reverse(t.modified_ms));
@@ -347,41 +430,258 @@ fn folder_signature(dir: &Path, recursive: bool) -> u64 {
 /// The Library tab tells the watcher which folder is on screen (None: nothing to watch).
 #[tauri::command]
 pub fn watch_library(state: State<'_, AppState>, dir: Option<String>, recursive: bool) {
-    if let Ok(mut watch) = state.library_watch.lock() {
-        *watch = dir.map(|d| (d, recursive));
+    let place = dir.map(|d| (d, recursive));
+    let mut watch = state.library_watch.lock().unwrap_or_else(|e| e.into_inner());
+    if *watch != place {
+        *watch = place;
+        wake_watcher();
     }
 }
 
+const POLL_EVERY: Duration = Duration::from_millis(1500);
+/// A change is shown when the folder was quiet for so long,
+const SETTLE: Duration = Duration::from_millis(300);
+/// or after this time, when files keep coming.
+const MAX_SETTLE: Duration = Duration::from_millis(1500);
+
+/// Something else is on the screen: the watcher looks again at what it has to do.
+pub(crate) fn wake_watcher() {
+    folder_events::wake();
+}
+
 /// Sends `library-changed` when the folder on screen changes. Does nothing while the window is hidden.
-pub async fn run_watcher(app: AppHandle) {
+pub(crate) fn start_watcher(app: &AppHandle) {
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("library-watch".into()).spawn(move || run_watcher(&app));
+}
+
+/// Windows tells about changes in folders on the computer's own drives, so nothing runs in between.
+/// Other folders are compared again and again.
+fn run_watcher(app: &AppHandle) {
+    use folder_events::{wait, FolderEvents, Woken};
     let mut last = None;
+    let mut open: Option<((String, bool), FolderEvents)> = None;
     loop {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let is_visible = app
-            .get_webview_window("main")
-            .is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
-        let watched = app.state::<AppState>().library_watch.lock().ok().and_then(|w| w.clone());
-        let Some((dir, recursive)) = watched.filter(|_| is_visible) else { continue };
+        let watched = app.state::<AppState>().library_watch.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(place) = watched.filter(|_| crate::PAGE_SHOWN.load(Ordering::Relaxed)) else {
+            open = None;
+            wait(None, None);
+            continue;
+        };
+        // Opened before the look at the folder, so no change is missed
+        if open.as_ref().is_none_or(|(opened, _)| *opened != place) {
+            open = FolderEvents::open(Path::new(&place.0)).map(|events| (place.clone(), events));
+        }
         let started = Instant::now();
-        let folder = PathBuf::from(&dir);
-        let Ok(signature) = tokio::task::spawn_blocking(move || folder_signature(&folder, recursive)).await else { continue };
-        let now = ((dir, recursive), signature);
-        if last.as_ref().is_some_and(|(place, sig)| *place == now.0 && *sig != signature) {
+        let signature = folder_signature(Path::new(&place.0), place.1);
+        if last.as_ref().is_some_and(|(before, sig)| *before == place && *sig != signature) {
             let _ = app.emit("library-changed", ());
         }
-        last = Some(now);
+        last = Some((place, signature));
         // Slow or huge folders are checked less often
-        tokio::time::sleep(started.elapsed() * 10).await;
+        let pause = started.elapsed() * 10;
+        let Some((_, events)) = &open else {
+            wait(None, Some(POLL_EVERY + pause));
+            continue;
+        };
+        let mut woken = wait(Some(events), None);
+        let changed = Instant::now();
+        while woken == Woken::Folder && changed.elapsed() < MAX_SETTLE {
+            woken = wait(Some(events), Some(SETTLE));
+        }
+        match woken {
+            Woken::Place => {}
+            Woken::Folder | Woken::Timeout => {
+                if let Some(rest) = pause.checked_sub(started.elapsed()) {
+                    wait(None, Some(rest));
+                }
+            }
+            // The folder is gone, or its drive
+            Woken::Failed => {
+                open = None;
+                wait(None, Some(POLL_EVERY));
+            }
+        }
+    }
+}
+
+/// Waiting for a change in a folder, or for `wake`.
+#[cfg(windows)]
+mod folder_events {
+    use std::path::Path;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{HANDLE, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::{
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, GetDriveTypeW, GetVolumePathNameW,
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
+
+    const DRIVE_FIXED: u32 = 3;
+
+    #[derive(Debug, PartialEq)]
+    pub enum Woken {
+        /// `wake` was called
+        Place,
+        Folder,
+        Timeout,
+        /// There will be no more events from this folder
+        Failed,
+    }
+
+    pub struct FolderEvents(HANDLE);
+
+    impl FolderEvents {
+        /// `None` for network drives, which do not always tell, and for sticks, which could not be ejected.
+        /// Subfolders always count: Windows does not tell the parent when a file in one of them is deleted.
+        pub fn open(dir: &Path) -> Option<Self> {
+            let dir = HSTRING::from(dir);
+            let mut root = [0u16; 512];
+            let what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+            unsafe {
+                GetVolumePathNameW(&dir, &mut root).ok()?;
+                if GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) != DRIVE_FIXED {
+                    return None;
+                }
+                FindFirstChangeNotificationW(&dir, true, what).ok().map(Self)
+            }
+        }
+    }
+
+    impl Drop for FolderEvents {
+        fn drop(&mut self) {
+            let _ = unsafe { FindCloseChangeNotification(self.0) };
+        }
+    }
+
+    fn wake_event() -> Option<HANDLE> {
+        static EVENT: OnceLock<Option<isize>> = OnceLock::new();
+        let event = EVENT.get_or_init(|| unsafe { CreateEventW(None, false, false, None) }.ok().map(|h| h.0 as isize));
+        event.map(|h| HANDLE(h as _))
+    }
+
+    pub fn wake() {
+        if let Some(event) = wake_event() {
+            let _ = unsafe { SetEvent(event) };
+        }
+    }
+
+    /// Without a timeout it waits as long as it takes.
+    pub fn wait(events: Option<&FolderEvents>, timeout: Option<Duration>) -> Woken {
+        const FOLDER: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+        let result = wake_event().map_or(WAIT_FAILED, |event| {
+            let handles = [event, events.map_or(event, |e| e.0)];
+            let used = if events.is_some() { 2 } else { 1 };
+            let ms = timeout.map_or(INFINITE, |t| t.as_millis().min(INFINITE as u128 - 1) as u32);
+            unsafe { WaitForMultipleObjects(&handles[..used], false, ms) }
+        });
+        match (result, events) {
+            (WAIT_OBJECT_0, _) => Woken::Place,
+            (FOLDER, Some(events)) if unsafe { FindNextChangeNotification(events.0) }.is_ok() => Woken::Folder,
+            (WAIT_TIMEOUT, _) => Woken::Timeout,
+            _ => {
+                std::thread::sleep(super::POLL_EVERY); // never a loop without any rest
+                Woken::Failed
+            }
+        }
+    }
+}
+
+/// No events here, so every folder is compared again and again.
+#[cfg(not(windows))]
+mod folder_events {
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[derive(Debug, PartialEq)]
+    #[allow(dead_code)]
+    pub enum Woken {
+        Place,
+        Folder,
+        Timeout,
+        Failed,
+    }
+
+    pub enum FolderEvents {}
+
+    impl FolderEvents {
+        pub fn open(_: &Path) -> Option<Self> {
+            None
+        }
+    }
+
+    pub fn wake() {}
+
+    pub fn wait(_: Option<&FolderEvents>, timeout: Option<Duration>) -> Woken {
+        std::thread::sleep(timeout.unwrap_or(super::POLL_EVERY));
+        Woken::Timeout
+    }
+}
+
+const THUMBNAIL_SIDE: u32 = 160;
+/// Stored in place of a picture, so a song without a cover is not opened again.
+const NO_COVER: &[u8] = b"none";
+/// About 100 MB
+const MAX_THUMBNAILS: usize = 20_000;
+
+fn thumbnails_dir() -> PathBuf {
+    temp_dir().join("thumbs")
+}
+
+/// Small JPEG of a song's cover, made once for each version of the file. Blocking.
+pub(crate) fn cover_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    cover_thumbnail_in(&thumbnails_dir(), path)
+}
+
+fn cover_thumbnail_in(dir: &Path, path: &Path) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let meta = std::fs::metadata(path).ok()?;
+    let digest = Sha256::digest(format!("{}|{}|{}", path.to_string_lossy(), modified_ms(&meta), meta.len()));
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let file = dir.join(name + ".jpg");
+    // Anything else is a damaged file
+    let saved = || std::fs::read(&file).ok().filter(|bytes| bytes == NO_COVER || bytes.starts_with(&[0xff, 0xd8]));
+    let bytes = saved().or_else(|| {
+        // Scrolling fast asks for many covers at once; decode only a few at a time
+        static SLOTS: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
+        let _slot = SLOTS[usize::from(digest[0]) % SLOTS.len()].lock().unwrap_or_else(|e| e.into_inner());
+        saved().or_else(|| {
+            let made = std::panic::catch_unwind(|| read_cover_thumbnail(path, THUMBNAIL_SIDE)).ok().flatten();
+            // A file that cannot be read just now may still have a cover
+            let bytes = made.or_else(|| (has_pictures(path) == Some(false)).then(|| NO_COVER.to_vec()))?;
+            let part = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+            let written = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&part, &bytes)).and_then(|_| std::fs::rename(&part, &file));
+            if written.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            Some(bytes)
+        })
+    })?;
+    (bytes != NO_COVER).then_some(bytes)
+}
+
+/// Deletes the oldest thumbnails when there are too many.
+pub(crate) fn prune_thumbnails() {
+    prune_oldest(&thumbnails_dir(), MAX_THUMBNAILS);
+}
+
+fn prune_oldest(dir: &Path, max: usize) {
+    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
+    if files.len() <= max {
+        return;
+    }
+    files.sort_by_cached_key(|f| f.metadata().and_then(|m| m.modified()).ok());
+    for file in &files[..files.len() - max * 4 / 5] {
+        let _ = std::fs::remove_file(file.path());
     }
 }
 
 /// Thumbnail of an embedded cover for library rows and the mini player.
 #[tauri::command]
 pub async fn get_library_cover(path: String) -> Result<Option<String>, String> {
-    // Scrolling fast asks for many covers at once; decode only a few at a time
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || read_cover_thumbnail(Path::new(&path), 160).map(|jpeg| data_url("image/jpeg", &jpeg)))
+    tokio::task::spawn_blocking(move || cover_thumbnail(Path::new(&path)).map(|jpeg| data_url("image/jpeg", &jpeg)))
         .await
         .map_err(|e| e.to_string())
 }
@@ -485,6 +785,136 @@ fn delete_file(path: &str, output_dir: &str, permanent: bool, data_dir: &Path) -
         let _ = remove(&old_lyrics);
     }
     Ok(())
+}
+
+/// Move songs of the library into one of its folders, or into the library folder itself. A song never
+/// replaces another file: when its name is taken it gets a number.
+#[tauri::command]
+pub async fn move_library_files(state: State<'_, AppState>, paths: Vec<String>, dir: String) -> Result<BatchReport, String> {
+    let output_dir = state.config.read().await.output_dir.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let report = move_files(&paths, Path::new(&dir), Path::new(&output_dir))?;
+        let moved = moved_in(&report);
+        {
+            let _lock = tag_journal::lock();
+            tag_journal::files_moved(&tag_journal::app_dir(), "", &moved);
+        }
+        audio_undo::files_moved(&moved);
+        files_moved(&app_config_dir(), &moved);
+        Ok::<_, String>(report)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let changed: Vec<String> = report.files.iter().flat_map(|f| [f.path.clone(), f.new_path.clone()]).collect();
+    state.forget_library_entries(&changed).await;
+    Ok(report)
+}
+
+fn moved_in(report: &BatchReport) -> Vec<(PathBuf, PathBuf)> {
+    report.files.iter().filter(|f| f.path != f.new_path).map(|f| (PathBuf::from(&f.path), PathBuf::from(&f.new_path))).collect()
+}
+
+fn move_files(paths: &[String], dir: &Path, output_dir: &Path) -> Result<BatchReport, String> {
+    let library = std::fs::canonicalize(output_dir).map_err(|_| "Configured output folder does not exist.".to_string())?;
+    let real_dir = std::fs::canonicalize(dir).ok().filter(|d| d.is_dir()).ok_or("The collection is no longer on the disk.")?;
+    if real_dir != library && !is_path_within_dir(&real_dir, &library) {
+        return Err("Songs can only be moved to folders inside the library folder.".into());
+    }
+    let mut seen = HashSet::new();
+    let once = paths.iter().filter(|path| seen.insert(path_key(path)));
+    let files = once.map(|path| match move_song(Path::new(path), dir, &real_dir, &library) {
+        Ok(Some(to)) => FileResult { new_path: to.to_string_lossy().into_owned(), ..FileResult::new(path, "updated", None) },
+        Ok(None) => FileResult::new(path, "skipped", Some("The file is already in this folder.".into())),
+        Err(e) => FileResult::new(path, "failed", Some(e)),
+    });
+    Ok(BatchReport::from_files(files.collect()))
+}
+
+/// Returns the new path, or None when the song is in `dir` already. `real_dir` is the same folder as `dir`.
+fn move_song(song: &Path, dir: &Path, real_dir: &Path, library: &Path) -> Result<Option<PathBuf>, String> {
+    let real_parent = song.parent().and_then(|p| std::fs::canonicalize(p).ok());
+    // The long form of the path, which Windows takes at any length
+    let from = real_parent.zip(song.file_name()).map(|(parent, name)| parent.join(name)).filter(|p| p.is_file()).ok_or("Audio file not found.")?;
+    if !is_library_file(&from) {
+        return Err("Only audio files can be moved.".into());
+    }
+    if !is_path_within_dir(&from, library) {
+        return Err("Only files inside the library folder can be moved.".into());
+    }
+    if from.parent() == Some(real_dir) {
+        return Ok(None);
+    }
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, ext) = (part(song.file_stem()), part(song.extension()));
+    let _tags = lock_tags(song);
+    for n in 1u32.. {
+        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") };
+        let to = real_dir.join(&name);
+        match move_new(&from, &to) {
+            Ok(()) => {
+                // Lyrics that stay behind, because another file of the song uses them too or the name
+                // is taken, are copied to the app data folder by `files_moved`
+                let lyrics = sidecar(&from);
+                if lyrics.is_file() && !sidecar_shared(&from, &[]) {
+                    let _ = move_new(&lyrics, &sidecar(&to));
+                }
+                return Ok(Some(dir.join(name)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("Could not move the file, it may be in use: {e}")),
+        }
+    }
+    Err("No free name was found.".into())
+}
+
+/// Move a file, also to another drive. Fails with `AlreadyExists` when `to` is taken.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, CrossesDevices};
+    let mut attempt = 0;
+    loop {
+        match rename_new(from, to) {
+            Err(e) if e.kind() == CrossesDevices => return copy_and_remove(from, to),
+            // An antivirus may hold a file for a moment
+            Err(e) if e.kind() != AlreadyExists && attempt < 3 && from.exists() => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(150 * attempt));
+            }
+            res => return res,
+        }
+    }
+}
+
+/// `std::fs::rename` would replace a file that is already there.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    // SAFETY: both names live until the call returns
+    unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVE_FILE_FLAGS(0)) }
+        // The lower half of the HRESULT is the Windows error code
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+#[cfg(not(windows))]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
+}
+
+/// The original goes only after the whole copy is safe on the other drive.
+fn copy_and_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::ErrorKind::AlreadyExists.into()); // known before a long copy
+    }
+    let work = TempFile::new(work_path(to.parent().unwrap_or(Path::new("")), &path_ext_lower(from)));
+    std::fs::copy(from, work.path())?;
+    std::fs::OpenOptions::new().write(true).open(work.path())?.sync_all()?;
+    rename_new(work.path(), to)?;
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to); // the original stays, so the copy is not needed
+    })
 }
 
 /// Songs got new names: their lyrics and the user's playlists have to follow. Call it once per rename.
@@ -694,6 +1124,92 @@ mod tests {
     }
 
     #[test]
+    fn tags_are_kept_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.mp3", "b.mp3"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let list = |cache: &LibraryCache| read_tracks(read_folder(dir.path(), false).unwrap().1, cache);
+        let file = dir.path().join("library_cache.json");
+        let before = LibraryCache::default();
+        list(&before).iter().find(|t| t.filename == "a.mp3").unwrap().has_cover.set(true).unwrap();
+        save_cache_to(&file, &before).unwrap();
+
+        let after = LibraryCache::default();
+        load_cache_from(&file, &after);
+        let loaded = after.blocking_read().clone();
+        std::fs::write(dir.path().join("b.mp3"), b"longer").unwrap();
+        for track in list(&after) {
+            let is_a = track.filename == "a.mp3";
+            assert_eq!(Arc::ptr_eq(&track, &loaded[&track.path]), is_a, "only the changed file is read again");
+            assert_eq!(track.has_cover.get(), is_a.then_some(&true));
+        }
+
+        for text in ["{", r#"{"version":"0.0.1","tracks":[]}"#] {
+            std::fs::write(&file, text).unwrap();
+            let empty = LibraryCache::default();
+            load_cache_from(&file, &empty);
+            assert!(empty.blocking_read().is_empty());
+        }
+    }
+
+    #[test]
+    fn thumbnails_are_made_once() {
+        use crate::downloader::metadata::{edit_tags, tests::{make_sine, small_jpeg}, TagEdit};
+        let (dir, thumbs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let song = dir.path().join("a.flac");
+        if !make_sine(&song, &["-c:a", "flac"]) {
+            return; // no FFmpeg here
+        }
+        let files = || std::fs::read_dir(thumbs.path()).unwrap().flatten().map(|f| f.path()).collect::<Vec<_>>();
+        assert_eq!(cover_thumbnail_in(thumbs.path(), &song), None);
+        assert_eq!(std::fs::read(&files()[0]).unwrap(), NO_COVER);
+        std::fs::remove_file(&files()[0]).unwrap();
+
+        edit_tags(&song, &TagEdit { cover: Some(small_jpeg(9)), ..Default::default() }).unwrap();
+        let made = cover_thumbnail_in(thumbs.path(), &song).unwrap();
+        assert_eq!(files().len(), 1);
+        std::fs::write(&files()[0], b"\xff\xd8saved").unwrap();
+        assert_eq!(cover_thumbnail_in(thumbs.path(), &song).unwrap(), b"\xff\xd8saved");
+        std::fs::write(&files()[0], b"").unwrap();
+        assert_eq!(cover_thumbnail_in(thumbs.path(), &song).unwrap(), made, "a damaged file is made again");
+
+        for n in 0..9 {
+            std::fs::write(thumbs.path().join(format!("{n}.jpg")), b"x").unwrap();
+        }
+        prune_oldest(thumbs.path(), 10);
+        assert_eq!(files().len(), 10);
+        prune_oldest(thumbs.path(), 5);
+        assert_eq!(files().len(), 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_about_changes() {
+        use folder_events::{wait, FolderEvents, Woken};
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Mix");
+        std::fs::create_dir(&sub).unwrap();
+        let events = FolderEvents::open(dir.path()).unwrap();
+        let mut signature = folder_signature(dir.path(), true);
+        let mut changed = |what: &str| {
+            assert_eq!(wait(Some(&events), Some(Duration::from_secs(5))), Woken::Folder, "{what}");
+            while wait(Some(&events), Some(SETTLE)) != Woken::Timeout {}
+            let before = std::mem::replace(&mut signature, folder_signature(dir.path(), true));
+            assert_ne!(before, signature, "{what}");
+        };
+        for file in [dir.path().join("a.mp3"), sub.join("b.mp3")] {
+            std::fs::write(&file, b"x").unwrap();
+            changed("a new file");
+            std::fs::remove_file(&file).unwrap();
+            changed("a deleted file");
+        }
+        wake_watcher();
+        assert_eq!(wait(Some(&events), None), Woken::Place);
+        assert!(FolderEvents::open(&dir.path().join("missing")).is_none());
+    }
+
+    #[test]
     fn a_full_cache_forgets_only_what_it_must() {
         let meta = std::fs::metadata(".").unwrap();
         let songs: Vec<_> = (0..10).map(|n| Arc::new(read_library_track(Path::new(&format!("{n}.mp3")), &meta))).collect();
@@ -749,6 +1265,82 @@ mod tests {
         assert!(file("a.lrc").exists());
         delete("a.flac");
         assert!(!file("a.lrc").exists() && file("b.lrc").exists());
+    }
+
+    /// A library with the folder `Mix`, and a data folder.
+    fn library_with(files: &[&str]) -> (tempfile::TempDir, tempfile::TempDir) {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir(dir.path().join("Mix")).unwrap();
+        for name in files {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        (dir, data)
+    }
+
+    fn move_to(root: &Path, dir: &str, names: &[&str]) -> BatchReport {
+        let paths: Vec<String> = names.iter().map(|n| root.join(n).to_string_lossy().into_owned()).collect();
+        move_files(&paths, &root.join(dir), root).unwrap()
+    }
+
+    #[test]
+    fn songs_move_with_their_lyrics_and_never_replace_a_file() {
+        let (dir, _data) = library_with(&["a.mp3", "a.lrc", "b.mp3", "b.flac", "b.lrc", "Mix/a.mp3"]);
+        let file = |name: &str| dir.path().join(name);
+        let text = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        let report = move_to(dir.path(), "Mix", &["a.mp3", "b.mp3", "a.mp3", "Mix/a.mp3", "gone.mp3"]);
+        assert_eq!((report.updated, report.skipped, report.failed), (2, 1, 1));
+        assert_eq!(Path::new(&report.files[0].new_path), file("Mix/a (2).mp3"));
+        assert_eq!((text("Mix/a.mp3"), text("Mix/a (2).mp3"), text("Mix/a (2).lrc")), ("Mix/a.mp3".into(), "a.mp3".into(), "a.lrc".into()));
+        assert!(!file("a.mp3").exists() && !file("a.lrc").exists());
+        assert!(file("Mix/b.mp3").exists() && file("b.lrc").exists(), "b.flac still needs its lyrics");
+
+        // And back to the library folder itself
+        let back = move_to(dir.path(), "", &["Mix/a (2).mp3"]);
+        assert_eq!(back.updated, 1);
+        assert_eq!((text("a (2).mp3"), text("a (2).lrc")), ("a.mp3".into(), "a.lrc".into()));
+    }
+
+    #[test]
+    fn playlists_and_lyrics_follow_moved_songs() {
+        let (dir, data) = library_with(&["a.mp3", "b.mp3", "b.flac", "b.lrc"]);
+        let file = |name: &str| dir.path().join(name);
+        let store = PlaylistStore::in_data_dir(data.path());
+        let id = store.create("Set").unwrap().id;
+        store.add(&id, vec![file("a.mp3").to_string_lossy().into_owned()]).unwrap();
+        LyricsStore::in_data_dir(data.path()).save(&file("a.mp3"), "words").unwrap();
+        let report = move_to(dir.path(), "Mix", &["a.mp3", "b.mp3"]);
+        files_moved(data.path(), &moved_in(&report));
+        assert_eq!(store.list().unwrap()[0].tracks, [report.files[0].new_path.clone()]);
+        let lyrics = |name: &str| LyricsStore::in_data_dir(data.path()).read(&file(name));
+        assert_eq!(lyrics("Mix/a.mp3").as_deref(), Some("words"));
+        assert_eq!((lyrics("Mix/b.mp3").as_deref(), lyrics("b.flac").as_deref()), (Some("b.lrc"), Some("b.lrc")));
+    }
+
+    #[test]
+    fn songs_move_only_inside_of_the_library() {
+        let (dir, other) = library_with(&["a.mp3", "note.txt"]);
+        let outside = other.path().join("b.mp3");
+        std::fs::write(&outside, b"x").unwrap();
+        let song = [dir.path().join("a.mp3").to_string_lossy().into_owned()];
+        let sneaky = dir.path().join("..").join(other.path().file_name().unwrap());
+        for target in [other.path().to_path_buf(), sneaky, dir.path().join("gone"), dir.path().join("note.txt")] {
+            assert!(move_files(&song, &target, dir.path()).is_err(), "{}", target.display());
+        }
+        let refused = [outside.to_string_lossy().into_owned(), dir.path().join("note.txt").to_string_lossy().into_owned()];
+        assert_eq!(move_files(&refused, &dir.path().join("Mix"), dir.path()).unwrap().failed, 2);
+        assert!(outside.exists() && dir.path().join("note.txt").exists() && dir.path().join("a.mp3").exists());
+    }
+
+    #[test]
+    fn a_move_to_another_drive_copies_first() {
+        let (dir, _data) = library_with(&["a.mp3", "Mix/b.mp3"]);
+        let file = |name: &str| dir.path().join(name);
+        assert_eq!(copy_and_remove(&file("a.mp3"), &file("Mix/b.mp3")).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(rename_new(&file("a.mp3"), &file("Mix/b.mp3")).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        copy_and_remove(&file("a.mp3"), &file("Mix/a.mp3")).unwrap();
+        assert!(!file("a.mp3").exists());
+        assert_eq!(std::fs::read(file("Mix/a.mp3")).unwrap(), b"a.mp3");
+        assert_eq!(std::fs::read_dir(file("Mix")).unwrap().count(), 2, "no work file is left");
     }
 
     #[test]

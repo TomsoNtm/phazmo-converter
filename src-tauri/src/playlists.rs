@@ -162,10 +162,22 @@ impl PlaylistStore {
         Ok(ids.filter(|id| self.file(id).is_ok()).collect())
     }
 
-    /// All playlists by name.
+    /// All playlists by name. One that cannot be read is left out and reported, so the others still show.
     pub(crate) fn list(&self) -> Result<Vec<LocalPlaylist>, String> {
         let _lock = lock();
-        let mut all = self.ids()?.iter().map(|id| self.load(id)).collect::<Result<Vec<_>, _>>()?;
+        let mut all = Vec::new();
+        for id in self.ids()? {
+            match self.load(&id) {
+                Ok(list) => all.push(list),
+                Err(_) => {
+                    let notice = format!("A playlist could not be read and is not shown: {id}.m3u8. The file was left as it is.");
+                    // The list is read many times
+                    if !json_file::notices().contains(&notice) {
+                        json_file::add_notice(notice);
+                    }
+                }
+            }
+        }
         all.sort_by_cached_key(|list| (list.name.to_lowercase(), list.id.clone()));
         Ok(all)
     }
@@ -497,6 +509,20 @@ mod tests {
         store.delete(&id).unwrap();
         assert_eq!(files(), 0);
         assert!(store.set_picture(FAVORITES_ID, Some(&image)).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_playlist_does_not_hide_the_others() {
+        let (dir, store) = setup();
+        let [a] = songs(&dir, ["a.mp3"]);
+        store.toggle_favorite(a).unwrap();
+        // A folder under the name of a playlist can be listed but not read
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        std::fs::create_dir(dir.path().join(format!("playlists/{id}.m3u8"))).unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.list().unwrap().iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Favorites"]);
+        }
+        assert_eq!(json_file::notices().iter().filter(|n| n.contains(&id)).count(), 1);
     }
 
     #[test]

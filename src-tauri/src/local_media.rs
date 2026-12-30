@@ -5,6 +5,9 @@
 //! The optional `v` pins the file version: once the file changes on disk, requests for the old
 //! version fail with 409 instead of mixing bytes of two versions.
 //!
+//! `http://phazmo-media.localhost/thumb?path=<encoded path>&v=<version>` is the small cover of a song. The
+//! browser keeps it for good, so `v` has to change with the file.
+//!
 //! Besides music files it serves the downloaded previews, `%TEMP%/sounddrop_tmp/cache_v2_*.raw`.
 
 use std::fs::{File, Metadata};
@@ -165,6 +168,9 @@ pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
     }
 
     let uri = request.uri();
+    if uri.path() == "/thumb" {
+        return respond_thumbnail(base, uri.query().unwrap_or(""), is_head);
+    }
     let path = PathBuf::from(decode_component(uri.path().trim_start_matches('/')));
     let is_preview = is_preview_cache(&path);
     // Checked before opening: File::open fails with a misleading error on directories
@@ -223,6 +229,26 @@ pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
         return reply(Response::builder().status(StatusCode::CONFLICT), Vec::new());
     }
     reply(resp.header(header::CONTENT_LENGTH, count), body)
+}
+
+/// 404 when the song has no cover.
+fn respond_thumbnail(base: tauri::http::response::Builder, query: &str, is_head: bool) -> Response<Vec<u8>> {
+    let wanted = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "path");
+    let path = wanted.map(|(_, path)| PathBuf::from(path.into_owned())).unwrap_or_default();
+    let checked = std::fs::metadata(&path)
+        .map_err(|_| StatusCode::NOT_FOUND)
+        .and_then(|meta| validate_playable(&path, &meta).map_err(|_| StatusCode::FORBIDDEN))
+        .and_then(|_| crate::library::cover_thumbnail(&path).ok_or(StatusCode::NOT_FOUND));
+    let mut resp = match checked {
+        Ok(jpeg) => {
+            let resp = base.header(header::CONTENT_TYPE, "image/jpeg").header(header::CONTENT_LENGTH, jpeg.len());
+            reply(resp, if is_head { Vec::new() } else { jpeg })
+        }
+        Err(status) => return reply(base.status(status), Vec::new()),
+    };
+    // Instead of the "no-store" that all other answers have
+    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("public, max-age=31536000, immutable"));
+    resp
 }
 
 fn reply(builder: tauri::http::response::Builder, body: Vec<u8>) -> Response<Vec<u8>> {
@@ -367,6 +393,33 @@ mod tests {
         assert_eq!(get(&text, "", &[]).status(), 403);
         assert_eq!(get(&dir.path().join("missing.mp3"), "", &[]).status(), 404);
         assert_eq!(get(Path::new(""), "", &[]).status(), 404);
+    }
+
+    #[test]
+    fn covers_are_served_small() {
+        use crate::downloader::metadata::{edit_tags, tests::{make_sine, small_jpeg}, TagEdit};
+        let dir = tempfile::tempdir().unwrap();
+        let thumb = |path: &Path| {
+            let url = format!("{}://localhost/thumb?path={}&v=1", SCHEME, encode_component(&path.to_string_lossy()));
+            respond(&Request::builder().uri(url).body(Vec::new()).unwrap(), false)
+        };
+        let text = dir.path().join("secret.txt");
+        std::fs::write(&text, b"x").unwrap();
+        assert_eq!((thumb(&text).status().as_u16(), thumb(&dir.path().join("missing.mp3")).status().as_u16()), (403, 404));
+
+        let song = dir.path().join("Zażółć a+b & c.flac");
+        if !make_sine(&song, &["-c:a", "flac"]) {
+            return; // no FFmpeg here
+        }
+        let r = thumb(&song);
+        assert_eq!((r.status().as_u16(), head_str(&r, "cache-control")), (404, "no-store"));
+        edit_tags(&song, &TagEdit { cover: Some(small_jpeg(9)), ..Default::default() }).unwrap();
+        for _ in 0..2 {
+            let r = thumb(&song);
+            assert_eq!((r.status().as_u16(), head_str(&r, "content-type")), (200, "image/jpeg"));
+            assert_eq!(head_str(&r, "cache-control"), "public, max-age=31536000, immutable");
+            assert!(r.body().starts_with(&[0xff, 0xd8]));
+        }
     }
 
     #[test]

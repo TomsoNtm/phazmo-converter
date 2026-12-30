@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 /// Event with one of "play", "pause", "next", "previous" and "stop". Windows itself turns the
 /// Play/Pause key into "play" or "pause"; the page should also accept "toggle".
-const EVENT: &str = "smtc-control";
+pub(crate) const EVENT: &str = "smtc-control";
 
 struct Metadata {
     title: String,
@@ -64,6 +64,7 @@ pub fn smtc_set_metadata(
 /// Without `position_sec` the position in the panel stays as it is.
 #[tauri::command]
 pub fn smtc_set_playback(is_playing: bool, position_sec: Option<f64>) -> Result<(), String> {
+    crate::taskbar::set_playing(is_playing);
     send(Message::Playback { is_playing, position_sec });
     Ok(())
 }
@@ -71,6 +72,7 @@ pub fn smtc_set_playback(is_playing: bool, position_sec: Option<f64>) -> Result<
 /// Take Phazmo out of the media panel until the next `smtc_set_metadata`.
 #[tauri::command]
 pub fn smtc_clear() -> Result<(), String> {
+    crate::taskbar::set_playing(false);
     send(Message::Clear);
     Ok(())
 }

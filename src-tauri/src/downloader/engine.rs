@@ -891,31 +891,41 @@ fn page_id(url: &str) -> String {
     crate::universal::arch6::extract_youtube_video_id(url).unwrap_or_else(|| url.to_string())
 }
 
-/// SoundCloud: the best stream that still has a working address.
+/// SoundCloud: the best stream that can still be downloaded.
 async fn download_stream<F>(batch: &Batch<F>, job: &Job, candidates: &[&StreamCandidate], raw: TempFile) -> Result<Source, String>
 where
     F: Fn(DownloadProgressEvent) + Send + Sync + 'static,
 {
     let http = &batch.sc.http;
-    let mut resolved = Err(String::from("No audio stream available"));
-    for stream in candidates {
-        resolved = batch.sc.resolve_media_url(&stream.url).await.map(|url| (*stream, url)).map_err(|e| e.to_string());
-        if resolved.is_ok() {
-            break;
-        }
-    }
-    let (stream, media_url) = resolved?;
-
-    let cancel = job.cancel.clone();
     let progress = |pct: f32, mbps: f32| batch.report_progress(job, "downloading", pct * 0.8, mbps, None, None);
     let download = async {
-        match stream.protocol {
-            StreamProtocol::Progressive => download_progressive(http, &media_url, raw.path(), cancel, progress).await,
-            StreamProtocol::Hls => download_hls(http, &media_url, raw.path(), cancel, progress).await,
+        let mut raw = raw;
+        let mut last_err = String::from("No audio stream available");
+        for stream in candidates {
+            let media_url = match job.unless_cancelled(batch.sc.resolve_media_url(&stream.url)).await? {
+                Ok(url) => url,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            let cancel = job.cancel.clone();
+            let done = match stream.protocol {
+                StreamProtocol::Progressive => download_progressive(http, &media_url, raw.path(), cancel, progress).await,
+                StreamProtocol::Hls => download_hls(http, &media_url, raw.path(), cancel, progress).await,
+            };
+            let Err(e) = done else { return Ok((*stream, raw)) };
+            last_err = e.to_string();
+            if e.is_final() {
+                break;
+            }
+            // A new file, because the last write to the old one may still be on its way
+            raw = TempFile::new(temp_dir().join(format!("{}.raw", uuid::Uuid::new_v4())));
         }
+        Err(last_err)
     };
     let (downloaded, artwork) = tokio::join!(download, cover(batch, &job.item.track));
-    downloaded.map_err(|e| e.to_string())?;
+    let (stream, raw) = downloaded?;
     Ok(Source { file: SourceFile::Own(raw), codec: stream.codec.clone(), artwork, music: (None, None) })
 }
 
@@ -964,7 +974,7 @@ where
     let is_trimmed = effective_trim(trim_start, trim_end) != (None, None);
     let has_filters = req.normalize_audio || [item.fade_in_sec, item.fade_out_sec].iter().flatten().any(|f| *f > 0.05);
     let is_remux = !is_trimmed && !has_filters && can_lossless_remux(&source.codec, &req.format, &req.quality);
-    let (weight, ff_threads) = compute_job_cpu_budget(req.encoding_speed, batch.cpu_max_permits, is_remux, &req.format);
+    let (weight, ff_threads) = compute_job_cpu_budget(req.encoding_speed, batch.cpu_max_permits, is_remux);
     let cpu_wait = Instant::now();
     let cpu_permit = job.unless_cancelled(batch.cpu_sem.acquire_many(weight)).await?.map_err(|_| "CPU pool closed".to_string())?;
     drop(raw_permit);
@@ -1114,7 +1124,6 @@ fn compute_job_cpu_budget(
     speed: EncodingSpeed,
     cpu_max_permits: usize,
     is_remux: bool,
-    format: &AudioFormat,
 ) -> (u32, u8) {
     if is_remux {
         return (1, 1);
@@ -1122,15 +1131,9 @@ fn compute_job_cpu_budget(
     match speed {
         EncodingSpeed::Eco => (2u32.min(cpu_max_permits as u32), 2),
         EncodingSpeed::Balanced | EncodingSpeed::Turbo => {
-            // Only FLAC benefits from multi-threaded FFmpeg encoding (-threads 2, 2 permits).
-            // Single-threaded encoders (libmp3lame, native aac, libopus) AND loudnorm (-14 LUFS)
-            // scale linearly with 1 permit + `-threads 1`, keeping all workers busy!
-            // With 3 permits, 2 per FLAC would leave a single conversion running.
-            if matches!(format, AudioFormat::Flac) && cpu_max_permits != 3 {
-                (2u32.min(cpu_max_permits as u32), 2)
-            } else {
-                (1, 1)
-            }
+            // All encoders (libmp3lame, flac, native aac, libopus) AND loudnorm (-14 LUFS) are single-threaded
+            // and scale linearly with 1 permit + `-threads 1`, keeping all workers busy!
+            (1, 1)
         }
     }
 }
@@ -1366,28 +1369,15 @@ mod tests {
         assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 16), 12);
         // 8-thread (4-core) laptop
         assert_eq!(compute_cpu_permits(EncodingSpeed::Balanced, 8), 3);
-        for format in [AudioFormat::Mp3, AudioFormat::Flac] {
-            assert_eq!(compute_job_cpu_budget(EncodingSpeed::Balanced, 3, false, &format), (1, 1));
-        }
         // Other PCs keep their old values
         for (threads, permits) in [(4, 2), (6, 2), (12, 4), (24, 6)] {
             assert_eq!(compute_cpu_permits(EncodingSpeed::Balanced, threads), permits);
         }
         assert_eq!(compute_cpu_permits(EncodingSpeed::Turbo, 8), 6);
-        // Single-threaded MP3 in Balanced/Turbo gets 1 permit & -threads 1
-        assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Balanced, 6, false, &AudioFormat::Mp3),
-            (1, 1)
-        );
-        // FLAC in Turbo gets 2 permits & -threads 2
-        assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Turbo, 12, false, &AudioFormat::Flac),
-            (2, 2)
-        );
+        // Encoders are single-threaded, so Balanced/Turbo give each 1 permit & -threads 1
+        assert_eq!(compute_job_cpu_budget(EncodingSpeed::Balanced, 6, false), (1, 1));
+        assert_eq!(compute_job_cpu_budget(EncodingSpeed::Turbo, 12, false), (1, 1));
         // Eco keeps v1.2.0 baseline (2 permits out of 4 = 2 heavy workers, -threads 2)
-        assert_eq!(
-            compute_job_cpu_budget(EncodingSpeed::Eco, 4, false, &AudioFormat::Mp3),
-            (2, 2)
-        );
+        assert_eq!(compute_job_cpu_budget(EncodingSpeed::Eco, 4, false), (2, 2));
     }
 }

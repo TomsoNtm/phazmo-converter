@@ -9,10 +9,10 @@ use crate::temp_files::{temp_dir, TempFile};
 use crate::universal::catalog::album_of;
 use crate::universal::ytdlp::{download_with_ytdlp, resolve_ytmatch_on_album};
 use crate::{local_media, path_ext_lower, AppState};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::State;
@@ -20,6 +20,10 @@ use tokio::sync::watch;
 
 const MAX_AUDIO_CACHE_BYTES: u64 = 150 * 1024 * 1024; // about 50-60 Opus tracks
 const CACHE_AGE: Duration = Duration::from_secs(2 * 3600);
+
+/// Address of the SoundCloud stream that the cached audio of a track came from. It is not always the best stream,
+/// and an HLS one has to be converted for the player.
+static CACHED_STREAM: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
 
 /// Downloaded audio of a track, shared by the preview, slices and exports for two hours.
 pub(crate) fn preview_cache_path(track_id: u64) -> PathBuf {
@@ -230,6 +234,12 @@ async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile
         return Ok(PreviewFile::Ready(cached));
     }
 
+    if cached.exists() {
+        let url = CACHED_STREAM.lock().unwrap_or_else(|e| e.into_inner()).get(&track.id).cloned();
+        if let Some(stream) = candidates.iter().find(|s| Some(&s.url) == url.as_ref()) {
+            return playable(cached, stream, track).await;
+        }
+    }
     let mut last_err = String::from("No stream available for preview");
     for stream in candidates {
         let media_url = match state.sc.resolve_media_url(&stream.url).await {
@@ -239,23 +249,41 @@ async fn preview_file(state: &AppState, track: &TrackInfo) -> Result<PreviewFile
                 continue;
             }
         };
-        let is_hls = stream.protocol == StreamProtocol::Hls;
-        fetch_once(&state.in_flight_cache, track.id, &cached, |part| async move {
+        // No other stream would work either
+        let is_final = &AtomicBool::new(false);
+        let fetched = fetch_once(&state.in_flight_cache, track.id, &cached, |part| async move {
             let cancel = Arc::new(AtomicBool::new(false));
-            let done = if is_hls {
+            let done = if stream.protocol == StreamProtocol::Hls {
                 download_hls(&state.sc.http, &media_url, &part, cancel, |_, _| {}).await
             } else {
                 download_progressive(&state.sc.http, &media_url, &part, cancel, |_, _| {}).await
             };
-            done.map_err(|e| e.to_string())
+            done.map_err(|e| {
+                is_final.store(e.is_final(), Ordering::Relaxed);
+                e.to_string()
+            })
         })
-        .await?;
-        if is_hls {
-            return to_m4a(&cached, &stream.codec, track, "FFmpeg is required to preview HLS audio.").await;
+        .await;
+        match fetched {
+            Ok(()) => {
+                CACHED_STREAM.lock().unwrap_or_else(|e| e.into_inner()).insert(track.id, stream.url.clone());
+                return playable(cached, stream, track).await;
+            }
+            Err(e) => last_err = e,
         }
-        return Ok(PreviewFile::Ready(cached));
+        if is_final.load(Ordering::Relaxed) {
+            break;
+        }
     }
     Err(last_err)
+}
+
+/// The cached audio of a SoundCloud stream in a form the player takes.
+async fn playable(cached: PathBuf, stream: &StreamCandidate, track: &TrackInfo) -> Result<PreviewFile, String> {
+    if stream.protocol == StreamProtocol::Hls {
+        return to_m4a(&cached, &stream.codec, track, "FFmpeg is required to preview HLS audio.").await;
+    }
+    Ok(PreviewFile::Ready(cached))
 }
 
 /// Makes `cached` with `download`, unless it is there already. Calls for the same track wait for each other.

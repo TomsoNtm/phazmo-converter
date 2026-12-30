@@ -41,8 +41,25 @@ export class LyricsList {
   private browseTimer: number | undefined;
   private glideFrame = 0;
   private wordFrame: number | null = null;
+  /** The list is laid out on the screen. Told by an observer, because asking on every frame would cost a layout. */
+  private isVisible = false;
+  /** The listening mode lies over the panel of the Library. */
+  private isCovered = false;
+  /** False once the shown song turned out to have no lyrics; while a song loads, the answer of the last one stays. */
+  hasLyrics = true;
 
-  constructor(private readonly list: HTMLElement, private readonly host: LyricsHost, private readonly isListeningMode = false) {
+  /** `onLyrics` is called when `hasLyrics` is known for a song, before the list is scrolled. */
+  constructor(private readonly list: HTMLElement, private readonly host: LyricsHost, private readonly isListeningMode = false, private readonly onLyrics?: () => void) {
+    new IntersectionObserver((entries) => {
+      this.isVisible = entries[entries.length - 1].isIntersecting;
+      this.runWords();
+    }).observe(list);
+    if (!isListeningMode) {
+      window.addEventListener("phazmo:listening-mode", (e) => {
+        this.isCovered = (e as CustomEvent<{ open: boolean }>).detail.open;
+        this.runWords();
+      });
+    }
     for (const type of ["wheel", "pointerdown"]) {
       list.addEventListener(type, () => { this.scrolledAt = performance.now(); }, { passive: true });
     }
@@ -77,7 +94,7 @@ export class LyricsList {
     const text = await invoke<string | null>("read_lyrics", { path: track.path }).catch(() => null);
     if (seq !== this.loadSeq) return;
     if (text) this.showText(text);
-    else this.showMessage("No lyrics saved for this song.", { label: "Find Lyrics Online", run: () => this.find(track) });
+    else this.showNone("No lyrics saved for this song.", { label: "Find Lyrics Online", run: () => this.find(track) });
   }
 
   /** The next `show` reads the lyrics again. */
@@ -94,8 +111,18 @@ export class LyricsList {
       const text = await invoke<string>("fetch_lyrics", { path, artist, title, durationSec });
       if (seq === this.loadSeq) this.showText(text);
     } catch (err) {
-      if (seq === this.loadSeq) this.showMessage(friendlyError(err).text, { label: "Try Again", run: () => this.find(this.host.track() ?? track) });
+      if (seq === this.loadSeq) this.showNone(friendlyError(err).text, { label: "Try Again", run: () => this.find(this.host.track() ?? track) });
     }
+  }
+
+  private showNone(text: string, button?: { label: string; run: () => void }) {
+    this.showMessage(text, button);
+    this.tellLyrics(false);
+  }
+
+  private tellLyrics(hasLyrics: boolean) {
+    this.hasLyrics = hasLyrics;
+    this.onLyrics?.();
   }
 
   private showMessage(text: string, button?: { label: string; run: () => void }) {
@@ -121,7 +148,7 @@ export class LyricsList {
 
   private showText(text: string) {
     const { lines: found, hasWordSync } = parseLrc(text);
-    if (!found.some((l) => l.text)) return this.showMessage("The lyrics file of this song is empty.");
+    if (!found.some((l) => l.text)) return this.showNone("The lyrics file of this song is empty.");
     this.lines = found;
     this.active = -1;
     this.follow();
@@ -150,6 +177,7 @@ export class LyricsList {
     this.list.replaceChildren(...this.lineEls);
     this.list.classList.toggle("is-plain", found[0].sec === null);
     cancelAnimationFrame(this.glideFrame);
+    this.tellLyrics(true); // a hidden list cannot be scrolled
     this.list.scrollTop = 0;
     this.sync(this.host.positionSec());
     if (this.isListeningMode) this.center(); // opened in the middle of a song: no ride through all the lines
@@ -199,9 +227,8 @@ export class LyricsList {
     this.wordFrame = requestAnimationFrame(step);
   }
 
-  /** The panel of the Library is inert while the listening mode covers it. */
   private canRunWords() {
-    return this.words.length > 0 && this.host.isPlaying() && this.list.checkVisibility() && !this.list.closest("[inert]");
+    return this.isVisible && !this.isCovered && this.words.length > 0 && this.host.isPlaying();
   }
 
   /** The list was closed. */

@@ -1,6 +1,9 @@
 use crate::models::{AudioFormat, DuplicateStatus, TrackInfo};
 use lofty::config::{ParseOptions, WriteOptions};
+use crate::audio_undo::path_key;
 use crate::downloader::musical_key::MusicalKey;
+use crate::downloader::workfiles::work_path;
+use crate::temp_files::TempFile;
 use lofty::aac::AacFile;
 use lofty::file::{FileType, TaggedFile};
 use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame, TimestampFrame};
@@ -18,8 +21,11 @@ use crate::universal::read_body;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -32,18 +38,21 @@ pub enum MetadataError {
     Unsupported,
 }
 
+/// Read from the header only, so that square covers are never decoded.
+fn is_wide_artwork(bytes: &[u8]) -> bool {
+    let size = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+    size.is_some_and(|(w, h)| w > 0 && h > 0 && w as f32 / h as f32 > 1.12)
+}
+
 /// Center-crop wide 16:9 / 4:3 HTTP thumbnails (e.g. YouTube `maxresdefault` / `hqdefault` with
 /// top/bottom black letterbox bars) into a clean 1:1 square cover for Spotify/library aesthetics.
-/// Already-square covers (Spotify 640x640, SoundCloud 500x500) are returned untouched.
+/// Only for covers that `is_wide_artwork`; square ones (Spotify 640x640, SoundCloud 500x500) stay untouched.
 fn crop_wide_artwork_to_square(bytes: Vec<u8>) -> Vec<u8> {
     let Ok(img) = image::load_from_memory(&bytes) else {
         return bytes;
     };
     let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 || (w as f32 / h as f32) <= 1.12 {
-        return bytes;
-    }
-    let rgb = img.to_rgb8();
+    let rgb = img.into_rgb8();
     // Trim near-black letterbox bars from top & bottom (classic YouTube hqdefault 480x360 has 45px bars)
     let row_is_black = |y: u32| -> bool {
         let step = (w / 24).max(1);
@@ -115,6 +124,9 @@ pub async fn fetch_cover(http: &Client, url: &str) -> Option<Vec<u8>> {
     }
     let resp = http.get(url).send().await.ok().filter(|r| r.status().is_success())?;
     let bytes = read_body(resp, MAX_COVER_BYTES).await.ok().filter(|b| !b.is_empty())?;
+    if !is_wide_artwork(&bytes) {
+        return Some(bytes);
+    }
     let raw = bytes.clone();
     Some(tokio::task::spawn_blocking(move || crop_wide_artwork_to_square(raw)).await.unwrap_or(bytes))
 }
@@ -235,7 +247,74 @@ impl TagEdit {
 
 /// Change only the given fields of a file and nothing else.
 pub fn edit_tags(path: &Path, edit: &TagEdit) -> Result<(), MetadataError> {
-    apply_edit(path, edit, true)
+    lock_tags(path).edit(edit)
+}
+
+/// Files somebody changes at the moment, by `path_key`.
+static LOCKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static UNLOCKED: Condvar = Condvar::new();
+
+/// The only right to change a file, for as long as it lives. Hold it from reading old values to writing new ones,
+/// and take it after `tag_journal::lock`, never before.
+pub struct TagLock {
+    path: PathBuf,
+    key: String,
+}
+
+/// Waits until nobody else changes this file. A thread that already holds the lock would wait forever.
+pub fn lock_tags(path: &Path) -> TagLock {
+    let key = path_key(&path.to_string_lossy());
+    let mut locked = LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    while !locked.insert(key.clone()) {
+        locked = UNLOCKED.wait(locked).unwrap_or_else(|e| e.into_inner());
+    }
+    TagLock { path: path.to_path_buf(), key }
+}
+
+impl Drop for TagLock {
+    fn drop(&mut self) {
+        LOCKED.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        UNLOCKED.notify_all();
+    }
+}
+
+impl TagLock {
+    /// The tags are changed in a copy that then takes the place of the file, so a crash or a full disk never
+    /// damages the song.
+    pub fn edit(&self, edit: &TagEdit) -> Result<(), MetadataError> {
+        let state = |path: &Path| std::fs::metadata(path).map(|m| (m.len(), m.modified().ok(), m.permissions().readonly()));
+        let dir = self.path.parent().unwrap_or(Path::new(""));
+        let ext = self.path.extension().map_or("tmp".into(), |e| e.to_string_lossy());
+        for _ in 0..3 {
+            let before = state(&self.path)?;
+            if before.2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "The file is read-only.").into());
+            }
+            let work = TempFile::new(work_path(dir, &ext));
+            std::fs::copy(&self.path, work.path())?;
+            apply_edit(work.path(), edit, true)?;
+            std::fs::OpenOptions::new().write(true).open(work.path())?.sync_all()?;
+            // Undo, a move or a delete in the meantime wins: an old copy must not come back
+            if state(&self.path)? == before {
+                return Ok(replace_patiently(work.path(), &self.path)?);
+            }
+        }
+        Err(std::io::Error::other("The file is being changed by something else. Try again.").into())
+    }
+}
+
+/// A player, FFmpeg or an antivirus may hold the old file for a moment.
+fn replace_patiently(work: &Path, target: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(work, target) {
+            Err(_) if attempt < 5 && work.exists() && target.exists() => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(200 * attempt));
+            }
+            res => return res,
+        }
+    }
 }
 
 /// `128`, `127.5` or `127.52`
@@ -575,16 +654,20 @@ fn ensure_flac_padding(path: &Path) -> std::io::Result<()> {
     if head[0] & 0x7F == 1 || end > len {
         return Ok(());
     }
-    drop(file);
-    let mut data = std::fs::read(path)?;
-    data[last as usize] &= 0x7F;
-    let mut padding = vec![0u8; 4 + 1024];
+    let mut padding = [0u8; 4 + 1024];
     padding[..4].copy_from_slice(&[0x81, 0, 4, 0]);
-    data.splice(end as usize..end as usize, padding);
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let work = TempFile::new(work_path(path.parent().unwrap_or(Path::new("")), "flac"));
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(work.path())?);
+    file.rewind()?;
+    std::io::copy(&mut (&mut file).take(end), &mut out)?;
+    out.write_all(&padding)?;
+    std::io::copy(&mut file, &mut out)?;
+    // The old last block is no longer the last one
+    out.seek(SeekFrom::Start(last))?;
+    out.write_all(&[head[0] & 0x7F])?;
+    out.flush()?;
+    drop((out, file));
+    std::fs::rename(work.path(), path)
 }
 
 /// Start and end of the last metadata block, read from the headers only. `None` when it is not FLAC.
@@ -838,6 +921,38 @@ fn edit_vorbis(tag: &mut Tag, edit: &TagEdit) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn edits_at_the_same_time_all_stay_and_leave_no_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        if !make_sine(&song, &["-c:a", "libmp3lame", "-b:a", "64k"]) {
+            return;
+        }
+        let edits = [
+            TagEdit { title: Some("Song".into()), ..Default::default() },
+            TagEdit { bpm: Some(128.0), ..Default::default() },
+            TagEdit { genre: Some("Techno".into()), ..Default::default() },
+        ];
+        std::thread::scope(|s| {
+            for edit in &edits {
+                s.spawn(|| edit_tags(&song, edit).unwrap());
+            }
+        });
+        let track = read_existing_tags(&song).track;
+        assert_eq!((track.title.as_str(), track.bpm, track.genre.as_deref()), ("Song", Some(128.0), Some("Techno")));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_edit_leaves_the_file_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.flac");
+        std::fs::write(&file, b"not audio").unwrap();
+        assert!(edit_tags(&file, &TagEdit { title: Some("x".into()), ..Default::default() }).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"not audio");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn test_mp3_id3v23_artwork_and_metadata_roundtrip() {

@@ -12,8 +12,9 @@ export const EQ_BANDS = 32;
 const LOW_HZ = 35;
 const HIGH_HZ = 16_000;
 const MIN_DB = -160;
-/** Music gets quieter towards the top; this lifts hi-hats and vocals to the level of the bass. */
-const TILT_DB_PER_OCTAVE = 3.5;
+/** Music gets quieter towards the top. This gives back only a part of it, and less below 1 kHz, so the bass leads the picture. */
+const LOW_TILT_DB_PER_OCTAVE = 1.5;
+const HIGH_TILT_DB_PER_OCTAVE = 2.5;
 const WINDOW_DB = 38;
 const AUTO_GAIN_DB_PER_SEC = 3;
 const MIN_REF_DB = -46;
@@ -35,8 +36,9 @@ const KICK_MIN_DB = -60;
 const edgeHz = (i: number) => LOW_HZ * (HIGH_HZ / LOW_HZ) ** (i / EQ_BANDS);
 const bands = Array.from({ length: EQ_BANDS }, (_, i) => {
   const low = edgeHz(i), high = edgeHz(i + 1), center = Math.sqrt(low * high);
-  const [attackSec, fallSec] = center < 250 ? [0, 0.13] : center < 4000 ? [0.01, 0.16] : [0, 0.095];
-  return { low, high, center, tilt: TILT_DB_PER_OCTAVE * Math.log2(center / 1000), attackSec, fallSec };
+  const [attackSec, fallSec] = center < 250 ? [0, 0.15] : center < 4000 ? [0.01, 0.115] : [0, 0.075];
+  const tilt = (center < 1000 ? LOW_TILT_DB_PER_OCTAVE : HIGH_TILT_DB_PER_OCTAVE) * Math.log2(center / 1000);
+  return { low, high, center, tilt, attackSec, fallSec };
 });
 
 /** Part of the way to a goal after `dt`, the same at 60 and 144 Hz. */

@@ -183,13 +183,13 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Written a few seconds later, so a playlist does not rewrite the file for every track.
+/// Written 20 seconds later (or by `save_pending` when the app closes), so a playlist does not rewrite the file for every track.
 fn save_soon() {
     if !ENABLED.load(Ordering::Relaxed) || SAVE_PENDING.swap(true, Ordering::Relaxed) {
         return;
     }
     tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         let _ = tokio::task::spawn_blocking(save_pending).await;
     });
 }

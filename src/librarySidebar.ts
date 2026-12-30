@@ -18,6 +18,8 @@ interface SidebarHost {
   isActive(target: SideTarget): boolean;
   /** Songs in a folder of the user */
   countOf(list: LocalPlaylist): number;
+  /** Move files on the disk; an empty `dir` is the library folder itself. */
+  moveTracks(paths: string[], dir: string): void;
   loadCover: CoverLoader;
   changeRoot(): void;
 }
@@ -61,6 +63,7 @@ function createItem(target: SideTarget, name: string, count: number | null, art:
   b.addEventListener("contextmenu", (e) => host.menu(e, target));
   if (target.kind === "disk") makeCollectionDraggable(b, target.folder.path);
   if (target.kind === "list") b.dataset.drop = target.list.id;
+  else b.dataset.move = target.kind === "disk" ? target.folder.path : "";
   return b;
 }
 
@@ -135,7 +138,7 @@ function syncCollapsed() {
   btnCollapse.setAttribute("aria-label", isCollapsed ? "Show the names" : "Show only icons");
 }
 
-/** Folders of the user and Favorites take what is dragged; folders of the disk do not. */
+/** Folders of the user and Favorites put what is dragged on their list. Collections and All Tracks move the files, so they take only tracks. */
 function bindDrop(sidebar: HTMLElement) {
   let over: HTMLElement | null = null;
   const mark = (el: HTMLElement | null) => {
@@ -144,7 +147,8 @@ function bindDrop(sidebar: HTMLElement) {
     over = el;
     over?.classList.add("is-drop");
   };
-  const targetOf = (e: DragEvent) => (e.target as Element).closest<HTMLElement>("[data-drop]");
+  const targetOf = (e: DragEvent) =>
+    (e.target as Element).closest<HTMLElement>(libraryDrag()?.paths.length ? "[data-drop], [data-move]" : "[data-drop]");
   sidebar.addEventListener("dragover", (e) => {
     if (!libraryDrag()) return; // a link from another program goes to the Downloader, as everywhere
     const target = targetOf(e);
@@ -158,12 +162,15 @@ function bindDrop(sidebar: HTMLElement) {
   sidebar.addEventListener("dragleave", (e) => { if (!sidebar.contains(e.relatedTarget as Node | null)) mark(null); });
   sidebar.addEventListener("drop", (e) => {
     const drag = libraryDrag();
+    const target = targetOf(e);
     mark(null);
     if (!drag) return;
     e.preventDefault(); // tells the handler of the window that this drop is done
-    const id = targetOf(e)?.dataset.drop;
     endLibraryDrag();
+    if (!target) return;
+    const { drop: id, move: dir } = target.dataset;
     if (id) addToFolder(id, drag);
+    else if (dir !== undefined) host.moveTracks(drag.paths, dir);
   });
 }
 

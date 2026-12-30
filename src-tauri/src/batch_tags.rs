@@ -1,6 +1,7 @@
 //! Batch Tag Tools. The preview and the real change use the same plan, so they cannot differ.
 
-use crate::downloader::metadata::{edit_tags, read_tag_values, TagEdit};
+use crate::audio_undo::path_key;
+use crate::downloader::metadata::{lock_tags, read_tag_values, TagEdit, TagLock};
 use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::config::app_config_dir;
@@ -138,31 +139,44 @@ fn parse_template(template: &str) -> Result<Vec<Part>, String> {
     Ok(parts)
 }
 
-/// Read fields out of a file name. Empty when the name does not fit the pattern.
-fn parse_name(stem: &str, parts: &[Part]) -> HashMap<&'static str, String> {
-    let last_field = parts.iter().rposition(|p| matches!(p, Part::Field(_)));
-    let mut pattern = String::from("^");
-    let mut fields = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
-        match part {
-            Part::Text(text) => pattern.push_str(&regex::escape(text)),
-            Part::Field(name) => {
-                fields.push(*name);
-                // The last field takes the rest, so titles with dashes still fit
-                pattern.push_str(if Some(i) == last_field { "(.+)" } else { "(.+?)" });
+/// A template turned around: finds the fields in a file name. Made once per batch.
+struct NamePattern {
+    /// Missing only when the template is too long for a pattern
+    re: Option<regex::Regex>,
+    fields: Vec<&'static str>,
+}
+
+impl NamePattern {
+    fn new(parts: &[Part]) -> Self {
+        let last_field = parts.iter().rposition(|p| matches!(p, Part::Field(_)));
+        let mut pattern = String::from("^");
+        let mut fields = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            match part {
+                Part::Text(text) => pattern.push_str(&regex::escape(text)),
+                Part::Field(name) => {
+                    fields.push(*name);
+                    // The last field takes the rest, so titles with dashes still fit
+                    pattern.push_str(if Some(i) == last_field { "(.+)" } else { "(.+?)" });
+                }
             }
         }
+        pattern.push('$');
+        Self { re: regex::Regex::new(&pattern).ok(), fields }
     }
-    pattern.push('$');
-    let Some(caps) = regex::Regex::new(&pattern).ok().and_then(|re| re.captures(stem.trim())) else {
-        return HashMap::new();
-    };
-    fields
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, name)| Some((name, caps.get(i + 1)?.as_str().trim().to_string())))
-        .filter(|(_, value)| !value.is_empty())
-        .collect()
+
+    /// Read fields out of a file name. Empty when the name does not fit the pattern.
+    fn parse(&self, stem: &str) -> HashMap<&'static str, String> {
+        let Some(caps) = self.re.as_ref().and_then(|re| re.captures(stem.trim())) else {
+            return HashMap::new();
+        };
+        self.fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| Some((*name, caps.get(i + 1)?.as_str().trim().to_string())))
+            .filter(|(_, value)| !value.is_empty())
+            .collect()
+    }
 }
 
 /// File name (without extension) for these tags; `None` when all used fields are empty.
@@ -247,11 +261,12 @@ pub fn plan(paths: &[String], op: &BatchOp) -> Result<Vec<PlannedFile>, String> 
         BatchOp::TagsFromFilename { template } | BatchOp::RenameFromTags { template } => parse_template(template)?,
         _ => Vec::new(),
     };
+    let pattern = NamePattern::new(&template);
     let mut names = Names::default();
     let mut seen = HashSet::new();
     let unique: Vec<&String> = paths.iter().filter(|p| seen.insert(p.to_lowercase())).collect();
     let tags = parallel::map(&unique, |path| current_tags(Path::new(path)));
-    Ok(unique.into_iter().zip(tags).map(|(path, tags)| plan_file(path, tags, op, &template, &mut names)).collect())
+    Ok(unique.into_iter().zip(tags).map(|(path, tags)| plan_file(path, tags, op, &template, &pattern, &mut names)).collect())
 }
 
 fn current_tags(path: &Path) -> Result<TagEdit, String> {
@@ -261,7 +276,14 @@ fn current_tags(path: &Path) -> Result<TagEdit, String> {
     read_tag_values(path).map_err(|e| e.to_string())
 }
 
-fn plan_file(path_text: &str, tags: Result<TagEdit, String>, op: &BatchOp, template: &[Part], names: &mut Names) -> PlannedFile {
+fn plan_file(
+    path_text: &str,
+    tags: Result<TagEdit, String>,
+    op: &BatchOp,
+    template: &[Part],
+    pattern: &NamePattern,
+    names: &mut Names,
+) -> PlannedFile {
     let path = Path::new(path_text);
     let mut file = PlannedFile {
         path: path_text.into(),
@@ -287,7 +309,7 @@ fn plan_file(path_text: &str, tags: Result<TagEdit, String>, op: &BatchOp, templ
     let mut new_stem = None;
     match op {
         BatchOp::TagsFromFilename { .. } => {
-            let mut found = parse_name(&stem, template);
+            let mut found = pattern.parse(&stem);
             if found.is_empty() {
                 return skip(file, "The file name does not fit the pattern.");
             }
@@ -362,6 +384,11 @@ pub fn rename_file(from: &Path, to: &Path) -> Result<(), String> {
 /// Do what `plan` describes and write a journal for Undo to `dir`.
 fn apply_in(dir: &Path, paths: &[String], op: &BatchOp) -> Result<BatchReport, String> {
     let _lock = tag_journal::lock();
+    // From reading the old values to the last change. Only batches hold several files, and they run one at a time
+    let mut locks: HashMap<String, TagLock> = HashMap::new();
+    for path in paths {
+        locks.entry(path_key(path)).or_insert_with(|| lock_tags(Path::new(path)));
+    }
     let plan = plan(paths, op)?;
     let change = |f: &PlannedFile| FileChange {
         path: PathBuf::from(&f.path),
@@ -387,7 +414,7 @@ fn apply_in(dir: &Path, paths: &[String], op: &BatchOp) -> Result<BatchReport, S
             let mut entry = change(planned);
             result.status = "updated";
             if planned.new != TagEdit::default() {
-                if let Err(e) = edit_tags(path, &planned.new) {
+                if let Err(e) = locks[&path_key(&planned.path)].edit(&planned.new) {
                     (result.status, result.reason) = ("failed", Some(e.to_string()));
                     files.push(result);
                     continue;
@@ -479,7 +506,7 @@ pub async fn undo_batch_tags(state: State<'_, AppState>, id: String) -> Result<B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::downloader::metadata::tests::make_sine;
+    use crate::downloader::metadata::{edit_tags, tests::make_sine};
 
     fn tags(title: &str, artist: &str, album: &str, year: u32, track: u32) -> TagEdit {
         TagEdit {
@@ -519,7 +546,7 @@ mod tests {
 
     #[test]
     fn file_names_and_tags_convert_both_ways() {
-        let read = |stem: &str, template: &str| parse_name(stem, &parse_template(template).unwrap());
+        let read = |stem: &str, template: &str| NamePattern::new(&parse_template(template).unwrap()).parse(stem);
         let m = read("OKI - SIRI", "{Artist} - {TITLE}");
         assert_eq!((m["artist"].as_str(), m["title"].as_str()), ("OKI", "SIRI"));
         let m = read("03 - Don Toliver - NEW LIFE - Bonus", "%track% - %Artist% - %title%");

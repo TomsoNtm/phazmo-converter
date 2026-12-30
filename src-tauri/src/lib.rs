@@ -21,6 +21,7 @@ pub mod smtc;
 pub mod soundcloud;
 pub mod storage;
 pub mod tag_journal;
+mod taskbar;
 pub mod temp_files;
 pub mod tempo_key;
 #[cfg(target_os = "windows")]
@@ -106,10 +107,13 @@ impl AppState {
     }
 }
 
+/// False while the window is in the tray or minimized.
+static PAGE_SHOWN: AtomicBool = AtomicBool::new(true);
+
 /// WebView2 calls the page visible even in the tray, so the page is told when it can stop its animations.
 fn tell_page_shown(app: &AppHandle, shown: bool) {
-    static SHOWN: AtomicBool = AtomicBool::new(true);
-    if SHOWN.swap(shown, Ordering::Relaxed) != shown {
+    if PAGE_SHOWN.swap(shown, Ordering::Relaxed) != shown {
+        library::wake_watcher();
         let _ = app.emit("window-shown", shown);
     }
 }
@@ -136,8 +140,9 @@ pub(crate) fn quit_app(app: AppHandle) {
             let archive = st.archive.read().await.clone();
             let _ = tokio::task::spawn_blocking(move || archive.save()).await;
         }
-        let beam = st.beam.clone();
+        let (beam, library_cache) = (st.beam.clone(), st.library_cache.clone());
         let _ = tokio::task::spawn_blocking(move || {
+            library::save_cache(&library_cache);
             universal::matches::save_pending();
             beam.save_pending();
         })
@@ -243,12 +248,23 @@ async fn resolve_url(
     };
     let archive = state.archive.clone();
     tokio::task::spawn_blocking(move || {
-        archive.blocking_write().reload_if_unread();
-        result.duplicate_count = archive.blocking_read().annotate_tracks(&mut result.tracks, &PathBuf::from(out_dir), pl_sub.as_deref());
+        if storage::json_file::is_unread(&DuplicateArchive::archive_path()) {
+            archive.blocking_write().reload_if_unread();
+        }
+        // A copy, so a slow folder does not hold up downloads that want to add to the history
+        let known = archive.blocking_read().clone();
+        result.duplicate_count = known.annotate_tracks(&mut result.tracks, &PathBuf::from(out_dir), pl_sub.as_deref());
         result
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Why a task ended without a result.
+fn task_error(e: tokio::task::JoinError) -> String {
+    let Ok(panic) = e.try_into_panic() else { return "The download was stopped.".into() };
+    let text = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+    format!("Unexpected error: {}", text.unwrap_or("unknown"))
 }
 
 #[tauri::command]
@@ -285,7 +301,7 @@ async fn start_download(
         let last_emitted = Arc::new(std::sync::Mutex::new(
             HashMap::<String, (String, f32, std::time::Instant)>::new(),
         ));
-        let res = run_download_batch(sc, daemon, archive, queue, cancel_flags, request, move |ev| {
+        let batch = run_download_batch(sc, daemon, archive, queue, cancel_flags, request, move |ev| {
             let is_terminal = matches!(ev.stage.as_str(), "done" | "error" | "cancelled");
             let should_emit = {
                 let mut map = last_emitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -311,8 +327,9 @@ async fn start_download(
             if should_emit {
                 let _ = app_emit.emit("download-progress", ev);
             }
-        })
-        .await;
+        });
+        // In its own task, so the page hears about the end of the batch even after a panic
+        let res = tokio::spawn(batch).await.unwrap_or_else(|e| Err(task_error(e)));
         batches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -682,14 +699,16 @@ async fn resolve_local_file(path: String) -> Result<ResolveResult, String> {
 
 #[tauri::command]
 async fn analyze_audio_quality(
-    path: String,
+    path: Option<String>,
+    track_id: Option<u64>,
     include_spectrogram: Option<bool>,
 ) -> Result<AudioQualityReport, String> {
+    let file = preview::audio_path(path, track_id).ok_or("Missing path or trackId.")?;
     let ff = detect_ffmpeg()
         .await
         .path
         .ok_or_else(|| "FFmpeg is required for spectrum analysis.".to_string())?;
-    analyze_audio_file(&ff, &PathBuf::from(path), include_spectrogram.unwrap_or(true)).await
+    analyze_audio_file(&ff, &file, include_spectrogram.unwrap_or(true)).await
 }
 
 #[tauri::command]
@@ -1080,6 +1099,19 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
+    std::panic::set_hook(Box::new(|info| {
+        let log_dir = storage::config::app_config_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let msg = format!("[Phazmo Panic] {} v{} {}\n", report::utc_stamp(now), env!("CARGO_PKG_VERSION"), info);
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("crash.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
+
     let cfg = load_config();
     universal::matches::set_enabled(cfg.remember_matches);
     use_audio_settings(&cfg);
@@ -1106,19 +1138,6 @@ pub fn run() {
         deck_audio: std::sync::Mutex::new(None),
     };
 
-    // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
-    std::panic::set_hook(Box::new(|info| {
-        let log_dir = storage::config::app_config_dir();
-        let _ = std::fs::create_dir_all(&log_dir);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let msg = format!("[Phazmo Panic] {} v{} {}\n", report::utc_stamp(now), env!("CARGO_PKG_VERSION"), info);
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join("crash.log"))
-            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
-    }));
-
     tauri::Builder::default()
         // Must stay first: a second launch only brings the running window to the front and exits
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
@@ -1134,6 +1153,7 @@ pub fn run() {
             // Prune temp audio cache off the main thread so window startup is instant
             tauri::async_runtime::spawn_blocking(|| {
                 prune_audio_cache_lru(&temp_files::temp_dir());
+                library::prune_thumbnails();
             });
             // Use native Windows 11 Mica backdrop only when enabled in config (auto-falls back
             // cleanly on Windows 10 where Mica is unsupported).
@@ -1152,6 +1172,7 @@ pub fn run() {
 
             build_tray(app)?;
             smtc::start(app.handle());
+            taskbar::start(app.handle());
 
             // Tell the UI why the queue waits (no internet, full disk) and when it goes on
             let handle = app.handle().clone();
@@ -1168,7 +1189,7 @@ pub fn run() {
                 daemon_prewarm.ensure_ready_background(http_prewarm).await;
             });
 
-            tauri::async_runtime::spawn(library::run_watcher(app.handle().clone()));
+            library::start_watcher(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1225,6 +1246,7 @@ pub fn run() {
             library::reveal_in_explorer,
             resolve_local_file,
             library::delete_library_file,
+            library::move_library_files,
             analyze_audio_quality,
             read_local_image_data_url,
             library::watch_library,
@@ -1304,6 +1326,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_panic_becomes_an_error_text() {
+        let error = |text: &'static str| async move { task_error(tokio::spawn(async move { panic!("{text}") }).await.unwrap_err()) };
+        assert_eq!(error("no \"luck\"").await, "Unexpected error: no \"luck\"");
+        assert_eq!(task_error(tokio::spawn(async { panic!("plain") }).await.unwrap_err()), "Unexpected error: plain");
+        let stopped = tokio::spawn(std::future::pending::<()>());
+        stopped.abort();
+        assert_eq!(task_error(stopped.await.unwrap_err()), "The download was stopped.");
+    }
 
     #[test]
     fn test_semver_update_comparison() {

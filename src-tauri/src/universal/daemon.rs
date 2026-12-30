@@ -29,6 +29,15 @@ const PYTHON_URL: &str = "https://www.python.org/ftp/python/3.12.8/python-3.12.8
 /// From the SBOM and the Sigstore bundle that python.org publishes next to this file.
 const PYTHON_SHA256: &str = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb";
 
+/// Tells the embedded Python where its modules are.
+const PTH_FILE: &str = "python312._pth";
+
+/// The archive from python.org has a `_pth` file too, but only a finished installation names yt_dlp.zip there.
+fn is_embedded_complete(dir: &Path) -> bool {
+    let has_ytdlp = std::fs::read_to_string(dir.join(PTH_FILE)).is_ok_and(|text| text.contains("yt_dlp.zip"));
+    has_ytdlp && dir.join("python.exe").is_file() && dir.join("yt_dlp.zip").is_file()
+}
+
 const WORKER_SCRIPT: &str = r#"import sys, os, json, time, threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -48,6 +57,9 @@ AAC_FMT = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
 IDLE_SECS = 300
 write_lock = threading.Lock()
 last_activity = [time.monotonic()]
+# Requests that wait or run; the watchdog never stops the worker under them
+active_jobs = [0]
+jobs_lock = threading.Lock()
 _tls = threading.local()
 
 class _NullLogger:
@@ -64,7 +76,7 @@ def send(obj):
 def idle_watchdog():
     while True:
         time.sleep(15)
-        if time.monotonic() - last_activity[0] > IDLE_SECS:
+        if active_jobs[0] == 0 and time.monotonic() - last_activity[0] > IDLE_SECS:
             os._exit(0)
 
 threading.Thread(target=idle_watchdog, daemon=True).start()
@@ -121,6 +133,7 @@ def download(rid, url, dest, fast, aac, qjs, timeout):
     reported = [0.0]
     def report(p):
         now = time.monotonic()
+        last_activity[0] = now
         total = p.get("total_bytes") or p.get("total_bytes_estimate") or 0
         if p.get("status") == "downloading" and total and now - reported[0] >= 0.25:
             reported[0] = now
@@ -217,6 +230,15 @@ def handle_request(req):
     dropped.discard(rid)
     send({"id": rid, **reply})
 
+def run_job(req):
+    try:
+        handle_request(req)
+    finally:
+        # The time first: the watchdog must not see an old one together with no jobs
+        last_activity[0] = time.monotonic()
+        with jobs_lock:
+            active_jobs[0] -= 1
+
 # Apart, so that slow downloads never keep a search waiting
 meta_pool = ThreadPoolExecutor(max_workers=4)
 dl_pool = ThreadPoolExecutor(max_workers=6)
@@ -236,7 +258,9 @@ for raw in sys.stdin:
     if req.get("cmd") == "drop":
         dropped.add(req.get("id"))
         continue
-    (dl_pool if req.get("cmd") == "download" else meta_pool).submit(handle_request, req)
+    with jobs_lock:
+        active_jobs[0] += 1
+    (dl_pool if req.get("cmd") == "download" else meta_pool).submit(run_job, req)
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,6 +442,17 @@ impl WarmYtDlpDaemon {
         Self::daemon_dir().join("phazmo_worker.py")
     }
 
+    /// Left by the last check that found a system Python with yt_dlp.
+    fn system_python_marker() -> PathBuf {
+        Self::daemon_dir().join("system_python.ok")
+    }
+
+    /// Whether a Python was ready the last time, told from files only: the real check starts a process that
+    /// imports yt_dlp, and that waits until a download needs it.
+    fn has_python_on_disk() -> bool {
+        is_embedded_complete(&Self::daemon_dir()) || Self::system_python_marker().exists()
+    }
+
     /// Our portable embedded Python if it is installed, or a system `python` that has `yt_dlp`.
     async fn detect_python_with_ytdlp(&self) -> Option<PathBuf> {
         match &*self.python.read().await {
@@ -425,10 +460,11 @@ impl WarmYtDlpDaemon {
             Some((at, None)) if at.elapsed() < NO_PYTHON_PAUSE => return None,
             _ => {}
         }
-        let embedded = Self::daemon_dir().join("python.exe");
+        let dir = Self::daemon_dir();
         let mut found = None;
-        for exe in [embedded, PathBuf::from("python")] {
-            if exe.is_absolute() && !exe.exists() {
+        for exe in [dir.join("python.exe"), PathBuf::from("python")] {
+            let is_embedded = exe.is_absolute();
+            if is_embedded && !exe.exists() {
                 continue;
             }
             let mut cmd = Command::new(&exe);
@@ -439,6 +475,17 @@ impl WarmYtDlpDaemon {
                 found = Some(exe);
                 break;
             }
+            if is_embedded {
+                // Damaged: without this file the next launch installs it again
+                let _ = tokio::fs::remove_file(dir.join(PTH_FILE)).await;
+            }
+        }
+        let marker = Self::system_python_marker();
+        if found.as_ref().is_some_and(|exe| !exe.is_absolute()) {
+            let _ = tokio::fs::create_dir_all(&dir).await;
+            let _ = tokio::fs::write(&marker, "").await;
+        } else {
+            let _ = tokio::fs::remove_file(&marker).await;
         }
         *self.python.write().await = Some((Instant::now(), found.clone()));
         found
@@ -471,7 +518,7 @@ impl WarmYtDlpDaemon {
         Self::refresh_embedded_ytdlp(&http).await;
 
         // If Python + yt_dlp are already on disk, keep RAM at 0 MB until an Arch 5 fallback actually needs it.
-        if self.detect_python_with_ytdlp().await.is_some() {
+        if Self::has_python_on_disk() || self.detect_python_with_ytdlp().await.is_some() {
             return;
         }
         if self.bootstrapping.swap(true, Ordering::SeqCst) {
@@ -511,7 +558,8 @@ impl WarmYtDlpDaemon {
                 let ytdlp_zip_path = dir_c.join("yt_dlp.zip");
                 std::fs::write(&ytdlp_zip_path, &ytdlp_bytes).map_err(|e| e.to_string())?;
 
-                let pth_path = dir_c.join("python312._pth");
+                let pth_path = dir_c.join(PTH_FILE);
+                // Written last: `is_embedded_complete` looks for yt_dlp.zip in it
                 let pth_content = "python312.zip\nyt_dlp.zip\n.\nimport site\n";
                 std::fs::write(&pth_path, pth_content).map_err(|e| e.to_string())?;
                 Ok(())
@@ -977,6 +1025,20 @@ mod tests {
         try_once(Outcome::Unclear);
         try_once(Outcome::Worked);
         assert!(!tier.may_try().unwrap().is_probe && !tier.may_try().unwrap().is_probe, "open for everybody again");
+    }
+
+    #[test]
+    fn test_only_a_finished_python_installation_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["python.exe", "yt_dlp.zip"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        std::fs::write(dir.path().join(PTH_FILE), "python312.zip\n.\n").unwrap();
+        assert!(!is_embedded_complete(dir.path()), "unpacking was cut short");
+        std::fs::write(dir.path().join(PTH_FILE), "python312.zip\nyt_dlp.zip\n.\n").unwrap();
+        assert!(is_embedded_complete(dir.path()));
+        std::fs::remove_file(dir.path().join("yt_dlp.zip")).unwrap();
+        assert!(!is_embedded_complete(dir.path()));
     }
 
     #[test]

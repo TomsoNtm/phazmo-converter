@@ -51,8 +51,8 @@ pub async fn fetch_fresh_client_id(http: &Client) -> Result<String, ClientIdErro
 
     let id_re = Regex::new(r#"client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']"#).unwrap();
 
-    // Fetch bundles concurrently (up to 6 at a time)
-    let results: Vec<Option<String>> = stream::iter(script_urls)
+    // Fetch bundles concurrently (up to 6 at a time); returning drops the downloads that are still running
+    let mut results = stream::iter(script_urls)
         .map(|url| {
             let client = http.clone();
             let re = id_re.clone();
@@ -71,11 +71,10 @@ pub async fn fetch_fresh_client_id(http: &Client) -> Result<String, ClientIdErro
                     .map(|m| m.as_str().to_string())
             }
         })
-        .buffer_unordered(6)
-        .collect()
-        .await;
+        .buffer_unordered(6);
 
-    for candidate in results.into_iter().flatten() {
+    while let Some(candidate) = results.next().await {
+        let Some(candidate) = candidate else { continue };
         if validate_client_id(http, &candidate).await {
             return Ok(candidate);
         }

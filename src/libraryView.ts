@@ -44,6 +44,21 @@ export function folderColumns(count: number, widthPx: number): number {
   return most;
 }
 
+/** One comparer for all: `localeCompare` looks its rules up again for every pair. */
+const collator = new Intl.Collator();
+const compareText = collator.compare;
+
+/** Title, artist and album without accents, folded once per track. Their edits come as new track objects. */
+const searchTexts = new WeakMap<LibraryTrack, string>();
+function searchTextOf(track: LibraryTrack): string {
+  let text = searchTexts.get(track);
+  if (text === undefined) {
+    text = [track.title, track.artist, track.album ?? ""].map(foldText).join("\n");
+    searchTexts.set(track, text);
+  }
+  return text;
+}
+
 const DUP_MAX_LENGTH_DIFF_SEC = 3;
 
 /** Path -> duplicate group. Same title, artist and length: a trimmed copy or another version is not a duplicate. */
@@ -87,7 +102,10 @@ export function lowerQualityDuplicates(tracks: LibraryTrack[], dupGroups: Map<st
   const groups = new Map<string, LibraryTrack[]>();
   for (const it of tracks) {
     const key = dupGroups.get(it.path);
-    if (key) groups.set(key, [...(groups.get(key) ?? []), it]);
+    if (!key) continue;
+    const arr = groups.get(key);
+    if (arr) arr.push(it);
+    else groups.set(key, [it]);
   }
   return [...groups.values()].flatMap((items) => {
     const [best, ...rest] = items.sort(byQuality);
@@ -101,7 +119,7 @@ export function lowerQualityDuplicates(tracks: LibraryTrack[], dupGroups: Map<st
 const sortBy = (tracks: LibraryTrack[], value: (t: LibraryTrack) => number): LibraryTrack[] =>
   tracks
     .map((t) => ({ t, v: value(t) }))
-    .sort((a, b) => (a.v === b.v ? a.t.title.localeCompare(b.t.title) : a.v - b.v))
+    .sort((a, b) => (a.v === b.v ? compareText(a.t.title, b.t.title) : a.v - b.v))
     .map(({ t }) => t);
 
 export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGroups: Map<string, string>): LibraryTrack[] {
@@ -119,7 +137,7 @@ export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGrou
     }
     return (
       !text ||
-      [it.title, it.artist, it.album ?? ""].some((s) => foldText(s).includes(text)) ||
+      searchTextOf(it).includes(text) ||
       (it.initialKey ?? "").toLowerCase().includes(text) ||
       (it.bpm ? formatBpm(it.bpm).includes(text) : false)
     );
@@ -128,7 +146,7 @@ export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGrou
   if (ext === "dups") {
     // Groups stay together, best quality first
     const group = (t: LibraryTrack) => dupGroups.get(t.path) ?? "";
-    return shown.sort((a, b) => group(a).localeCompare(group(b)) || byQuality(a, b));
+    return shown.sort((a, b) => compareText(group(a), group(b)) || byQuality(a, b));
   }
   if (mix && byTempo) {
     return sortBy(shown, (t) => {
@@ -138,8 +156,8 @@ export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGrou
   }
   switch (view.sort) {
     case "manual": return shown;
-    case "name": return shown.sort((a, b) => a.title.localeCompare(b.title));
-    case "artist": return shown.sort((a, b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
+    case "name": return shown.sort((a, b) => compareText(a.title, b.title));
+    case "artist": return shown.sort((a, b) => compareText(a.artist, b.artist) || compareText(a.title, b.title));
     case "bpm": return sortBy(shown, (t) => t.bpm || Infinity);
     case "key":
       // Camelot wheel order: 1A, 1B, 2A…

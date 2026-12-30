@@ -1,5 +1,5 @@
-/** Local audio: small files play from a Blob, which later edits of the file cannot touch.
- * Large ones are streamed in parts by the Rust `phazmo-media` scheme (local_media.rs). */
+/** Local audio and covers from the Rust `phazmo-media` scheme (local_media.rs), which streams a file in parts.
+ * Where a later edit of the file must not touch the player, small files play from a Blob. */
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { LibraryTrack } from "./types";
 
@@ -13,6 +13,38 @@ export const PLAY_AGAIN_SEC = 0.02;
 export type DiskAudio = Pick<LibraryTrack, "path" | "sizeBytes" | "modifiedMs">;
 export const localStreamUrl = (item: DiskAudio) =>
   `${convertFileSrc(item.path, "phazmo-media")}?v=${item.modifiedMs}-${item.sizeBytes}`;
+
+/** The small cover of a file. `v` makes it a new address, and so a new picture, after every change of the file. */
+export const thumbUrl = (item: DiskAudio) =>
+  `${convertFileSrc("thumb", "phazmo-media")}?path=${encodeURIComponent(item.path)}&v=${item.modifiedMs}-${item.sizeBytes}`;
+
+/** Files known to have no cover are not asked for it again. */
+const withoutThumb = new Set<string>();
+/**
+ * The cover as an `<img>`, or null when the file is known to have none; `onMissing` runs when that turns out later.
+ * `start` may put off the loading.
+ */
+export function createThumb(item: DiskAudio, onMissing: (img: HTMLImageElement) => void, start = (load: () => void) => load()): HTMLImageElement | null {
+  const url = thumbUrl(item);
+  if (withoutThumb.has(url)) return null;
+  const img = document.createElement("img");
+  img.alt = "";
+  img.draggable = false;
+  img.decoding = "async";
+  img.loading = "lazy";
+  img.onerror = () => {
+    withoutThumb.add(url);
+    onMissing(img);
+  };
+  start(() => { img.src = url; });
+  return img;
+}
+
+/** Lets go of the file and the memory. An empty `src` would load the page itself as audio. */
+export function releaseAudio(audio: HTMLAudioElement) {
+  audio.removeAttribute("src");
+  audio.load();
+}
 
 export function createStreamedAudio(item: DiskAudio): HTMLAudioElement {
   const audio = new Audio();

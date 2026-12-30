@@ -192,14 +192,15 @@ impl Session {
         }
     }
 
-    /// True once the whole file is on the phone.
+    /// True only for the part that completes the file on the phone.
     fn add_sent(&self, idx: usize, start: u64, end: u64, size: u64) -> bool {
         let mut progress = lock(&self.progress);
         if start <= progress[idx].bytes {
             progress[idx].bytes = progress[idx].bytes.max(end);
         }
+        let was_done = progress[idx].done;
         progress[idx].done |= progress[idx].bytes >= size;
-        progress[idx].done
+        !was_done && progress[idx].done
     }
 
     fn is_new(&self, idx: usize) -> bool {

@@ -5,6 +5,22 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.7] - 2026-12-30
+
+Major performance, memory, and workflow upgrade for Phazmo Desktop — virtualized 144 FPS Library browsing, native disk caches, Windows taskbar playback buttons, safer atomic tag writes, and direct file organization.
+
+### Desktop (Windows)
+- **144 FPS Virtualized Library & Lower RAM**: virtualized row/card rendering across all 4 Library layouts (25–104 DOM nodes instead of thousands), persistent tag index (`library_cache.json`), disk thumbnail cache served natively via `phazmo-media.localhost/thumb` (shrinking JS base64 cache from 1,500 to 32 entries), OS-native directory watcher (`ReadDirectoryChangesW`), smaller minimum grid tile size (`72 px`), and instant hover highlights.
+- **Instant Playback & Zero-Flash Up Next**: optimistic click-to-play UI feedback (~10 ms), direct local audio streaming without pre-copying to Blob, 1:1 cursor-tracking seekbar timestamp preview, and DOM-reusing Up Next queue updates that never flash covers on track change.
+- **Windows Taskbar Thumbnail Controls**: native `ITaskbarList3` **Previous / Play-Pause / Next** buttons on Windows taskbar hover preview (adapting to light/dark taskbar), plus fixed media-key & taskbar playback right after startup.
+- **Listening Mode & Equalizer Polish**: rebalanced frequency curve (punchier bass, tighter mids/highs), toggleable vertical **Mirror** mode, clean centered **Showcase** layout when a song has no lyrics with smooth vertical recentering on idle, and background Library suspension so the visualizer stays at full 144 FPS.
+- **Move Tracks into Collections & Deck Actions**: drag tracks (or multi-selections) onto sidebar Collections or use **Move to Collection…** to move real files on disk (including `.lrc` sidecars and currently playing tracks), subtle Collection folder label next to the artist name, and **Spectrogram** + **Delete (Recycle Bin)** buttons directly in the Downloader bottom bar.
+- **Reliable Window Chrome**: fixed intermittent double-click maximize/restore on the custom titlebar.
+
+### Engine, Reliability & Safety
+- **Crash-Safe Atomic Tag Edits**: `edit_tags` now writes to a sibling work file, syncs, and atomically renames over the original with a per-path `TagLock` to prevent concurrent tag corruption; FLAC padding now streams in 64 KB chunks instead of loading whole files into RAM.
+- **Download & Analysis Speedups**: fixed stale-sequence waveform bug that triggered redundant JS audio decodes, fixed Python `yt-dlp` daemon idle watchdog killing >5 min downloads, single-slot FLAC encoding (`(1, 1)`), `ebur128` quiet logging + Hann lookup table, 256 KB buffered writes, cancellable HLS playlist fetches, SoundCloud stream fallback loop, and resilient playlist loading when one `.m3u8` is damaged.
+
 ## [0.7.5] - 2026-12-30
 
 Phazmo evolves into a full-fledged **Local Music Library & Player** alongside major listening, sync, and reliability upgrades across Desktop and Android.
