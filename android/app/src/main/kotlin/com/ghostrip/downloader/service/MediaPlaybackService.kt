@@ -23,6 +23,7 @@ import androidx.annotation.StringRes
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.scale
+import com.ghostrip.downloader.AppLanguage
 import com.ghostrip.downloader.MainActivity
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.TrackInfo
@@ -86,6 +87,12 @@ internal class PlaybackSession(private val context: Context, private val player:
         }
         session.setPlaybackState(playbackState())
         notifyUser()
+    }
+
+    /** The user has corrected a title; the player may have it on. */
+    fun refreshTags() {
+        val item = player.current ?: return
+        session?.let { readTags(it, item) }
     }
 
     private fun open(): MediaSession = MediaSession(context, "Phazmo").also {
@@ -236,6 +243,8 @@ private fun Bitmap.fitInto(maxPx: Int): Bitmap {
 
 /** Keeps the app alive while music plays, and carries the buttons of the notification to the player. */
 class MediaPlaybackService : Service() {
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
+
     override fun onCreate() {
         super.onCreate()
         running = this

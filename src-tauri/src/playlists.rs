@@ -248,7 +248,8 @@ impl PlaylistStore {
         self.change(id, |list| list.tracks.retain(|track| !gone.contains(&path_key(track))))
     }
 
-    /// Add whole folders at the end. Those already in the playlist stay where they are.
+    /// Add whole folders at the end, as older versions did.
+    #[cfg(test)]
     fn add_collections(&self, id: &str, dirs: Vec<String>) -> Result<LocalPlaylist, String> {
         if !dirs.iter().all(|d| is_storable(d)) {
             return Err("Only folders with a full path can be added to a playlist.".into());
@@ -346,11 +347,6 @@ pub async fn add_tracks_to_local_playlist(id: String, paths: Vec<String>) -> Res
 #[tauri::command]
 pub async fn remove_tracks_from_local_playlist(id: String, paths: Vec<String>) -> Result<LocalPlaylist, String> {
     blocking(move |store| store.remove(&id, &paths)).await
-}
-
-#[tauri::command]
-pub async fn add_collections_to_local_playlist(id: String, dirs: Vec<String>) -> Result<LocalPlaylist, String> {
-    blocking(move |store| store.add_collections(&id, dirs)).await
 }
 
 #[tauri::command]

@@ -23,7 +23,7 @@
           <span class="tab-indicator" aria-hidden="true"></span>
           <button id="nav-home" type="button" class="top-tab active" role="tab">Downloader</button>
           <button id="nav-library" type="button" class="top-tab" role="tab">
-            Library <span id="lib-count" class="tab-count">0</span>
+            Library <span id="lib-count" class="tab-count hidden">0</span>
           </button>
           <button id="nav-settings" type="button" class="top-tab" role="tab">Settings</button>
         </nav>
@@ -87,7 +87,6 @@
         <main class="studio-main">
           <!-- Full-Width Command URL Input with discrete Clear (X) button -->
           <div id="url-bar" class="url-bar">
-            <span class="url-prefix">URL</span>
             <input
               id="url-input"
               type="text"
@@ -129,7 +128,7 @@
                   </span>
                   <span>SIGNAL &amp; TRIM DECK</span>
                 </div>
-                <span id="deck-range-readout" class="mono-dim">READY</span>
+                <span id="deck-range-readout" class="mono-dim"></span>
               </div>
 
               <!-- Idle State: Large Semi-3D Tilted Spinning ASCII CD + Local File Drop Zone -->
@@ -161,14 +160,12 @@
                     <p id="preview-artist" class="preview-artist"></p>
                     <div class="preview-stats-row">
                       <div id="preview-stats" class="preview-stats"></div>
-                      <!-- Where the sound comes from and what the export does to it -->
+                      <!-- What the export gives; the spectrogram behind it tells the rest -->
                       <div id="signal-row" class="signal-row hidden">
-                        <span id="signal-path" class="signal-path"></span>
-                        <span id="audio-metrics" class="metrics-pill hidden"></span>
                         <span id="fake-lossless" class="metrics-pill is-fake hidden" role="button" tabindex="0" data-details="A lossless file, but its sound ends at or below 16.5 kHz like in a lossy one. It was probably made from an MP3 or a stream">FAKE LOSSLESS</span>
-                        <span id="live-ab" class="live-ab hidden"></span>
+                        <button id="btn-quality" type="button" class="quality-pill" aria-label="Sound quality" aria-haspopup="dialog"><span id="quality-text"></span><span aria-hidden="true">›</span></button>
+                        <button id="btn-switch-source" type="button" class="text-btn source-switch-btn hidden">Switch Source</button>
                       </div>
-                      <button id="btn-switch-source" type="button" class="text-btn source-switch-btn hidden">Switch Source</button>
                     </div>
                   </div>
                 </div>
@@ -205,7 +202,6 @@
                         </svg>
                       </button>
                       <input id="trim-vol" class="vol-slider" aria-label="Volume" type="range" min="0" max="1" step="0.01" value="0.6" />
-                      <span id="trim-vol-tip" class="vol-tip">60%</span>
                     </div>
                     <div class="trim-actions">
                       <label class="fade-pill">
@@ -273,9 +269,9 @@
                   </div>
 
                   <div class="trim-foot">
-                    <span>START <strong id="trim-start-label" class="editable-time">0:00.0</strong></span>
+                    <span class="trim-edge">START <strong id="trim-start-label" class="editable-time">0:00.0</strong><button id="btn-set-start" type="button" class="trim-set-btn" aria-label="Set start at the playhead"><span class="set-long">Set Start</span><span class="set-short">In</span></button></span>
                     <span id="trim-clip-duration" class="trim-clip-pill hidden">Clip: 0:00</span>
-                    <span>END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
+                    <span class="trim-edge"><button id="btn-set-end" type="button" class="trim-set-btn" aria-label="Set end at the playhead"><span class="set-long">Set End</span><span class="set-short">Out</span></button>END <strong id="trim-end-label" class="editable-time">0:00.0</strong></span>
                   </div>
                 </div>
 
@@ -284,26 +280,46 @@
                   <div class="meta-editor-bar">
                     <span class="mono-label">METADATA TAGS <span class="meta-wav-note">WAV — no tags</span></span>
                     <div class="meta-editor-actions">
-                      <button id="btn-swap-meta" type="button" class="text-btn">⇄ Swap</button>
+                      <button id="btn-swap-meta" type="button" class="text-btn icon-text-btn" aria-label="Swap artist and title"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 3 4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"></path></svg></button>
                       <button id="btn-use-uploader" type="button" class="text-btn">Use Uploader</button>
                     </div>
                   </div>
                   <div class="meta-grid">
                     <div class="meta-field">
                       <label for="meta-title">TITLE</label>
-                      <input id="meta-title" class="studio-in" type="text" placeholder="Track title" spellcheck="false" />
+                      <div class="meta-input-wrap">
+                        <input id="meta-title" class="studio-in" type="text" placeholder="Track title" spellcheck="false" autocomplete="off" />
+                        <button type="button" class="meta-revert-btn hidden" data-revert-for="meta-title" aria-label="Revert to original value">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                        </button>
+                      </div>
                     </div>
                     <div class="meta-field">
                       <label for="meta-artist">ARTIST</label>
-                      <input id="meta-artist" class="studio-in" type="text" placeholder="Artist" spellcheck="false" />
+                      <div class="meta-input-wrap">
+                        <input id="meta-artist" class="studio-in" type="text" placeholder="Artist" spellcheck="false" autocomplete="off" />
+                        <button type="button" class="meta-revert-btn hidden" data-revert-for="meta-artist" aria-label="Revert to original value">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                        </button>
+                      </div>
                     </div>
                     <div class="meta-field">
                       <label for="meta-album">ALBUM</label>
-                      <input id="meta-album" class="studio-in" type="text" placeholder="Album" spellcheck="false" />
+                      <div class="meta-input-wrap">
+                        <input id="meta-album" class="studio-in" type="text" placeholder="Album" spellcheck="false" autocomplete="off" />
+                        <button type="button" class="meta-revert-btn hidden" data-revert-for="meta-album" aria-label="Revert to original value">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                        </button>
+                      </div>
                     </div>
                     <div class="meta-field">
                       <label for="meta-year">YEAR</label>
-                      <input id="meta-year" class="studio-in" type="text" maxlength="4" placeholder="2026" inputmode="numeric" />
+                      <div class="meta-input-wrap">
+                        <input id="meta-year" class="studio-in" type="text" maxlength="4" placeholder="2026" inputmode="numeric" spellcheck="false" autocomplete="off" />
+                        <button type="button" class="meta-revert-btn hidden" data-revert-for="meta-year" aria-label="Revert to original value">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -315,7 +331,7 @@
                       <span id="playlist-selected-count">0 selected</span>
                       <span id="playlist-dup-badge" class="badge-dup hidden"></span>
                     </div>
-                    <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" />
+                    <input id="playlist-filter" class="studio-in playlist-filter" type="text" placeholder="Filter tracks..." spellcheck="false" autocomplete="off" />
                     <div class="playlist-actions">
                       <button id="btn-pl-hide-long" type="button" class="text-btn">Hide &gt;10m</button>
                       <button id="btn-watch-playlist" type="button" class="text-btn">Watch</button>
@@ -388,17 +404,17 @@
                 </label>
               </div>
 
-              <!-- Save Directory -->
+              <!-- Library Folder -->
               <div class="field-block">
                 <div class="field-label-row">
-                  <label class="mono-label" for="folder-input">SAVE DIRECTORY</label>
+                  <label class="mono-label" for="folder-input">LIBRARY FOLDER</label>
                   <span class="folder-links">
                     <button id="btn-open-slices" type="button" class="text-btn dj-only hidden">Slices</button>
-                    <button id="btn-open-folder" type="button" class="text-btn">Open Folder</button>
+                    <button id="btn-open-folder" type="button" class="text-btn">Open in Explorer</button>
                   </span>
                 </div>
                 <div class="folder-row">
-                  <input id="folder-input" class="studio-in" type="text" readonly />
+                  <input id="folder-input" class="studio-in" type="text" readonly spellcheck="false" autocomplete="off" />
                   <button id="btn-select-folder" type="button" class="btn-sec">Select</button>
                 </div>
               </div>
@@ -407,7 +423,7 @@
               <div class="field-block">
                 <label id="filename-label" class="mono-label" for="filename-input">OUTPUT FILENAME</label>
                 <div class="filename-row">
-                  <input id="filename-input" class="studio-in" type="text" placeholder="Output filename..." spellcheck="false" />
+                  <input id="filename-input" class="studio-in" type="text" placeholder="Output filename..." spellcheck="false" autocomplete="off" />
                   <span id="filename-ext" class="ext-tag">.m4a</span>
                 </div>
               </div>
@@ -423,7 +439,7 @@
 
               <!-- Actions: Clear + Morphing Export Button + Quick Reveal in Folder -->
               <div class="export-actions">
-                <button id="btn-cancel" type="button" class="btn-sec">Clear</button>
+                <button id="btn-cancel" type="button" class="btn-sec" disabled>Clear</button>
                 <div id="beam-wrap" class="beam-wrap">
                   <button id="btn-download" type="button" class="beam-btn" disabled>
                     <span id="dl-idle" class="dl-state">
@@ -452,14 +468,13 @@
                 <button id="btn-deck-spek" type="button" class="btn-reveal-saved btn-deck-file hidden" aria-label="Spectrogram" data-tip="Spectrogram">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20v-6M9 20V8M14 20V4M19 20v-9"></path></svg>
                 </button>
-                <button id="btn-reveal-saved" type="button" class="btn-reveal-saved hidden">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <button id="btn-reveal-saved" type="button" class="btn-reveal-saved btn-deck-file hidden" aria-label="Reveal in Explorer" data-tip="Reveal in Explorer">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                   </svg>
-                  <span>Folder</span>
                 </button>
-                <button id="btn-open-in-library" type="button" class="btn-reveal-saved hidden">
-                  <span>Library</span>
+                <button id="btn-open-in-library" type="button" class="btn-reveal-saved btn-deck-file hidden" aria-label="Show in Library" data-tip="Show in Library">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4v16M9 4v16"></path><path d="m14 4.8 5.6 14.6"></path></svg>
                 </button>
                 <button id="btn-deck-delete" type="button" class="btn-reveal-saved btn-deck-file hidden" aria-label="Delete File" data-tip="Delete File">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5h16M9 6V3.5h6V6M6.5 6.5 7.5 21h9l1-14.5M10.5 11v5.5M13.5 11v5.5"></path></svg>
@@ -480,7 +495,7 @@
           </div>
           <div class="side-scroll">
             <div id="side-main"></div>
-            <div class="side-head"><span class="side-title">FOLDERS</span><button id="btn-new-folder" type="button" class="side-btn" aria-label="New Folder"></button></div>
+            <div class="side-head"><span class="side-title">PLAYLISTS</span><button id="btn-new-folder" type="button" class="side-btn" aria-label="New Playlist"></button></div>
             <div id="side-folders"></div>
             <div class="side-head"><span class="side-title">COLLECTIONS</span></div>
             <div id="side-collections"></div>
@@ -516,9 +531,9 @@
           <!-- Search, filters, order and view in one line; Tools open a second one -->
           <div id="lib-controls-bar" class="lib-controls-bar">
             <div class="lib-toolbar">
-              <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" />
+              <input id="lib-search" class="studio-in lib-search" type="text" placeholder="Search tracks..." spellcheck="false" autocomplete="off" />
               <button id="btn-lib-filter" type="button" class="tool-btn" aria-haspopup="true" aria-expanded="false">
-                <span>Filter</span><i id="lib-filter-dot" class="dup-dot hidden"></i>
+                <span>Filter</span>
                 <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
               </button>
               <div id="lib-chips" class="lib-chips">
@@ -534,6 +549,7 @@
                   <option value="bpm">BPM</option>
                   <option value="key">Key</option>
                   <option value="size">Size</option>
+                  <option value="time">Time</option>
                 </select>
                 <div id="lib-tempo-range" class="lib-filter-pills hidden" role="group" aria-label="Tempo range"></div>
               </div>
@@ -552,7 +568,7 @@
               <button id="btn-beam-lib" type="button" class="btn-sec btn-xs">Phazmo Beam</button>
               <button id="btn-export-playlist" type="button" class="btn-sec btn-xs">Export…</button>
               <button id="btn-batch-tags" type="button" class="btn-sec btn-xs">Batch Tags</button>
-              <button id="btn-auto-flow" type="button" class="btn-sec btn-xs dj-only">Auto-Flow…</button>
+              <button id="btn-auto-flow" type="button" class="btn-sec btn-xs dj-only">Set Architect</button>
               <button id="btn-lib-refresh" type="button" class="btn-sec btn-xs">Refresh</button>
             </div>
           </div>
@@ -565,13 +581,13 @@
               <button id="btn-bulk-clear" type="button" class="text-btn hidden">Clear Selection</button>
             </div>
             <div class="lib-bulk-actions">
-              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden">Keep Best<span class="bulk-long"> Quality</span></button>
+              <button id="btn-keep-best" type="button" class="btn-sec btn-sm hidden">Select Lower<span class="bulk-long"> Quality</span></button>
               <button id="btn-bulk-bpm" type="button" class="btn-sec btn-sm hidden">Analyze<span class="bulk-long"> BPM/Key</span></button>
-              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden">Convert…</button>
+              <button id="btn-bulk-convert" type="button" class="btn-sec btn-sm hidden">Open on Deck</button>
               <button id="btn-bulk-normalize" type="button" class="btn-sec btn-sm hidden">Normalize<span class="bulk-long"> -14 LUFS</span></button>
-              <button id="btn-bulk-flow" type="button" class="btn-sec btn-sm dj-only hidden">Auto-Flow…</button>
-              <button id="btn-bulk-playlist" type="button" class="btn-sec btn-sm hidden"><span class="bulk-long">Add to </span>Folder…</button>
-              <button id="btn-bulk-unlist" type="button" class="btn-sec btn-sm hidden">Remove<span class="bulk-long"> from Folder</span></button>
+              <button id="btn-bulk-flow" type="button" class="btn-sec btn-sm dj-only hidden">Set Architect</button>
+              <button id="btn-bulk-playlist" type="button" class="btn-sec btn-sm hidden"><span class="bulk-long">Add to </span>Playlist…</button>
+              <button id="btn-bulk-unlist" type="button" class="btn-sec btn-sm hidden">Remove<span class="bulk-long"> from Playlist</span></button>
               <button id="btn-bulk-usb" type="button" class="btn-sec btn-sm hidden">Copy to USB…</button>
               <button id="btn-bulk-delete" type="button" class="lib-action-btn danger hidden">Delete<span class="bulk-long"> Selected</span></button>
             </div>
@@ -588,7 +604,6 @@
           <div class="view-header">
             <div>
               <h2 class="view-title">Settings</h2>
-              <p class="view-sub">Organized studio preferences, engine speed, tags, and updates</p>
             </div>
             <div class="view-header-actions">
               <input id="settings-search" class="studio-in lib-search" type="search" placeholder="Search settings…" spellcheck="false" autocomplete="off" />
@@ -596,69 +611,34 @@
           </div>
           <div id="settings-empty" class="lib-empty hidden"><span>No matching settings.</span><button id="btn-settings-clear" type="button" class="btn-sec btn-xs">Clear Search</button></div>
 
-          <details class="studio-panel settings-acc" open>
-            <summary class="settings-acc-head">
-              <div class="settings-acc-title">
-                <span>AUDIO &amp; METADATA</span>
-                <span class="settings-acc-sub">Tags, cover art, auto BPM/Key, loudness &amp; lyrics</span>
+          <section class="settings-card">
+            <h3 class="settings-card-head">Music</h3>
+            <div class="settings-rows">
+              <div class="pref-row">
+                <span class="pref-text">Library folder<small><span id="pref-folder" class="pref-path"></span></small></span>
+                <button id="btn-pref-folder" type="button" class="btn-sec btn-xs">Change…</button>
               </div>
-              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </summary>
-            <div class="settings-acc-body">
-              <label class="check-row"><input id="chk-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Auto-detect BPM &amp; Camelot Key on preview (embeds TBPM / TKEY)</span></label>
-              <label class="check-row"><input id="chk-analyze-after" type="checkbox" /><span class="check-box"></span><span>Analyze BPM &amp; Key after download (when the queue is finished)</span></label>
-              <div class="inline-setting-row">
-                <span>BPM Range</span>
-                <select id="select-bpm-range" class="studio-select">
-                  <option value="60-120">60 to 120</option>
-                  <option value="70-140">70 to 140</option>
-                  <option value="80-160">80 to 160</option>
-                  <option value="88-176">88 to 176 (Default)</option>
-                  <option value="100-200">100 to 200</option>
-                </select>
-              </div>
-              <div class="inline-setting-row">
-                <span>Key Tag in Files</span>
-                <select id="select-key-tag" class="studio-select">
-                  <option value="Am">Am (Default)</option>
-                  <option value="8A">8A (Camelot)</option>
-                </select>
-              </div>
-              <label class="check-row"><input id="chk-artwork" type="checkbox" checked /><span class="check-box"></span><span>Embed Cover Art (Hi-Res)</span></label>
-              <label class="check-row"><input id="chk-metadata" type="checkbox" checked /><span class="check-box"></span><span>Embed Metadata (Title, Artist, Album, Year)</span></label>
-              <label class="check-row"><input id="chk-smart-split" type="checkbox" checked /><span class="check-box"></span><span>Smart "Artist - Title" Split</span></label>
-              <label class="check-row"><input id="chk-normalize-settings" type="checkbox" /><span class="check-box"></span><span>Same Volume for All Songs (-14 LUFS)</span></label>
-              <label class="check-row"><input id="chk-download-lyrics" type="checkbox" /><span class="check-box"></span><span>Download Synced Lyrics (.lrc via LRCLIB)</span></label>
-              <label class="check-row"><input id="chk-sponsorblock" type="checkbox" /><span class="check-box"></span><span>Skip YouTube Intros / Talking (SponsorBlock)</span></label>
+              <label class="pref-row"><input id="chk-normalize-settings" type="checkbox" /><span class="pref-text">Same volume for all songs<small>Quiet and loud songs play at one level, -14 LUFS</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-download-lyrics" type="checkbox" /><span class="pref-text">Save synced lyrics<small>Shown beside the list and in Listening Mode</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-sponsorblock" type="checkbox" /><span class="pref-text">Skip YouTube intros and talking<small>Uses the SponsorBlock community list</small></span><span class="pref-switch"></span></label>
             </div>
-          </details>
+          </section>
 
-          <details class="studio-panel settings-acc" open>
-            <summary class="settings-acc-head">
-              <div class="settings-acc-title">
-                <span>DOWNLOADS &amp; ENGINE</span>
-                <span class="settings-acc-sub">Speed profile, concurrency, 18+ cookies, Ghost Sync &amp; duplicates</span>
-              </div>
-              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </summary>
-            <div class="settings-acc-body">
-              <div class="inline-setting-row" style="border-top:none; padding-top:0;">
-                <span>Encoding Speed</span>
-                <select id="select-encoding-speed" class="studio-select">
-                  <option value="eco">Eco (Quiet · Low CPU)</option>
-                  <option value="balanced" selected>Balanced · Recommended · Fast</option>
-                  <option value="turbo">Turbo (Max Speed)</option>
-                </select>
-              </div>
-              <div class="inline-setting-row">
-                <span>Parallel Downloads</span>
-                <div class="concurrency-control">
-                  <input id="range-concurrency" type="range" min="1" max="6" value="3" />
-                  <span id="concurrency-val" class="mono-bright">3</span>
+          <section class="settings-card">
+            <h3 class="settings-card-head">Downloads</h3>
+            <div class="settings-rows">
+              <label class="pref-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="pref-text">Skip songs you already have<small>Looks in the playlist, the folder and the history</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-subfolder" type="checkbox" checked /><span class="pref-text">A folder for every playlist</span><span class="pref-switch"></span></label>
+              <div class="pref-row">
+                <span class="pref-text">Watched playlists <span id="ghost-sync-count" class="mono-dim">(0 watched)</span><small>New songs of these playlists download on their own</small></span>
+                <div class="update-row-right">
+                  <button id="btn-ghost-sync-manage" type="button" class="btn-sec btn-xs">Manage</button>
+                  <button id="btn-ghost-sync-now" type="button" class="btn-sec btn-xs">Sync Now</button>
                 </div>
               </div>
-              <div class="inline-setting-row" id="row-yt-cookies">
-                <span>YouTube Cookies (18+ Tracks)</span>
+              <label class="pref-row"><input id="chk-sync-on-start" type="checkbox" /><span class="pref-text">Check watched playlists at start</span><span class="pref-switch"></span></label>
+              <div class="pref-row" id="row-yt-cookies">
+                <span class="pref-text">YouTube cookies<small>For 18+ songs. Log in to YouTube in that browser first; the cookies stay on this computer</small></span>
                 <select id="select-yt-cookies" class="studio-select">
                   <option value="">Off (Default)</option>
                   <option value="firefox">Firefox · Recommended</option>
@@ -668,111 +648,150 @@
                   <option value="opera">Opera</option>
                 </select>
               </div>
-              <p class="setting-note">Log in to YouTube in that browser first. Your cookies stay on this computer.</p>
-              <label class="check-row"><input id="chk-skip-dups" type="checkbox" checked /><span class="check-box"></span><span>Auto-Skip Duplicates (Playlist, Folder &amp; History)</span></label>
-              <label class="check-row"><input id="chk-subfolder" type="checkbox" checked /><span class="check-box"></span><span>Create Subfolder for Playlists</span></label>
-              <label class="check-row"><input id="chk-playlist-file" type="checkbox" checked /><span class="check-box"></span><span>Save Playlist Order in Its Subfolder (.m3u8)</span></label>
-              <div class="inline-setting-row">
-                <span>Ghost Sync <span id="ghost-sync-count" class="mono-dim">(0 watched)</span></span>
-                <div class="update-row-right">
-                  <button id="btn-ghost-sync-manage" type="button" class="btn-sec">Manage</button>
-                  <button id="btn-ghost-sync-now" type="button" class="btn-sec">Sync Now</button>
+            </div>
+          </section>
+
+          <section class="settings-card">
+            <h3 class="settings-card-head">Look and behavior</h3>
+            <div class="settings-rows">
+              <div class="pref-row">
+                <span class="pref-text">Accent color</span>
+                <div class="update-row-right accent-row">
+                  <button id="btn-accent-reset" type="button" class="btn-sec btn-xs">Reset accent</button>
+                  <div id="accent-colors" class="accent-colors" role="radiogroup" aria-label="Accent color"></div>
                 </div>
               </div>
-              <label class="check-row"><input id="chk-sync-on-start" type="checkbox" /><span class="check-box"></span><span>Check Watched Playlists When Phazmo Starts</span></label>
-              <label class="check-row"><input id="chk-remember-matches" type="checkbox" checked /><span class="check-box"></span><span>Remember Song Matches (Certain Ones &amp; Your Own Picks)</span></label>
-              <label class="check-row"><input id="chk-paste-tracklist" type="checkbox" /><span class="check-box"></span><span>Paste Tracklists as Text (Artist - Title, One per Line)</span></label>
-              <div class="inline-setting-row">
-                <span>Remembered Matches</span>
-                <button id="btn-clear-matches" type="button" class="btn-sec">Clear Matches</button>
-              </div>
-              <div class="inline-setting-row">
-                <span>Download History Archive</span>
-                <button id="btn-clear-archive" type="button" class="btn-sec">Clear History</button>
-              </div>
+              <label class="pref-row"><input id="chk-cover-accents" type="checkbox" checked /><span class="pref-text">Cover accents<small>Vinyl edge on albums, card stack on playlists</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="pref-text">Keep running when closed<small>The window hides to the system tray</small></span><span class="pref-switch"></span></label>
             </div>
-          </details>
+          </section>
 
-          <details class="studio-panel settings-acc">
-            <summary class="settings-acc-head">
-              <div class="settings-acc-title">
-                <span>FILENAME TEMPLATE</span>
-                <span class="settings-acc-sub">Custom output naming pattern &amp; quick presets</span>
+          <section class="settings-card">
+            <h3 class="settings-card-head">For DJs</h3>
+            <div class="settings-rows">
+              <label class="pref-row"><input id="chk-auto-bpm-key" type="checkbox" checked /><span class="pref-text">DJ Tools (BPM &amp; Key)<small>Tempo and key in the Library and on the deck</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-analyze-after" type="checkbox" /><span class="pref-text">Analyze BPM and key after downloads</span><span class="pref-switch"></span></label>
+              <div class="pref-row">
+                <span class="pref-text">BPM range</span>
+                <select id="select-bpm-range" class="studio-select">
+                  <option value="60-120">60 to 120</option>
+                  <option value="70-140">70 to 140</option>
+                  <option value="80-160">80 to 160</option>
+                  <option value="88-176">88 to 176 (Default)</option>
+                  <option value="100-200">100 to 200</option>
+                </select>
               </div>
-              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </summary>
-            <div class="settings-acc-body">
-              <input id="template-input" class="studio-in" type="text" placeholder="{title}" spellcheck="false" />
-              <div class="setting-note">Example: <span id="template-example" class="mono-bright"></span></div>
-              <div class="template-presets">
-                <span class="mono-dim">Presets:</span>
-                <button type="button" class="preset-chip tpl-preset" data-tpl="{title}">{title}</button>
-                <button type="button" class="preset-chip tpl-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
-                <button type="button" class="preset-chip tpl-preset" data-tpl="{year} - {artist} - {title}">{year} - {artist} - {title}</button>
+              <div class="pref-row">
+                <span class="pref-text">Key written in files</span>
+                <select id="select-key-tag" class="studio-select">
+                  <option value="Am">Am (Default)</option>
+                  <option value="8A">8A (Camelot)</option>
+                </select>
               </div>
+              <label class="pref-row"><input id="chk-dj-tools" type="checkbox" /><span class="pref-text">Beat Tools<small>Beat grid, hot cues, WAV slices and Set Architect</small></span><span class="pref-switch"></span></label>
             </div>
-          </details>
+          </section>
 
-          <details class="studio-panel settings-acc">
-            <summary class="settings-acc-head">
-              <div class="settings-acc-title">
-                <span>INTERFACE &amp; BEHAVIOR</span>
-                <span class="settings-acc-sub">Background preview, system tray &amp; Mica glass</span>
-              </div>
-              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </summary>
-            <div class="settings-acc-body">
-              <label class="check-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="check-box"></span><span>Preload audio preview in background (instant playback)</span></label>
-              <label class="check-row"><input id="chk-minimize-tray" type="checkbox" checked /><span class="check-box"></span><span>Minimize to system tray when closing (×)</span></label>
-              <label class="check-row"><input id="chk-window-glass" type="checkbox" checked /><span class="check-box"></span><span>Window Glass / Mica transparency (disable for solid dark mode on Win10)</span></label>
-              <label class="check-row"><input id="chk-colorful-deck" type="checkbox" /><span class="check-box"></span><span>Colorful deck badges <span class="mono-dim">(colored BPM &amp; Camelot key on the deck; off keeps it calm)</span></span></label>
-              <label class="check-row"><input id="chk-cover-accents" type="checkbox" checked /><span class="check-box"></span><span>Album &amp; playlist cover accents <span class="mono-dim">(show vinyl edge on albums and card stack on playlists)</span></span></label>
-              <label class="check-row"><input id="chk-dj-tools" type="checkbox" /><span class="check-box"></span><span>DJ Tools <span class="mono-dim">(beat grid, hot cues, WAV slices &amp; Auto-Flow sets)</span></span></label>
-            </div>
-          </details>
-
-          <details class="studio-panel settings-acc">
-            <summary class="settings-acc-head">
-              <div class="settings-acc-title">
-                <span>UPDATES, DEPENDENCIES &amp; ACCOUNTS</span>
-                <span class="settings-acc-sub">App updates, yt-dlp, FFmpeg, Setup Wizard &amp; SoundCloud Go+</span>
-              </div>
-              <svg class="settings-acc-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </summary>
-            <div class="settings-acc-body">
-              <div class="inline-setting-row" style="border-top:none; padding-top:0;">
-                <span>Phazmo Desktop <span id="dep-app-ver" class="mono-dim">v0.7.7</span></span>
+          <section class="settings-card">
+            <h3 class="settings-card-head">Phazmo</h3>
+            <div class="settings-rows">
+              <div class="pref-row">
+                <span class="pref-text">Version <span id="dep-app-ver" class="mono-dim">v0.8.0</span></span>
                 <div class="update-row-right">
                   <span id="dep-update-state" class="mono-teal"></span>
-                  <button id="btn-check-update" type="button" class="btn-sec">Check Updates</button>
+                  <button id="btn-check-update" type="button" class="btn-sec btn-xs">Check for updates</button>
                 </div>
               </div>
-              <div class="inline-setting-row">
-                <span>yt-dlp Engine <span id="dep-ytdlp-ver" class="mono-dim">checking…</span></span>
-                <button id="btn-update-ytdlp" type="button" class="btn-sec">Update yt-dlp</button>
+              <div class="pref-row">
+                <span class="pref-text">Report a problem<small>You see the report before it is copied</small></span>
+                <button id="btn-copy-report" type="button" class="btn-sec btn-xs">Copy Report</button>
               </div>
-              <div class="inline-setting-row">
-                <span>FFmpeg Engine <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
+              <div class="pref-row">
+                <span class="pref-text">First-run setup</span>
+                <button id="btn-open-onboarding" type="button" class="btn-sec btn-xs">Run Setup</button>
+              </div>
+            </div>
+          </section>
+
+          <details id="settings-advanced" class="settings-card settings-advanced">
+            <summary class="settings-card-head">Advanced<svg class="settings-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg></summary>
+            <div class="settings-rows">
+              <h4 class="settings-sub">Files and tags</h4>
+              <div class="pref-block">
+                <label class="pref-text" for="template-input">File name<small>Example: <span id="template-example" class="mono-bright"></span></small></label>
+                <input id="template-input" class="studio-in" type="text" placeholder="{title}" spellcheck="false" autocomplete="off" />
+                <div class="template-presets">
+                  <button type="button" class="preset-chip tpl-preset" data-tpl="{title}">{title}</button>
+                  <button type="button" class="preset-chip tpl-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
+                  <button type="button" class="preset-chip tpl-preset" data-tpl="{year} - {artist} - {title}">{year} - {artist} - {title}</button>
+                </div>
+              </div>
+              <label class="pref-row"><input id="chk-artwork" type="checkbox" checked /><span class="pref-text">Cover art in files</span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-metadata" type="checkbox" checked /><span class="pref-text">Tags in files<small>Title, artist, album and year</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-smart-split" type="checkbox" checked /><span class="pref-text">Split “Artist - Title” names</span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-playlist-file" type="checkbox" checked /><span class="pref-text">Save the playlist order<small>An .m3u8 file in the folder of the playlist</small></span><span class="pref-switch"></span></label>
+              <h4 class="settings-sub">Speed</h4>
+              <div class="pref-row">
+                <span class="pref-text">Encoding speed</span>
+                <select id="select-encoding-speed" class="studio-select">
+                  <option value="eco">Eco (Quiet · Low CPU)</option>
+                  <option value="balanced" selected>Balanced · Recommended · Fast</option>
+                  <option value="turbo">Turbo (Max Speed)</option>
+                </select>
+              </div>
+              <div class="pref-row">
+                <span class="pref-text">Parallel downloads</span>
+                <div class="concurrency-control">
+                  <input id="range-concurrency" type="range" min="1" max="6" value="3" aria-label="Parallel downloads" />
+                  <span id="concurrency-val" class="mono-bright">3</span>
+                </div>
+              </div>
+              <label class="pref-row"><input id="chk-preload-preview" type="checkbox" checked /><span class="pref-text">Load previews in the background<small>They start at once when you press play</small></span><span class="pref-switch"></span></label>
+              <h4 class="settings-sub">Window</h4>
+              <label class="pref-row"><input id="chk-window-glass" type="checkbox" checked /><span class="pref-text">Translucent window<small>Off gives a solid dark background</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-colorful-deck" type="checkbox" /><span class="pref-text">Colorful deck badges<small>Colored BPM and key on the deck</small></span><span class="pref-switch"></span></label>
+              <h4 class="settings-sub">Matching and history</h4>
+              <label class="pref-row"><input id="chk-remember-matches" type="checkbox" checked /><span class="pref-text">Remember song matches<small>Certain ones and your own picks</small></span><span class="pref-switch"></span></label>
+              <label class="pref-row"><input id="chk-paste-tracklist" type="checkbox" /><span class="pref-text">Paste tracklists as text<small>Artist - Title, one per line</small></span><span class="pref-switch"></span></label>
+              <div class="pref-row">
+                <span class="pref-text">Remembered matches</span>
+                <button id="btn-clear-matches" type="button" class="btn-sec btn-xs">Clear Matches</button>
+              </div>
+              <div class="pref-row">
+                <span class="pref-text">Download history</span>
+                <button id="btn-clear-archive" type="button" class="btn-sec btn-xs">Clear History</button>
+              </div>
+              <h4 class="settings-sub">Accounts</h4>
+              <div class="pref-block">
+                <label class="pref-text" for="oauth-input">SoundCloud Go+<small>Optional, for 256k AAC</small></label>
+                <input id="oauth-input" class="studio-in" type="password" placeholder="oauth_token from the SoundCloud cookies" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="pref-block">
+                <div class="pref-row">
+                  <label class="pref-text" for="acoustid-key-input">AcoustID user key<small>Optional, to recognize songs by their sound</small></label>
+                  <button id="btn-get-acoustid-key" type="button" class="btn-sec btn-xs">Get free key →</button>
+                </div>
+                <input id="acoustid-key-input" class="studio-in" type="password" placeholder="Personal key from acoustid.org/api-key" autocomplete="off" spellcheck="false" />
+              </div>
+              <h4 class="settings-sub">Engines and files of the app</h4>
+              <div class="pref-row">
+                <span class="pref-text">yt-dlp <span id="dep-ytdlp-ver" class="mono-dim">checking…</span></span>
+                <button id="btn-update-ytdlp" type="button" class="btn-sec btn-xs">Update yt-dlp</button>
+              </div>
+              <div class="pref-row">
+                <span class="pref-text">FFmpeg <span id="dep-ffmpeg-ver" class="mono-dim">checking…</span></span>
                 <span id="dep-ffmpeg-state" class="mono-teal">Ready</span>
               </div>
-              <div class="inline-setting-row">
-                <span>Report a Problem</span>
-                <button id="btn-copy-report" type="button" class="btn-sec">Copy Report</button>
+              <div class="pref-row">
+                <span class="pref-text">App Data Folder (settings &amp; logs, not your music)<small><span id="app-data-dir" class="pref-path"></span></small></span>
+                <button id="btn-open-app-data" type="button" class="btn-sec btn-xs">Open in Explorer</button>
               </div>
-              <div class="inline-setting-row">
-                <span>Initial Setup Screen</span>
-                <button id="btn-open-onboarding" type="button" class="btn-sec">Run Setup Wizard</button>
-              </div>
-              <div class="field-block" style="padding-top:8px; border-top:1px solid var(--border);">
-                <label class="mono-label" for="oauth-input">SOUNDCLOUD GO+ (OPTIONAL · 256K AAC)</label>
-                <input id="oauth-input" class="studio-in" type="password" placeholder="Optional oauth_token from SoundCloud cookies..." autocomplete="off" />
-              </div>
-              <div class="field-block" style="padding-top:8px; border-top:1px solid var(--border);">
-                <div class="inline-setting-row" style="margin-bottom:4px;">
-                  <label class="mono-label" for="acoustid-key-input">ACOUSTID USER KEY (OPTIONAL · AUDIO AUTO-ID)</label>
-                  <button id="btn-get-acoustid-key" type="button" class="btn-sec">Get free key →</button>
+              <div class="pref-block">
+                <div class="pref-row">
+                  <span class="pref-text">Resource use<small>Phazmo and its tools, measured only while you look</small></span>
+                  <span id="usage-total" class="mono-dim">Measuring…</span>
                 </div>
-                <input id="acoustid-key-input" class="studio-in" type="password" placeholder="Optional personal key from acoustid.org/api-key..." autocomplete="off" />
+                <div id="usage-parts" class="usage-parts"></div>
               </div>
             </div>
           </details>
@@ -849,7 +868,7 @@
 
         <div class="dock-right">
           <button id="btn-mini-listening" type="button" class="mini-icon-btn" aria-label="Cover and lyrics">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13"></path></svg>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"></rect><circle cx="12" cy="12" r="3.6"></circle></svg>
           </button>
           <button id="btn-mini-queue" type="button" class="mini-icon-btn" aria-label="Up Next" aria-pressed="false">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h9M4 18h9"></path><path d="M17 12.6v6.8l5-3.4z" fill="currentColor" stroke-width="1.6"></path></svg>
@@ -868,12 +887,11 @@
               </svg>
             </button>
             <input id="mini-vol" class="vol-slider" aria-label="Volume" type="range" min="0" max="1" step="0.01" value="0.6" />
-            <span id="mini-vol-tip" class="vol-tip">60%</span>
           </div>
           <button id="btn-mini-fullscreen" type="button" class="mini-icon-btn" aria-label="Full screen">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"></path></svg>
           </button>
-          <button id="btn-mini-close" type="button" class="win-btn" aria-label="Stop"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+          <button id="btn-mini-close" type="button" class="win-btn" aria-label="Stop and close player"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
       </div>
 
@@ -884,14 +902,15 @@
         <header class="ls-top" data-tauri-drag-region>
           <span id="ls-top-title" class="ls-top-title" data-tauri-drag-region></span>
           <div id="ls-modes" class="ls-modes" role="group" aria-label="View">
+            <button type="button" class="filter-pill" data-mode="cover">Cover</button>
             <button type="button" class="filter-pill" data-mode="showcase">Showcase</button>
             <button type="button" class="filter-pill" data-mode="spectrum">Equalizer</button>
             <button type="button" class="filter-pill" data-mode="lyrics">Lyrics</button>
           </div>
           <div class="ls-top-right">
-            <button id="lm-eq-mirror-btn" type="button" class="win-btn" aria-label="Toggle equalizer mirror" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M8 7l-5 5 5 5M16 7l5 5-5 5"></path></svg></button>
+            <button id="lm-eq-mirror-btn" type="button" class="win-btn" aria-label="Toggle equalizer mirror" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h18M7 8l5-5 5 5M7 16l5 5 5-5"></path></svg></button>
             <button id="btn-ls-fullscreen" type="button" class="win-btn" aria-label="Full screen" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"></path></svg></button>
-            <button id="btn-ls-close" type="button" class="win-btn" aria-label="Back to Phazmo"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
+            <button id="btn-ls-close" type="button" class="win-btn" aria-label="Exit Listening Mode"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
           </div>
         </header>
         <div class="ls-stage">
@@ -913,6 +932,8 @@
             <span id="ls-time-cur" class="mini-time">0:00</span>
             <div id="ls-seek" class="mini-progress-track ls-seek" role="slider" aria-label="Position" aria-valuemin="0" aria-valuemax="100">
               <div id="ls-seek-fill" class="mini-progress-fill"></div>
+              <div id="ls-seek-thumb" class="mini-seek-thumb"></div>
+              <span id="ls-seek-tip" class="mini-seek-tip hidden">0:00</span>
             </div>
             <span id="ls-time-dur" class="mini-time">0:00</span>
           </div>
@@ -937,7 +958,7 @@
             <!-- The first two stand where the bottom player has them, so the same click leads in and out -->
             <div class="ls-side">
               <button id="btn-ls-listening" type="button" class="mini-icon-btn active" aria-label="Cover and lyrics" aria-pressed="true">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13"></path></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"></rect><circle cx="12" cy="12" r="3.6"></circle></svg>
               </button>
               <button id="btn-ls-queue" type="button" class="mini-icon-btn" aria-label="Up Next" aria-pressed="false">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h9M4 18h9"></path><path d="M17 12.6v6.8l5-3.4z" fill="currentColor" stroke-width="1.6"></path></svg>
@@ -965,13 +986,13 @@
       </aside>
     </div>
 
-    <!-- In-App Mini-Spek Spectrum Modal -->
+    <!-- Spectrogram Modal -->
     <div id="spek-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="spek-card">
         <div class="spek-head">
           <div>
-            <div id="spek-title" class="spek-title">Spectrum Analysis</div>
-            <div id="spek-meta" class="spek-meta">Analyzing…</div>
+            <div id="spek-title" class="spek-title">Spectrogram</div>
+            <div id="spek-meta" class="spek-meta"></div>
           </div>
           <div class="spek-head-right">
             <button id="btn-spek-normalize" type="button" class="btn-sec btn-sm hidden">Normalize -14 LUFS</button>
@@ -979,10 +1000,11 @@
             <button id="btn-spek-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
           </div>
         </div>
+        <dl id="spek-details" class="spek-details hidden"></dl>
         <div id="spek-body" class="spek-body">
           <div id="spek-loading" class="spek-loading">
             <span class="dl-ring"></span>
-            <span>Scanning FFT frequency ceiling &amp; rendering spectrogram…</span>
+            <span>Analyzing the sound…</span>
           </div>
           <div id="spek-chart" class="spek-chart hidden">
             <div class="spek-main-row">
@@ -1009,13 +1031,13 @@
       </div>
     </div>
 
-    <!-- Lossless In-Place Library Tags Modal -->
+    <!-- Library Tags Modal -->
     <div id="tags-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="tags-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Edit Tags (Lossless)</div>
-            <div id="tags-file-sub" class="spek-meta">In-place metadata update · zero re-encoding</div>
+            <div class="spek-title">Edit Tags</div>
+            <div id="tags-file-sub" class="spek-meta"></div>
           </div>
           <div class="spek-head-right">
             <span id="tags-counter" class="mono-dim tags-counter hidden"></span>
@@ -1039,31 +1061,31 @@
           <div class="meta-field tags-filename-field">
             <label for="tags-filename">FILE NAME</label>
             <div class="tags-filename-row">
-              <input id="tags-filename" class="studio-in" type="text" spellcheck="false" />
+              <input id="tags-filename" class="studio-in" type="text" spellcheck="false" autocomplete="off" />
               <span id="tags-filename-ext" class="ext-tag">.mp3</span>
             </div>
           </div>
           <div class="meta-grid">
             <div class="meta-field">
               <label for="tags-title">TITLE</label>
-              <input id="tags-title" class="studio-in" type="text" spellcheck="false" />
+              <input id="tags-title" class="studio-in" type="text" spellcheck="false" autocomplete="off" />
             </div>
             <div class="meta-field">
               <label for="tags-artist">ARTIST</label>
-              <input id="tags-artist" class="studio-in" type="text" spellcheck="false" />
+              <input id="tags-artist" class="studio-in" type="text" spellcheck="false" autocomplete="off" />
             </div>
             <div class="meta-field">
               <label for="tags-album">ALBUM</label>
-              <input id="tags-album" class="studio-in" type="text" spellcheck="false" />
+              <input id="tags-album" class="studio-in" type="text" spellcheck="false" autocomplete="off" />
             </div>
             <div class="meta-field">
               <label for="tags-year">YEAR</label>
-              <input id="tags-year" class="studio-in" type="text" maxlength="4" inputmode="numeric" />
+              <input id="tags-year" class="studio-in" type="text" maxlength="4" inputmode="numeric" spellcheck="false" autocomplete="off" />
             </div>
             <div class="meta-field">
               <label for="tags-bpm">BPM</label>
               <div class="tags-bpm-row">
-                <input id="tags-bpm" class="studio-in" type="text" maxlength="6" inputmode="decimal" autocomplete="off" />
+                <input id="tags-bpm" class="studio-in" type="text" maxlength="6" inputmode="decimal" autocomplete="off" spellcheck="false" />
                 <button id="btn-tags-bpm-half" type="button" class="lib-action-btn" aria-label="Half tempo">÷2</button>
                 <button id="btn-tags-bpm-double" type="button" class="lib-action-btn" aria-label="Double tempo">×2</button>
                 <button id="btn-tags-tap" type="button" class="lib-action-btn">Tap</button>
@@ -1142,17 +1164,18 @@
           <canvas id="lt-wave-canvas" class="waveform-canvas"></canvas>
           <div id="lt-handle-start" class="trim-handle trim-handle-start"><span class="trim-grip"></span></div>
           <div id="lt-handle-end" class="trim-handle trim-handle-end"><span class="trim-grip"></span></div>
+          <span id="lt-zoom-badge" class="zoom-badge hidden"></span>
+          <div id="lt-zoom-track" class="wave-zoom-track hidden"><div id="lt-zoom-thumb" class="wave-zoom-thumb"></div></div>
         </div>
 
         <div class="trim-foot">
-          <span>START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong></span>
+          <span class="trim-edge">START <strong id="lt-start-lbl" class="editable-time">0:00.0</strong><button id="btn-lt-set-start" type="button" class="trim-set-btn" aria-label="Set start at the playhead"><span class="set-long">Set Start</span><span class="set-short">In</span></button></span>
           <span id="lt-clip-duration" class="trim-clip-pill hidden">Clip: 0:00</span>
-          <span>END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
+          <span class="trim-edge"><button id="btn-lt-set-end" type="button" class="trim-set-btn" aria-label="Set end at the playhead"><span class="set-long">Set End</span><span class="set-short">Out</span></button>END <strong id="lt-end-lbl" class="editable-time">0:00.0</strong></span>
         </div>
 
         <div class="tags-actions">
-          <button id="btn-lt-cancel" type="button" class="btn-sec">Cancel</button>
-          <button id="btn-lt-overwrite" type="button" class="btn-sec">OVERWRITE FILE</button>
+          <button id="btn-lt-overwrite" type="button" class="btn-sec btn-warn">Overwrite original</button>
           <button id="btn-lt-copy" type="button" class="btn-analyze">SAVE COPY</button>
         </div>
       </div>
@@ -1173,9 +1196,9 @@
         </div>
 
         <div class="field-block">
-          <label class="mono-label" for="ob-folder">MUSIC FOLDER</label>
+          <label class="mono-label" for="ob-folder">LIBRARY FOLDER</label>
           <div class="folder-row">
-            <input id="ob-folder" class="studio-in" type="text" readonly />
+            <input id="ob-folder" class="studio-in" type="text" readonly spellcheck="false" autocomplete="off" />
             <button id="btn-ob-folder" type="button" class="btn-sec">Browse…</button>
           </div>
         </div>
@@ -1185,7 +1208,7 @@
           <div class="fmt-grid">
             <button type="button" class="fmt-btn ob-fmt active" data-fmt="m4a" data-q="best">
               <span class="fmt-name">M4A</span>
-              <span class="fmt-desc">Compatible AAC · Recommended</span>
+              <span class="fmt-desc">Recommended · small files</span>
             </button>
             <button type="button" class="fmt-btn ob-fmt" data-fmt="mp3" data-q="320">
               <span class="fmt-name">MP3 · 320k</span>
@@ -1193,42 +1216,16 @@
             </button>
             <button type="button" class="fmt-btn ob-fmt" data-fmt="flac" data-q="best">
               <span class="fmt-name">FLAC</span>
-              <span class="fmt-desc">Large · no gain from streams</span>
+              <span class="fmt-desc">Big files for lossless sources</span>
             </button>
             <button type="button" class="fmt-btn ob-fmt" data-fmt="opus" data-q="best">
               <span class="fmt-name">OPUS</span>
-              <span class="fmt-desc">Original · smallest files</span>
+              <span class="fmt-desc">Smallest files</span>
             </button>
             <button type="button" class="fmt-btn ob-fmt fmt-btn-wide" data-fmt="wav" data-q="best">
               <span class="fmt-name">WAV · 24-bit</span>
-              <span class="fmt-desc">For DAWs · largest files · no tags</span>
+              <span class="fmt-desc">For music software. Biggest files. No tags.</span>
             </button>
-          </div>
-        </div>
-
-        <div class="field-block">
-          <span class="mono-label">SPEED</span>
-          <div class="ob-speed-grid">
-            <button type="button" class="fmt-btn ob-speed" data-speed="eco">
-              <span class="fmt-name">Eco</span>
-              <span class="fmt-desc">Quiet computer</span>
-            </button>
-            <button type="button" class="fmt-btn ob-speed active" data-speed="balanced">
-              <span class="fmt-name">Balanced</span>
-              <span class="fmt-desc">Recommended · Fast</span>
-            </button>
-            <button type="button" class="fmt-btn ob-speed" data-speed="turbo">
-              <span class="fmt-name">Turbo</span>
-              <span class="fmt-desc">Fastest</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="field-block">
-          <span class="mono-label">EXTRAS</span>
-          <div class="ob-toggles">
-            <label class="check-row"><input id="ob-auto-bpm-key" type="checkbox" checked /><span class="check-box"></span><span>Find Tempo and Key of Every Song</span></label>
-            <label class="check-row"><input id="ob-normalize" type="checkbox" /><span class="check-box"></span><span>Same Volume for All Songs</span></label>
           </div>
         </div>
 
@@ -1238,7 +1235,6 @@
 
         <div class="tags-actions">
           <button id="btn-ob-skip" type="button" class="text-btn hidden">Skip for now</button>
-          <button id="btn-ob-cancel" type="button" class="btn-sec">Cancel</button>
           <button id="btn-ob-start" type="button" class="btn-analyze">GET STARTED →</button>
         </div>
       </div>
@@ -1254,6 +1250,10 @@
           </div>
           <button id="btn-beam-close" type="button" class="win-btn" aria-label="Stop Beam &amp; Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
+        <div class="beam-how">
+          <strong>Open Phazmo on your phone</strong>
+          <span>Downloads › Beam, then scan the code. Same Wi-Fi.</span>
+        </div>
         <div id="beam-addresses" class="beam-addresses hidden"></div>
         <div class="beam-scan">
           <div class="beam-frame">
@@ -1261,21 +1261,22 @@
             <div id="beam-qr-wrap" class="beam-qr-wrap"></div>
           </div>
         </div>
-        <p class="beam-how">Scan the code with your phone on the same Wi-Fi, or type the address and the PIN in its browser.</p>
-        <div class="beam-pin-row">
-          <span class="mono-label">PIN</span>
-          <strong id="beam-pin" class="beam-pin"></strong>
-        </div>
-        <div id="beam-url" class="beam-url"></div>
         <div id="beam-status" class="beam-status" role="status" data-state="waiting"><span class="beam-status-dot" aria-hidden="true"></span><span id="beam-status-text">Waiting for phone</span></div>
         <div id="beam-hint" class="spek-meta beam-hint hidden">Nothing connected yet. Check that the phone is on the same Wi-Fi and that Windows Firewall allows Phazmo on this network.</div>
+        <details class="beam-browser">
+          <summary>No app? Open in browser</summary>
+          <div class="beam-browser-body">
+            <span id="beam-url" class="beam-url"></span>
+            <span class="beam-pin-row">PIN <strong id="beam-pin" class="beam-pin"></strong></span>
+          </div>
+        </details>
       </div>
     </div>
 
     <!-- Command Palette (Ctrl+K) Modal -->
     <div id="cmd-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="onboard-card cmd-card">
-        <input id="cmd-input" class="studio-in cmd-input" type="text" placeholder="Type a command or track name…" autocomplete="off" spellcheck="false" />
+        <input id="cmd-input" class="studio-in cmd-input" type="text" placeholder="Search songs and actions" autocomplete="off" spellcheck="false" />
         <div id="cmd-list" class="cmd-list"></div>
         <div class="cmd-foot" aria-hidden="true">
           <span><kbd class="cmd-kbd">↑</kbd> <kbd class="cmd-kbd">↓</kbd> Move</span>
@@ -1304,7 +1305,7 @@
         </div>
         <div id="chapters-list" class="source-list"></div>
         <div id="chapters-paste" class="chapters-paste hidden">
-          <textarea id="chapters-text" class="studio-in" rows="9" placeholder="0:00 Artist - Title&#10;4:35 Artist - Title" spellcheck="false"></textarea>
+          <textarea id="chapters-text" class="studio-in" rows="9" placeholder="0:00 Artist - Title&#10;4:35 Artist - Title" spellcheck="false" autocomplete="off"></textarea>
           <button id="btn-chapters-use" type="button" class="btn-sec">Use Times</button>
         </div>
         <button id="btn-chapters-export" type="button" class="btn-analyze">EXPORT ALL</button>
@@ -1321,6 +1322,10 @@
           </div>
           <button id="btn-source-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
+        <form id="source-form" class="source-form">
+          <input id="source-input" class="studio-in" type="text" aria-label="Search another query or paste a URL" placeholder="Search another query or paste a YouTube / SoundCloud URL…" spellcheck="false" autocomplete="off" />
+          <button id="btn-source-go" type="submit" class="btn-sec">Search</button>
+        </form>
         <div id="source-list" class="source-list"></div>
       </div>
     </div>
@@ -1349,13 +1354,13 @@
       </div>
     </div>
 
-    <!-- Mp3tag-style Batch Tags Modal -->
+    <!-- Batch Tags Modal -->
     <div id="batch-tags-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="batch-tags-card">
         <div class="spek-head">
           <div>
             <div class="spek-title">Batch Tag Tools</div>
-            <div id="bt-sub" class="spek-meta">Mp3tag-style lossless batch tagging &amp; renaming</div>
+            <div id="bt-sub" class="spek-meta">Tags and filenames of many songs at once</div>
           </div>
           <button id="btn-bt-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
@@ -1370,13 +1375,13 @@
         </div>
 
         <div id="bt-clean-section" class="field-block hidden">
-          <p class="view-sub">Removes junk like <code>(Official Music Video)</code>, <code>[HD]</code>, <code>(Lyrics)</code>, <code>(Visualizer)</code>, <code>(Audio)</code> losslessly.</p>
+          <p class="view-sub">Removes junk like <code>(Official Music Video)</code>, <code>[HD]</code>, <code>(Lyrics)</code>, <code>(Visualizer)</code>, <code>(Audio)</code>.</p>
           <label class="check-row"><input id="chk-bt-clean-rename" type="checkbox" checked /><span class="check-box"></span><span>Also clean filenames on disk</span></label>
         </div>
 
         <div id="bt-tpl-section" class="field-block">
           <label class="mono-label" for="bt-template">TEMPLATE</label>
-          <input id="bt-template" class="studio-in" type="text" value="{artist} - {title}" spellcheck="false" />
+          <input id="bt-template" class="studio-in" type="text" value="{artist} - {title}" spellcheck="false" autocomplete="off" />
           <div class="template-presets">
             <span class="mono-dim">Presets:</span>
             <button type="button" class="preset-chip bt-preset" data-tpl="{artist} - {title}">{artist} - {title}</button>
@@ -1389,15 +1394,15 @@
         <div id="bt-common-section" class="meta-grid hidden">
           <div class="meta-field">
             <label for="bt-common-artist">ARTIST (LEAVE BLANK TO KEEP)</label>
-            <input id="bt-common-artist" class="studio-in" type="text" placeholder="Keep existing" spellcheck="false" />
+            <input id="bt-common-artist" class="studio-in" type="text" placeholder="Keep existing" spellcheck="false" autocomplete="off" />
           </div>
           <div class="meta-field">
             <label for="bt-common-album">ALBUM (LEAVE BLANK TO KEEP)</label>
-            <input id="bt-common-album" class="studio-in" type="text" placeholder="Keep existing" spellcheck="false" />
+            <input id="bt-common-album" class="studio-in" type="text" placeholder="Keep existing" spellcheck="false" autocomplete="off" />
           </div>
           <div class="meta-field">
             <label for="bt-common-year">YEAR (LEAVE BLANK TO KEEP)</label>
-            <input id="bt-common-year" class="studio-in" type="text" maxlength="4" placeholder="2026" inputmode="numeric" />
+            <input id="bt-common-year" class="studio-in" type="text" maxlength="4" placeholder="2026" inputmode="numeric" spellcheck="false" autocomplete="off" />
           </div>
         </div>
 
@@ -1410,12 +1415,12 @@
       </div>
     </div>
 
-    <!-- New Folder, Rename Folder and Add to Folder -->
+    <!-- New Playlist, Rename Playlist and Add to Playlist -->
     <div id="playlist-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="onboard-card playlist-card">
         <div class="spek-head">
           <div>
-            <div id="pls-title" class="spek-title">New Folder</div>
+            <div id="pls-title" class="spek-title">New Playlist</div>
             <div id="pls-sub" class="spek-meta"></div>
           </div>
           <button id="btn-pls-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
@@ -1423,7 +1428,7 @@
         <div id="pls-list" class="playlist-pick hidden"></div>
         <div class="field-block">
           <label id="pls-name-label" class="mono-label" for="pls-name">NAME</label>
-          <input id="pls-name" class="studio-in" type="text" maxlength="80" placeholder="Folder name" spellcheck="false" autocomplete="off" />
+          <input id="pls-name" class="studio-in" type="text" maxlength="80" placeholder="Playlist name" spellcheck="false" autocomplete="off" />
         </div>
         <div class="tags-actions">
           <button id="btn-pls-cancel" type="button" class="btn-sec">Cancel</button>
@@ -1433,7 +1438,7 @@
     </div>
 
     <!-- Copy to USB Modal -->
-    <!-- Set Architect (DJ Tools) -->
+    <!-- Set Architect (Beat Tools) -->
     <div id="set-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="onboard-card set-card">
         <div class="spek-head">
@@ -1465,7 +1470,7 @@
           <div class="field-block">
             <label class="mono-label" for="usb-dest">DRIVE OR FOLDER</label>
             <div class="folder-row">
-              <input id="usb-dest" class="studio-in" type="text" readonly placeholder="Choose a folder" />
+              <input id="usb-dest" class="studio-in" type="text" readonly placeholder="Choose a folder" spellcheck="false" autocomplete="off" />
               <button id="btn-usb-browse" type="button" class="btn-sec">Browse…</button>
             </div>
           </div>
@@ -1515,20 +1520,14 @@
         <div class="queue-item-top">
           <div class="queue-item-meta">
             <div class="spek-title">Downloads</div>
-            <div id="queue-sub" class="spek-meta">Idle · drop links anytime</div>
+            <div id="queue-sub" class="spek-meta hidden"></div>
           </div>
+          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs hidden">Pause</button>
           <button id="btn-queue-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
-        </div>
-        <div id="queue-head-actions" class="queue-head-actions">
-          <button id="btn-queue-pause" type="button" class="btn-sec btn-xs">Pause</button>
-          <button id="btn-queue-retry-failed" type="button" class="btn-sec btn-xs">Retry Failed</button>
-          <button id="btn-queue-clear" type="button" class="btn-sec btn-xs">Clear Done</button>
-          <button id="btn-queue-clear-failed" type="button" class="btn-sec btn-xs">Clear Failed</button>
-          <button id="btn-queue-filter-failed" type="button" class="filter-pill">Failed</button>
         </div>
       </div>
       <div id="queue-resume-banner" class="queue-resume-banner hidden">
-        <span id="queue-resume-text" class="mono-dim">Interrupted queue saved</span>
+        <span id="queue-resume-text" class="mono-dim">Interrupted downloads saved</span>
         <div class="update-row-right">
           <button id="btn-queue-resume-go" type="button" class="btn-accent btn-xs">Resume</button>
           <button id="btn-queue-resume-dismiss" type="button" class="text-btn">Dismiss</button>
@@ -1538,20 +1537,11 @@
         <span id="queue-ytdlp-text" class="mono-dim"></span>
         <button id="btn-queue-ytdlp" type="button" class="btn-accent btn-xs">Update yt-dlp &amp; Retry</button>
       </div>
-      <div id="queue-canceled-banner" class="queue-resume-banner hidden">
-        <span id="queue-canceled-text" class="mono-dim"></span>
-        <div class="update-row-right">
-          <button id="btn-queue-canceled-go" type="button" class="btn-accent btn-xs">Resume</button>
-          <button id="btn-queue-canceled-dismiss" type="button" class="text-btn">Dismiss</button>
-        </div>
-      </div>
       <div id="queue-analyze" class="queue-resume-banner hidden">
         <span id="queue-analyze-text" class="mono-dim"></span>
         <button id="btn-queue-analyze-stop" type="button" class="text-btn">Stop</button>
       </div>
-      <div id="queue-summaries" class="queue-summaries"></div>
       <div id="queue-list" class="queue-list"></div>
-      <div id="queue-usage" class="queue-usage hidden"></div>
     </aside>
 
     <!-- Darkmatter Confirm Modal (replaces native window.confirm) -->
@@ -1589,13 +1579,13 @@
       </div>
     </div>
 
-    <!-- Ghost Sync Manager Modal -->
+    <!-- Watched Playlists Modal -->
     <div id="ghost-sync-modal" class="spek-modal hidden" role="dialog" aria-modal="true">
       <div class="onboard-card update-card">
         <div class="spek-head">
           <div>
-            <div class="spek-title">Ghost Sync Manager</div>
-            <div id="gs-sub" class="spek-meta">Watched playlists &amp; sync status</div>
+            <div class="spek-title">Watched Playlists</div>
+            <div id="gs-sub" class="spek-meta"></div>
           </div>
           <button id="btn-gs-close" type="button" class="win-btn" aria-label="Close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg></button>
         </div>
@@ -1606,8 +1596,8 @@
     <!-- Darkmatter Library Right-Click Context Menu -->
     <div id="lib-ctx-menu" class="dm-select-menu lib-ctx-menu hidden" role="menu"></div>
 
-    <!-- Folders for the + of a Library row -->
-    <div id="folder-popover" class="dm-select-menu folder-popover hidden" role="group" aria-label="Add to Folder"></div>
+    <!-- Playlists for the + of a Library row -->
+    <div id="folder-popover" class="dm-select-menu folder-popover hidden" role="group" aria-label="Add to Playlist"></div>
 
     <!-- Filters of the Library -->
     <div id="lib-filter-pop" class="dm-select-menu lib-filter-pop hidden" role="group" aria-label="Filter">

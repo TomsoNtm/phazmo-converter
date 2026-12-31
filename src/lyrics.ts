@@ -2,6 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { $ } from "./dom";
 import { friendlyError } from "./errors";
+import { SPINNER } from "./icons";
 import { lineSoonAt, parseLrc, wordProgress, type LrcWord, type LyricLine } from "./lrc";
 import type { LibraryTrack } from "./types";
 
@@ -14,9 +15,9 @@ export interface LyricsHost {
 
 /** The line stands out a moment before it is sung. */
 const LEAD_SEC = 0.2;
-/** After scrolling by hand the list waits this long before it follows the song again. */
+/** After scrolling by hand the list waits this long, then it goes back to the sung line by itself. */
 const READ_MS = 4000;
-/** The same in the listening mode, which then goes back to the sung line by itself. */
+/** The same in the listening mode. */
 const BROWSE_MS = 3500;
 const GLIDE_MS = 520;
 
@@ -30,6 +31,8 @@ interface WordView {
 /** Lines of one song in a scrolling element. */
 export class LyricsList {
   private shownPath: string | null = null;
+  /** Artist and title of the shown song: what the search for lyrics uses. */
+  private shownName = "";
   private loadSeq = 0;
   private lines: LyricLine[] = [];
   private lineEls: HTMLElement[] = [];
@@ -47,50 +50,77 @@ export class LyricsList {
   private isCovered = false;
   /** False once the shown song turned out to have no lyrics; while a song loads, the answer of the last one stays. */
   hasLyrics = true;
+  private readonly observer: IntersectionObserver;
+  /** Ends all event listeners at once. */
+  private readonly listening = new AbortController();
 
   /** `onLyrics` is called when `hasLyrics` is known for a song, before the list is scrolled. */
   constructor(private readonly list: HTMLElement, private readonly host: LyricsHost, private readonly isListeningMode = false, private readonly onLyrics?: () => void) {
-    new IntersectionObserver((entries) => {
+    const { signal } = this.listening;
+    this.observer = new IntersectionObserver((entries) => {
       this.isVisible = entries[entries.length - 1].isIntersecting;
       this.runWords();
-    }).observe(list);
+    });
+    this.observer.observe(list);
     if (!isListeningMode) {
       window.addEventListener("phazmo:listening-mode", (e) => {
         this.isCovered = (e as CustomEvent<{ open: boolean }>).detail.open;
         this.runWords();
-      });
+      }, { signal });
     }
     for (const type of ["wheel", "pointerdown"]) {
-      list.addEventListener(type, () => { this.scrolledAt = performance.now(); }, { passive: true });
+      list.addEventListener(type, () => {
+        this.scrolledAt = performance.now();
+        if (!isListeningMode) this.returnLater();
+      }, { passive: true, signal });
     }
-    if (isListeningMode) list.addEventListener("wheel", () => this.browse(), { passive: true });
+    if (isListeningMode) list.addEventListener("wheel", () => this.browse(), { passive: true, signal });
+    // Dragging the scrollbar may take longer than the wait
+    else list.addEventListener("scroll", () => {
+      if (this.browseTimer === undefined) return;
+      this.scrolledAt = performance.now();
+      this.returnLater();
+    }, { passive: true, signal });
   }
 
   /** While the list is scrolled by hand all its lines are sharp. */
   private browse() {
     cancelAnimationFrame(this.glideFrame);
-    clearTimeout(this.browseTimer);
     this.list.classList.add("is-browsing");
-    this.browseTimer = setTimeout(() => {
+    this.returnLater();
+  }
+
+  private returnLater() {
+    clearTimeout(this.browseTimer);
+    this.browseTimer = window.setTimeout(() => {
       this.follow();
       this.center("smooth");
-    }, BROWSE_MS);
+    }, this.waitMs);
+  }
+
+  private get waitMs() {
+    return this.isListeningMode ? BROWSE_MS : READ_MS;
   }
 
   /** Ends the scrolling by hand. */
   private follow() {
     clearTimeout(this.browseTimer);
+    this.browseTimer = undefined;
     this.list.classList.remove("is-browsing");
     this.scrolledAt = -Infinity;
   }
 
-  /** Shows the playing song. Does nothing when it is already here, unless `isForced`. */
+  /** Shows the playing song. Does nothing when it is already here, unless `isForced` or it has no lyrics and got another name. */
   async show(isForced = false) {
     const track = this.host.track();
-    if (!track || (!isForced && track.path === this.shownPath)) return;
+    if (!track) return;
+    const name = `${track.artist}\n${track.title}`;
+    const isShown = track.path === this.shownPath && (this.hasLyrics || name === this.shownName);
+    if (!isForced && isShown) return;
     const seq = ++this.loadSeq;
     this.shownPath = track.path;
-    this.showMessage("Loading…");
+    this.shownName = name;
+    this.showBusy("Loading…");
     const text = await invoke<string | null>("read_lyrics", { path: track.path }).catch(() => null);
     if (seq !== this.loadSeq) return;
     if (text) this.showText(text);
@@ -105,7 +135,7 @@ export class LyricsList {
 
   private async find(track: LibraryTrack) {
     const seq = ++this.loadSeq;
-    this.showMessage("Searching lrclib.net…");
+    this.showBusy("Searching lrclib.net…");
     try {
       const { path, artist, title, durationSec } = track;
       const text = await invoke<string>("fetch_lyrics", { path, artist, title, durationSec });
@@ -123,6 +153,12 @@ export class LyricsList {
   private tellLyrics(hasLyrics: boolean) {
     this.hasLyrics = hasLyrics;
     this.onLyrics?.();
+  }
+
+  private showBusy(text: string) {
+    const el = this.showMessage(text);
+    el.classList.add("is-busy");
+    el.insertAdjacentHTML("afterbegin", SPINNER);
   }
 
   private showMessage(text: string, button?: { label: string; run: () => void }) {
@@ -144,6 +180,7 @@ export class LyricsList {
     this.list.classList.remove("is-plain");
     this.list.classList.add("is-message");
     this.list.replaceChildren(el);
+    return el;
   }
 
   private showText(text: string) {
@@ -157,6 +194,8 @@ export class LyricsList {
       const { sec } = line;
       const el = document.createElement(sec === null ? "p" : "button");
       el.className = "lyrics-line";
+      el.classList.toggle("is-gap", !line.text);
+      el.classList.toggle("is-verse", line.startsVerse === true);
       if (hasWordSync) this.words[i] = [];
       if (line.words) this.addWords(el, line.words, this.words[i]);
       else el.textContent = line.text || "♪";
@@ -233,8 +272,19 @@ export class LyricsList {
 
   /** The list was closed. */
   stop() {
+    this.follow();
     if (this.wordFrame !== null) cancelAnimationFrame(this.wordFrame);
     this.wordFrame = null;
+  }
+
+  /** The list is not needed any more: nothing of it stays behind in the window. */
+  dispose() {
+    this.forget(); // lyrics that are still being read are not shown
+    this.stop();
+    cancelAnimationFrame(this.glideFrame);
+    this.observer.disconnect();
+    this.isVisible = false;
+    this.listening.abort();
   }
 
   private syncLine(sec: number) {
@@ -247,7 +297,7 @@ export class LyricsList {
     this.lineEls[now]?.classList.add("active");
     // Only the lines between the old and the new one change their side
     for (let i = Math.max(0, Math.min(was, now)); i < Math.max(was, now); i++) this.lineEls[i].classList.toggle("is-past", i < now);
-    if (performance.now() - this.scrolledAt >= (this.isListeningMode ? BROWSE_MS : READ_MS)) this.center("smooth");
+    if (performance.now() - this.scrolledAt >= this.waitMs) this.center("smooth");
   }
 
   /** Brings the sung line to its place, for example after the size of the text has changed: the middle, or `--lyrics-anchor` of the height. */

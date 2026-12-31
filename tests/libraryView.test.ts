@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { duplicateGroups, folderColumns, lowerQualityDuplicates, mixNoteFor, visibleTracks, type LibraryView } from "../src/libraryView.ts";
+import { duplicateGroups, folderColumns, hasSameItems, isAscending, keepSameTracks, lowerQualityDuplicates, matchesQuery, mixNoteFor, nextSort, tracksWithText, visibleTracks, type LibraryView } from "../src/libraryView.ts";
 import type { LibraryTrack } from "../src/types.ts";
 
 let made = 0;
@@ -18,6 +18,39 @@ test("filters and search", () => {
   assert.deepEqual(show(list, { text: "ocean" }), ["Rain", "Ocean"]);
   assert.deepEqual(show(list, { text: "127.5" }), ["Ocean"]);
   assert.deepEqual(show(list, { text: "8a" }), ["Rain"]);
+});
+
+test("every word of the search may be in another field", () => {
+  const list = [
+    track("GANG", { artist: "MASNO" }),
+    track("Lady in Red", { artist: "Borys LBD" }),
+    track("Zlą noc", { artist: "Łona", album: "Miasto", filename: "lona_live.mp3", bpm: 90, initialKey: "8A (Am)" }),
+  ];
+  const found = (text: string) => show(list, { sort: "manual", text });
+  assert.deepEqual(found("masno gang"), ["GANG"]);
+  assert.deepEqual(found("borys lbd lady"), ["Lady in Red"]);
+  assert.deepEqual(found("zla lona"), ["Zlą noc"]);
+  assert.deepEqual(found("zlą łona"), ["Zlą noc"]);
+  assert.deepEqual(found("miasto live"), ["Zlą noc"]);
+  assert.deepEqual(found("lona 90"), ["Zlą noc"]);
+  assert.deepEqual(found("8a (am)"), ["Zlą noc"]);
+  assert.deepEqual(found("  masno    gang  "), ["GANG"]);
+  assert.deepEqual(found("masno lady"), []);
+  assert.deepEqual(found(""), ["GANG", "Lady in Red", "Zlą noc"]);
+  assert.deepEqual(found("   "), ["GANG", "Lady in Red", "Zlą noc"]);
+});
+
+test("matchesQuery for names of collections and songs", () => {
+  assert.equal(matchesQuery("masno gang", "GANG", "MASNO"), true);
+  assert.equal(matchesQuery("borys lbd lady", "Lady in Red", "Borys LBD", undefined, null), true);
+  assert.equal(matchesQuery("ZOLTA lodz", "Żółta Łódź"), true);
+  assert.equal(matchesQuery("Żółta Łódź", "zolta lodz"), true);
+  assert.equal(matchesQuery("masno lady", "GANG", "MASNO"), false);
+  // A word does not run from one field into the next
+  assert.equal(matchesQuery("gangmasno", "GANG", "MASNO"), false);
+  assert.equal(matchesQuery("", "GANG"), true);
+  assert.equal(matchesQuery("  "), true);
+  assert.equal(matchesQuery("gang", null, undefined), false);
 });
 
 test("sorting puts tracks without a value last", () => {
@@ -78,4 +111,52 @@ test("no folder stands alone in the last row", () => {
   assert.equal(folderColumns(8, 900), 4);
   assert.equal(folderColumns(3, 150), 1);
   for (let n = 2; n < 40; n++) assert.notEqual(n % folderColumns(n, 1100) === 1 && n > folderColumns(n, 1100) && folderColumns(n, 1100) > 2, true, String(n));
+});
+
+test("filtering the sorted list gives the same as sorting the filtered one", () => {
+  const list = Array.from({ length: 60 }, (_, i) => track(`Song ${i % 7}`, { artist: `Artist ${i % 5}`, bpm: i % 3 ? 120 + (i % 4) : undefined, sizeBytes: i % 6, modifiedMs: i % 9, initialKey: i % 2 ? `${(i % 12) + 1}A` : undefined }));
+  for (const sort of ["manual", "newest", "name", "artist", "bpm", "key", "size"] as const) {
+    for (const text of ["", "song 3", "artist 2", "121", "4a"]) {
+      const view: LibraryView = { ext: "all", sort, text: "", mix: null, tempoRange: 0 };
+      assert.deepEqual(tracksWithText(visibleTracks(list, view, new Map()), text), visibleTracks(list, { ...view, text }, new Map()), `${sort} ${text}`);
+    }
+  }
+  assert.notEqual(tracksWithText(list, ""), list);
+});
+
+test("a new scan keeps the objects of tracks that have not changed", () => {
+  const old = [track("A", { bpm: 120 }), track("B"), track("C")];
+  const known = new Map(old.map((t) => [t.path, t]));
+  const scan = old.map((t) => ({ ...t, album: null as unknown as undefined }));
+  assert.ok(hasSameItems(keepSameTracks(scan, known), old));
+  scan[1].title = "B2";
+  scan[2] = { ...scan[2], bpm: 99 };
+  const now = keepSameTracks([...scan, track("D")], known);
+  assert.equal(now[0], old[0]);
+  assert.deepEqual([now[1].title, now[2].bpm, now[3].title], ["B2", 99, "D"]);
+  assert.equal(hasSameItems(now, old), false);
+});
+
+test("a column sorts both ways, and tracks without a value stay last", () => {
+  const list = [
+    track("B", { bpm: 90, durationSec: 300, sizeBytes: 5, artist: "X" }), track("A", { durationSec: 0, sizeBytes: 9, artist: "Z" }),
+    track("C", { bpm: 140, durationSec: 100, sizeBytes: 7, artist: "Y" }),
+  ];
+  const both = (sort: LibraryView["sort"]) => [show(list, { sort }).join(""), show(list, { sort, isReversed: true }).join("")];
+  assert.deepEqual(both("name"), ["ABC", "CBA"]);
+  assert.deepEqual(both("artist"), ["BCA", "ACB"]);
+  assert.deepEqual(both("bpm"), ["BCA", "CBA"]);
+  assert.deepEqual(both("time"), ["CBA", "BCA"]);
+  assert.deepEqual(both("size"), ["ACB", "BCA"]);
+  assert.deepEqual(both("newest"), ["CAB", "BAC"]);
+});
+
+test("a second click on a column turns it around, another column starts its own way", () => {
+  const first = nextSort({ sort: "newest", isReversed: false }, "name");
+  assert.deepEqual(first, { sort: "name", isReversed: false });
+  const second = nextSort(first, "name");
+  assert.deepEqual(second, { sort: "name", isReversed: true });
+  assert.deepEqual(nextSort(second, "name"), first);
+  assert.deepEqual(nextSort(second, "size"), { sort: "size", isReversed: false });
+  assert.deepEqual([isAscending("name", false), isAscending("name", true), isAscending("size", false), isAscending("size", true)], [true, false, false, true]);
 });

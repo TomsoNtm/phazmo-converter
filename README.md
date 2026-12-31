@@ -37,13 +37,13 @@
 
 ## Download (Windows 10 / 11 & Android)
 
-Get **`v0.7.7`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**. Pick one file:
+Get **`v0.8.0`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-converter/releases/latest)**. Pick one file:
 
 | File | Size | For |
 | :--- | :--- | :--- |
-| `Phazmo_0.7.7_x64-setup.exe` | 6 MB | **Most Windows PCs.** Installer with a Start Menu shortcut and an uninstaller |
-| `Phazmo_0.7.7_x64-portable.exe` | 25 MB | Windows without installing: one `.exe` you can run from any folder |
-| `Phazmo_0.7.7_android-arm64.apk` | 54 MB | **Works on almost all modern Android phones (2017+)**: Android 7.0 or newer, ARM64 |
+| `Phazmo_0.8.0_x64-setup.exe` | 6 MB | **Most Windows PCs.** Installer with a Start Menu shortcut and an uninstaller |
+| `Phazmo_0.8.0_x64-portable.exe` | 25 MB | Windows without installing: one `.exe` you can run from any folder |
+| `Phazmo_0.8.0_android-arm64.apk` | 55 MB | **Works on almost all modern Android phones (2017+)**: Android 7.0 or newer, ARM64 |
 | `SHA256SUMS.txt` | | Checksums of all three release files |
 
 ### First launch
@@ -55,7 +55,7 @@ Get **`v0.7.7`** from **[GitHub Releases](https://github.com/TomsoNtm/phazmo-con
 
 1. Open PowerShell in the download folder and run, with the name of your file:
    ```powershell
-   Get-FileHash .\Phazmo_0.7.7_x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\Phazmo_0.8.0_x64-setup.exe -Algorithm SHA256
    ```
 2. Compare the result with the line for that file in `SHA256SUMS.txt`. Capital and small letters do not matter.
 3. Run the file only if they are the same. If they differ, delete the file and download it again.
@@ -121,7 +121,7 @@ To remove Phazmo, right-click its tray icon and choose **Quit Phazmo**. Then uni
 | `Ctrl+V` | Paste a link and analyze it (Downloader) |
 | `Space` | Play or pause |
 | `←` / `→` | Back or forward 2 s, with `Shift` 10 s |
-| `I` / `O` | Set the start or end of the trim |
+| `I` / `O` | Set the start or end of the trim at the playhead (click the waveform to move it) |
 | `Alt+←` / `Alt+→` | Move the last used trim handle by 10 ms (with `Shift` by 100 ms) |
 | `L` | Loop the trimmed part |
 | `↑` / `↓`, `M` | Volume, mute |

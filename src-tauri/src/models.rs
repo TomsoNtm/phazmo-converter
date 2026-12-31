@@ -213,7 +213,8 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
-    #[serde(default = "default_true")]
+    /// Off by default: a see-through window costs the GPU much more at 144 Hz.
+    #[serde(default)]
     pub window_glass: bool,
     #[serde(default)]
     pub download_lyrics: bool,
@@ -281,7 +282,7 @@ impl Default for AppConfig {
             preload_preview: true,
             onboarding_completed: false,
             minimize_to_tray: true,
-            window_glass: true,
+            window_glass: false,
             download_lyrics: false,
             encoding_speed: EncodingSpeed::Balanced,
             yt_cookies_browser: String::new(),

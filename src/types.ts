@@ -61,6 +61,8 @@ export interface SourceCandidate {
   durationSec: number;
   thumbnail: string;
   url: string;
+  /** Official song of YouTube Music, not a video */
+  isYtm?: boolean;
 }
 
 export interface ResolveResult {
@@ -164,12 +166,12 @@ export interface LibraryTrack {
   fromStream?: boolean;
 }
 
-/** A folder kept by Phazmo, only as a list; `tracks` are paths in playing order. */
+/** A playlist kept by Phazmo, only as a list; `tracks` are paths in playing order. */
 export interface LocalPlaylist {
   id: string;
   name: string;
   tracks: string[];
-  /** Whole folders of the disk, by full path */
+  /** Whole folders of the disk, by full path. Only older playlists have them; the Library shows their tracks with the others. */
   collections: string[];
   /** Chosen by the user: a file of the engine */
   picture?: string;
@@ -207,14 +209,18 @@ export interface AudioQualityReport {
   spectrogramDataUrl?: string;
 }
 
-/** Answer of `compute_spectral_waveform`: levels from 0 to 1, one per bin. */
+/** Answer of `compute_spectral_waveform` and `compute_waveform_slice`: levels from 0 to 1, one per bin. */
 export interface SpectralWave {
   low: number[];
   mid: number[];
   high: number[];
   rms: number[];
   peak: number[];
+  /** Where the first bin stands in the file: 0, or the start of a slice. */
+  startSec: number;
   durationSec: number;
+  /** What counts as 1; a slice has to be measured with the values of the whole recording. */
+  loudest: number[];
 }
 
 /** A hot cue as Rekordbox reads it; `num` 0-3 is cue A-D. */
@@ -290,13 +296,10 @@ export interface PlaylistEntry {
   path?: string;
 }
 
-/** One playlist export: its result stays on top of the queue until closed. */
+/** One playlist export. */
 export interface QueueBatch {
   id: string;
   title: string;
-  saved: number;
-  elapsedMs: number;
-  closed: boolean;
   outputDir: string;
   /** Whole source playlist in order; only when the export has its own folder. */
   order?: PlaylistEntry[];

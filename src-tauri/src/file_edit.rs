@@ -2,7 +2,7 @@
 //! The finished file is always made next to the original first.
 
 use crate::downloader::engine::detect_downloaded_codec;
-use crate::downloader::ffmpeg::{background_ffmpeg, build_audio_filters, detect_ffmpeg, effective_trim, plain_wav_header, process_audio, FfmpegError};
+use crate::downloader::ffmpeg::{background_ffmpeg, build_audio_filters, detect_ffmpeg, effective_trim, mark_as_plain_wav, process_audio, FfmpegError};
 use crate::downloader::metadata::{
     carry_over_id3v2, comment_with_note, edit_tags, format_for_ext, link_in_comment, lock_tags, musical_tags, open_tagged, read_comment,
     read_existing_tags, read_source_info, split_comment, update_metadata, ExistingTags, MetadataError, TagEdit, MAX_COVER_BYTES,
@@ -287,11 +287,11 @@ async fn encode_wav(ffmpeg: &str, input: &Path, original: &Path, out: &Path, cut
     if normalize || input != original {
         cmd.args(["-ar", "48000"]);
     }
-    let result = cmd.args(["-c:a", wav_pcm_codec(original)]).arg(out).output().await?;
+    let result = crate::child_job::output(cmd.args(["-c:a", wav_pcm_codec(original)]).arg(out)).await?;
     if !result.status.success() {
         return Err(FfmpegError::ProcessFailed(String::from_utf8_lossy(&result.stderr).trim().to_string()));
     }
-    plain_wav_header(out)?;
+    mark_as_plain_wav(out).await?;
     Ok(())
 }
 

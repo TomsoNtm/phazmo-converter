@@ -24,7 +24,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -41,6 +40,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,12 +49,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
@@ -74,15 +76,17 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -92,8 +96,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -106,9 +112,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostrip.downloader.R
-import com.ghostrip.downloader.data.LyricLine
+import com.ghostrip.downloader.car.CarHost
+import com.ghostrip.downloader.data.MusicLibrary
+import com.ghostrip.downloader.data.SongRef
+import com.ghostrip.downloader.ui.Car
 import com.ghostrip.downloader.ui.ChevronDown
+import com.ghostrip.downloader.ui.Lyrics
+import com.ghostrip.downloader.ui.Moon
 import com.ghostrip.downloader.ui.Pause
 import com.ghostrip.downloader.ui.PlayArrow
 import com.ghostrip.downloader.ui.Queue
@@ -117,18 +129,24 @@ import com.ghostrip.downloader.ui.RepeatOne
 import com.ghostrip.downloader.ui.Shuffle
 import com.ghostrip.downloader.ui.SkipNext
 import com.ghostrip.downloader.ui.SkipPrevious
+import com.ghostrip.downloader.ui.car.CarHostSheet
+import com.ghostrip.downloader.ui.library.LibrarySheet
+import com.ghostrip.downloader.ui.library.LibraryViewModel
+import com.ghostrip.downloader.ui.library.RowTexts
+import com.ghostrip.downloader.ui.library.placeName
 import com.ghostrip.downloader.ui.pressScale
 import com.ghostrip.downloader.ui.rememberLast
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.BgDark
 import com.ghostrip.downloader.ui.theme.BorderHighlight
-import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.DialogDark
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
 import com.ghostrip.downloader.ui.theme.FgNormal
 import com.ghostrip.downloader.ui.theme.JetBrainsMono
+import com.ghostrip.downloader.ui.theme.OkGreen
+import com.ghostrip.downloader.ui.theme.RaisedDark
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sign
@@ -137,7 +155,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The colour of the open player, taken from the cover. */
+/** The colour of the buttons: orange like everywhere on the phone, in the car the one of the cover. */
 internal val LocalPlayerAccent = compositionLocalOf { AccentOrange }
 
 /** The bar turns into the background of the full player on the first part of the way, the buttons come in later. */
@@ -154,11 +172,11 @@ private val BAR_COVER_CORNER = 8.dp
  * with a pull down, the arrow or Back. The cover grows out of the small one on the bar.
  */
 @Composable
-internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, showLyrics: Boolean) {
+internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, library: MusicLibrary, viewModel: LibraryViewModel, asksInternet: Boolean, onAskInternet: () -> Unit) {
     // Stays on the screen while the sheet folds away after the player was stopped
     val item = rememberLast(player.current) ?: return
     // The choice between the lyrics and the cover stays for the next track
-    var isLyricsOpen by rememberSaveable { mutableStateOf(true) }
+    var isLyricsOpen by rememberSaveable { mutableStateOf(false) }
     // Known before the player opens, so that it does not start in another colour
     val glow by animateColorAsState(rememberGlow(item), tween(600), label = "glow")
     if (!sheet.isVisible) return
@@ -169,9 +187,22 @@ internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, showL
             .fillMaxSize()
             .graphicsLayer { translationY = sheet.bar.top * (1f - sheet.progress) }
             .drawWithContent {
-                val top = sheet.bar.top * (1f - sheet.progress)
-                val bottom = lerp(sheet.bar.bottom, size.height, sheet.progress)
-                clipRect(bottom = bottom - top) { this@drawWithContent.drawContent() }
+                // From the round bar to the whole screen
+                val part = sheet.progress
+                val bar = sheet.bar
+                val radius = BAR_CORNER.toPx() * (1f - part)
+                val outline = Path().apply {
+                    addRoundRect(
+                        RoundRect(
+                            left = lerp(bar.left, 0f, part),
+                            top = 0f,
+                            right = lerp(bar.right, size.width, part),
+                            bottom = lerp(bar.height, size.height, part),
+                            cornerRadius = CornerRadius(radius),
+                        ),
+                    )
+                }
+                clipPath(outline) { this@drawWithContent.drawContent() }
             }
             // Also keeps the touches away from the screen below
             .draggable(
@@ -181,16 +212,17 @@ internal fun NowPlayingSheet(sheet: PlayerSheetState, player: InAppPlayer, showL
             ),
     ) {
         SheetBackground(glow, sheet)
-        CompositionLocalProvider(LocalPlayerAccent provides readableAccent(glow)) {
-            SheetContent(
-                item = item,
-                player = player,
-                sheet = sheet,
-                lyrics = rememberLyrics(item, player.durationMs, showLyrics),
-                isLyricsOpen = isLyricsOpen,
-                onToggleLyrics = { isLyricsOpen = !isLyricsOpen },
-            )
-        }
+        SheetContent(
+            item = item,
+            player = player,
+            library = library,
+            viewModel = viewModel,
+            sheet = sheet,
+            // Read only when somebody wants to see them
+            lyrics = rememberLyrics(item, player.durationMs, isLyricsOpen, asksInternet),
+            onToggleLyrics = { isLyricsOpen = !isLyricsOpen },
+            onAskInternet = onAskInternet.takeIf { !asksInternet },
+        )
     }
 }
 
@@ -201,26 +233,29 @@ private fun SheetBackground(glow: Color, sheet: PlayerSheetState) {
             .fillMaxSize()
             .graphicsLayer { alpha = progress(sheet.progress, 0f, BACKGROUND_IN) }
             .drawBehind {
-                drawRect(lerp(MiniPlayerBackground, BgDark, sheet.progress))
+                drawRect(lerp(RaisedDark, BgDark, sheet.progress))
                 val center = Offset(size.width / 2f, size.height * 0.36f)
                 drawRect(
                     brush = Brush.radialGradient(listOf(glow.copy(alpha = 0.32f), glow.copy(alpha = 0f)), center, size.maxDimension * 0.55f),
                     alpha = sheet.progress,
                 )
             },
-    ) {
-        SubtleAsciiBackdrop(Modifier.fillMaxSize(), bright = glow, quiet = lerp(glow, FgMuted, 0.5f))
-    }
+    )
 }
+
+private enum class PlayerPanel { QUEUE, SLEEP, CAR }
 
 @Composable
 private fun SheetContent(
     item: PlayerItem,
     player: InAppPlayer,
+    library: MusicLibrary,
+    viewModel: LibraryViewModel,
     sheet: PlayerSheetState,
+    /** Null while the cover is on the screen. */
     lyrics: LyricsState?,
-    isLyricsOpen: Boolean,
     onToggleLyrics: () -> Unit,
+    onAskInternet: (() -> Unit)?,
 ) {
     var container by remember { mutableStateOf<LayoutCoordinates?>(null) }
     // The place of the cover without the movement of the sheet
@@ -229,14 +264,30 @@ private fun SheetContent(
         Unit
     }
     val fadeIn = Modifier.graphicsLayer { alpha = progress(sheet.progress, CONTROLS_FROM, CONTROLS_IN) }
-    val lines = lyrics?.lines.orEmpty().takeIf { isLyricsOpen && it.isNotEmpty() }
     // The lyrics are scrolled by hand; the next track starts with the song again
-    var wantsToRead by remember(item) { mutableStateOf(false) }
-    val isReading = wantsToRead && lines != null
-    var isQueueOpen by rememberSaveable { mutableStateOf(false) }
-    if (isQueueOpen) QueueSheet(player, onClose = { isQueueOpen = false })
+    var isReading by remember(item) { mutableStateOf(false) }
+    var panel by rememberSaveable { mutableStateOf<PlayerPanel?>(null) }
+    val closePanel = { panel = null }
+    when (panel) {
+        PlayerPanel.QUEUE -> QueueSheet(player, library, viewModel, closePanel)
+        PlayerPanel.SLEEP -> SleepSheet(player, closePanel)
+        PlayerPanel.CAR -> CarHostSheet(closePanel)
+        null -> {}
+    }
+    val isFavorite = item.uri.toString() in library.favoriteKeys
+    val heart = @Composable { FavoriteButton(isFavorite) { viewModel.toggleFavorite(SongRef(item.uri.toString(), item.fileName)) } }
     val controls = @Composable { showsTitle: Boolean ->
-        TrackAndControls(item, player, showsTitle) { if (lyrics != null) LyricsButton(lyrics, isLyricsOpen, onToggle = { wantsToRead = false; onToggleLyrics() }) }
+        TrackAndControls(item, player, showsTitle, heart)
+        BottomActions(
+            player = player,
+            isLyricsOpen = lyrics != null,
+            onLyrics = {
+                isReading = false
+                onToggleLyrics()
+            },
+            onSleep = { panel = PlayerPanel.SLEEP },
+            onQueue = { panel = PlayerPanel.QUEUE },
+        )
     }
 
     BoxWithConstraints(
@@ -248,59 +299,145 @@ private fun SheetContent(
     ) {
         val isWide = maxWidth > maxHeight
         Column(Modifier.fillMaxSize()) {
-            SheetHeader(item, player.queue, showsTitle = isReading && !isWide, sheet::close, onQueue = { isQueueOpen = true }, fadeIn)
+            SheetHeader(
+                item = item,
+                source = player.currentSource?.let { placeName(it, library) }.orEmpty().ifEmpty { stringResource(R.string.queue_title) },
+                showsTrack = lyrics != null && !isWide,
+                onClose = sheet::close,
+                onCar = { panel = PlayerPanel.CAR },
+                onMenu = { viewModel.sheet = LibrarySheet.SongMenu(item.uri.toString(), isInPlayer = true) },
+                heart = heart,
+                modifier = fadeIn,
+            )
             if (isWide) {
                 Row(Modifier.fillMaxSize().padding(horizontal = 28.dp), verticalAlignment = Alignment.CenterVertically) {
-                    CoverOrLyrics(item, player, sheet, lines, isReading, { wantsToRead = it }, onCoverPlaced, isWide, Modifier.weight(0.8f).fillMaxHeight().padding(vertical = 12.dp))
+                    CoverOrLyrics(item, player, sheet, lyrics, onAskInternet, isReading, { isReading = it }, onCoverPlaced, isWide, Modifier.weight(0.8f).fillMaxHeight().padding(vertical = 12.dp))
                     Spacer(Modifier.size(28.dp))
                     Column(Modifier.weight(1.2f).then(fadeIn)) { controls(true) }
                 }
             } else {
-                CoverOrLyrics(item, player, sheet, lines, isReading, { wantsToRead = it }, onCoverPlaced, isWide, Modifier.weight(1f).fillMaxWidth().padding(horizontal = 28.dp, vertical = 16.dp))
-                Column(fadeIn.padding(horizontal = 28.dp)) { controls(!isReading) }
-                Spacer(Modifier.height(28.dp))
+                val margin = if (lyrics != null) 8.dp else 16.dp
+                CoverOrLyrics(item, player, sheet, lyrics, onAskInternet, isReading, { isReading = it }, onCoverPlaced, isWide, Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp, vertical = margin))
+                // Everything from here on stands on the lower edge, so Pause never moves
+                Column(fadeIn.padding(horizontal = 24.dp)) { controls(lyrics == null) }
+                Spacer(Modifier.height(10.dp))
             }
         }
     }
 }
 
+/** Where the music comes from, or with the lyrics below the track itself; the car is one tap away in both. */
 @Composable
-private fun SheetHeader(item: PlayerItem, queue: PlayQueue<PlayerItem>?, showsTitle: Boolean, onClose: () -> Unit, onQueue: () -> Unit, modifier: Modifier) {
+private fun SheetHeader(
+    item: PlayerItem,
+    source: String,
+    showsTrack: Boolean,
+    onClose: () -> Unit,
+    onCar: () -> Unit,
+    onMenu: () -> Unit,
+    heart: @Composable () -> Unit,
+    modifier: Modifier,
+) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PlayerButton(Icons.Rounded.ChevronDown, stringResource(R.string.cd_close_now_playing), onClose, iconSize = 30.dp)
-        Crossfade(showsTitle, Modifier.weight(1f), tween(TRACK_CHANGE_MS), label = "header") { isTitle ->
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (isTitle) {
-                    val info = rememberTrackInfo(item.uri, item.sizeBytes, item.fileName)
-                    Text(info.title, color = FgBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    info.artist?.let { Text(it, color = FgMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                } else {
-                    Text(
-                        text = stringResource(R.string.now_playing),
-                        color = FgNormal,
-                        fontSize = 11.sp,
-                        fontFamily = JetBrainsMono,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.4.sp,
-                        maxLines = 1,
-                    )
-                    if (queue != null) {
-                        Text(
-                            text = "${queue.position + 1} / ${queue.items.size}",
-                            color = FgMuted,
-                            fontSize = 11.sp,
-                            fontFamily = JetBrainsMono,
-                        )
-                    }
+        PlayerButton(Icons.Rounded.ChevronDown, stringResource(R.string.cd_close_now_playing), onClose, iconSize = 28.dp)
+        Crossfade(showsTrack, Modifier.weight(1f), tween(TRACK_CHANGE_MS), label = "header") { isTrack ->
+            if (isTrack) {
+                val info = rememberTrackInfo(item.uri, item.sizeBytes, item.fileName)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TrackThumbnail(item.uri, item.sizeBytes, 40.dp)
+                    Spacer(Modifier.size(10.dp))
+                    RowTexts(info.title, info.artist)
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.playing_from), color = FgMuted, fontSize = 12.sp, maxLines = 1)
+                    Text(source, color = FgBright, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        PlayerButton(Icons.Rounded.Queue, stringResource(R.string.cd_queue), onQueue, enabled = queue != null, iconSize = 24.dp)
+        CarButton(onCar)
+        if (showsTrack) heart() else PlayerButton(Icons.Rounded.MoreVert, stringResource(R.string.cd_player_menu), onMenu, iconSize = 24.dp)
+    }
+}
+
+/** Opens the sheet of the car host. Lit while the phone waits for a car, with a dot once one is connected. */
+@Composable
+private fun CarButton(onClick: () -> Unit) {
+    val host by CarHost.state.collectAsStateWithLifecycle()
+    val isConnected = host.isRunning && host.cars.isNotEmpty()
+    val state = when {
+        isConnected -> stringResource(R.string.car_host_connected, host.cars.joinToString())
+        host.isRunning -> stringResource(R.string.car_host_waiting)
+        else -> stringResource(R.string.cd_off)
+    }
+    Box(contentAlignment = Alignment.Center) {
+        if (host.isRunning) Box(Modifier.size(38.dp).clip(CircleShape).background(AccentOrange.copy(alpha = 0.18f)))
+        PlayerButton(
+            icon = Icons.Rounded.Car,
+            description = stringResource(R.string.car_host_title),
+            onClick = onClick,
+            tint = if (host.isRunning) AccentOrange else FgBright,
+            iconSize = 25.dp,
+            modifier = Modifier.semantics { stateDescription = state },
+        )
+        if (isConnected) {
+            Box(Modifier.align(Alignment.TopEnd).padding(top = 7.dp, end = 7.dp).size(9.dp).clip(CircleShape).background(OkGreen))
+        }
+    }
+}
+
+@Composable
+private fun FavoriteButton(isFavorite: Boolean, onClick: () -> Unit) {
+    val state = stringResource(if (isFavorite) R.string.cd_on else R.string.cd_off)
+    PlayerButton(
+        icon = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+        description = stringResource(R.string.cd_favorite),
+        onClick = onClick,
+        tint = if (isFavorite) AccentOrange else FgNormal,
+        iconSize = 25.dp,
+        modifier = Modifier.semantics { stateDescription = state },
+    )
+}
+
+/** Lyrics, the sleep timer and the queue: each one tap away, and quieter than the controls above. */
+@Composable
+private fun BottomActions(player: InAppPlayer, isLyricsOpen: Boolean, onLyrics: () -> Unit, onSleep: () -> Unit, onQueue: () -> Unit) {
+    // On a small screen with large letters only the time that is left has room
+    val hasNames = LocalConfiguration.current.run { screenWidthDp / fontScale } >= 300f
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        val on = stringResource(if (isLyricsOpen) R.string.cd_on else R.string.cd_off)
+        BottomAction(Icons.Rounded.Lyrics, stringResource(R.string.lyrics), isLyricsOpen, onLyrics, Modifier.semantics { stateDescription = on }, hasNames)
+        val timer = player.sleepTimer
+        val sleepName = stringResource(R.string.sleep_title)
+        BottomAction(Icons.Rounded.Moon, timer?.let { sleepLabel(it) }.orEmpty(), timer != null, onSleep, Modifier.semantics { contentDescription = sleepName })
+        BottomAction(Icons.Rounded.Queue, stringResource(R.string.queue_title), false, onQueue, showsText = hasNames)
+    }
+}
+
+@Composable
+private fun BottomAction(icon: ImageVector, text: String, isOn: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, showsText: Boolean = true) {
+    val color = if (isOn) AccentOrange else FgNormal
+    Row(
+        modifier
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(icon, contentDescription = text.takeIf { !showsText }, tint = color, modifier = Modifier.size(22.dp))
+        if (text.isNotEmpty() && showsText) {
+            Spacer(Modifier.size(7.dp))
+            Text(text, color = color, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
     }
 }
 
@@ -324,7 +461,8 @@ private fun CoverOrLyrics(
     item: PlayerItem,
     player: InAppPlayer,
     sheet: PlayerSheetState,
-    lines: List<LyricLine>?,
+    lyrics: LyricsState?,
+    onAskInternet: (() -> Unit)?,
     isReading: Boolean,
     onReadingChange: (Boolean) -> Unit,
     onCoverPlaced: (LayoutCoordinates) -> Unit,
@@ -346,11 +484,10 @@ private fun CoverOrLyrics(
     val side by remember(item) { derivedStateOf { sign(swipe.offsetOf(item)).toInt() } }
 
 
-    // Every track starts with its cover, the lyrics come over it when they are found
-    val shown = remember(item) { Animatable(0f) }
-    LaunchedEffect(item, lines != null) { shown.animateTo(if (lines != null) 1f else 0f, tween(TRACK_CHANGE_MS)) }
+    val shown = remember { Animatable(if (lyrics != null) 1f else 0f) }
+    LaunchedEffect(lyrics != null) { shown.animateTo(if (lyrics != null) 1f else 0f, tween(TRACK_CHANGE_MS)) }
     fun lyricsAlpha() = shown.value * progress(sheet.progress, CONTROLS_FROM, CONTROLS_IN)
-    val lastLines = key(item) { rememberLast(lines) }
+    val lastLyrics = key(item) { rememberLast(lyrics) }
     Box(
         modifier
             // Next to the controls the covers must not slide over them
@@ -367,14 +504,19 @@ private fun CoverOrLyrics(
             ),
     ) {
         Cover(item, player, sheet, swipe, side, if (side < 0) after else before, ::travel, onCoverPlaced, alpha = { 1f - lyricsAlpha() }, Modifier.fillMaxSize())
-        if (lastLines != null && (lines != null || shown.value > 0f)) {
+        if (lastLyrics != null && (lyrics != null || shown.value > 0f)) {
             Box(
                 Modifier.fillMaxSize().graphicsLayer {
                     alpha = lyricsAlpha()
                     translationX = swipe.offsetOf(item)
                 },
             ) {
-                key(lastLines) { LyricsView(lastLines, player, isShown = lines != null, isReading, onReadingChange, Modifier.fillMaxSize()) }
+                val lines = lastLyrics.lines
+                if (lines.isEmpty()) {
+                    LyricsNote(lastLyrics, onAskInternet, Modifier.align(Alignment.Center))
+                } else {
+                    key(lines) { LyricsView(lines, player, isShown = lyrics != null, isReading, onReadingChange, Modifier.fillMaxSize()) }
+                }
             }
         }
     }
@@ -548,24 +690,24 @@ private fun CoverPicture(item: PlayerItem, sheet: PlayerSheetState) {
 }
 
 @Composable
-private fun TrackAndControls(item: PlayerItem, player: InAppPlayer, showsTitle: Boolean, lyricsButton: @Composable () -> Unit) {
+private fun TrackAndControls(item: PlayerItem, player: InAppPlayer, showsTitle: Boolean, heart: @Composable () -> Unit) {
     AnimatedContent(
         targetState = item,
         transitionSpec = { trackChange(player.direction) },
         modifier = Modifier.fillMaxWidth(),
         label = "title",
-    ) { TrackTexts(it, showsTitle) { if (it == item) lyricsButton() } }
-    Spacer(Modifier.height(10.dp))
-    SeekBar(item, player)
-    Spacer(Modifier.height(8.dp))
+    ) { TrackTexts(it, showsTitle, heart) }
+    Spacer(Modifier.height(4.dp))
+    SeekBar(item.uri, player)
+    Spacer(Modifier.height(4.dp))
     Controls(player)
 }
 
 @Composable
-private fun TrackTexts(item: PlayerItem, showsTitle: Boolean, lyricsButton: @Composable () -> Unit) {
+private fun TrackTexts(item: PlayerItem, showsTitle: Boolean, heart: @Composable () -> Unit) {
     val info = rememberTrackInfo(item.uri, item.sizeBytes, item.fileName)
     Column(Modifier.fillMaxWidth()) {
-        // Makes room for more lines of the lyrics; the header has the title then
+        // Makes room for the lyrics; the header has the title then
         AnimatedVisibility(
             visible = showsTitle,
             enter = expandVertically(tween(TRACK_CHANGE_MS)) + fadeIn(tween(TRACK_CHANGE_MS)),
@@ -588,17 +730,18 @@ private fun TrackTexts(item: PlayerItem, showsTitle: Boolean, lyricsButton: @Com
                     }
                 }
                 Spacer(Modifier.size(12.dp))
-                lyricsButton()
+                heart()
             }
         }
     }
 }
 
+/** [isLarge] is for the car, where the times are read from further away. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SeekBar(item: PlayerItem, player: InAppPlayer) {
+internal fun SeekBar(track: Any?, player: PlayerControls, isLarge: Boolean = false) {
     // The finger decides while it is down; the track itself jumps once, when it is lifted
-    var draggingPos by remember(item.uri) { mutableStateOf<Float?>(null) }
+    var draggingPos by remember(track) { mutableStateOf<Float?>(null) }
     val duration = player.durationMs.coerceAtLeast(1L)
     val position = draggingPos ?: player.currentPositionMs.toFloat().coerceIn(0f, duration.toFloat())
     val thumbScale by animateFloatAsState(if (draggingPos != null) 1f else 0.7f, label = "thumb")
@@ -643,50 +786,27 @@ private fun SeekBar(item: PlayerItem, player: InAppPlayer) {
             },
     )
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TimeText(time, TextAlign.Start)
-        TimeText(formatTime(player.durationMs), TextAlign.End)
+        TimeText(time, TextAlign.Start, isLarge)
+        TimeText(formatTime(player.durationMs), TextAlign.End, isLarge)
     }
 }
 
 @Composable
-private fun TimeText(text: String, align: TextAlign) {
+private fun TimeText(text: String, align: TextAlign, isLarge: Boolean) {
     Text(
         text = text,
-        color = FgMuted,
-        fontSize = 12.sp,
+        color = if (isLarge) FgNormal else FgMuted,
+        fontSize = if (isLarge) 15.sp else 12.sp,
         textAlign = align,
         style = TextStyle(fontFamily = JetBrainsMono, fontFeatureSettings = "tnum"),
         modifier = Modifier
-            .widthIn(min = 48.dp)
-            .drawBehind { drawTimeShade(if (align == TextAlign.End) size.width - TIME_SHADE_INSET.toPx() else TIME_SHADE_INSET.toPx()) },
+            .widthIn(min = 48.dp),
     )
 }
 
-private val TIME_SHADE_INSET = 20.dp
-
-/** A soft dark spot under the digits, so that the characters of the background never mix with them. */
-private fun DrawScope.drawTimeShade(centerX: Float) {
-    // Ends just below the thumb of the seek bar, which is drawn before it
-    val radius = size.height * 1.35f
-    val center = Offset(centerX, size.height / 2f)
-    // Wider than high, like the text on it
-    scale(scaleX = 3f, scaleY = 1f, pivot = center) {
-        drawCircle(
-            brush = Brush.radialGradient(
-                0f to BgDark.copy(alpha = 0.96f),
-                0.55f to BgDark.copy(alpha = 0.92f),
-                1f to BgDark.copy(alpha = 0f),
-                center = center,
-                radius = radius,
-            ),
-            radius = radius,
-            center = center,
-        )
-    }
-}
-
+/** [scale] makes everything bigger for the car; the buttons then have more room for a finger too. */
 @Composable
-private fun Controls(player: InAppPlayer) {
+internal fun Controls(player: PlayerControls, scale: Float = 1f) {
     val playInteraction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -699,12 +819,13 @@ private fun Controls(player: InAppPlayer) {
             state = stringResource(if (player.shuffle) R.string.cd_on else R.string.cd_off),
             active = player.shuffle,
             onClick = player::toggleShuffle,
+            scale = scale,
         )
-        PlayerButton(Icons.Rounded.SkipPrevious, stringResource(R.string.cd_previous), player::previous, iconSize = 36.dp)
+        PlayerButton(Icons.Rounded.SkipPrevious, stringResource(R.string.cd_previous), player::previous, iconSize = 36.dp * scale, size = 48.dp * scale)
         Box(
             modifier = Modifier
                 .pressScale(playInteraction)
-                .size(72.dp)
+                .size(72.dp * scale)
                 .clip(CircleShape)
                 .background(LocalPlayerAccent.current)
                 .clickable(playInteraction, LocalIndication.current, onClick = player::togglePlaying),
@@ -714,10 +835,10 @@ private fun Controls(player: InAppPlayer) {
                 imageVector = if (player.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                 contentDescription = stringResource(if (player.isPlaying) R.string.cd_pause else R.string.cd_play),
                 tint = AccentOnOrange,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(40.dp * scale),
             )
         }
-        PlayerButton(Icons.Rounded.SkipNext, stringResource(R.string.cd_next), player::next, enabled = player.hasNext, iconSize = 36.dp)
+        PlayerButton(Icons.Rounded.SkipNext, stringResource(R.string.cd_next), player::next, enabled = player.hasNext, iconSize = 36.dp * scale, size = 48.dp * scale)
         ModeButton(
             icon = if (player.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
             description = stringResource(
@@ -730,20 +851,22 @@ private fun Controls(player: InAppPlayer) {
             state = null,
             active = player.repeatMode != RepeatMode.OFF,
             onClick = player::cycleRepeatMode,
+            scale = scale,
         )
     }
 }
 
 /** Amber with a dot below while it is on, so that the colour is not the only sign. */
 @Composable
-private fun ModeButton(icon: ImageVector, description: String, state: String?, active: Boolean, onClick: () -> Unit) {
+private fun ModeButton(icon: ImageVector, description: String, state: String?, active: Boolean, onClick: () -> Unit, scale: Float) {
     Box(contentAlignment = Alignment.BottomCenter) {
         PlayerButton(
             icon = icon,
             description = description,
             onClick = onClick,
             tint = if (active) LocalPlayerAccent.current else FgMuted,
-            iconSize = 26.dp,
+            iconSize = 26.dp * scale,
+            size = 48.dp * scale,
             modifier = if (state != null) Modifier.semantics { stateDescription = state } else Modifier,
         )
         if (active) {
@@ -769,19 +892,17 @@ internal fun readableAccent(color: Color): Color {
 @Composable
 private fun rememberGlow(item: PlayerItem): Color {
     val cover by rememberCover(item.uri, item.sizeBytes, large = false)
-    val glow by produceState(AccentOrange, cover) {
-        val bitmap = cover?.asAndroidBitmap()
-        value = if (bitmap == null) {
-            AccentOrange
-        } else {
-            withContext(Dispatchers.Default) {
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                coverColor(pixels)?.let(::Color) ?: FgNormal
-            }
-        }
-    }
+    val glow by produceState(AccentOrange, cover) { value = coverGlow(cover) }
     return glow
+}
+
+internal suspend fun coverGlow(cover: ImageBitmap?): Color {
+    val bitmap = cover?.asAndroidBitmap() ?: return AccentOrange
+    return withContext(Dispatchers.Default) {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        coverColor(pixels)?.let(::Color) ?: FgNormal
+    }
 }
 
 /** The strongest hue of a picture as an opaque colour, or null for a grey one. */

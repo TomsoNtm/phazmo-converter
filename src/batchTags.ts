@@ -137,7 +137,7 @@ function showMessage(text: string, isError = false) {
 }
 
 function setCount(count: number, total: number) {
-  sub.textContent = `${count} to change of ${host.scopeLabel(total)} · lossless in-place`;
+  sub.textContent = `${count} to change of ${host.scopeLabel(total)}`;
   btnApply.textContent = `APPLY (${count})`;
   btnApply.disabled = applying || count === 0;
 }

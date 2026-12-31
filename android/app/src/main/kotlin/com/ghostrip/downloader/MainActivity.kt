@@ -17,6 +17,10 @@ import androidx.activity.viewModels
 import androidx.compose.ui.geometry.Offset
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import com.ghostrip.downloader.car.CarHostService
+import com.ghostrip.downloader.data.AppPrefs
+import com.ghostrip.downloader.ui.car.CarDisplayActivity
+import com.ghostrip.downloader.ui.library.LibraryViewModel
 import com.ghostrip.downloader.ui.main.BootSplashState
 import com.ghostrip.downloader.ui.main.MainScreen
 import com.ghostrip.downloader.ui.main.MainScreenViewModel
@@ -29,12 +33,15 @@ internal fun Context.needsStoragePermission(): Boolean =
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainScreenViewModel by viewModels()
+    private val libraryModel: LibraryViewModel by viewModels()
 
     private var lastClipTimestamp = -1L
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { /* User decision handled gracefully by system */ }
+
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
@@ -60,6 +67,13 @@ class MainActivity : ComponentActivity() {
 
         super.onCreate(savedInstanceState)
 
+        if (savedInstanceState == null && opensAsCarDisplay()) {
+            CarDisplayActivity.open(this)
+            finish()
+            return
+        }
+        if (savedInstanceState == null) CarHostService.update(this)
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -70,10 +84,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             GhostRipTheme {
-                MainScreen(viewModel = viewModel, bootSplash = bootSplash)
+                MainScreen(viewModel = viewModel, libraryModel = libraryModel, bootSplash = bootSplash)
             }
         }
     }
+
+    /** Only for a start from the launcher: a shared address has to reach this screen. */
+    private fun opensAsCarDisplay(): Boolean =
+        !intent.hasExtra(EXTRA_SKIP_CAR) && !intent.hasExtra(EXTRA_BEAM_ADDRESS) && AppPrefs(this).getStartInCarDisplay()
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -129,5 +147,8 @@ class MainActivity : ComponentActivity() {
         private var startPlayed = false
 
         const val EXTRA_BEAM_ADDRESS = "extra_beam_address"
+
+        /** Shows this screen even when Phazmo starts as the car display. */
+        const val EXTRA_SKIP_CAR = "extra_skip_car"
     }
 }

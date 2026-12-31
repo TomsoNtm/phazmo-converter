@@ -3,6 +3,7 @@
  * the new deck. Clear pulls the deck back into the CD, and another deck swirls into the next one.
  */
 import "./deckTransition.css";
+import { activeAccent } from "./accentTheme";
 import { COLORS, DISC_CHARS, DISC_POINTS, discAngle, discCell, discRing, drawDisc, kickDisc, MONO, projectDisc, returnDisc, showDisc, takeDisc, turnDisc } from "./asciiArt";
 import type { CoverMorph } from "./asciiCoverMorph";
 import { fitCanvas } from "./canvas";
@@ -20,7 +21,7 @@ const FLAT = 0.84;
 const GROOVE = 31;
 
 const [TEAL, AMBER, CREAM, GREY] = [0, 1, 2, 3];
-const PALETTE = [...COLORS.map((rgb) => `rgb(${rgb.join()})`), "#9696a0"];
+const palette = () => [...COLORS.map((rgb) => `rgb(${rgb.join()})`), "#9696a0"];
 const TAU = Math.PI * 2;
 
 /** What fades in and out as one piece. */
@@ -150,17 +151,20 @@ export function initDeckTransition(cover: CoverMorph, waveform: () => number[]):
 
   // Every character in every colour is drawn once, later it is only copied
   const atlas = document.createElement("canvas");
-  let glyphW = 0, glyphH = 0;
+  let glyphW = 0, glyphH = 0, atlasAccent = "";
   const prepareAtlas = (dpr: number) => {
     const { cellW, cellH } = discCell(dpr);
-    if (glyphW === Math.ceil(cellW * 1.3)) return;
+    const accent = activeAccent().primary;
+    if (glyphW === Math.ceil(cellW * 1.3) && atlasAccent === accent) return;
+    atlasAccent = accent;
+    const colors = palette();
     glyphW = Math.ceil(cellW * 1.3);
     glyphH = Math.ceil(cellH * 1.3);
     atlas.width = glyphW * DISC_CHARS.length;
-    atlas.height = glyphH * PALETTE.length;
+    atlas.height = glyphH * colors.length;
     const ctx = atlas.getContext("2d")!;
     Object.assign(ctx, { font: `600 ${Math.round(cellH * 0.9)}px ${MONO}`, textAlign: "center", textBaseline: "middle" });
-    PALETTE.forEach((color, row) => {
+    colors.forEach((color, row) => {
       ctx.fillStyle = color;
       [...DISC_CHARS].forEach((char, i) => ctx.fillText(char, (i + 0.5) * glyphW, (row + 0.5) * glyphH));
     });
@@ -228,7 +232,7 @@ export function initDeckTransition(cover: CoverMorph, waveform: () => number[]):
       const addText = (text: string, x: number, y: number, width: number, style: CSSStyleDeclaration) => {
         if (style.visibility === "hidden" || style.opacity === "0") return;
         const [r, g, b] = (style.color.match(/[\d.]+/g) ?? []).map(Number);
-        const color = r > 190 && b > 170 ? CREAM : r > 200 ? AMBER : g > r + 20 ? TEAL : GREY;
+        const color = `${r}, ${g}, ${b}` === activeAccent().rgb ? AMBER : r > 190 && b > 170 ? CREAM : r > 200 ? AMBER : g > r + 20 ? TEAL : GREY;
         const count = Math.max(1, Math.round(width / cellW));
         for (let i = 0; i < count; i++) {
           if (/\s/.test(text[Math.floor(i / count * text.length)])) continue;

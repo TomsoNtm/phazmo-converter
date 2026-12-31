@@ -157,11 +157,11 @@ impl Arch6Client {
         Some(re.captures(&body)?.get(1)?.as_str().to_string())
     }
 
-    /// Waits for the end of a break YouTube asked for. False when that would take too long.
-    async fn wait_for_rest(&self) -> bool {
+    /// Waits for the end of a break YouTube asked for. False when that would take longer than `max`.
+    async fn wait_for_rest(&self, max: Duration) -> bool {
         let until = *self.rest_until.lock().unwrap_or_else(|e| e.into_inner());
         let left = until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
-        if left > MAX_RETRY_WAIT {
+        if left > max {
             return false;
         }
         tokio::time::sleep(left).await;
@@ -188,11 +188,76 @@ impl Arch6Client {
     pub async fn extract_visionos(&self, http: &Client, page_url: &str, prefer_aac: bool) -> Result<Arch6Stream, String> {
         let video_id = extract_youtube_video_id(page_url)
             .ok_or_else(|| "Not a YouTube video URL".to_string())?;
+        let (json, visitor, user_agent) = self.ask_player(http, &video_id, 3, MAX_RETRY_WAIT).await?;
 
+        // Audio with a direct `url` (no signatureCipher): itag 251 (Opus ~20 kHz), then 140 (M4A AAC), then by bitrate.
+        // With `prefer_aac` the first two change places.
+        let (first, second) = if prefer_aac { (140, 251) } else { (251, 140) };
+        let rank = |f: &Value| {
+            let tier = match f["itag"].as_u64() {
+                Some(itag) if itag == first => 2,
+                Some(itag) if itag == second => 1,
+                _ => 0,
+            };
+            (tier, f["bitrate"].as_u64().unwrap_or(0))
+        };
+        let best = direct_audio(&json)?
+            .into_iter()
+            .rev() // of equal ones the first wins
+            .max_by_key(|f| rank(f))
+            .ok_or_else(|| "Arch6 no direct audio stream".to_string())?;
+
+        let url = best["url"].as_str().unwrap_or("").to_string();
+        let itag = best["itag"].as_u64().unwrap_or(0);
+        let content_length = best["contentLength"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| best["contentLength"].as_u64())
+            .unwrap_or(0);
+
+        Ok(Arch6Stream { url, content_length, itag, visitor, user_agent })
+    }
+
+    /// What `yt-dlp --dump-single-json` tells about one video, as far as Phazmo reads it, in ~150 ms instead of ~2.5 s.
+    /// An error whenever yt-dlp could know more or something else, so the caller asks it instead.
+    pub async fn describe_video(&self, http: &Client, page_url: &str) -> Result<Value, String> {
+        let video_id = single_video_id(page_url).ok_or("Not a link to a single YouTube video")?;
+        let (player, page) = tokio::try_join!(
+            // One try: yt-dlp is there at once, so nobody has to wait for the end of a break
+            self.ask_player(http, &video_id, 1, Duration::ZERO),
+            self.ask_microformat(http, &video_id),
+        )?;
+        describe(&video_id, &player.0, &page)
+    }
+
+    /// The date and the largest cover, which only the WEB client tells. It does so without a session, even though
+    /// it refuses to play.
+    async fn ask_microformat(&self, http: &Client, video_id: &str) -> Result<Value, String> {
+        let payload = json!({
+            "context": { "client": { "clientName": "WEB", "clientVersion": "2.20260701.01.00", "hl": "en" } },
+            "videoId": video_id,
+        });
+        let failed = |e: reqwest::Error| format!("Arch6 microformat failed: {}", e);
+        let mut json: Value = http
+            .post(format!("{}/youtubei/v1/player?prettyPrint=false", self.base_url))
+            .timeout(Duration::from_secs(8))
+            .json(&payload)
+            .send()
+            .await
+            .and_then(Response::error_for_status)
+            .map_err(failed)?
+            .json()
+            .await
+            .map_err(failed)?;
+        Ok(json["microformat"]["playerMicroformatRenderer"].take())
+    }
+
+    /// The answer of the player for a video that can be played, with the session and the program it was given to.
+    async fn ask_player(&self, http: &Client, video_id: &str, tries: u8, max_rest: Duration) -> Result<(Value, String, String), String> {
         let mut last_err = String::new();
-        for attempt in 0..3u8 {
+        for attempt in 0..tries {
             // After HTTP 429 every track waits; the refused visitorData is already gone
-            if !self.wait_for_rest().await {
+            if !self.wait_for_rest(max_rest).await {
                 return Err("Arch6 HTTP 429 (YouTube asked for a longer break)".into());
             }
             let visitor = self
@@ -262,44 +327,7 @@ impl Arch6Client {
                 return Err(format!("Arch6 playability: {} ({})", status, reason));
             }
 
-            let formats = json["streamingData"]["adaptiveFormats"]
-                .as_array()
-                .ok_or_else(|| "Arch6 missing adaptiveFormats".to_string())?;
-
-            // Audio with a direct `url` (no signatureCipher): itag 251 (Opus ~20 kHz), then 140 (M4A AAC), then by bitrate.
-            // With `prefer_aac` the first two change places.
-            let (first, second) = if prefer_aac { (140, 251) } else { (251, 140) };
-            let rank = |f: &Value| {
-                let tier = match f["itag"].as_u64() {
-                    Some(itag) if itag == first => 2,
-                    Some(itag) if itag == second => 1,
-                    _ => 0,
-                };
-                (tier, f["bitrate"].as_u64().unwrap_or(0))
-            };
-            let best = formats
-                .iter()
-                .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")))
-                .filter(|f| f["url"].as_str().is_some_and(|u| !u.is_empty()))
-                .rev() // of equal ones the first wins
-                .max_by_key(|f| rank(f))
-                .ok_or_else(|| "Arch6 no direct audio stream".to_string())?;
-
-            let url = best["url"].as_str().unwrap_or("").to_string();
-            let itag = best["itag"].as_u64().unwrap_or(0);
-            let content_length = best["contentLength"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .or_else(|| best["contentLength"].as_u64())
-                .unwrap_or(0);
-
-            return Ok(Arch6Stream {
-                url,
-                content_length,
-                itag,
-                visitor,
-                user_agent: config.text("userAgent").to_string(),
-            });
+            return Ok((json, visitor, config.text("userAgent").to_string()));
         }
         Err(if last_err.is_empty() {
             "Arch6 failed after retries".into()
@@ -307,6 +335,134 @@ impl Arch6Client {
             last_err
         })
     }
+}
+
+/// Audio formats with a direct address.
+fn direct_audio(player: &Value) -> Result<Vec<&Value>, String> {
+    let formats = player["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .ok_or_else(|| "Arch6 missing adaptiveFormats".to_string())?;
+    Ok(formats
+        .iter()
+        .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")))
+        .filter(|f| f["url"].as_str().is_some_and(|u| !u.is_empty()))
+        .collect())
+}
+
+/// The video of a link that yt-dlp would open as one track. A link with a `list` is a playlist, also when it names a video.
+fn single_video_id(page_url: &str) -> Option<String> {
+    let link = url::Url::parse(page_url.trim()).ok()?;
+    let host = link.host_str()?;
+    let is_short_link = host == "youtu.be";
+    let is_page = (host == "youtube.com" || host.ends_with(".youtube.com"))
+        && (link.path() == "/watch" || link.path().starts_with("/shorts/"));
+    if !(is_short_link || is_page) || link.query_pairs().any(|(key, _)| key == "list") {
+        return None;
+    }
+    extract_youtube_video_id(page_url).filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
+/// Puts the two answers together in the form of yt-dlp's JSON.
+fn describe(video_id: &str, player: &Value, page: &Value) -> Result<Value, String> {
+    let details = &player["videoDetails"];
+    let text = |key: &str| details[key].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or(format!("Arch6 no {key}"));
+    let number = |key: &str| details[key].as_str().and_then(|s| s.parse::<u64>().ok());
+
+    if text("videoId")? != video_id {
+        return Err("Arch6 answered with another video".into());
+    }
+    if ["isLiveContent", "isLive", "isUpcoming", "isPrivate"].iter().any(|key| details[key].as_bool() == Some(true)) {
+        return Err("Arch6 leaves live and private videos to yt-dlp".into());
+    }
+    let (title, author) = (text("title")?, text("author")?);
+    if author.to_lowercase().ends_with("vevo") {
+        // The page shows such a channel under the name of the artist, and only yt-dlp reads the page
+        return Err("Arch6 does not know the name of this channel".into());
+    }
+    let seconds = number("lengthSeconds").filter(|s| *s > 0).ok_or("Arch6 no lengthSeconds")?;
+    let year = page["uploadDate"].as_str().and_then(utc_year).ok_or("Arch6 no uploadDate")?;
+    let cover = page["thumbnail"]["thumbnails"]
+        .as_array()
+        .and_then(|all| all.iter().max_by_key(|t| t["width"].as_u64()))
+        .and_then(|t| t["url"].as_str())
+        .filter(|u| u.starts_with("https://"))
+        .ok_or("Arch6 no cover")?;
+    let formats: Vec<Value> = direct_audio(player)?
+        .into_iter()
+        .map(|f| {
+            let codec = f["mimeType"].as_str().and_then(|m| m.split("codecs=\"").nth(1)).map(|c| c.trim_end_matches('"'));
+            let bitrate = f["averageBitrate"].as_f64().or_else(|| f["bitrate"].as_f64()).unwrap_or(0.0);
+            json!({ "acodec": codec.unwrap_or("unknown"), "vcodec": "none", "abr": bitrate / 1000.0 })
+        })
+        .collect();
+    if formats.is_empty() {
+        return Err("Arch6 no direct audio stream".into());
+    }
+
+    let mut video = json!({
+        "id": video_id,
+        "extractor_key": "Youtube",
+        "title": title,
+        "uploader": author,
+        "duration": seconds,
+        "view_count": number("viewCount"),
+        "upload_date": format!("{year:04}"),
+        "webpage_url": format!("{YOUTUBE}/watch?v={video_id}"),
+        "thumbnail": cover,
+        "formats": formats,
+    });
+    if let Some(song) = details["shortDescription"].as_str().and_then(song_in_description) {
+        video.as_object_mut().unwrap().extend(song);
+    }
+    Ok(video)
+}
+
+/// Tags in the description that YouTube writes for the songs of a label. The same pattern as in yt-dlp.
+fn song_in_description(text: &str) -> Option<serde_json::Map<String, Value>> {
+    static SONG: OnceLock<regex::Regex> = OnceLock::new();
+    if !text.trim().ends_with("\nAuto-generated by YouTube.") {
+        return None;
+    }
+    let song = SONG.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?s)(?:\n|^)(?P<track>[^\n·]+) · (?P<artist>[^\n]+)\n+",
+            r"(?P<album>[^\n]+)\n+",
+            r"(?:℗\s*(?P<year>[0-9]{4}))?",
+            r"(?:.+?\nReleased on\s*:\s*(?P<released>[0-9]{4})-[0-9]{2}-[0-9]{2})?",
+            r"(?:.+?\nArtist\s*:\s*(?P<clean_artist>[^\n]+)\n)?",
+            r".+\nAuto-generated by YouTube\.\s*$",
+        ))
+        .unwrap()
+    });
+    let found = song.captures(text)?;
+    let part = |name: &str| found.name(name).map(|m| m.as_str().trim());
+    let artist = match part("clean_artist") {
+        Some(artist) => artist.to_string(),
+        None => part("artist")?.split(" · ").map(str::trim).collect::<Vec<_>>().join(", "),
+    };
+    let year = part("year").or(part("released")).and_then(|y| y.parse::<u32>().ok());
+    let tags = json!({ "track": part("track"), "artist": artist, "album": part("album"), "release_year": year });
+    let Value::Object(tags) = tags else { unreachable!() };
+    Some(tags)
+}
+
+/// The year in UTC of a time like `2026-12-31T20:03:25-07:00`.
+fn utc_year(time: &str) -> Option<u32> {
+    static TIME: OnceLock<regex::Regex> = OnceLock::new();
+    let time = TIME
+        .get_or_init(|| {
+            regex::Regex::new(r"^([0-9]{4})-([0-9]{2}-[0-9]{2})T([0-9]{2}):([0-9]{2})(?::[0-9.]+)?(?:Z|([+-])([0-9]{2}):?([0-9]{2}))$").unwrap()
+        })
+        .captures(time)?;
+    let number = |i: usize| time.get(i).and_then(|m| m.as_str().parse::<i32>().ok()).unwrap_or(0);
+    let ahead = (number(6) * 60 + number(7)) * if time.get(5).is_some_and(|m| m.as_str() == "-") { -1 } else { 1 };
+    let minutes = number(3) * 60 + number(4) - ahead;
+    let year = match &time[2] {
+        "12-31" if minutes >= 24 * 60 => number(1) + 1,
+        "01-01" if minutes < 0 => number(1) - 1,
+        _ => number(1),
+    };
+    u32::try_from(year).ok()
 }
 
 /// A track waits this long at most for a break to end; with a longer one it goes on to the next method.
@@ -805,6 +961,146 @@ mod tests {
         let (client, http) = (Arch6Client::with_base_url(&yt.base), Client::new());
         for (prefer_aac, itag) in [(true, 140), (false, 251)] {
             assert_eq!(client.extract_visionos(&http, VIDEO, prefer_aac).await.unwrap().itag, itag, "{prefer_aac}");
+        }
+    }
+
+    const LABEL_TEXT: &str = "Provided to YouTube by Columbia\n\nGet Lucky (feat. X) · Daft Punk · Nile Rodgers\n\nRandom Access Memories\n\n℗ 2013 Daft Life\n\nReleased on: 2014-05-20\n\nProducer: Someone\n\nAuto-generated by YouTube.";
+
+    fn full_answers() -> (Value, Value) {
+        let player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "1ai06SJMNA8", "title": "Get Lucky (feat. X)", "lengthSeconds": "370", "viewCount": "1200",
+                "author": "Daft Punk - Topic", "shortDescription": LABEL_TEXT, "isPrivate": false, "isLiveContent": false,
+            },
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 137000, "averageBitrate": 129512, "url": "https://x" },
+                { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 146460, "averageBitrate": 134492, "url": "https://x" },
+            ] },
+        });
+        let page = json!({ "microformat": { "playerMicroformatRenderer": {
+            "uploadDate": "2014-12-31T19:18:11-08:00",
+            "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/1ai06SJMNA8/maxresdefault.jpg", "width": 1280 }] },
+        } } });
+        (player, page)
+    }
+
+    /// Both questions go to one path and arrive in any order, so one answer has everything.
+    fn whole_answer() -> Value {
+        let (mut player, mut page) = full_answers();
+        player["microformat"] = page["microformat"].take();
+        player
+    }
+
+    #[tokio::test]
+    async fn test_a_video_is_described_like_by_ytdlp() {
+        let body = whole_answer().to_string();
+        let yt = FakeYouTube::start(move |path, n, _| if path == PLAYER { answer("200 OK", "", body.clone()) } else { session(n) }).await;
+        let (client, http) = (Arch6Client::with_base_url(&yt.base), Client::new());
+        assert_eq!(
+            client.describe_video(&http, VIDEO).await.unwrap(),
+            json!({
+                "id": "1ai06SJMNA8", "extractor_key": "Youtube", "title": "Get Lucky (feat. X)", "uploader": "Daft Punk - Topic",
+                "duration": 370, "view_count": 1200, "upload_date": "2015", "webpage_url": "https://www.youtube.com/watch?v=1ai06SJMNA8",
+                "thumbnail": "https://i.ytimg.com/vi/1ai06SJMNA8/maxresdefault.jpg",
+                "formats": [
+                    { "acodec": "mp4a.40.2", "vcodec": "none", "abr": 129.512 },
+                    { "acodec": "opus", "vcodec": "none", "abr": 134.492 },
+                ],
+                "track": "Get Lucky (feat. X)", "artist": "Daft Punk, Nile Rodgers", "album": "Random Access Memories", "release_year": 2013,
+            })
+        );
+        // A playlist is not even asked for
+        assert!(client.describe_video(&http, &format!("{VIDEO}&list=RD1ai06SJMNA8")).await.is_err());
+        assert_eq!(yt.requests(PLAYER).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_a_break_or_a_refusal_is_not_waited_for() {
+        let refused = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm your age" } }).to_string();
+        for (status, body) in [("429 Too Many Requests", String::new()), ("200 OK", refused)] {
+            let yt = FakeYouTube::start(move |path, n, _| if path == PLAYER { answer(status, "", body.clone()) } else { session(n) }).await;
+            let (client, http, started) = (Arch6Client::with_base_url(&yt.base), Client::new(), Instant::now());
+            assert!(client.describe_video(&http, VIDEO).await.is_err());
+            assert!(client.describe_video(&http, VIDEO).await.is_err());
+            assert!(started.elapsed().as_millis() < 1500, "{status}: {:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn test_ytdlp_is_asked_when_anything_is_unclear() {
+        let (player, page) = full_answers();
+        let page = &page["microformat"]["playerMicroformatRenderer"];
+        assert!(describe("1ai06SJMNA8", &player, page).is_ok());
+        assert!(describe("another_id1", &player, page).is_err());
+        for (key, value) in [
+            ("title", json!("")),
+            ("title", json!(null)),
+            ("lengthSeconds", json!("0")),
+            ("lengthSeconds", json!(null)),
+            ("author", json!("DaftPunkVEVO")),
+            ("isLiveContent", json!(true)),
+            ("isPrivate", json!(true)),
+        ] {
+            let mut player = player.clone();
+            player["videoDetails"][key] = value.clone();
+            assert!(describe("1ai06SJMNA8", &player, page).is_err(), "{key}: {value}");
+        }
+        let mut locked = player.clone();
+        for format in locked["streamingData"]["adaptiveFormats"].as_array_mut().unwrap() {
+            format["url"].take();
+        }
+        assert!(describe("1ai06SJMNA8", &locked, page).is_err());
+        for key in ["uploadDate", "thumbnail"] {
+            let mut page = page.clone();
+            page[key].take();
+            assert!(describe("1ai06SJMNA8", &player, &page).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn test_only_links_to_one_video_are_described() {
+        for link in [
+            "https://www.youtube.com/watch?v=1ai06SJMNA8&t=10s",
+            "https://music.youtube.com/watch?v=1ai06SJMNA8&feature=share",
+            "https://youtu.be/1ai06SJMNA8?si=abc",
+            "https://www.youtube.com/shorts/1ai06SJMNA8",
+        ] {
+            assert_eq!(single_video_id(link).as_deref(), Some("1ai06SJMNA8"), "{link}");
+        }
+        for link in [
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch?v=1ai06SJMNA8&list=PL123",
+            "https://youtu.be/1ai06SJMNA8?list=PL123",
+            "https://www.youtube.com/@artist/videos",
+            "https://example.com/youtube.com/watch?v=1ai06SJMNA8",
+            "youtube.com/watch?v=1ai06SJMNA8",
+        ] {
+            assert_eq!(single_video_id(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn test_song_tags_in_a_description() {
+        let artist = |text: &str| song_in_description(text).map(|tags| tags["artist"].clone());
+        assert_eq!(artist(LABEL_TEXT), Some(json!("Daft Punk, Nile Rodgers")));
+        assert_eq!(artist(&LABEL_TEXT.replace("Producer: Someone", "Artist: half·alive\nProducer: Someone")), Some(json!("half·alive")));
+        assert_eq!(artist("My song · me\n\nAlbum\n\nhello"), None);
+        let undated = song_in_description(&LABEL_TEXT.replace("℗ 2013 Daft Life", "℗ Daft Life")).unwrap();
+        assert_eq!(undated["release_year"], json!(2014));
+    }
+
+    #[test]
+    fn test_year_in_utc() {
+        for (time, year) in [
+            ("2014-11-07T19:18:11-08:00", Some(2014)),
+            ("2014-12-31T16:00:00-08:00", Some(2015)),
+            ("2014-12-31T15:59:59-08:00", Some(2014)),
+            ("2015-01-01T00:30:00+01:00", Some(2014)),
+            ("2015-01-01T00:30:00Z", Some(2015)),
+            ("2015-01-01", None),
+        ] {
+            assert_eq!(utc_year(time), year, "{time}");
         }
     }
 

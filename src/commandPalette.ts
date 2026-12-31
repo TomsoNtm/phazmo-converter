@@ -1,31 +1,31 @@
 /** Command palette (Ctrl+K): a filtered list of commands and Library tracks. */
 import { $ } from "./dom";
-import { matchLabels, searchWords, type MatchRange } from "./textMatch";
-
-export interface PaletteCommand {
-  /** Heading the command stands under */
-  group: string;
-  label: string;
-  sub?: string;
-  kbd?: string;
-  run: () => void;
-}
+import { arrangePalette, type PaletteCommand, type PaletteRow } from "./paletteGroups";
+import { searchWords, type MatchRange } from "./textMatch";
 
 const modal = $<HTMLDivElement>("cmd-modal");
 const input = $<HTMLInputElement>("cmd-input");
 const list = $<HTMLDivElement>("cmd-list");
 let commandsFor: (words: string[]) => PaletteCommand[];
+let searchOnline: (text: string) => void;
 let items: HTMLButtonElement[] = [];
 let active = 0;
 
 export const isCommandPaletteOpen = () => !modal.classList.contains("hidden");
-export const closeCommandPalette = () => modal.classList.add("hidden");
+export function closeCommandPalette() {
+  modal.classList.add("hidden");
+  // A hidden field with the focus would still take the keys
+  if (modal.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+}
 
 function setActive(index: number, scroll = true) {
   if (items.length === 0) return;
   active = (index + items.length) % items.length;
   items.forEach((b, i) => b.classList.toggle("active", i === active));
-  if (scroll) items[active].scrollIntoView({ block: "nearest" });
+  if (!scroll) return;
+  // The heading of the first group stands over the first command
+  if (active === 0) list.scrollTop = 0;
+  else items[active].scrollIntoView({ block: "nearest" });
 }
 
 /** Text with the matched parts in <mark>. */
@@ -43,7 +43,7 @@ function highlighted(className: string, text: string, ranges: MatchRange[]): HTM
   return el;
 }
 
-function createItem(command: PaletteCommand, [inLabel, inSub]: MatchRange[][], index: number): HTMLButtonElement {
+function createItem({ command, inLabel, inSub }: PaletteRow, index: number): HTMLButtonElement {
   const b = document.createElement("button");
   b.type = "button";
   b.className = "cmd-item";
@@ -52,42 +52,42 @@ function createItem(command: PaletteCommand, [inLabel, inSub]: MatchRange[][], i
   side.className = "cmd-item-sub";
   if (command.sub) side.append(highlighted("", command.sub, inSub));
   if (command.kbd) {
-    const kbd = document.createElement("kbd");
-    kbd.className = "cmd-kbd";
-    kbd.textContent = command.kbd;
-    side.append(" ", kbd);
+    side.append(...command.kbd.split(" ").map((key) => {
+      const kbd = document.createElement("kbd");
+      kbd.className = "cmd-kbd";
+      kbd.textContent = key;
+      return kbd;
+    }));
   }
   b.append(side);
-  b.addEventListener("mousemove", () => { if (active !== index) setActive(index, false); });
+  // The browser repeats the last move when the arrows scroll the list under a resting mouse
+  b.addEventListener("mousemove", (e) => { if (active !== index && (e.movementX !== 0 || e.movementY !== 0)) setActive(index, false); });
+  b.addEventListener("focus", () => setActive(index, false)); // with Tab
   b.addEventListener("click", () => { closeCommandPalette(); command.run(); });
   return b;
 }
 
 function render() {
   const words = searchWords(input.value);
-  const groups = new Map<string, { command: PaletteCommand; ranges: MatchRange[][] }[]>();
-  for (const command of commandsFor(words)) {
-    const ranges = matchLabels([command.label, command.sub ?? "", command.group], words);
-    if (ranges) groups.set(command.group, [...(groups.get(command.group) ?? []), { command, ranges }]);
-  }
+  const { groups, offersOnline } = arrangePalette(commandsFor(words), words);
   items = [];
   const rows: HTMLElement[] = [];
-  groups.forEach((found, group) => {
+  const addItem = (row: PaletteRow) => {
+    const item = createItem(row, items.length);
+    items.push(item);
+    rows.push(item);
+    return item;
+  };
+  for (const group of groups) {
     const head = document.createElement("div");
     head.className = "cmd-group";
-    head.textContent = group;
+    head.textContent = group.name;
     rows.push(head);
-    for (const { command, ranges } of found) {
-      const item = createItem(command, ranges, items.length);
-      items.push(item);
-      rows.push(item);
-    }
-  });
-  if (items.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "lib-empty";
-    empty.textContent = `Nothing found for "${input.value.trim()}".`;
-    rows.push(empty);
+    group.rows.forEach(addItem);
+  }
+  if (offersOnline) {
+    const text = input.value.trim();
+    addItem({ command: { group: "Actions", label: `Search “${text}” online`, run: () => searchOnline(text) }, inLabel: [], inSub: [] }).classList.add("cmd-online");
   }
   list.replaceChildren(...rows);
   list.scrollTop = 0;
@@ -102,16 +102,23 @@ export function toggleCommandPalette() {
   input.focus();
 }
 
-export function bindCommandPalette(commands: (words: string[]) => PaletteCommand[]) {
+/** `onSearchOnline` gets the typed text when the Library has no such song. */
+export function bindCommandPalette(commands: (words: string[]) => PaletteCommand[], onSearchOnline: (text: string) => void) {
   commandsFor = commands;
+  searchOnline = onSearchOnline;
   $<HTMLButtonElement>("btn-cmd-open").addEventListener("click", toggleCommandPalette);
   input.addEventListener("input", render);
-  input.addEventListener("keydown", (e) => {
+  // On the whole window: Tab moves the focus from the field to a command
+  modal.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.altKey) return;
     if (e.key === "ArrowDown") setActive(active + 1);
     else if (e.key === "ArrowUp") setActive(active - 1);
-    else if (e.key === "Enter" && items[active]) items[active].click();
+    else if (e.key === "Enter" && items[active]) { if (!e.repeat) items[active].click(); }
     else return;
     e.preventDefault();
+    e.stopPropagation(); // the palette is closed by now, and the key must not mean anything under it
   });
+  // A click beside a command keeps the focus in the field
+  modal.addEventListener("mousedown", (e) => { if (e.target !== input) e.preventDefault(); });
   modal.addEventListener("click", (e) => { if (e.target === modal) closeCommandPalette(); });
 }

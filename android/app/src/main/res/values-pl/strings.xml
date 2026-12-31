@@ -15,24 +15,14 @@
     <string name="tab_settings">Ustawienia</string>
 
     <!-- Downloader Screen -->
-    <string name="url_prefix">URL</string>
-    <string name="url_placeholder">Spotify, SoundCloud, YouTube…</string>
     <string name="cd_paste">Wklej</string>
     <string name="cd_clear">Wyczyść</string>
-    <string name="export_target">FORMAT EKSPORTU</string>
-    <string name="btn_export_audio">POBIERZ AUDIO</string>
-    <string name="queue_header">KOLEJKA POBIERANIA · %1$d</string>
-    <string name="recent_header">OSTATNIO POBRANE</string>
     <string name="btn_clear">Wyczyść</string>
     <string name="btn_cancel">Anuluj</string>
     <string name="btn_resume">Wznów</string>
     <string name="btn_resume_all">Wznów wszystko</string>
-    <string name="cd_play_pause">Odtwórz lub wstrzymaj</string>
     <string name="cd_previous">Poprzedni utwór</string>
     <string name="cd_next">Następny utwór</string>
-    <string name="cd_close_player">Zamknij odtwarzacz</string>
-    <string name="empty_title">Wklej link albo Udostępnij → Phazmo</string>
-    <string name="empty_subtitle">Spotify · SoundCloud · YouTube · 1000+ stron</string>
 
     <!-- Clipboard Banner -->
     <string name="clipboard_detected">Wykryto link (%1$s) — wkleić?</string>
@@ -44,21 +34,12 @@
     <string name="source_music">Muzyka</string>
 
     <!-- Library Screen -->
-    <string name="library_empty_title">Brak pobranych utworów</string>
-    <string name="library_empty_subtitle">Pliki zapisane w %1$s pojawią się tutaj.</string>
-    <string name="library_refresh">Odśwież</string>
+    <string name="library_empty_title">Nie ma tu jeszcze muzyki</string>
     <string name="no_audio_player">Brak odtwarzacza audio na urządzeniu</string>
     <string name="chooser_listen">Odsłuchaj w…</string>
 
     <!-- Settings Screen -->
-    <string name="settings_folder_title">FOLDER ZAPISU</string>
-    <string name="settings_folder_default">Music/Phazmo (Domyślny)</string>
-    <string name="settings_folder_choose">Wybierz folder</string>
-    <string name="settings_folder_reset">Przywróć domyślny</string>
-    <string name="settings_default_format">DOMYŚLNY FORMAT</string>
-    <string name="settings_filename_title">NAZWA PLIKU</string>
     <string name="settings_filename_hint">Tagi: {artist}, {title}, {album}</string>
-    <string name="settings_engine_title">SILNIK (YT-DLP I FFMPEG)</string>
     <string name="settings_updating">Sprawdzanie aktualizacji…</string>
 
     <!-- Share BottomSheet -->
@@ -75,10 +56,10 @@
     <string name="notif_done_batch_title">Zakończono kolejkę</string>
 
     <!-- Stages -->
-    <string name="stage_queued">W kolejce…</string>
-    <string name="stage_matching">Dopasowywanie utworu…</string>
-    <string name="stage_downloading">Pobieranie strumienia…</string>
-    <string name="stage_converting">Konwersja i tagowanie…</string>
+    <string name="stage_queued">Czeka</string>
+    <string name="stage_matching">Szukam</string>
+    <string name="stage_downloading">Pobieram</string>
+    <string name="stage_converting">Zapisuję</string>
     <string name="stage_done">Gotowe</string>
     <string name="stage_cancelled">Anulowano</string>
     <string name="stage_error">Błąd</string>
@@ -86,8 +67,8 @@
     <string name="stage_waiting_network">Czekam na sieć…</string>
     <string name="stage_waiting_wifi">Czekam na Wi-Fi. Dane komórkowe włączysz w Ustawieniach.</string>
     <string name="stage_reading_list">Czytam listę utworów…</string>
-    <string name="stage_matching_item">Dopasowywanie %1$d z %2$d…</string>
-    <string name="stage_downloading_item">Pobieranie %1$d z %2$d</string>
+    <string name="stage_matching_item">Szukam %1$d z %2$d</string>
+    <string name="stage_downloading_item">Pobieram %1$d z %2$d</string>
     <string name="paused_time_limit">Wyczerpał się dzienny limit Androida na pracę w tle. Otwórz Phazmo i wybierz Wznów wszystko.</string>
     <string name="paused_no_network">Brak połączenia. Gdy wróci sieć, wybierz Wznów wszystko.</string>
     <string name="paused_no_wifi">Brak Wi-Fi. Gdy się połączysz, wybierz Wznów wszystko albo zezwól na dane komórkowe w Ustawieniach.</string>
@@ -109,14 +90,13 @@
     <!-- Retry, engine version and saving -->
     <string name="btn_retry">Ponów</string>
     <string name="btn_update_retry">Zaktualizuj silnik i ponów</string>
-    <string name="btn_search_youtube">Szukaj na YouTube</string>
     <string name="engine_version">yt-dlp %1$s</string>
     <string name="engine_version_old">YouTube często przestaje działać ze starą wersją.</string>
     <string name="engine_restore">Użyj wersji wbudowanej</string>
     <string name="ytdlp_restored">Przywrócono wbudowany yt-dlp</string>
     <string name="ytdlp_update_waiting">Silnik zostanie zmieniony po zakończeniu kolejki</string>
     <string name="stage_retrying">Strona odmówiła, ponawiam raz…</string>
-    <string name="stage_receiving">Odbieranie %1$d z %2$d</string>
+    <string name="stage_receiving">Odbieram %1$d z %2$d</string>
     <string name="saved_partly">Zapisano %1$d, błędy: %2$d</string>
     <string name="saved_skipped">Już w telefonie: %1$d</string>
     <string name="saved_nothing_new">Brak nowych plików</string>
@@ -140,7 +120,6 @@
 
     <!-- Receive from PC (Beam) -->
     <string name="beam_title">Odbierz z PC</string>
-    <string name="beam_badge">BEAM</string>
     <string name="beam_hint">Otwórz Beam w Phazmo na PC i zeskanuj kod QR. Możesz też wpisać adres.</string>
     <string name="beam_scan">Zeskanuj kod QR</string>
     <string name="beam_scan_title">Zeskanuj kod z komputera</string>
@@ -166,12 +145,6 @@
     <string name="beam_error_unreachable">Brak połączenia z PC. Zostaw Beam otwarty i użyj tej samej sieci Wi-Fi.</string>
 
     <!-- Plurals -->
-    <plurals name="library_count">
-        <item quantity="one">%1$d utwór w %2$s</item>
-        <item quantity="few">%1$d utwory w %2$s</item>
-        <item quantity="many">%1$d utworów w %2$s</item>
-        <item quantity="other">%1$d utworu w %2$s</item>
-    </plurals>
     <plurals name="engine_age">
         <item quantity="one">wersja sprzed %1$d dnia</item>
         <item quantity="few">wersja sprzed %1$d dni</item>
@@ -192,15 +165,13 @@
     </plurals>
 
     <!-- Formats -->
-    <string name="format_mp3_hint">Działa wszędzie</string>
-    <string name="format_m4a_hint">Bez konwersji</string>
-    <string name="format_flac_hint">Bezstratny</string>
-    <string name="format_opus_hint">Oryginalny strumień</string>
+    <string name="format_mp3_hint">Na starsze sprzęty, które nie znają innych plików</string>
+    <string name="format_m4a_hint">Dobra na telefon, słuchawki i auto</string>
+    <string name="format_flac_hint">Duże pliki, do archiwum</string>
+    <string name="format_opus_hint">Małe pliki, nie każdy sprzęt je odtworzy</string>
 
     <!-- Player -->
-    <string name="now_playing">TERAZ ODTWARZANE</string>
-    <string name="queue_title">KOLEJKA</string>
-    <string name="cd_queue">Kolejka utworów</string>
+    <string name="queue_title">Kolejka</string>
     <string name="cd_close_now_playing">Zwiń odtwarzacz</string>
     <string name="cd_open_now_playing">Otwórz pełny odtwarzacz</string>
     <string name="cd_shuffle">Losowa kolejność</string>
@@ -211,40 +182,32 @@
     <string name="cd_on">Włączone</string>
     <string name="cd_off">Wyłączone</string>
     <string name="cd_play">Odtwórz</string>
-    <string name="cd_pause">Wstrzymaj</string>
+    <string name="cd_pause">Pauza</string>
 
     <!-- Library actions -->
-    <string name="library_search">Szukaj tytułu lub artysty</string>
-    <string name="library_no_results">Nic nie pasuje do wyszukiwania</string>
-    <string name="cd_track_menu">Menu utworu</string>
     <string name="track_open_with">Otwórz w innej aplikacji</string>
     <string name="track_delete">Usuń</string>
-    <string name="delete_title">Usunąć ten utwór?</string>
-    <string name="delete_text">„%1$s” zniknie z telefonu na zawsze.</string>
+    <string name="delete_title">Usunąć ten utwór z telefonu?</string>
     <string name="delete_failed">Nie udało się usunąć pliku</string>
 
     <!-- Engine, Beam and version labels -->
     <string name="engine_age_today">wersja z dzisiaj</string>
-    <string name="cd_engine_status">Silnik pobierania</string>
-    <string name="beam_subtitle">Phazmo Beam · ta sama sieć Wi-Fi</string>
-    <string name="beam_address_label">ADRES Z KOMPUTERA</string>
+    <string name="beam_address_label">Adres z komputera</string>
     <string name="beam_pin_label">PIN</string>
-    <string name="app_version">PHAZMO v%1$s</string>
+    <string name="app_version">Phazmo %1$s</string>
 
     <!-- Lyrics -->
-    <string name="lyrics">Słowa</string>
-    <string name="lyrics_searching">Szukam słów…</string>
-    <string name="lyrics_none">Brak słów</string>
-    <string name="lyrics_retry">Ponów słowa</string>
-    <string name="lyrics_sync">Synchronizuj</string>
-    <string name="settings_lyrics_title">SŁOWA W ODTWARZACZU</string>
-    <string name="settings_lyrics_hint">Pokazują się, gdy ma je lrclib.net. Trafia tam wykonawca i tytuł utworu.</string>
-    <string name="settings_wifi_title">POBIERAJ TYLKO PRZEZ WI-FI</string>
+    <string name="lyrics">Tekst</string>
+    <string name="lyrics_searching">Szukam tekstu…</string>
+    <string name="lyrics_none">Brak tekstu dla tego utworu</string>
+    <string name="lyrics_sync">Wróć do utworu</string>
+    <string name="settings_lyrics_title">Teksty piosenek</string>
+    <string name="settings_lyrics_hint">Szukane w internecie. Wykonawca i tytuł trafiają do lrclib.net.</string>
+    <string name="settings_wifi_title">Pobieraj tylko przez Wi-Fi</string>
     <string name="settings_wifi_on">Bez Wi-Fi pobieranie czeka i nie zużywa danych komórkowych.</string>
     <string name="settings_wifi_off">Pobieranie korzysta też z danych komórkowych.</string>
 
     <!-- Update of the app -->
-    <string name="update_check">Sprawdź aktualizację aplikacji</string>
     <string name="update_title">Dostępna aktualizacja Phazmo v%1$s</string>
     <string name="update_no_notes">Nowa wersja Phazmo jest gotowa do pobrania z GitHuba.</string>
     <string name="update_hint">Plik APK pobierze przeglądarka. Otwórz go po pobraniu, aby zainstalować aktualizację.</string>
@@ -263,12 +226,283 @@
     <string name="stage_waiting_site">Strona każe czekać, wznowię o %1$s</string>
     <string name="paused_blocked">Strona nadal każe czekać. Wznów później albo zmień sieć. Pobrane utwory zostają.</string>
     <string name="btn_try_now">Spróbuj teraz</string>
-    <string name="btn_remove">Usuń</string>
-    <string name="download_queue_open">Otwórz kolejkę pobierania</string>
     <plurals name="song_count">
         <item quantity="one">%1$d utwór</item>
         <item quantity="few">%1$d utwory</item>
         <item quantity="many">%1$d utworów</item>
         <item quantity="other">%1$d utworu</item>
     </plurals>
+
+    <!-- Car -->
+    <string name="car_host_title">Ekran w samochodzie</string>
+    <string name="car_host_title_plain">Ekran w samochodzie</string>
+    <string name="car_host_hint">Pokazuje muzykę z tego telefonu, tekst i przyciski w Phazmo na radiu. Dźwięk dalej idzie przez Bluetooth.</string>
+    <string name="car_host_waiting">Czeka na auto</string>
+    <string name="car_host_connected">Połączono: %1$s</string>
+    <string name="car_host_failed">Inna aplikacja zajmuje port tej funkcji. Zamknij ją, a potem wyłącz i włącz ten przełącznik.</string>
+    <string name="car_host_no_network">Włącz hotspot w tym telefonie</string>
+    <string name="car_host_steps">1. Włącz hotspot i połącz z nim radio w aucie.\n2. W Phazmo na radiu wejdź w Ustawienia i dotknij „Użyj tego urządzenia jako ekranu w aucie”.\n3. Wpisz tam ten PIN. Robisz to tylko raz.</string>
+    <string name="car_host_forget">Usuń sparowane auta</string>
+    <string name="car_host_turn_off">Wyłącz</string>
+    <string name="car_display_title">Użyj tego urządzenia jako ekranu w aucie</string>
+    <string name="car_display_hint">Dla radia w aucie: pokazuje, co gra telefon. To urządzenie samo nie wydaje dźwięku.</string>
+    <string name="car_start_title">Otwieraj od razu jako ekran w aucie</string>
+    <string name="car_start_hint">Phazmo otwiera się od razu na ekranie w aucie. Włącz to tylko na radiu.</string>
+    <string name="car_phone">telefonu</string>
+    <string name="car_idle_title">Nic nie gra</string>
+    <string name="car_idle_hint">Połączono z: %1$s. Włącz utwór w Phazmo na telefonie.</string>
+    <string name="car_no_wifi_title">Brak Wi-Fi</string>
+    <string name="car_no_wifi_hint">Włącz hotspot w telefonie i połącz z nim to radio.</string>
+    <string name="car_searching_title">Szukam: %1$s…</string>
+    <string name="car_searching_hint">Sprawdź, czy hotspot i „Ekran w samochodzie” w Phazmo są włączone.</string>
+    <string name="car_new_title">Szukam telefonu…</string>
+    <string name="car_new_hint">Na telefonie otwórz Phazmo, wejdź w Ustawienia i włącz „Ekran w samochodzie”. Radio musi być połączone z hotspotem telefonu.</string>
+    <string name="car_reconnecting">Łączę ponownie…</string>
+    <string name="car_pair_title">Sparuj z: %1$s</string>
+    <string name="car_pair_hint">Wpisz PIN z telefonu: Phazmo, Ustawienia, „Ekran w samochodzie”. Robisz to tylko raz.</string>
+    <string name="car_pairing">Paruję…</string>
+    <string name="car_pin_wrong">Zły PIN. Sprawdź go na telefonie.</string>
+    <string name="car_pin_locked">Za dużo prób. Odczekaj pół minuty.</string>
+    <string name="car_pin_unreachable">Telefon nie odpowiada. Spróbuj ponownie.</string>
+    <string name="car_enter_address">Wpisz adres IP</string>
+    <string name="car_address_hint">Potrzebny tylko, gdy oba urządzenia są w innej sieci Wi-Fi, np. w domu. Adres jest na telefonie obok PIN-u. Puste pole wraca do szukania.</string>
+    <string name="car_address_wrong">To nie jest adres w sieci lokalnej</string>
+    <string name="car_address_save">Połącz</string>
+    <string name="car_scan_title">Zeskanuj kod z telefonu</string>
+    <string name="car_scan_aim">Skieruj aparat na kod „Ekran w samochodzie” w telefonie</string>
+    <string name="car_scan_wrong">To nie jest kod do parowania z autem</string>
+    <string name="car_host_update">Phazmo w aucie jest starsze. Dotknij na jego ekranie „Aktualizacja z telefonu”, internet nie jest potrzebny.</string>
+    <string name="car_update_button">Aktualizacja z telefonu (v%1$s)</string>
+    <string name="car_update_hint">Phazmo pobierze się prosto z telefonu. Potem Android zapyta o instalację.</string>
+    <string name="car_update_loading">Pobieram… %1$d%%</string>
+    <string name="car_update_opening">Otwieram instalator…</string>
+    <string name="car_update_cancel">Anuluj</string>
+    <string name="car_update_unreachable">Pobieranie przerwane. Sprawdź połączenie z telefonem i spróbuj ponownie.</string>
+    <string name="car_update_damaged">Plik dotarł uszkodzony i został usunięty. Spróbuj ponownie.</string>
+    <string name="car_update_signature">Phazmo w telefonie ma inny podpis, więc nie zastąpi tego tutaj. Zainstaluj je na radiu raz ręcznie.</string>
+    <string name="car_update_not_allowed">Zezwól Phazmo na instalowanie aplikacji w ustawieniach Androida i spróbuj ponownie.</string>
+    <string name="car_update_no_installer">To radio nie ma instalatora aplikacji</string>
+    <string name="car_incompatible_title">Potrzebna aktualizacja</string>
+    <string name="car_incompatible_phone">Phazmo na urządzeniu %1$s jest za stare dla tego radia. Zaktualizuj je w telefonie.</string>
+    <string name="car_incompatible_update">Phazmo na tym radiu jest za stare dla telefonu. Pobierz z niego nowsze, internet nie jest potrzebny.</string>
+    <string name="car_incompatible_car">Phazmo na tym radiu jest za stare dla telefonu. Zainstaluj tu wersję z telefonu.</string>
+    <string name="cd_car_update">Aktualizacja z telefonu</string>
+    <string name="car_timing_hint">Tekst wyprzedza głos? Dotknij −50. Spóźnia się? Dotknij +50.</string>
+    <string name="cd_car_timing">Opóźnienie tekstu</string>
+    <string name="cd_car_lyrics">Tekst albo sama okładka</string>
+    <string name="cd_car_dim">Przyciemnienie na noc</string>
+    <string name="cd_car_close">Zamknij ekran w aucie</string>
+    <string name="cd_car_back">Wstecz</string>
+    <string name="cd_car_delete">Usuń ostatnią cyfrę</string>
+    <string name="cd_car_code">Kod QR do sparowania auta</string>
+
+    <!-- Navigation and common buttons -->
+    <string name="tab_search">Szukaj</string>
+    <string name="btn_undo">Cofnij</string>
+    <string name="btn_done">Gotowe</string>
+    <string name="btn_save">Zapisz</string>
+    <string name="btn_create">Utwórz</string>
+    <string name="btn_download">Pobierz</string>
+    <string name="cd_back">Wstecz</string>
+    <string name="cd_favorite">Ulubiony</string>
+
+    <!-- Library -->
+    <string name="songs">Utwory</string>
+    <string name="place_all">Wszystkie utwory</string>
+    <string name="place_favorites">Ulubione</string>
+    <string name="place_history">Ostatnio słuchane</string>
+    <string name="place_playlists">Twoje playlisty</string>
+    <string name="place_albums">Albumy</string>
+    <string name="place_artists">Wykonawcy</string>
+    <string name="place_shuffle">Losowo</string>
+    <string name="place_empty">Nie ma tu utworów</string>
+    <string name="home_resume">Wróć do słuchania</string>
+    <string name="home_playlists">Twoje playlisty</string>
+    <string name="home_no_playlists">Zbierz ulubione utwory w jednym miejscu.</string>
+    <string name="home_added">Ostatnio dodane</string>
+    <string name="see_all">Wszystkie</string>
+    <string name="cd_see_all">Zobacz wszystkie: %1$s</string>
+    <string name="cd_resume_place">Odtwórz: %1$s. Ostatni utwór: %2$s</string>
+    <string name="cd_pause_place">Wstrzymaj: %1$s. Utwór: %2$s</string>
+    <string name="library_empty_text">Pobierz utwór albo odbierz muzykę z komputera.</string>
+    <string name="library_empty_action">Pobierz muzykę</string>
+    <string name="favorites_empty">Nie masz jeszcze ulubionych</string>
+    <string name="favorites_empty_text">Dotknij serca w odtwarzaczu, a utwór trafi tutaj.</string>
+    <string name="only_favorites">Tylko ulubione</string>
+    <string name="only_favorites_off">Tylko ulubione. Pokaż wszystkie</string>
+    <string name="no_favorites_here">Na tej liście nie ma ulubionych</string>
+    <string name="find_in_list">Szukaj na tej liście</string>
+    <string name="find_close">Zamknij wyszukiwanie</string>
+    <string name="find_nothing">Na tej liście nic takiego nie ma</string>
+    <string name="find_everywhere">Szukaj w całej bibliotece</string>
+    <string name="swipe_to_queue">Dodaj do kolejki</string>
+    <string name="cd_place_menu">Opcje listy</string>
+    <string name="cd_song_menu">Więcej: %1$s</string>
+    <string name="cd_now_playing">Teraz gra</string>
+    <string name="cd_sorting">Sortowanie: %1$s</string>
+    <string name="cd_move">Przesuń: %1$s</string>
+    <string name="cd_move_up">Przesuń wyżej</string>
+    <string name="cd_move_down">Przesuń niżej</string>
+    <string name="cd_take_off">Usuń z playlisty: %1$s</string>
+
+    <!-- Sorting -->
+    <string name="sort_own_album">Kolejność na albumie</string>
+    <string name="sort_own_history">Ostatnio słuchane</string>
+    <string name="sort_own_favorites">Ostatnio polubione</string>
+    <string name="sort_own_playlist">Twoja kolejność</string>
+    <string name="sort_added">Data dodania</string>
+    <string name="sort_title">Tytuł</string>
+    <string name="sort_artist">Wykonawca</string>
+    <string name="sort_album">Album</string>
+    <string name="sort_length">Długość</string>
+    <string name="sort_reversed">Odwrócone. Dotknij, aby zmienić kierunek</string>
+    <string name="sort_reverse_hint">Dotknij ponownie, aby odwrócić</string>
+
+    <!-- Playlists -->
+    <string name="playlist_new_short">Nowa</string>
+    <string name="playlist_new">Nowa playlista</string>
+    <string name="playlist_edit">Zmień kolejność</string>
+    <string name="playlist_rename">Nazwa i okładka</string>
+    <string name="playlist_delete">Usuń playlistę</string>
+    <string name="playlist_empty">Ta playlista jest pusta</string>
+    <string name="playlist_name">Nazwa playlisty</string>
+    <string name="playlist_has_it">Już na niej jest</string>
+    <string name="add_songs">Dodaj utwory</string>
+    <string name="cover_pick">Wybierz okładkę</string>
+    <string name="cover_from_songs">Użyj okładek utworów</string>
+    <string name="cover_failed">Nie udało się odczytać obrazu</string>
+
+    <!-- Menu of a song, a list and a selection -->
+    <string name="menu_play_next">Odtwórz jako następny</string>
+    <string name="menu_add_to_queue">Dodaj do kolejki</string>
+    <string name="menu_add_to_playlist">Dodaj do playlisty</string>
+    <string name="menu_remove_from_playlist">Usuń z playlisty</string>
+    <string name="menu_favorite_add">Dodaj do ulubionych</string>
+    <string name="menu_favorite_remove">Usuń z ulubionych</string>
+    <string name="menu_go_artist">Pokaż wykonawcę</string>
+    <string name="menu_go_album">Pokaż album</string>
+    <string name="menu_edit_song">Edytuj tytuł i wykonawcę</string>
+    <string name="menu_select">Zaznacz</string>
+    <string name="menu_select_songs">Zaznacz utwory</string>
+    <string name="menu_queue_all">Dodaj wszystko do kolejki</string>
+    <string name="menu_sort">Sortuj</string>
+    <string name="menu_delete">Usuń z telefonu</string>
+    <string name="track_share">Udostępnij</string>
+    <string name="share_failed">Nie udało się udostępnić pliku</string>
+    <string name="edit_title">Tytuł</string>
+    <string name="edit_artist">Wykonawca</string>
+    <string name="edit_song_hint">Zmienia tylko to, co pokazuje Phazmo. Plik zostaje bez zmian.</string>
+    <string name="selected_count">Zaznaczone: %1$d</string>
+    <string name="select_all">Zaznacz wszystko</string>
+    <string name="cd_stop_selecting">Zakończ zaznaczanie</string>
+    <string name="bar_queue">Kolejka</string>
+    <string name="bar_playlist">Playlista</string>
+    <string name="bar_take_off">Z playlisty</string>
+    <string name="bar_more">Więcej</string>
+    <string name="delete_many_title">Usunąć z telefonu: %1$s?</string>
+    <string name="delete_note">Plik zniknie z telefonu na zawsze. Aby tylko zdjąć utwór z listy, wybierz „Usuń z playlisty”.</string>
+
+    <!-- Short messages -->
+    <string name="msg_plays_next">Zagra jako następne</string>
+    <string name="msg_queued">Dodano do kolejki</string>
+    <string name="msg_added_to">Dodano do: %1$s</string>
+    <string name="msg_removed_from">Usunięto z: %1$s</string>
+    <string name="msg_playlist_created">Utworzono playlistę: %1$s</string>
+    <string name="msg_playlist_deleted">Usunięto playlistę: %1$s</string>
+    <string name="msg_deleted">Usunięto z telefonu: %1$s</string>
+    <string name="msg_queue_cleared">Wyczyszczono kolejkę</string>
+    <string name="msg_removed_from_queue">Usunięto z kolejki: %1$s</string>
+    <string name="msg_downloads_done">Pobieranie zakończone</string>
+    <string name="msg_download_cancelled">Anulowano: %1$s</string>
+    <string name="msg_downloads_cancelled">Anulowano pobieranie</string>
+
+    <!-- Search -->
+    <string name="search_hint">Tytuł, wykonawca lub album</string>
+    <string name="search_library">Szukaj w bibliotece</string>
+    <string name="search_nothing">Nie ma tego w bibliotece</string>
+    <string name="search_online_action">Szukaj w internecie</string>
+    <string name="search_online">Szukaj w internecie: %1$s</string>
+    <string name="search_empty">Możesz pisać bez polskich znaków: „zolw” znajdzie „żółw”.</string>
+    <string name="search_recent">Ostatnio szukane</string>
+
+    <!-- Downloads -->
+    <string name="download_hint">Wklej link lub wpisz tytuł</string>
+    <string name="download_empty">Spotify, SoundCloud, YouTube i ponad 1000 innych stron. Możesz też w innej aplikacji wybrać Udostępnij → Phazmo.</string>
+    <string name="beam">Odbierz z komputera</string>
+    <string name="results">Wyniki</string>
+    <string name="results_none">Nic nie znaleziono</string>
+    <string name="results_none_text">Sprawdź pisownię albo wklej link.</string>
+    <string name="result_link">Z linku</string>
+    <string name="already_here">Masz w bibliotece</string>
+    <string name="cd_download">Pobierz: %1$s</string>
+    <string name="cd_dismiss">Odrzuć</string>
+    <string name="cd_quality">Jakość pobierania: %1$s</string>
+    <string name="quality_title">Jakość pobierania</string>
+    <string name="quality_more">Więcej formatów</string>
+    <string name="cancel_all">Anuluj wszystko</string>
+    <string name="downloads_failed">Nie wszystko się pobrało</string>
+    <string name="waiting_wifi">Czekam na Wi-Fi</string>
+    <string name="download_anyway">Pobierz mimo to</string>
+    <string name="show_more">Pokaż jeszcze %1$d</string>
+    <string name="cd_cancel_download">Anuluj: %1$s</string>
+    <string name="cd_remove_download">Usuń z listy: %1$s</string>
+    <string name="btn_search_here">Wyszukaj</string>
+    <plurals name="downloads_left">
+        <item quantity="one">Pobiera się %1$d utwór</item>
+        <item quantity="few">Pobierają się %1$d utwory</item>
+        <item quantity="many">Pobiera się %1$d utworów</item>
+        <item quantity="other">Pobiera się %1$d utworu</item>
+    </plurals>
+    <plurals name="download_songs">
+        <item quantity="one">Pobierz %1$d utwór</item>
+        <item quantity="few">Pobierz %1$d utwory</item>
+        <item quantity="many">Pobierz %1$d utworów</item>
+        <item quantity="other">Pobierz %1$d utworu</item>
+    </plurals>
+
+    <!-- Formats -->
+    <string name="format_mp3_title">MP3</string>
+    <string name="format_m4a_title">Standardowa (zalecana)</string>
+    <string name="format_flac_title">FLAC</string>
+    <string name="format_opus_title">OPUS</string>
+
+    <!-- Player, queue and sleep timer -->
+    <string name="playing_from">Odtwarzane z</string>
+    <string name="cd_player_menu">Więcej opcji</string>
+    <string name="queue_save">Zapisz jako playlistę</string>
+    <string name="queue_added">Dodane przez Ciebie</string>
+    <string name="queue_next">Następne</string>
+    <string name="queue_next_from">Następne z: %1$s</string>
+    <string name="cd_remove_from_queue">Usuń z kolejki: %1$s</string>
+    <string name="lyrics_no_answer">Nie udało się wczytać tekstu</string>
+    <string name="lyrics_search_online">Szukaj w internecie</string>
+    <string name="sleep_title">Wyłącznik czasowy</string>
+    <string name="sleep_hint">Muzyka sama się zatrzyma.</string>
+    <string name="sleep_minutes">%1$d min</string>
+    <string name="sleep_end">Po tym utworze</string>
+    <string name="sleep_end_short">Po utworze</string>
+    <string name="sleep_stops_after_track">Zatrzyma się po tym utworze</string>
+    <string name="sleep_stops_in">Zatrzyma się za %1$s</string>
+    <string name="sleep_off">Nie zatrzymuj</string>
+
+    <!-- Settings -->
+    <string name="settings_files">Moje pliki</string>
+    <string name="settings_files_details">%1$s · %2$s · %3$s GB</string>
+    <string name="settings_files_missing">Folder niedostępny: %1$s</string>
+    <string name="settings_language">Język</string>
+    <string name="settings_updates">Aktualizacje</string>
+    <string name="settings_check">Sprawdź</string>
+    <string name="settings_advanced">Zaawansowane</string>
+    <string name="settings_format">Inne formaty</string>
+    <string name="settings_format_now">Teraz: %1$s</string>
+    <string name="settings_format_hint">FLAC i OPUS</string>
+    <string name="settings_filename">Nazwa pliku</string>
+    <string name="settings_engine">Silnik pobierania</string>
+    <string name="folder_question">Gdzie zapisywać nowe utwory?</string>
+    <string name="folder_phone">Pamięć telefonu</string>
+    <string name="folder_default">Music/Phazmo</string>
+    <string name="folder_other">Inny folder</string>
+    <string name="folder_other_hint">Na przykład na karcie pamięci</string>
+    <string name="cd_expanded">Rozwinięte</string>
+    <string name="cd_collapsed">Zwinięte</string>
 </resources>

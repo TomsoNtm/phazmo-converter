@@ -2,7 +2,6 @@ package com.ghostrip.downloader.ui.main
 
 import android.app.Application
 import android.content.Intent
-import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.widget.Toast
@@ -12,13 +11,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.R
+import com.ghostrip.downloader.car.CarHost
+import com.ghostrip.downloader.car.withSignal
 import com.ghostrip.downloader.data.AppPrefs
 import com.ghostrip.downloader.data.AppUpdate
-import com.ghostrip.downloader.data.DeleteResult
 import com.ghostrip.downloader.data.LibraryTrackItem
 import com.ghostrip.downloader.data.LinkPreviews
 import com.ghostrip.downloader.data.Lyrics
-import com.ghostrip.downloader.data.TrackFiles
 import com.ghostrip.downloader.data.isNewerVersion
 import com.ghostrip.downloader.data.openInBrowser
 import com.ghostrip.downloader.engine.AudioFormat
@@ -29,11 +28,16 @@ import com.ghostrip.downloader.engine.BeamFile
 import com.ghostrip.downloader.engine.BeamPinException
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.LinkPreview
+import com.ghostrip.downloader.engine.MatchCandidate
 import com.ghostrip.downloader.engine.NotBeamException
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadJobUi
 import com.ghostrip.downloader.service.DownloadService
+import com.ghostrip.downloader.service.JobStatus
+import com.ghostrip.downloader.service.paused
+import com.ghostrip.downloader.ui.UiMessages
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -43,24 +47,31 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONException
-import java.io.IOException
 
 private const val UPDATE_CHECK_EVERY_MS = 24 * 60 * 60 * 1_000L
-private const val TYPING_PAUSE_MS = 300L
+private const val TYPING_PAUSE_MS = 400L
 private const val UPDATE_CHECK_DELAY_MS = 1_800L // after the start animation
 
-enum class AppTab { DOWNLOADER, LIBRARY, SETTINGS }
+enum class AppTab { LIBRARY, SEARCH, DOWNLOADER, SETTINGS }
 
 data class ClipboardSuggestion(
     val url: String,
     val sourceKey: String,
 )
+
+/** A title or an artist; a link or an address would only be asked for as words. */
+internal fun isSearchText(text: String): Boolean =
+    text.trim().length >= 2 && UrlResolver.extractUrl(text) == null && !Regex("""^\S+\.\S+/\S*$""").matches(text.trim())
+
+/** The picture of a video on YouTube. */
+internal val MatchCandidate.coverUrl: String get() = "https://i.ytimg.com/vi/${url.substringAfter("v=").substringBefore('&')}/mqdefault.jpg"
 
 /** The "Receive from PC" dialog. */
 data class BeamUiState(
@@ -84,10 +95,9 @@ data class BeamListItem(val file: BeamFile, val isOnPhone: Boolean) {
 }
 
 data class MainUiState(
-    val activeTab: AppTab = AppTab.DOWNLOADER,
+    val activeTab: AppTab = AppTab.LIBRARY,
     val urlInput: String = "",
-    val selectedFormat: AudioFormat = AudioFormat.MP3,
-    val defaultFormat: AudioFormat = AudioFormat.MP3,
+    val format: AudioFormat = AudioFormat.M4A,
     val filenameTemplate: String = AppPrefs.DEFAULT_FILENAME_TEMPLATE,
     val customFolderLabel: String? = null,
     val showLyrics: Boolean = false,
@@ -96,6 +106,9 @@ data class MainUiState(
     /** What the link in the field points at. */
     val linkPreview: LinkPreview? = null,
     val isReadingLink: Boolean = false,
+    /** The songs for a title in the field; null while nothing was looked for. */
+    val found: List<MatchCandidate>? = null,
+    val isSearching: Boolean = false,
     val showEngineDialog: Boolean = false,
     val engineVersion: EngineVersion? = null,
     val beam: BeamUiState? = null,
@@ -107,7 +120,7 @@ data class MainUiState(
     val updatingYtDlp: Boolean = false,
     val statusBanner: String? = null,
     val jobs: List<DownloadJobUi> = emptyList(),
-    val libraryTracks: List<LibraryTrackItem> = emptyList(),
+    val isLibraryLoaded: Boolean = false,
 )
 
 class MainScreenViewModel(application: Application) : AndroidViewModel(application) {
@@ -122,8 +135,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     /** What the screen itself decides; the rest of the state comes from [DownloadCoordinator]. */
     private val localState = MutableStateFlow(
         MainUiState(
-            selectedFormat = prefs.getDefaultFormat(),
-            defaultFormat = prefs.getDefaultFormat(),
+            format = prefs.getDefaultFormat(),
             filenameTemplate = prefs.getFilenameTemplate(),
             customFolderLabel = prefs.getCustomFolderLabel(),
             showLyrics = prefs.getShowLyrics(),
@@ -143,31 +155,51 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         },
         DownloadCoordinator.statusBanner,
         DownloadCoordinator.jobs,
-        DownloadCoordinator.libraryTracks,
+        DownloadCoordinator.libraryLoaded,
         DownloadCoordinator.customFolderAvailable,
-    ) { state, banner, jobs, tracks, isFolderAvailable ->
-        state.copy(statusBanner = banner, jobs = jobs, libraryTracks = tracks, customFolderAvailable = isFolderAvailable)
+    ) { state, banner, jobs, isLoaded, isFolderAvailable ->
+        state.copy(statusBanner = banner, jobs = jobs, isLibraryLoaded = isLoaded, customFolderAvailable = isFolderAvailable)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), localState.value)
 
     init {
         DownloadCoordinator.warmUp(appContext)
         checkAppUpdateQuietly()
         viewModelScope.launch { previewLinks() }
+        viewModelScope.launch { tellWhenDone() }
     }
 
-    /** Asks for the title while the user still picks the format, so it is there when the download starts. */
+    /** Reads the title of a link, or looks for songs when the text is no link. */
     private suspend fun previewLinks() {
         var before = ""
-        localState.map { it.urlInput.trim() }.distinctUntilChanged().collectLatest { url ->
-            val wasTyped = before.isNotEmpty() && url.isNotEmpty()
-            before = url
-            val known = LinkPreviews.cached(url)
-            val canAsk = known == null && BeamClient.parseAddress(url) == null && UrlResolver.detectSupportedSourceKey(url) != null
-            localState.update { it.copy(linkPreview = known, isReadingLink = canAsk) }
-            if (!canAsk) return@collectLatest
-            if (wasTyped) delay(TYPING_PAUSE_MS)
-            val preview = LinkPreviews.load(url)
-            localState.update { it.copy(linkPreview = preview, isReadingLink = false) }
+        localState.map { it.urlInput.trim() }.distinctUntilChanged().collectLatest { text ->
+            val wasTyped = before.isNotEmpty() && text.isNotEmpty()
+            before = text
+            val isBeam = BeamClient.parseAddress(text) != null
+            val known = LinkPreviews.cached(text)
+            val canRead = known == null && !isBeam && UrlResolver.detectSupportedSourceKey(text) != null
+            val canSearch = !isBeam && isSearchText(text)
+            localState.update { it.copy(linkPreview = known, isReadingLink = canRead, isSearching = canSearch, found = if (canSearch) it.found else null) }
+            if (canRead) {
+                if (wasTyped) delay(TYPING_PAUSE_MS)
+                val preview = LinkPreviews.load(text)
+                localState.update { it.copy(linkPreview = preview, isReadingLink = false) }
+            } else if (canSearch) {
+                delay(TYPING_PAUSE_MS)
+                val songs = withContext(Dispatchers.IO) { UrlResolver.searchYouTubeMusic(text) }.distinctBy { it.url }
+                localState.update { it.copy(found = songs, isSearching = false) }
+            }
+        }
+    }
+
+    /** Finished songs leave the list of downloads, so somebody has to say where they are. */
+    private suspend fun tellWhenDone() {
+        var running = emptySet<String>()
+        DownloadCoordinator.jobs.collect { jobs ->
+            val pending = jobs.filter { it.isPending }.mapTo(mutableSetOf()) { it.id }
+            if (running.isNotEmpty() && pending.isEmpty() && jobs.any { it.id in running && it.status == JobStatus.DONE && it.savedUri != null }) {
+                UiMessages.show(appContext.getString(R.string.msg_downloads_done))
+            }
+            running = if (pending.isEmpty()) emptySet() else running + pending
         }
     }
 
@@ -244,13 +276,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         localState.update { it.copy(urlInput = value) }
     }
 
-    fun onFormatSelect(format: AudioFormat) {
-        localState.update { it.copy(selectedFormat = format) }
-    }
-
-    fun onDefaultFormatChange(format: AudioFormat) {
+    fun onFormatChange(format: AudioFormat) {
         prefs.setDefaultFormat(format)
-        localState.update { it.copy(defaultFormat = format, selectedFormat = format) }
+        localState.update { it.copy(format = format) }
     }
 
     fun onFilenameTemplateChange(template: String) {
@@ -325,61 +353,45 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
         DownloadCoordinator.clearBanner()
-        DownloadService.enqueue(appContext, raw, current.selectedFormat)
+        DownloadService.enqueue(appContext, raw, current.format)
     }
 
-    /** Plays a track; the other ones of the list it was picked from follow. */
-    internal fun play(track: LibraryTrackItem, list: List<LibraryTrackItem>) {
-        val items = list.map { PlayerItem(it.uri, it.displayName, it.mimeType, it.sizeBytes) }
-        player.play(items, list.indexOf(track).coerceAtLeast(0), ::openInOtherApp)
+    /** Downloads one of the songs that were found; the list stays for the next one. */
+    fun download(song: MatchCandidate) {
+        LinkPreviews.remember(song.url, LinkPreview(song.title, song.uploader.ifEmpty { null }, song.coverUrl))
+        DownloadService.enqueue(appContext, song.url, localState.value.format)
     }
 
-    /** Plays the file of a finished job, as a part of the library when it is there. */
-    internal fun playSaved(uri: Uri, mimeType: String?) {
-        val library = uiState.value.libraryTracks
-        val track = library.firstOrNull { it.uri == uri }
-        if (track != null) {
-            play(track, library)
-        } else {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "Audio"
-            player.play(listOf(PlayerItem(uri, name, mimeType, 0L)), 0, ::openInOtherApp)
-        }
-    }
-
-    private fun openInOtherApp(item: PlayerItem) = openInOtherApp(item.uri, item.mimeType)
-
-    internal fun openInOtherApp(uri: Uri, mimeType: String?) {
-        viewModelScope.launch {
-            if (!TrackFiles.openInOtherApp(appContext, uri, mimeType)) toast(R.string.no_audio_player)
-        }
-    }
-
-    /** [askUser] shows the question Android asks before it lets the app delete a file it did not save itself. */
-    internal fun deleteTrack(track: LibraryTrackItem, askUser: (IntentSender) -> Unit) {
-        viewModelScope.launch {
-            when (val result = TrackFiles.delete(appContext, track.uri)) {
-                DeleteResult.Deleted -> onTrackDeleted(track)
-                DeleteResult.Failed -> toast(R.string.delete_failed)
-                is DeleteResult.NeedsConsent -> askUser(result.question)
-            }
-        }
-    }
-
-    /** The user said yes. From Android 11 on the system has then deleted the file by itself. */
-    internal fun onDeleteAllowed(track: LibraryTrackItem) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) onTrackDeleted(track) else deleteTrack(track) { toast(R.string.delete_failed) }
-    }
-
-    private fun onTrackDeleted(track: LibraryTrackItem) {
-        player.forget(track.uri)
-        Lyrics.received(appContext).delete(track.uri.toString())
-        refreshLibrary()
+    /** From the Search tab: the same words, but on the internet. */
+    fun searchOnline(text: String) {
+        localState.update { it.copy(activeTab = AppTab.DOWNLOADER, urlInput = text, clipboardSuggestion = null) }
     }
 
     private fun toast(@StringRes text: Int) = Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
 
-    fun cancelJob(jobId: String) {
-        DownloadService.cancel(appContext, jobId)
+    /** Stops [jobs] and takes them off the list, with a way back. */
+    fun cancelJobs(jobs: List<DownloadJobUi>) {
+        if (jobs.isEmpty()) return
+        val (pending, resting) = jobs.partition { it.isPending }
+        pending.forEach { DownloadService.cancel(appContext, it.id) }
+        resting.forEach { DownloadCoordinator.removeJob(it.id) }
+        val text = jobs.singleOrNull()?.let { appContext.getString(R.string.msg_download_cancelled, it.name ?: it.url) }
+            ?: appContext.getString(R.string.msg_downloads_cancelled)
+        UiMessages.show(text) {
+            resting.asReversed().forEach(DownloadCoordinator::addJob)
+            viewModelScope.launch {
+                // The one that was running needs a moment to stop, and would take the new start for its own
+                val ids = pending.mapTo(mutableSetOf()) { it.id }
+                DownloadCoordinator.runningJob.first { it !in ids }
+                pending.forEach { DownloadService.retry(appContext, it, updateEngine = false) }
+            }
+        }
+    }
+
+    /** Uses mobile data until the queue is empty, whatever the setting says. */
+    fun downloadAnyway() {
+        DownloadCoordinator.setMobileAllowed(true)
+        DownloadCoordinator.jobs.value.paused().filter { it.waitsForWifi }.forEach { DownloadService.retry(appContext, it, updateEngine = false) }
     }
 
     fun retryJob(job: DownloadJobUi, updateEngine: Boolean) {
@@ -473,7 +485,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
                     ensureActive()
                     val copies = BeamClient.savedCopies(file, library)
                     if (copies.isEmpty()) continue
-                    val text = BeamClient.fetchLyrics(address, file) ?: continue
+                    val text = withSignal { BeamClient.fetchLyrics(address, file, it) } ?: continue
                     copies.forEach { Lyrics.received(appContext).save(it.uri.toString(), text) }
                 }
             } catch (_: IOException) {
@@ -501,7 +513,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         val paths = beam.choosable.map { it.file.downloadPath }.filter { it in beam.chosen }
         if (paths.isEmpty()) return
         closeBeam()
-        DownloadService.enqueue(appContext, address.url, localState.value.selectedFormat, paths)
+        DownloadService.enqueue(appContext, address.url, localState.value.format, paths)
     }
 
     private fun cancelBeamCheck() {
@@ -510,9 +522,10 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
-        // Music that plays goes on without the screen; the notification controls it
-        if (!player.isPlaying) player.stop()
         cancelBeamCheck()
+        // Music that plays goes on without the screen; the notification controls it
+        // A car that is connected can start it again
+        if (!player.isPlaying && CarHost.state.value.cars.isEmpty()) player.stop()
     }
 
     private fun beamAddress(beam: BeamUiState): BeamAddress? {
@@ -524,17 +537,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
         localState.update { state -> state.copy(beam = state.beam?.let(transform)) }
     }
 
-    fun removeJob(jobId: String) {
-        DownloadCoordinator.removeJob(jobId)
-    }
-
     /** Asks the site again now instead of at the time on the card. */
     fun skipWait(jobId: String) {
         DownloadCoordinator.skipWait(jobId)
-    }
-
-    fun clearFinishedJobs() {
-        DownloadCoordinator.clearFinishedJobs()
     }
 
     fun refreshLibrary() {

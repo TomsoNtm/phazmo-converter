@@ -22,7 +22,7 @@ export function isSupportedStreamingUrl(text: string): boolean {
   ].some((d) => s.includes(d));
 }
 
-export function extractUrlsFromText(raw: string): string[] {
+function extractUrlsFromText(raw: string): string[] {
   const tokens = raw.split(/[\s\r\n]+/).map((s) => s.trim()).filter(Boolean);
   const seen = new Set<string>();
   const out: string[] = [];
@@ -46,6 +46,24 @@ export function toLink(text: string): string | null {
   // "mr.kitty" alone is a name, not an address
   const link = `https://${s}`;
   return /^www\.|\//i.test(s) || isSupportedStreamingUrl(`${link}/`) ? link : null;
+}
+
+/** Clean address of one YouTube video or SoundCloud track; null for anything else, also for playlists and channels. */
+export function toSourceUrl(text: string): string | null {
+  const s = text.trim();
+  if (!/^https?:\/\/\S+$/i.test(s) || !URL.canParse(s)) return null;
+  const url = new URL(s);
+  if (url.username || url.password || url.port) return null;
+  const host = url.hostname.replace(/^(?:www|m)\./, "");
+  const path = url.pathname.split("/").filter(Boolean);
+  if (["youtube.com", "music.youtube.com", "youtu.be"].includes(host)) {
+    const id = host === "youtu.be" ? path[0] : /^(?:shorts|live|embed)$/.test(path[0] ?? "") ? path[1] : url.searchParams.get("v");
+    return id && /^[\w-]{11}$/.test(id) ? `https://www.youtube.com/watch?v=${id}` : null;
+  }
+  if (["on.soundcloud.com", "snd.sc"].includes(host)) return path.length > 0 ? `https://${host}/${path.join("/")}` : null;
+  if (host !== "soundcloud.com" || path.length < 2 || path[1] === "sets") return null;
+  const secret = url.searchParams.get("secret_token"); // a private track opens only with it
+  return `https://soundcloud.com/${path.join("/")}${secret ? `?secret_token=${encodeURIComponent(secret)}` : ""}`;
 }
 
 /** Every link in a pasted text. */
@@ -110,7 +128,7 @@ export function formatBytes(bytes: number): string {
 
 /** Status line of the update window. */
 export function updateStatusText({ stage, downloaded, total }: UpdateProgress): string {
-  if (stage === "verifying") return "Verifying SHA-256…";
+  if (stage === "verifying") return "Verifying update…";
   if (stage === "installing") return "Installing & restarting…";
   const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
   if (total <= 0) return `Downloading… ${mb(downloaded)} MB`;
@@ -147,3 +165,6 @@ const CLEAN_TITLE_RE = /\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audi
 export function cleanMusicTitleClient(raw: string): string {
   return raw.replace(CLEAN_TITLE_RE, "").replace(/\s{2,}/g, " ").trim().replace(/[-|·]+$/, "").trim();
 }
+
+/** One spelling for a folder of the disk, to compare paths. */
+export const dirKey = (dir: string) => dir.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();

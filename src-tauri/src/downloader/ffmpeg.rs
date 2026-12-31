@@ -1,3 +1,4 @@
+use crate::child_job;
 use crate::models::{AudioFormat, AudioQuality, FfmpegDownloadEvent, FfmpegStatus, StreamCodec};
 use crate::temp_files::TempFile;
 use crate::universal::checksum;
@@ -34,7 +35,7 @@ pub async fn decode_mono(ffmpeg_path: &str, path: &Path, start: Option<f64>, sec
     }
     cmd.args(["-t", &format!("{seconds:.3}"), "-i"]).arg(path);
     cmd.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"]);
-    let out = cmd.output().await?;
+    let out = child_job::output(&mut cmd).await?;
     if !out.status.success() {
         return Ok(Vec::new());
     }
@@ -137,7 +138,7 @@ async fn probe_version(path: &Path) -> Option<String> {
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.kill_on_drop(true);
 
-    let out = cmd.output().await.ok()?;
+    let out = child_job::output(&mut cmd).await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -316,21 +317,15 @@ pub fn build_audio_filters(
     if normalize_audio {
         filters.push("loudnorm=I=-14:TP=-1.5:LRA=11:dual_mono=true".to_string());
     }
-    if let Some(fi) = fade_in_sec {
-        if fi > 0.05 {
-            let d = if has_known_end {
-                fi.min(clip_len * 0.5)
-            } else {
-                fi
-            };
-            filters.push(format!("afade=t=in:st=0:d={:.3}", d));
-        }
+    // Together they fit in the clip, and the fade in comes first (`fadeLengths` in trim.ts)
+    let fade = |sec: Option<f64>, longest: f64| sec.filter(|s| !s.is_nan()).map(|s| s.min(longest)).filter(|d| *d > 0.05);
+    let fade_in = fade(fade_in_sec, if has_known_end { clip_len } else { f64::MAX });
+    if let Some(d) = fade_in {
+        filters.push(format!("afade=t=in:st=0:d={d:.3}"));
     }
-    if let Some(fo) = fade_out_sec {
-        if fo > 0.05 && has_known_end {
-            let d = fo.min(clip_len * 0.5);
-            let st = (clip_len - d).max(0.0);
-            filters.push(format!("afade=t=out:st={:.3}:d={:.3}", st, d));
+    if has_known_end {
+        if let Some(d) = fade(fade_out_sec, clip_len - fade_in.unwrap_or(0.0)) {
+            filters.push(format!("afade=t=out:st={:.3}:d={d:.3}", clip_len - d));
         }
     }
 
@@ -515,7 +510,7 @@ pub async fn process_audio(
 
     cmd.arg(output_path);
 
-    let out = cmd.output().await?;
+    let out = child_job::output(&mut cmd).await?;
     let log = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         let errors = error_text(&log);
@@ -535,9 +530,15 @@ pub async fn process_audio(
         }
     }
     if *target_format == AudioFormat::Wav {
-        plain_wav_header(output_path)?;
+        mark_as_plain_wav(output_path).await?;
     }
     Ok(())
+}
+
+/// `plain_wav_header` away from the async threads.
+pub async fn mark_as_plain_wav(path: &Path) -> std::io::Result<bool> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || plain_wav_header(&path)).await?
 }
 
 /// FFmpeg marks 24-bit WAV as WAVE_FORMAT_EXTENSIBLE, which some DJ players refuse. For mono and
@@ -786,7 +787,18 @@ mod tests {
         assert_eq!(effective_trim(Some(0.01), None), (Some(0.01), None), "one 10 ms nudge counts");
         assert_eq!(effective_trim(Some(0.0), Some(0.0)), (None, None));
         let f = build_audio_filters(Some(1.0), Some(1.2), 60.0, None, Some(1.0), false).unwrap();
-        assert_eq!(f, "afade=t=out:st=0.100:d=0.100", "the fade stays inside a short clip");
+        assert_eq!(f, "afade=t=out:st=0.000:d=0.200", "the fade stays inside a short clip");
+    }
+
+    #[test]
+    fn test_fades_share_the_whole_clip() {
+        let fades = |fade_in, fade_out| build_audio_filters(Some(10.0), Some(20.0), 60.0, fade_in, fade_out, false);
+        assert_eq!(fades(None, Some(9.0)).unwrap(), "afade=t=out:st=1.000:d=9.000", "longer than half of the clip");
+        assert_eq!(fades(Some(99.0), None).unwrap(), "afade=t=in:st=0:d=10.000");
+        assert_eq!(fades(Some(7.0), Some(8.0)).unwrap(), "afade=t=in:st=0:d=7.000,afade=t=out:st=7.000:d=3.000");
+        assert_eq!(fades(Some(10.0), Some(5.0)).unwrap(), "afade=t=in:st=0:d=10.000", "no room is left for the fade out");
+        assert_eq!(fades(Some(f64::NAN), Some(-1.0)), None);
+        assert_eq!(fades(Some(-3.0), Some(4.0)).unwrap(), "afade=t=out:st=6.000:d=4.000");
     }
 
     #[test]

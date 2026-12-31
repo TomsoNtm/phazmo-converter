@@ -1,4 +1,4 @@
-/** Order of tracks for a DJ set by tempo and key ("Auto-Flow"). No DOM here. */
+/** Order of tracks for a DJ set by tempo and key ("Set Architect"). No DOM here. */
 import { parseCamelotLabel } from "./camelot.ts";
 import { matchTempo } from "./tempo.ts";
 

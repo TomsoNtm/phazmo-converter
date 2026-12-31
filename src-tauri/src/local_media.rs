@@ -12,7 +12,7 @@
 
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
 pub const SCHEME: &str = "phazmo-media";
@@ -21,6 +21,7 @@ const PLAYABLE_AUDIO_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav
 /// Tauri buffers every response in memory, so even `bytes=0-` gets at most this much;
 /// the media element then asks for the next part.
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
+pub(crate) const KEEP_FOREVER: &str = "public, max-age=31536000, immutable";
 const APP_ORIGIN: &str = "http://tauri.localhost";
 const DEV_ORIGIN: &str = "http://localhost:1420";
 
@@ -28,8 +29,27 @@ pub fn is_playable_ext(ext: &str) -> bool {
     PLAYABLE_AUDIO_EXTS.contains(&ext)
 }
 
+/// Only plain paths on a drive of this PC. Call it before the first access to the disk: Windows logs in to the
+/// server of a network path (`\\server\share`) as soon as anybody asks about it, which gives away the NTLM hash.
+pub fn check_local_path(path: &Path) -> Result<(), String> {
+    const REFUSED: &str = "Files from network addresses and paths with \"..\" are not supported.";
+    let mut on_drive = false;
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return Err(REFUSED.into()),
+            Component::Prefix(prefix) if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => return Err(REFUSED.into()),
+            Component::Prefix(_) => on_drive = true,
+            _ => {}
+        }
+    }
+    // Without a drive Windows also takes `\\server` alone and `\??\UNC\...`
+    let is_rooted_elsewhere = !on_drive && (cfg!(windows) && path.has_root() || path.to_string_lossy().starts_with(r"\"));
+    if is_rooted_elsewhere { Err(REFUSED.into()) } else { Ok(()) }
+}
+
 /// Shared by the streaming scheme and `read_local_audio`.
 pub fn validate_playable(path: &Path, meta: &Metadata) -> Result<(), String> {
+    check_local_path(path)?;
     if !meta.is_file() {
         return Err("The selected path is not a file.".into());
     }
@@ -138,7 +158,7 @@ fn file_version(meta: &Metadata) -> String {
 
 /// The origin to send back in `Access-Control-Allow-Origin`, or `None` for a foreign origin.
 /// Without an Origin header the app's own origin is announced: the browser still blocks others.
-fn allowed_origin(origin: Option<&str>, is_dev: bool) -> Option<&'static str> {
+pub(crate) fn allowed_origin(origin: Option<&str>, is_dev: bool) -> Option<&'static str> {
     match origin {
         None => Some(if is_dev { DEV_ORIGIN } else { APP_ORIGIN }),
         Some(APP_ORIGIN) => Some(APP_ORIGIN),
@@ -173,6 +193,9 @@ pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
     }
     let path = PathBuf::from(decode_component(uri.path().trim_start_matches('/')));
     let is_preview = is_preview_cache(&path);
+    if !is_preview && check_local_path(&path).is_err() {
+        return reply(base.status(StatusCode::FORBIDDEN), Vec::new());
+    }
     // Checked before opening: File::open fails with a misleading error on directories
     let checked = std::fs::metadata(&path)
         .map_err(|_| StatusCode::NOT_FOUND)
@@ -231,15 +254,18 @@ pub fn respond(request: &Request<Vec<u8>>, is_dev: bool) -> Response<Vec<u8>> {
     reply(resp.header(header::CONTENT_LENGTH, count), body)
 }
 
-/// 404 when the song has no cover.
+/// The small cover of the song in `path=<encoded path>`; 404 when it has none. Blocking.
+pub(crate) fn thumbnail_for(query: &str) -> Result<Vec<u8>, StatusCode> {
+    let value = |wanted: &str| url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == wanted).map(|(_, value)| value);
+    let path = value("path").map(|path| PathBuf::from(path.into_owned())).unwrap_or_default();
+    check_local_path(&path).map_err(|_| StatusCode::FORBIDDEN)?;
+    let meta = std::fs::metadata(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    validate_playable(&path, &meta).map_err(|_| StatusCode::FORBIDDEN)?;
+    crate::library::cover_thumbnail(&path, value("s").as_deref() == Some("128")).ok_or(StatusCode::NOT_FOUND)
+}
+
 fn respond_thumbnail(base: tauri::http::response::Builder, query: &str, is_head: bool) -> Response<Vec<u8>> {
-    let wanted = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "path");
-    let path = wanted.map(|(_, path)| PathBuf::from(path.into_owned())).unwrap_or_default();
-    let checked = std::fs::metadata(&path)
-        .map_err(|_| StatusCode::NOT_FOUND)
-        .and_then(|meta| validate_playable(&path, &meta).map_err(|_| StatusCode::FORBIDDEN))
-        .and_then(|_| crate::library::cover_thumbnail(&path).ok_or(StatusCode::NOT_FOUND));
-    let mut resp = match checked {
+    let mut resp = match thumbnail_for(query) {
         Ok(jpeg) => {
             let resp = base.header(header::CONTENT_TYPE, "image/jpeg").header(header::CONTENT_LENGTH, jpeg.len());
             reply(resp, if is_head { Vec::new() } else { jpeg })
@@ -247,7 +273,7 @@ fn respond_thumbnail(base: tauri::http::response::Builder, query: &str, is_head:
         Err(status) => return reply(base.status(status), Vec::new()),
     };
     // Instead of the "no-store" that all other answers have
-    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("public, max-age=31536000, immutable"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static(KEEP_FOREVER));
     resp
 }
 
@@ -393,6 +419,31 @@ mod tests {
         assert_eq!(get(&text, "", &[]).status(), 403);
         assert_eq!(get(&dir.path().join("missing.mp3"), "", &[]).status(), 404);
         assert_eq!(get(Path::new(""), "", &[]).status(), 404);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn network_paths_and_parent_folders_are_refused() {
+        for path in [
+            r"\\192.0.2.1\share\x.mp3", "//192.0.2.1/share/x.mp3", r"\\?\UNC\192.0.2.1\share\x.mp3", r"\\.\UNC\192.0.2.1\share\x.mp3",
+            r"\??\UNC\192.0.2.1\share\x.mp3", r"/\192.0.2.1/share/x.mp3", r"\\192.0.2.1", r"C:\Music\..\x.mp3", "C:/Music/../x.mp3", r"..\x.mp3",
+        ] {
+            assert!(check_local_path(Path::new(path)).is_err(), "{path}");
+            assert_eq!(get(Path::new(path), "", &[]).status(), 403, "{path}");
+            let query = format!("path={}", encode_component(path));
+            assert_eq!(thumbnail_for(&query), Err(StatusCode::FORBIDDEN), "{path}");
+        }
+        for path in [r"C:\Music\a.mp3", "D:/Other folder/a..b.mp3", r"\\?\C:\Music\a.mp3", r"C:\Music\...And Justice.mp3"] {
+            assert!(check_local_path(Path::new(path)).is_ok(), "{path}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        std::fs::write(&song, b"abc").unwrap();
+        let meta = std::fs::metadata(&song).unwrap();
+        assert!(validate_playable(&song, &meta).is_ok());
+        assert!(validate_playable(&dir.path().join("x").join("..").join("a.mp3"), &meta).is_err());
+        assert_eq!(get(&song.canonicalize().unwrap(), "", &[]).status(), 200, "the long form of a local path");
     }
 
     #[test]

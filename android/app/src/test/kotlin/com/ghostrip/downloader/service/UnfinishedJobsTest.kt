@@ -59,6 +59,13 @@ class UnfinishedJobsTest {
     }
 
     @Test
+    fun oneDamagedEntryDoesNotTakeTheOthersAway() {
+        fun entry(id: String, format: String = "MP3") = """{"id":"$id","url":"u","title":"t","format":"$format","savedIds":[],"isBeam":false}"""
+        val text = "[${entry("a")},{\"id\":\"b\"},7,null,${entry("c", format = "TAPE")},${entry("d")}]"
+        assertEquals(listOf("a", "d"), UnfinishedJob.decode(text).map { it.id })
+    }
+
+    @Test
     fun knowsALinkThatIsAlreadyInTheQueue() {
         val jobs = listOf(job("a", JobStatus.RUNNING), job("b", JobStatus.DONE), job("w", JobStatus.WAITING_NETWORK))
         assertTrue(jobs.hasActive("https://youtu.be/w", AudioFormat.FLAC))
@@ -109,5 +116,26 @@ class UnfinishedJobsTest {
         assertEquals("Fleetwood Mac - The Chain", named.fullName)
         assertEquals(90, named.total)
         assertEquals(87, fresh.copy(total = 87).with(LinkPreview("x", songCount = 90)).total)
+    }
+
+    @Test
+    fun onlyWhatStillMattersIsListed() {
+        val jobs = listOf(
+            job("done", JobStatus.DONE),
+            job("partly", JobStatus.DONE).copy(needsAttention = true),
+            job("cancelled", JobStatus.CANCELLED),
+            job("error", JobStatus.ERROR),
+            job("later", JobStatus.QUEUED),
+            job("next", JobStatus.QUEUED),
+            job("running", JobStatus.RUNNING),
+        )
+        assertEquals(listOf("running", "next", "later", "error", "partly"), jobs.unsettled().map { it.id })
+    }
+
+    @Test
+    fun aPauseKnowsWhetherWifiWouldHelp() {
+        val jobs = listOf(job("a", JobStatus.QUEUED), job("b", JobStatus.DONE))
+        assertEquals(listOf(true, false), jobs.pausePending("Paused", "why", waitsForWifi = true).map { it.waitsForWifi })
+        assertEquals(listOf(false, false), jobs.pausePending("Paused", "why").map { it.waitsForWifi })
     }
 }

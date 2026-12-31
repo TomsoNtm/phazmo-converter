@@ -17,6 +17,7 @@ import android.text.format.DateFormat
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.ghostrip.downloader.AppLanguage
 import com.ghostrip.downloader.MainActivity
 import com.ghostrip.downloader.R
 import com.ghostrip.downloader.data.AppPrefs
@@ -32,6 +33,11 @@ import com.ghostrip.downloader.engine.NoSafeMatchException
 import com.ghostrip.downloader.engine.NotBeamException
 import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.engine.YtDlpErrors
+import java.io.IOException
+import java.util.Date
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,12 +60,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.IOException
-import java.util.Date
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.concurrent.thread
 
 private data class QueuedRequest(
     val jobId: String,
@@ -77,7 +77,6 @@ class DownloadService : Service() {
 
     private lateinit var notifManager: NotificationManager
     private lateinit var engine: DownloaderEngine
-    private val activeJobId = AtomicReference<String?>(null)
     private val batchLock = Any()
     private var batchTotalJobs = 0
     private var batchCompletedFiles = 0
@@ -99,6 +98,8 @@ class DownloadService : Service() {
     @Volatile
     private var stoppedByTimeLimit = false
 
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
+
     override fun onCreate() {
         super.onCreate()
         notifManager = getSystemService(NotificationManager::class.java)
@@ -116,7 +117,7 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
-                val targetId = intent.getStringExtra(EXTRA_JOB_ID) ?: activeJobId.get()
+                val targetId = intent.getStringExtra(EXTRA_JOB_ID) ?: DownloadCoordinator.runningJob.value
                 if (targetId != null) {
                     // A job that has just finished stays finished
                     DownloadCoordinator.updateActiveJob(targetId) {
@@ -148,10 +149,12 @@ class DownloadService : Service() {
                 val beamPaths = intent.getStringArrayListExtra(EXTRA_BEAM_PATHS)
                 // A second tap on Retry, or a link that is shared while it is already in the queue
                 if (retried?.isPending == true || (retried == null && DownloadCoordinator.jobs.value.hasActive(url, format, beamPaths))) {
-                    synchronized(batchLock) { lastStartId = startId }
+                    ignoreStart(startId)
                     return START_NOT_STICKY
                 }
-                if (url.isNotEmpty()) {
+                if (url.isEmpty()) {
+                    ignoreStart(startId)
+                } else {
                     val isBeam = BeamClient.parseAddress(url) != null
                     val jobId = retried?.id ?: UUID.randomUUID().toString()
                     val job = DownloadJobUi(
@@ -197,7 +200,8 @@ class DownloadService : Service() {
                             pendingCount--
                         }
                         pauseQueue(R.string.paused_not_allowed)
-                        stopSelf(startId)
+                        // Spares a start that is already on its way
+                        if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
                         return START_NOT_STICKY
                     }
                     queue.trySend(
@@ -214,17 +218,29 @@ class DownloadService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Nothing to do, but Android still wants a foreground service after every startForegroundService. */
+    private fun ignoreStart(startId: Int) {
+        val isIdle = synchronized(batchLock) {
+            lastStartId = startId
+            pendingCount == 0
+        }
+        if (!isIdle) return
+        promoteToForeground(jobId = "")
+        if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
     private fun startWorkerLoop() {
         serviceScope.launch {
             for (req in queue) {
-                activeJobId.set(req.jobId)
+                DownloadCoordinator.setRunningJob(req.jobId)
                 try {
                     // Cancelled and paused jobs are still in the channel
                     if (DownloadCoordinator.findJob(req.jobId)?.status == JobStatus.QUEUED) runJob(req)
                 } finally {
                     if (wakeLock.isHeld) wakeLock.release()
-                    activeJobId.set(null)
-                    finishOneFromBatch()
+                    DownloadCoordinator.setRunningJob(null)
+                    // On the thread of onStartCommand, so that no new job can come between the last look at the queue and the stop
+                    serviceScope.launch(Dispatchers.Main) { finishOneFromBatch() }
                 }
             }
         }
@@ -252,7 +268,7 @@ class DownloadService : Service() {
                     waitForBlock(req, error, BLOCK_PAUSES_MS[retry], progress)
                 },
             ) {
-                updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage, canSkipWait = false) }
+                updateActive(req.jobId) { it.copy(status = JobStatus.RUNNING, stage = progress.stage, canSkipWait = false, waitsForWifi = false) }
                 if (beamAddress != null) {
                     receive(req, beamAddress, progress)
                 } else {
@@ -268,7 +284,10 @@ class DownloadService : Service() {
                 if (!stoppedByTimeLimit) pauseQueue(R.string.paused_blocked)
             } else if (result.networkLost) {
                 countSaved(result.outcome, isBeam, progress.title)
-                if (!stoppedByTimeLimit) pauseQueue(if (!isBeam && isMobileForbidden()) R.string.paused_no_wifi else R.string.paused_no_network)
+                if (!stoppedByTimeLimit) {
+                    val waitsForWifi = !isBeam && isMobileForbidden()
+                    pauseQueue(if (waitsForWifi) R.string.paused_no_wifi else R.string.paused_no_network, waitsForWifi)
+                }
             } else {
                 showOutcome(req.jobId, result.outcome, isBeam, progress.title)
             }
@@ -315,7 +334,10 @@ class DownloadService : Service() {
         }
     }
 
-    private fun isMobileForbidden() = prefs.getWifiOnly() && network.isMobile()
+    private fun isMobileForbidden() = prefs.getWifiOnly() && !DownloadCoordinator.mobileAllowed.value && network.isMobile()
+
+    /** The setting, unless the user has allowed mobile data for this time. */
+    private fun wifiOnly(): Flow<Boolean> = combine(prefs.wifiOnly(), DownloadCoordinator.mobileAllowed) { wifiOnly, isAllowed -> wifiOnly && !isAllowed }
 
     /**
      * Runs [work] only while the network is allowed. When the phone leaves the Wi-Fi halfway, the download stops
@@ -327,7 +349,7 @@ class DownloadService : Service() {
         fun isInterrupted() = hasLeft.get() && !isStopped(jobId)
         return coroutineScope {
             val guard = launch {
-                combine(prefs.wifiOnly(), network.mobile()) { wifiOnly, isMobile -> wifiOnly && isMobile }.first { it }
+                combine(wifiOnly(), network.mobile()) { wifiOnly, isMobile -> wifiOnly && isMobile }.first { it }
                 hasLeft.set(true)
                 engine.cancel(jobId)
             }
@@ -348,7 +370,7 @@ class DownloadService : Service() {
         if (isBeam) {
             network.online(NetworkNeed.LAN)
         } else {
-            prefs.wifiOnly().flatMapLatest { network.online(if (it) NetworkNeed.WIFI_INTERNET else NetworkNeed.INTERNET) }
+            wifiOnly().flatMapLatest { network.online(if (it) NetworkNeed.WIFI_INTERNET else NetworkNeed.INTERNET) }
         }
 
     /**
@@ -358,8 +380,9 @@ class DownloadService : Service() {
     private suspend fun waitForNetwork(jobId: String, retry: Int, isBeam: Boolean, progress: JobProgress): NetworkWait {
         if (isStopped(jobId)) return NetworkWait.CANCELLED
         val stage = progress.stage
-        progress.stage = getString(if (!isBeam && isMobileForbidden()) R.string.stage_waiting_wifi else R.string.stage_waiting_network)
-        updateActive(jobId) { it.copy(status = JobStatus.WAITING_NETWORK, stage = progress.stage, progress = 0f) }
+        val waitsForWifi = !isBeam && isMobileForbidden()
+        progress.stage = getString(if (waitsForWifi) R.string.stage_waiting_wifi else R.string.stage_waiting_network)
+        updateActive(jobId) { it.copy(status = JobStatus.WAITING_NETWORK, stage = progress.stage, progress = 0f, waitsForWifi = waitsForWifi) }
         progress.notify(-1, force = true)
 
         // A moment first: the phone may still be changing networks, and a site may need a breath
@@ -416,8 +439,8 @@ class DownloadService : Service() {
     }
 
     /** Stops everything that is still in the queue, with a way back: Resume all in the app. */
-    private fun pauseQueue(reason: Int) {
-        DownloadCoordinator.pausePendingJobs(getString(R.string.stage_paused), getString(reason))
+    private fun pauseQueue(reason: Int, waitsForWifi: Boolean = false) {
+        DownloadCoordinator.pausePendingJobs(getString(R.string.stage_paused), getString(reason), waitsForWifi)
         postPausedNotification(this, getString(reason))
     }
 
@@ -524,6 +547,8 @@ class DownloadService : Service() {
                     savedMime = first?.mimeType,
                     savedBytes = saved.singleOrNull()?.sizeBytes ?: 0L,
                     canRetry = outcome.failedCount > 0 || outcome.notFoundCount > 0,
+                    needsAttention = outcome.failedCount > 0 || outcome.notFoundCount > 0 || outcome.listLimit != null ||
+                        outcome.error != null || saved.any { track -> track.folderUnavailable },
                 )
                 else -> it
             }
@@ -599,7 +624,7 @@ class DownloadService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         stoppedByTimeLimit = true
         pauseQueue(R.string.paused_time_limit)
-        activeJobId.get()?.let(::cancelProcess)
+        DownloadCoordinator.runningJob.value?.let(::cancelProcess)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -609,8 +634,9 @@ class DownloadService : Service() {
         thread { engine.cancel(jobId) }
     }
 
+    /** For the main thread only. */
     private fun finishOneFromBatch() {
-        val snapshot = synchronized(batchLock) {
+        val (snapshot, stopId) = synchronized(batchLock) {
             pendingCount = (pendingCount - 1).coerceAtLeast(0)
             if (pendingCount == 0) {
                 BatchSnapshot(
@@ -621,25 +647,16 @@ class DownloadService : Service() {
                     singleMime = lastSingleMime,
                     folderName = lastFolderName ?: AppPrefs.DEFAULT_FOLDER,
                     folderUnavailable = folderUnavailable,
-                )
+                ) to lastStartId
             } else {
-                null
+                return
             }
         }
-        if (snapshot != null) {
-            // After the time limit the "paused" notification says what happened
-            if (!stoppedByTimeLimit) postBatchCompletionNotification(snapshot)
-            // Re-check pendingCount under batchLock on Main so a concurrent ACTION_ENQUEUE is never killed
-            serviceScope.launch(Dispatchers.Main) {
-                val shouldStopId = synchronized(batchLock) {
-                    if (pendingCount == 0) lastStartId else -1
-                }
-                if (shouldStopId >= 0) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(shouldStopId)
-                }
-            }
-        }
+        DownloadCoordinator.setMobileAllowed(false)
+        // After the time limit the "paused" notification says what happened
+        if (!stoppedByTimeLimit) postBatchCompletionNotification(snapshot)
+        // A start that Android has not delivered yet keeps the service, and in the foreground
+        if (stopSelfResult(stopId)) stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     private data class BatchSnapshot(
@@ -721,6 +738,9 @@ class DownloadService : Service() {
             // ForegroundServiceStartNotAllowedException, which only exists from Android 12
             Log.w(TAG, "Android refused the foreground service", e)
             false
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Android refused the type of the foreground service", e)
+            false
         }
     }
 
@@ -762,6 +782,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        DownloadCoordinator.setRunningJob(null)
         serviceScope.cancel()
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()

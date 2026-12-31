@@ -9,7 +9,6 @@ import { errorReason, foldText, formatBytes, formatDuration, formatElapsedShort 
 import type {
   BgQueueItem, DownloadProgressEvent, LibraryTrack, PlaylistEntry, QueueBatch, QueueHold, SourceCandidate, SourceMatch, TrackInfo,
 } from "./types";
-import { startUsage, stopUsage } from "./usage";
 
 /** The download queue: its state, the drawer, the engine events and the copy on disk. */
 export const queue = {
@@ -25,12 +24,9 @@ export const queue = {
   activeIds: [] as string[],
   activeById: new Map<string, BgQueueItem>(),
   batchStartMs: null as number | null,
-  lastElapsed: "",
   /** Last event of every running job, and the same by track for the playlist rows. */
   jobs: new Map<string, DownloadProgressEvent>(),
   trackJobs: new Map<number, DownloadProgressEvent>(),
-  /** Shows only failed items; a reason and a batch narrow it further. */
-  filter: null as { batchId?: string; reason?: string; check?: boolean } | null,
 };
 
 /** What the queue needs from the rest of the app. */
@@ -75,7 +71,6 @@ export const queueDrawer = $<HTMLElement>("queue-drawer");
 const queueSub = $<HTMLDivElement>("queue-sub");
 const queueList = $<HTMLDivElement>("queue-list");
 const btnQueuePause = $<HTMLButtonElement>("btn-queue-pause");
-const btnQueueClear = $<HTMLButtonElement>("btn-queue-clear");
 const btnQueueClose = $<HTMLButtonElement>("btn-queue-close");
 let queueLoaded = false; // nothing is saved before the previous queue was read
 let quitting = false;
@@ -85,56 +80,74 @@ let queueBase: QueueBase | null = null;
 let lastQueueState = "";
 let queueSaveTimer: number | null = null;
 let queueSaveChain: Promise<void> = Promise.resolve();
-const btnQueueRetryFailed = $<HTMLButtonElement>("btn-queue-retry-failed");
-const btnQueueFilterFailed = $<HTMLButtonElement>("btn-queue-filter-failed");
-const btnQueueClearFailed = $<HTMLButtonElement>("btn-queue-clear-failed");
 const queueResumeBanner = $<HTMLDivElement>("queue-resume-banner");
 const queueResumeText = $<HTMLSpanElement>("queue-resume-text");
-const queueCanceledBanner = $<HTMLDivElement>("queue-canceled-banner");
-const queueCanceledText = $<HTMLSpanElement>("queue-canceled-text");
 const queueYtdlpBanner = $<HTMLDivElement>("queue-ytdlp-banner");
 const queueYtdlpText = $<HTMLSpanElement>("queue-ytdlp-text");
 const btnQueueYtdlp = $<HTMLButtonElement>("btn-queue-ytdlp");
-const queueHeadActions = $<HTMLDivElement>("queue-head-actions");
-const queueSummaries = $<HTMLDivElement>("queue-summaries");
 export const openQueueDrawer = () => {
   queueBackdrop.classList.remove("hidden");
   queueDrawer.classList.remove("hidden");
   renderQueueDrawer(true);
-  startUsage();
 };
 export const closeQueueDrawer = () => {
   queueBackdrop.classList.add("hidden");
   queueDrawer.classList.add("hidden");
-  stopUsage();
 };
 
-type QueueGroup = "running" | "waiting" | "attention" | "done";
+type QueueGroup = "attention" | "active" | "done";
 
-/** What needs the user or works now is on top; saved files are folded away. */
+/** What needs the user is on top, then what works now; saved files are folded away. */
 const groupOf = (it: BgQueueItem): QueueGroup =>
-  it.status === "running" ? "running" : it.status === "queued" ? "waiting" : it.status === "done" && !needsCheck(it) ? "done" : "attention";
+  it.status === "running" || it.status === "queued" ? "active" : it.status === "done" && !needsCheck(it) ? "done" : "attention";
 
-function createGroup(isFolded: boolean) {
+function createGroup(name: string, isFolded = false) {
   const el = document.createElement(isFolded ? "details" : "div");
   el.className = "queue-group hidden";
   const head = document.createElement(isFolded ? "summary" : "div");
   head.className = "queue-group-head";
+  const label = document.createElement("span");
+  const count = document.createElement("span");
+  count.className = "queue-group-count";
+  label.append(`${name} `, count);
+  const actions = document.createElement("span");
+  actions.className = "queue-group-actions";
+  head.append(label, actions);
   el.appendChild(head);
-  return { el, head };
+  /** Works on the whole group. On the heading of a folded one it must not unfold it. */
+  const addAction = (text: string, run: () => void) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "text-btn";
+    b.textContent = text;
+    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); run(); });
+    actions.append(b);
+    return b;
+  };
+  return { el, head, count, addAction };
 }
 const queueGroups: Record<QueueGroup, ReturnType<typeof createGroup>> = {
-  running: createGroup(false),
-  waiting: createGroup(false),
-  attention: createGroup(false),
-  done: createGroup(true),
+  attention: createGroup("Needs a look"),
+  active: createGroup("Active"),
+  done: createGroup("Saved", true),
 };
+const btnRetryAll = queueGroups.attention.addAction("Retry all", retryAll);
+const btnClearAttention = queueGroups.attention.addAction("Clear", () => {
+  queue.items = queue.items.filter((it) => !canRetry(it));
+  pruneBatches();
+  renderQueueDrawer();
+});
+queueGroups.done.addAction("Clear", () => {
+  queue.items = queue.items.filter((it) => groupOf(it) !== "done");
+  pruneBatches();
+  renderQueueDrawer();
+});
 const doneGroup = queueGroups.done.el as HTMLDetailsElement;
 
 /** Saved a moment ago: the bar still runs to 100% before the card moves to its new group. */
 const settling = new Set<string>();
 const SETTLE_MS = 240;
-const shownGroupOf = (it: BgQueueItem): QueueGroup => (settling.has(it.id) ? "running" : groupOf(it));
+const shownGroupOf = (it: BgQueueItem): QueueGroup => (settling.has(it.id) ? "active" : groupOf(it));
 
 function settleCard(item: BgQueueItem, refs: QueueCardRefs) {
   settling.add(item.id);
@@ -152,13 +165,16 @@ let isDoneOpen: boolean | null = null;
 queueGroups.done.head.addEventListener("click", () => { isDoneOpen = !doneGroup.open; });
 
 function renderGroupHeads(counts: Record<QueueGroup, number>) {
-  const names: Record<QueueGroup, string> = { running: "NOW", waiting: "NEXT", attention: "NEEDS A LOOK", done: "READY" };
   for (const group of Object.keys(queueGroups) as QueueGroup[]) {
-    const { el, head } = queueGroups[group];
+    const { el, count } = queueGroups[group];
     el.classList.toggle("hidden", counts[group] === 0);
-    setText(head, `${names[group]} ${counts[group]}`);
+    setText(count, String(counts[group]));
   }
-  const isOpen = isDoneOpen ?? counts.running + counts.waiting + counts.attention === 0;
+  // One card has its own Retry
+  const retryable = queue.items.filter(canRetry).length;
+  btnRetryAll.classList.toggle("hidden", retryable < 2);
+  btnClearAttention.classList.toggle("hidden", retryable === 0);
+  const isOpen = isDoneOpen ?? counts.active + counts.attention === 0;
   if (doneGroup.open !== isOpen) doneGroup.open = isOpen;
 }
 
@@ -180,10 +196,7 @@ const queueCardMap = new Map<string, QueueCardRefs>();
 /** Saved, but the recording may be another version or another song. */
 const needsCheck = (it: BgQueueItem) => it.status === "done" && Boolean(it.source?.reasons.length) && !it.source!.confirmed;
 
-const matchesQueueFilter = (it: BgQueueItem, f = queue.filter) =>
-  !f ||
-  ((!f.batchId || it.batchId === f.batchId) &&
-    (f.check ? needsCheck(it) : it.status === "error" && (!f.reason || errorReason(it.error) === f.reason)));
+const canRetry = (it: BgQueueItem) => it.status === "error" || it.status === "canceled";
 
 /** Failed because YouTube changed something that a newer yt-dlp knows; the engine marks these errors. */
 const needsYtdlpUpdate = (it: BgQueueItem) => it.status === "error" && /yt-dlp update recommended/i.test(it.error ?? "");
@@ -210,8 +223,12 @@ async function updateYtdlpAndRetry() {
   }
 }
 
-/** Failed items the buttons act on: those of the active filter. */
-const failedItems = () => queue.items.filter((it) => it.status === "error" && (queue.filter?.check || matchesQueueFilter(it)));
+function retryAll() {
+  const again = queue.items.filter(canRetry);
+  again.forEach(requeueItem);
+  resumeQueue();
+  host.showToast(`Retrying ${again.length} ${again.length === 1 ? "download" : "downloads"}`, { type: "ok" });
+}
 
 function resumeQueue() {
   renderQueueDrawer();
@@ -220,8 +237,6 @@ function resumeQueue() {
 
 /** Put a finished item back in the queue; a new id keeps late events of the old run away from it. */
 function requeueItem(item: BgQueueItem) {
-  const batch = queue.batches.find((b) => b.id === item.batchId);
-  if (batch) batch.closed = false;
   queue.activeById.delete(item.id);
   item.id = `bg-${queue.seq++}`;
   item.status = "queued";
@@ -237,7 +252,8 @@ function renderQueueCardActions(refs: QueueCardRefs, item: BgQueueItem) {
   refs.actsEl.innerHTML = "";
   if (item.status === "queued" || item.status === "running") {
     const bCancel = document.createElement("button");
-    bCancel.type = "button"; bCancel.className = "lib-action-btn danger"; bCancel.textContent = "Cancel";
+    bCancel.type = "button"; bCancel.className = "queue-cancel-btn"; bCancel.innerHTML = CLOSE_ICON;
+    bCancel.setAttribute("aria-label", "Cancel download");
     bCancel.addEventListener("click", () => {
       // Only this track stops; the rest of the batch keeps downloading
       item.status = "canceled";
@@ -302,7 +318,7 @@ function findSourceForItem(item: BgQueueItem) {
       try {
         await host.useSourceForTrack(item.track, cand);
       } catch (err) {
-        host.showToast(`Switch source failed: ${err}`, { type: "error" });
+        host.showToast(`Switch source failed: ${friendlyError(err).text}`, { type: "error" });
         return;
       }
       requeueItem(item);
@@ -354,7 +370,7 @@ function createCheckRow(item: BgQueueItem): HTMLDivElement {
             await host.replaceFileAudio(item.outputPath!, cand, host.matchSpecOf(item.track), source.url, item.normalizeAudio);
             item.source = host.pickedMatch(cand, source.wantedSec);
           } catch (err) {
-            host.showToast(`Audio was not replaced: ${err}`, { type: "error" });
+            host.showToast(`Audio was not replaced: ${friendlyError(err).text}`, { type: "error" });
           }
           renderQueueDrawer();
         },
@@ -371,16 +387,10 @@ function queueHoldText(hold: QueueHold): string {
   return `Disk full · ${formatBytes(hold.freeBytes)} free on ${drive}, needs ${formatBytes(hold.neededBytes)}`;
 }
 
-/** "3 saved · 1 failed · 4.1s", with the failed count in red. */
-function setCounts(el: HTMLElement, parts: string[], failed: number, time = "") {
-  el.textContent = parts.join(" · ");
-  if (failed > 0) {
-    const count = document.createElement("span");
-    count.className = "is-failed-count";
-    count.textContent = `${failed} failed`;
-    el.append(parts.length > 0 ? " · " : "", count);
-  }
-  if (time) el.append(`${el.childNodes.length > 0 ? " · " : ""}${time}`);
+/** Only what the groups below cannot tell. */
+function queueNote(running: number, active: number): string {
+  if (queue.paused) return running > 0 ? `Pausing · finishing ${running} started` : "Paused";
+  return queue.hold && active > 0 ? queueHoldText(queue.hold) : "";
 }
 
 /** "12/48 · 8.4 MB/s" on the button in the header, for the lists that are not finished yet. */
@@ -426,9 +436,11 @@ export function renderQueueDrawer(isOpening = false) {
   renderQueueProgress(isOpening);
 }
 
-/** The same for a running download: percents are not saved, and `listenToQueue` saves a new status. */
-export function renderQueueProgress(isOpening = false) {
-  const { queued, running: runningCount, done: doneCount, error: failedCount, canceled: canceledCount, outdated: outdatedCount } = countStatuses();
+/** The same for a running download: percents are not saved, and `listenToQueue` saves a new status. `isPartial` looks only at the cards of items with news. */
+export function renderQueueProgress(isOpening = false, isPartial = false) {
+  const changed = isPartial ? new Set(changedIds) : null;
+  changedIds.clear();
+  const { queued, running: runningCount, error: failedCount, outdated: outdatedCount } = countStatuses();
   const activeCount = queued + runningCount;
   setText(queueBadge, String(queue.unresumed.length));
   renderQueuePill(activeCount);
@@ -440,43 +452,21 @@ export function renderQueueProgress(isOpening = false) {
   // Skip expensive DOM updates when the Queue Drawer is closed!
   if (queueDrawer.classList.contains("hidden")) return;
 
-  queueCanceledBanner.classList.toggle("hidden", canceledCount < 2);
-  queueCanceledText.textContent = `${canceledCount} canceled`;
+  const note = queueNote(runningCount, activeCount);
+  setText(queueSub, note);
+  queueSub.classList.toggle("hidden", !note);
   queueYtdlpBanner.classList.toggle("hidden", outdatedCount === 0 && !isUpdatingYtdlp);
-  if (outdatedCount > 0) queueYtdlpText.textContent = `${outdatedCount} failed · yt-dlp may be out of date`;
+  queueYtdlpText.textContent = "yt-dlp may be out of date";
   queueResumeBanner.classList.toggle("hidden", queue.unresumed.length === 0);
-  queueResumeText.textContent = `${queue.unresumed.length} interrupted ${queue.unresumed.length === 1 ? "download" : "downloads"} saved`;
-  renderBatchSummaries();
-  if (queue.filter && !queue.items.some((it) => matchesQueueFilter(it))) queue.filter = null;
-  const onlyFailed = queue.filter !== null && !queue.filter.check;
+  queueResumeText.textContent = `${queue.unresumed.length} interrupted ${queue.unresumed.length === 1 ? "download" : "downloads"}`;
   const showPause = activeCount > 0 || queue.paused;
   btnQueuePause.classList.toggle("hidden", !showPause);
-  btnQueueRetryFailed.classList.toggle("hidden", failedCount === 0);
-  btnQueueClear.classList.toggle("hidden", doneCount === 0 || onlyFailed);
-  btnQueueClearFailed.classList.toggle("hidden", !onlyFailed);
-  btnQueueFilterFailed.classList.toggle("hidden", failedCount === 0);
-  btnQueueFilterFailed.classList.toggle("active", onlyFailed);
-  btnQueueFilterFailed.textContent = `Failed ${failedCount}`;
-  queueHeadActions.classList.toggle("hidden", !showPause && failedCount === 0 && doneCount === 0);
 
   if (queue.items.length === 0) {
     queueCardMap.clear();
-    queueSub.textContent = queue.paused ? "Paused" : "Idle · drop links anytime";
     isDoneOpen = null;
-    queueList.innerHTML = `<div class="queue-empty">Queue is empty.<br/>Export tracks to run downloads in the background.</div>`;
+    queueList.innerHTML = `<div class="queue-empty">No downloads yet.<br/>Export tracks to run downloads in the background.</div>`;
     return;
-  }
-  const saved = doneCount > 0 ? [`${doneCount} saved`] : [];
-  if (queue.paused && runningCount > 0) {
-    setCounts(queueSub, [`Pausing · finishing ${runningCount} started`, `${activeCount - runningCount} waiting`], 0);
-  } else if (queue.paused) {
-    setCounts(queueSub, ["Paused", `${activeCount} waiting`, ...saved], failedCount);
-  } else if (queue.hold && activeCount > 0) {
-    setCounts(queueSub, [queueHoldText(queue.hold)], 0);
-  } else if (activeCount > 0) {
-    setCounts(queueSub, [`${activeCount} active`, ...saved], failedCount);
-  } else {
-    setCounts(queueSub, canceledCount > 0 ? [...saved, `${canceledCount} canceled`] : saved, failedCount, doneCount > 0 ? queue.lastElapsed : "");
   }
 
   // Clear empty-state placeholder if transitioning from empty -> non-empty
@@ -486,10 +476,14 @@ export function renderQueueProgress(isOpening = false) {
   }
 
   const aliveIds = new Set<string>();
-  const groupCounts: Record<QueueGroup, number> = { running: 0, waiting: 0, attention: 0, done: 0 };
+  const groupCounts: Record<QueueGroup, number> = { attention: 0, active: 0, done: 0 };
   queue.items.forEach((item) => {
     aliveIds.add(item.id);
     let refs = queueCardMap.get(item.id);
+    if (refs && changed && !changed.has(item.id)) {
+      groupCounts[shownGroupOf(item)]++;
+      return;
+    }
     if (!refs) {
       const card = document.createElement("div");
       const top = document.createElement("div");
@@ -514,42 +508,40 @@ export function renderQueueProgress(isOpening = false) {
       queueCardMap.set(item.id, refs);
     }
 
-    const visible = matchesQueueFilter(item);
     const sig = [
-      cardState(item), visible, item.progress, item.speedMbps, item.error, item.willRetry, item.elapsedMs, item.outputPath,
+      cardState(item), item.progress, item.speedMbps, item.error, item.willRetry, item.elapsedMs, item.outputPath,
       item.customFilename || item.track.title, item.track.artist, item.source?.url,
     ].join("|");
     if (refs.sig === sig) {
-      if (visible) groupCounts[shownGroupOf(item)]++;
+      groupCounts[shownGroupOf(item)]++;
       return;
     }
     refs.sig = sig;
 
-    if (refs.group === "running" && item.status === "done" && !isOpening && !settling.has(item.id)) settleCard(item, refs);
+    if (refs.group === "active" && item.status === "done" && !isOpening && !settling.has(item.id)) settleCard(item, refs);
     const group = shownGroupOf(item);
-    if (visible) groupCounts[group]++;
+    groupCounts[group]++;
     if (refs.group !== group) {
       refs.group = group;
       queueGroups[group].el.appendChild(refs.card);
     }
-    refs.card.className = `queue-item is-${item.status}${visible ? "" : " hidden"}`;
+    refs.card.className = `queue-item is-${item.status}`;
     const title = item.customFilename || item.track.title;
     refs.titleEl.textContent = title;
-    const artist = item.track.artist && !foldText(title).includes(foldText(item.track.artist)) ? `${item.track.artist} · ` : "";
-
+    const artist = item.track.artist && !foldText(title).includes(foldText(item.track.artist)) ? ` · ${item.track.artist}` : "";
+    // The state comes first, so that a long artist cannot cut it off
+    const state = document.createElement("span");
+    state.className = "queue-item-state";
     if (item.status === "running") {
-      const spd = item.speedMbps > 0 ? ` · ${item.speedMbps.toFixed(1)} MB/s` : "";
-      refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · ${Math.round(item.progress)}%${spd}`;
+      state.textContent = `${Math.round(item.progress)}%${item.speedMbps > 0 ? ` · ${item.speedMbps.toFixed(1)} MB/s` : ""}`;
     } else if (item.status === "queued") {
-      refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · ${item.willRetry ? "Will retry at the end" : "Queued"}`;
+      state.textContent = item.willRetry ? "Will retry at the end" : "Waiting";
     } else if (item.status === "done") {
-      const dt = item.elapsedMs ? ` · ${formatElapsedShort(item.elapsedMs)}` : "";
-      refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · Saved ✓${dt}`;
-    } else if (item.status === "canceled") {
-      refs.subEl.textContent = `${artist}${item.format.toUpperCase()} · Canceled`;
+      state.textContent = `Saved ✓${item.elapsedMs ? ` · ${formatElapsedShort(item.elapsedMs)}` : ""}`;
     } else {
-      refs.subEl.textContent = `${artist}${friendlyError(item.error || "Download failed").text}`;
+      state.textContent = item.status === "canceled" ? "Canceled" : friendlyError(item.error || "Download failed").text;
     }
+    refs.subEl.replaceChildren(state, `${item.status === "error" ? "" : ` · ${item.format.toUpperCase()}`}${artist}`);
     // The name may be cut off and the error is shortened
     const isTold = item.status === "error" || item.status === "queued";
     setDetails(refs.subEl, isTold && item.error ? `${title}\n${item.error}` : null);
@@ -588,102 +580,17 @@ function itemsByBatch(): (batch: QueueBatch) => BgQueueItem[] {
 }
 const batchItems = (batch: QueueBatch) => [...queue.unresumed, ...queue.items].filter((it) => it.batchId === batch.id);
 
-/** Forget batches whose result was closed and which have nothing left to finish. */
+/** Forget batches that have nothing left to finish. The playlist file of a running one is written at its end. */
 function pruneBatches() {
   const itemsOf = itemsByBatch();
-  queue.batches = queue.batches.filter((b) => (!b.closed && b.saved > 0) || itemsOf(b).some(isUnsettled));
-}
-
-let summariesSig = "";
-function renderBatchSummaries() {
-  const itemsOf = itemsByBatch();
-  const finished = queue.batches.filter(
-    (b) => !b.closed && !itemsOf(b).some((it) => it.status === "queued" || it.status === "running")
-  );
-  const reports = finished.reverse().map((batch) => {
-    const items = itemsOf(batch);
-    return {
-      batch,
-      failed: items.filter((it) => it.status === "error"),
-      toCheck: items.filter(needsCheck).length,
-      canceled: items.filter((it) => it.status === "canceled").length,
-    };
-  });
-  // Rebuilt only after a change, so a click or the keyboard focus on a chip is not lost
-  const sig = JSON.stringify([queue.filter, reports.map((r) => [r.batch.id, r.batch.saved, r.batch.elapsedMs, r.toCheck, r.canceled, r.failed.map((it) => it.error)])]);
-  if (sig === summariesSig) return;
-  summariesSig = sig;
-  queueSummaries.innerHTML = "";
-  reports.forEach(({ batch, failed, toCheck, canceled }) => {
-    const row = document.createElement("div");
-    row.className = "queue-summary";
-    const top = document.createElement("div");
-    top.className = "queue-item-top";
-    const text = document.createElement("div");
-    text.className = "queue-item-meta";
-    const title = document.createElement("div");
-    title.className = "queue-item-title";
-    title.textContent = batch.title;
-    const sub = document.createElement("div");
-    sub.className = "queue-item-sub";
-    setCounts(
-      sub,
-      [
-        `${Math.max(0, batch.saved - toCheck)} ready`,
-        ...(toCheck > 0 ? [`${toCheck} to check`] : []),
-        ...(canceled > 0 ? [`${canceled} canceled`] : []),
-      ],
-      failed.length,
-      batch.elapsedMs > 0 ? formatElapsedShort(batch.elapsedMs) : ""
-    );
-    text.append(title, sub);
-    const close = document.createElement("button");
-    close.type = "button"; close.className = "win-btn"; close.setAttribute("aria-label", "Close"); close.innerHTML = CLOSE_ICON;
-    close.addEventListener("click", () => {
-      batch.closed = true;
-      if (queue.filter?.batchId === batch.id) queue.filter = null;
-      pruneBatches();
-      renderQueueDrawer();
-    });
-    top.append(text, close);
-    row.appendChild(top);
-
-    const chips = document.createElement("div");
-    chips.className = "queue-summary-reasons";
-    const addChip = (label: string, active: boolean, filter: NonNullable<typeof queue.filter>) => {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = `btn-sec btn-xs${active ? " active" : ""}`;
-      chip.textContent = label;
-      chip.addEventListener("click", () => {
-        queue.filter = active ? null : filter;
-        renderQueueDrawer();
-      });
-      chips.appendChild(chip);
-    };
-    const isBatchFilter = queue.filter?.batchId === batch.id;
-    if (toCheck > 0) {
-      addChip(`Check matches ${toCheck}`, isBatchFilter && Boolean(queue.filter?.check), { batchId: batch.id, check: true });
-    }
-    if (failed.length > 0) {
-      const reasons = new Map<string, BgQueueItem[]>();
-      failed.forEach((it) => {
-        const reason = errorReason(it.error);
-        reasons.set(reason, [...(reasons.get(reason) ?? []), it]);
-      });
-      reasons.forEach((list, reason) => {
-        addChip(`${reason} ${list.length}`, isBatchFilter && queue.filter?.reason === reason, { batchId: batch.id, reason });
-      });
-    }
-    if (chips.childElementCount > 0) row.appendChild(chips);
-    queueSummaries.appendChild(row);
-  });
+  const running = new Set(queue.activeIds);
+  queue.batches = queue.batches.filter((b) => itemsOf(b).some((it) => isUnsettled(it) || running.has(it.id)));
 }
 
 export function createQueueBatch(title: string, outputDir: string, order?: PlaylistEntry[]): QueueBatch {
   pruneBatches();
   const batch: QueueBatch = {
-    id: `batch-${Date.now()}-${queue.seq++}`, title, outputDir, order, saved: 0, elapsedMs: 0, closed: false,
+    id: `batch-${Date.now()}-${queue.seq++}`, title, outputDir, order,
   };
   queue.batches.push(batch);
   return batch;
@@ -699,7 +606,7 @@ export async function writePlaylistFile(outputDir: string, title: string, entrie
   try {
     await invoke("write_playlist_file", { outputDir, title, entries });
   } catch (err) {
-    host.showToast(`Could not save the playlist file: ${err}`, { type: "warn" });
+    host.showToast(`Could not save the playlist file: ${friendlyError(err).text}`, { type: "warn" });
   }
 }
 
@@ -753,11 +660,11 @@ export async function pumpBackgroundQueue() {
   }
   queue.batchStartMs = performance.now();
   host.onStart();
-  queue.lastElapsed = "";
   // Keep items as "queued" until Rust actually starts downloading/converting them!
   renderQueueDrawer();
 
   try {
+    await listening;
     await invoke("start_download", {
       request: {
         playlistTitle: first.playlistTitle,
@@ -812,41 +719,7 @@ export function bindQueue(queueHost: QueueHost) {
     renderQueueDrawer();
     if (!queue.paused) pumpBackgroundQueue();
   });
-  btnQueueClear.addEventListener("click", () => {
-    queue.items = queue.items.filter((it) => it.status !== "done");
-    renderQueueDrawer();
-  });
-
-  btnQueueClearFailed.addEventListener("click", () => {
-    const cleared = new Set(failedItems());
-    queue.items = queue.items.filter((it) => !cleared.has(it));
-    queue.filter = null;
-    pruneBatches();
-    renderQueueDrawer();
-  });
-  btnQueueFilterFailed.addEventListener("click", () => {
-    queue.filter = queue.filter && !queue.filter.check ? null : {};
-    renderQueueDrawer();
-  });
-  btnQueueRetryFailed.addEventListener("click", () => {
-    const failed = failedItems();
-    if (failed.length === 0) return;
-    failed.forEach(requeueItem);
-    resumeQueue();
-    host.showToast(`Retrying ${failed.length} failed ${failed.length === 1 ? "download" : "downloads"}`, { type: "ok" });
-  });
   btnQueueYtdlp.addEventListener("click", updateYtdlpAndRetry);
-  $<HTMLButtonElement>("btn-queue-canceled-go").addEventListener("click", () => {
-    const canceled = queue.items.filter((it) => it.status === "canceled");
-    canceled.forEach(requeueItem);
-    resumeQueue();
-    host.showToast(`Resumed ${canceled.length} downloads`, { type: "ok" });
-  });
-  $<HTMLButtonElement>("btn-queue-canceled-dismiss").addEventListener("click", () => {
-    queue.items = queue.items.filter((it) => it.status !== "canceled");
-    pruneBatches();
-    renderQueueDrawer();
-  });
   $<HTMLButtonElement>("btn-queue-resume-go").addEventListener("click", () => {
     const n = queue.unresumed.length;
     queue.items.push(...queue.unresumed);
@@ -860,24 +733,33 @@ export function bindQueue(queueHost: QueueHost) {
   });
 }
 
-/** Show what needs a look: only that kind when there is one, else the whole list, which has it on top. */
+/** What needs a look is on top. */
 function reviewQueue() {
-  const failed = queue.items.some((it) => it.status === "error");
-  const toCheck = queue.items.some(needsCheck);
-  queue.filter = failed === toCheck ? null : toCheck ? { check: true } : {};
   openQueueDrawer();
   queueList.scrollTop = 0;
 }
 
+/** Items that got news since the drawer was drawn. */
+const changedIds = new Set<string>();
+/** A download waits for this, or its first events could be lost. */
+let listening: Promise<unknown> = Promise.resolve();
+
 /** Follow the engine. */
-export async function listenToQueue() {
-  await listen<DownloadProgressEvent>("download-progress", (ev) => {
+export function listenToQueue(): Promise<unknown> {
+  const ready = Promise.all([listenToProgress(), listenToHold(), listenToBatchEnd()]);
+  listening = ready.catch(() => {}); // without them the downloads still work
+  return ready;
+}
+
+const listenToProgress = () =>
+  listen<DownloadProgressEvent>("download-progress", (ev) => {
     queue.jobs.set(ev.payload.jobId, ev.payload);
     if (queue.activeById.size > 0) {
       const cur = queue.activeById.get(ev.payload.jobId);
       // "done" wins over a cancel that came too late: the file was saved
       if (cur && (cur.status !== "canceled" || ev.payload.stage === "done")) {
         const oldStatus = cur.status;
+        changedIds.add(cur.id);
         cur.progress = ev.payload.progress;
         cur.speedMbps = ev.payload.speedMbps;
         if (ev.payload.outputPath) cur.outputPath = ev.payload.outputPath;
@@ -886,8 +768,6 @@ export async function listenToQueue() {
           cur.status = "running";
         } else if (ev.payload.stage === "done") {
           if (cur.startedAtMs && !cur.elapsedMs) cur.elapsedMs = performance.now() - cur.startedAtMs;
-          const batch = cur.status !== "done" ? queue.batches.find((b) => b.id === cur.batchId) : undefined;
-          if (batch) batch.saved++;
           cur.status = "done";
           cur.source = ev.payload.source;
           cur.progress = 100;
@@ -912,14 +792,16 @@ export async function listenToQueue() {
     host.onProgress();
   });
 
-  await listen<QueueHold | null>("queue-hold", (ev) => {
+const listenToHold = () =>
+  listen<QueueHold | null>("queue-hold", (ev) => {
     queue.hold = ev.payload;
     if (queue.hold) host.showToast(queueHoldText(queue.hold), { type: "warn", key: "queue-hold" });
     renderQueueDrawer();
     host.onProgress();
   });
 
-  await listen<string | null>("download-batch-finished", (ev) => {
+const listenToBatchEnd = () =>
+  listen<string | null>("download-batch-finished", (ev) => {
     let firstErr: string | null = ev.payload;
     let hadCancelled = false;
     let doneInBatch = 0;
@@ -954,12 +836,11 @@ export async function listenToQueue() {
       }
       const elapsedBatch = queue.batchStartMs ? performance.now() - queue.batchStartMs : 0;
       if (elapsedBatch > 0 && doneInBatch > 0) {
-        queue.lastElapsed = formatElapsedShort(elapsedBatch);
         const needsLook = errInBatch > 0 || toCheck > 0;
-        const parts = [`${doneInBatch - toCheck} ready`];
+        const parts = [`${doneInBatch - toCheck} saved`];
         if (toCheck > 0) parts.push(`${toCheck} to check`);
         if (errInBatch > 0) parts.push(`${errInBatch} failed`);
-        const msg = finishedCount > 1 ? parts.join(" · ") : toCheck > 0 ? "Saved, but check if it is the right recording" : `Saved track in ${queue.lastElapsed}`;
+        const msg = finishedCount > 1 ? parts.join(" · ") : toCheck > 0 ? "Saved, but check if it is the right recording" : `Saved track in ${formatElapsedShort(elapsedBatch)}`;
         host.showToast(msg, {
           type: needsLook ? "warn" : "ok",
           sticky: finishedCount > 1,
@@ -969,7 +850,6 @@ export async function listenToQueue() {
       queue.batches
         .filter((b) => queue.items.some((it) => it.batchId === b.id && batchIdSet.has(it.id)))
         .forEach((b) => {
-          b.elapsedMs += elapsedBatch;
           if (!batchItems(b).some((it) => it.status === "queued")) writeBatchPlaylist(b);
         });
       host.onBatchEnd();
@@ -977,6 +857,7 @@ export async function listenToQueue() {
       queue.activeById.clear();
       queue.batchStartMs = null;
       queue.jobs.clear();
+      pruneBatches();
       renderQueueDrawer();
       host.onSaved(savedPaths);
 
@@ -990,7 +871,6 @@ export async function listenToQueue() {
 
     host.onFinished(firstErr, hadCancelled && doneInBatch === 0);
   });
-}
 
 // Unfinished queue on disk: the full list is written when tracks are added, later only what changed
 const LEGACY_QUEUE_KEY = "phazmo_saved_queue_v1";
@@ -1130,6 +1010,7 @@ export async function restoreQueue() {
     queue.items.unshift(...items.filter(finished));
     queue.unresumed = items.filter((it) => !finished(it));
     queue.unresumed.forEach((it) => { it.status = "queued"; });
+    pruneBatches();
     queueBase = saved.base ?? null;
     lastQueueState = saved.stateText ?? "";
     queueLoaded = true;

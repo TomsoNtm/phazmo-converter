@@ -27,6 +27,8 @@ data class BeamFile(
     val downloadPath: String,
     /** Older versions of Phazmo on the PC do not tell. */
     val hasLyrics: Boolean = false,
+    /** Null when the PC does not say it; then it is next to [downloadPath]. */
+    val lyricsPath: String? = null,
 )
 
 class BeamPinException : IOException("Wrong PIN")
@@ -114,7 +116,7 @@ object BeamClient {
 
     /** The `.lrc` text of a file, as the PC has it; null when it has none. */
     fun fetchLyrics(address: BeamAddress, file: BeamFile, signal: BeamCancelSignal = BeamCancelSignal()): String? =
-        request(address, file.downloadPath.replaceFirst("/file/", "/lyrics/"), signal).use { response ->
+        request(address, file.lyricsPath ?: file.downloadPath.replaceFirst("/file/", "/lyrics/"), signal).use { response ->
             when (response.code) {
                 200 -> readText(response, MAX_LYRICS_BYTES).takeIf { it.isNotBlank() }
                 404 -> null
@@ -146,6 +148,7 @@ object BeamClient {
                 sizeBytes = item.optLong("sizeBytes").coerceAtLeast(0L),
                 downloadPath = path,
                 hasLyrics = item.optBoolean("hasLyrics"),
+                lyricsPath = item.optString("lyricsPath").takeIf { pathRegex.matches(it) },
             )
         }
     }

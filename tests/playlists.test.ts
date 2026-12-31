@@ -7,6 +7,9 @@ interface PlaylistsModule {
   loadPlaylists(): Promise<void>;
   toggleFavorite(path: string): Promise<void>;
   isFavorite(path: string): boolean;
+  addToFolder(id: string, paths: string[]): Promise<void>;
+  setOpenPlaylist(id: string | null): void;
+  removeFromOpenPlaylist(paths: string[]): Promise<void>;
 }
 
 test("an older list from the disk does not take back a new favorite", async () => {
@@ -29,4 +32,60 @@ test("an older list from the disk does not take back a new favorite", async () =
   await loading;
   assert.equal(mod.isFavorite("c:\\A.mp3"), true);
   assert.equal(reads, 2);
+});
+
+/** A playlist of an older version with a whole album in it, and an engine that keeps it. `album` is what the disk gives for the folder. */
+async function withOldPlaylist(album: string[], id = "old") {
+  const list = { id, name: "Old", tracks: ["C:\\M\\loose.mp3"], collections: ["C:\\M\\Album"], updatedMs: 0 };
+  const toasts: string[] = [];
+  const mod = await loadModule<PlaylistsModule>("src/playlists.ts", (command, args) => {
+    const paths = args.paths as string[];
+    const has = (path: string) => list.tracks.some((t) => t.toLowerCase() === path.toLowerCase());
+    if (command === "list_local_playlists") return [structuredClone(list)];
+    if (command === "add_tracks_to_local_playlist") for (const path of paths) if (!has(path)) list.tracks.push(path);
+    if (command === "remove_tracks_from_local_playlist") list.tracks = list.tracks.filter((t) => !paths.includes(t));
+    if (command === "remove_collection_from_local_playlist") list.collections = list.collections.filter((dir) => dir !== args.dir);
+    if (command === "toggle_favorite_track") {
+      const path = args.path as string;
+      list.tracks = has(path) ? list.tracks.filter((t) => t.toLowerCase() !== path.toLowerCase()) : [...list.tracks, path];
+    }
+    return structuredClone(list);
+  });
+  mod.bindPlaylists({ onChange() {}, showToast: (text: string) => { toasts.push(text); }, countOf: () => 0, pathsInDir: async () => album });
+  await mod.loadPlaylists();
+  return { mod, list, toasts };
+}
+const ALBUM = ["C:\\M\\Album\\1.mp3", "C:\\M\\Album\\2.mp3"];
+
+test("adding a track turns an old collection into its tracks", async () => {
+  const { mod, list, toasts } = await withOldPlaylist(ALBUM);
+  await mod.addToFolder("old", ["C:\\M\\new.mp3", ALBUM[0]]);
+  assert.deepEqual(list.tracks, ["C:\\M\\loose.mp3", ...ALBUM, "C:\\M\\new.mp3"]);
+  assert.deepEqual(list.collections, []);
+  assert.deepEqual(toasts, ['Added 1 track to "Old"']);
+});
+
+test("one track of an old collection can be removed", async () => {
+  const { mod, list } = await withOldPlaylist(ALBUM);
+  mod.setOpenPlaylist("old");
+  await mod.removeFromOpenPlaylist(["c:\\m\\album\\1.MP3"]);
+  assert.deepEqual(list.tracks, ["C:\\M\\loose.mp3", ALBUM[1]]);
+  assert.deepEqual(list.collections, []);
+});
+
+test("an old collection that cannot be read is not lost", async () => {
+  const { mod, list } = await withOldPlaylist([]);
+  await mod.addToFolder("old", ["C:\\M\\new.mp3"]);
+  assert.deepEqual(list.tracks, ["C:\\M\\loose.mp3", "C:\\M\\new.mp3"]);
+  assert.deepEqual(list.collections, ["C:\\M\\Album"]);
+});
+
+test("the heart takes a song of an old collection out of Favorites", async () => {
+  const { mod, list } = await withOldPlaylist(ALBUM, "favorites");
+  assert.equal(mod.isFavorite(ALBUM[0]), true);
+  assert.equal(mod.isFavorite("C:\\M\\Album 2\\1.mp3"), false);
+  await mod.toggleFavorite(ALBUM[0]);
+  assert.equal(mod.isFavorite(ALBUM[0]), false);
+  assert.equal(mod.isFavorite(ALBUM[1]), true);
+  assert.deepEqual(list.tracks, ["C:\\M\\loose.mp3", ALBUM[1]]);
 });

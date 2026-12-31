@@ -1,6 +1,14 @@
 //! Finds the address other devices on the same Wi-Fi or cable network can reach.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+
+/// Whether this address belongs to a home or office network, or to this PC, and not to the internet.
+pub fn is_local_peer(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adapter {
@@ -147,6 +155,18 @@ mod tests {
 
     fn ips(adapters: Vec<Adapter>) -> Vec<String> {
         choose(adapters).iter().map(|a| a.ip.to_string()).collect()
+    }
+
+    #[test]
+    fn only_addresses_of_the_own_network_are_local() {
+        for ip in [
+            "127.0.0.1", "10.0.0.5", "172.16.0.1", "172.31.255.254", "192.168.137.20", "169.254.3.4", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.2",
+        ] {
+            assert!(is_local_peer(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "0.0.0.0", "2001:4860:4860::8888", "::ffff:8.8.8.8"] {
+            assert!(!is_local_peer(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[test]

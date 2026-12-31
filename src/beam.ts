@@ -1,7 +1,7 @@
 /** Phazmo Beam window: sends Library files to a phone over the local network. */
 import { invoke } from "@tauri-apps/api/core";
-import { setDetails } from "./details";
 import { $, setText } from "./dom";
+import { friendlyError } from "./errors";
 
 interface BeamAddress {
   label: string;
@@ -17,6 +17,8 @@ interface BeamInfo {
 
 interface BeamStatus {
   connected: boolean;
+  /** A file or the ZIP is on its way right now. */
+  sending: boolean;
   sent: number;
   total: number;
   locked: boolean;
@@ -45,6 +47,8 @@ const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
 let statusTimer: number | null = null;
 
 export const isBeamOpen = () => !beamModal.classList.contains("hidden");
+/** A phone is connected, so only the × may close the window. */
+export const isBeamBusy = () => ["connected", "sending"].includes(beamStatus.dataset.state ?? "");
 
 function stopStatus() {
   if (statusTimer !== null) window.clearInterval(statusTimer);
@@ -58,7 +62,9 @@ export async function closeBeam() {
 }
 
 function showAddress(address: BeamAddress) {
-  beamQrWrap.innerHTML = address.qrSvg;
+  const svg = new DOMParser().parseFromString(address.qrSvg, "image/svg+xml").documentElement;
+  // Text that is no SVG gives an error page instead
+  beamQrWrap.replaceChildren(...(svg instanceof SVGSVGElement ? [document.importNode(svg, true)] : []));
   beamUrl.textContent = address.url.split("?")[0];
 }
 
@@ -84,14 +90,16 @@ function renderAddresses(addresses: BeamAddress[]) {
 }
 
 function renderStatus(status: BeamStatus, openedAt: number) {
-  const isDone = status.total > 0 && status.sent >= status.total;
+  const { sent, total } = status;
   const [state, text] = status.locked
     ? ["locked", "Too many wrong PINs. Open Phazmo Beam again"]
-    : status.sent > 0
-      ? [isDone ? "done" : "sending", `Sent ${status.sent}/${status.total}`]
-      : status.connected
-        ? ["connected", "Connected"]
-        : ["waiting", "Waiting for phone"];
+    : status.sending
+      ? ["sending", `Sending… ${sent}/${total} sent`]
+      : sent > 0
+        ? [sent >= total ? "done" : "connected", `Sent ${sent}/${total}`]
+        : status.connected
+          ? ["connected", "Connected"]
+          : ["waiting", "Waiting for phone"];
   beamStatus.dataset.state = state;
   setText(beamStatusText, text);
   const waitingLong = !status.connected && Date.now() - openedAt > NO_PHONE_HINT_MS;
@@ -101,7 +109,7 @@ function renderStatus(status: BeamStatus, openedAt: number) {
 function watchStatus(total: number) {
   stopStatus();
   const openedAt = Date.now();
-  renderStatus({ connected: false, sent: 0, total, locked: false }, openedAt);
+  renderStatus({ connected: false, sending: false, sent: 0, total, locked: false }, openedAt);
   const timer = window.setInterval(async () => {
     const status = await invoke<BeamStatus | null>("get_beam_status").catch(() => null);
     // The window may have been closed or opened again in the meantime
@@ -114,23 +122,34 @@ function watchStatus(total: number) {
 
 export function bindBeam({ getTargets, scopeLabel, showToast }: BeamHost) {
   $<HTMLButtonElement>("btn-beam-close").addEventListener("click", closeBeam);
-  beamModal.addEventListener("click", (e) => { if (e.target === beamModal) closeBeam(); });
+  // A click beside the window must not break off a transfer; the × still does
+  beamModal.addEventListener("click", (e) => {
+    if (e.target === beamModal && !isBeamBusy()) closeBeam();
+  });
+  let isStarting = false;
   btnBeamLib.addEventListener("click", async () => {
+    if (isStarting) return;
     const targets = getTargets();
     if (!targets.length) {
       showToast("No visible audio files to send");
       return;
     }
+    const scope = scopeLabel(targets.length);
+    isStarting = true;
+    btnBeamLib.disabled = true;
     try {
       const info = await invoke<BeamInfo>("start_beam_server", { paths: targets.map((t) => t.path) });
-      beamSub.textContent = `${info.trackCount} ${info.trackCount === 1 ? "track" : "tracks"} over the local Wi-Fi`;
-      setDetails(beamSub, scopeLabel(targets.length));
+      const missing = targets.length - info.trackCount;
+      beamSub.textContent = `${scope} over the local Wi-Fi${missing > 0 ? ` · ${missing} not found on disk` : ""}`;
       renderAddresses(info.addresses);
       beamPin.textContent = info.pin;
       watchStatus(info.trackCount);
       beamModal.classList.remove("hidden");
     } catch (err) {
-      showToast(String(err), { type: "error", durationMs: 6000 });
+      showToast(friendlyError(err).text, { type: "error", durationMs: 6000 });
+    } finally {
+      isStarting = false;
+      btnBeamLib.disabled = false;
     }
   });
 }

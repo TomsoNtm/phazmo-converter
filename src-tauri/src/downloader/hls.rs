@@ -160,7 +160,7 @@ where
                 let rest = &trimmed[uri_start + 5..];
                 if let Some(uri_end) = rest.find('"') {
                     let raw = &rest[..uri_end];
-                    segment_urls.push(resolve_segment_url(base_url.as_ref(), raw));
+                    segment_urls.push(resolve_segment_url(base_url.as_ref(), raw)?);
                 }
             }
             continue;
@@ -168,7 +168,7 @@ where
         if trimmed.starts_with('#') {
             continue;
         }
-        segment_urls.push(resolve_segment_url(base_url.as_ref(), trimmed));
+        segment_urls.push(resolve_segment_url(base_url.as_ref(), trimmed)?);
     }
 
     if segment_urls.is_empty() {
@@ -196,7 +196,7 @@ where
             .map(|segment| async {
                 let bytes = segment.await?;
                 let (done, total) = {
-                    let mut progress = progress.lock().unwrap();
+                    let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
                     progress.0 += 1;
                     progress.1 += bytes.len() as u64;
                     *progress
@@ -223,16 +223,12 @@ fn mbps(bytes: u64, since: Instant) -> f32 {
     (bytes as f32 / 1_048_576.0) / since.elapsed().as_secs_f32().max(0.05)
 }
 
-fn resolve_segment_url(base: Option<&url::Url>, raw: &str) -> String {
+fn resolve_segment_url(base: Option<&url::Url>, raw: &str) -> Result<String, DownloadError> {
     if raw.starts_with("http://") || raw.starts_with("https://") {
-        return raw.to_string();
+        return Ok(raw.to_string());
     }
-    if let Some(b) = base {
-        if let Ok(joined) = b.join(raw) {
-            return joined.to_string();
-        }
-    }
-    raw.to_string()
+    let joined = base.and_then(|base| base.join(raw).ok()).ok_or(DownloadError::EmptyPlaylist)?;
+    Ok(joined.into())
 }
 
 #[cfg(test)]
@@ -261,6 +257,24 @@ mod tests {
 
         let gone = serve_for_test(vec![("list.m3u8", b"a\nb\n".to_vec()), ("a", b"a".to_vec())]).await;
         assert!(download_hls(&http, &format!("{gone}/list.m3u8"), &dest, Default::default(), |_, _| {}).await.is_err());
+    }
+
+    #[test]
+    fn a_segment_without_an_address_is_an_error() {
+        let base = url::Url::parse("https://a.example/x/list.m3u8").unwrap();
+        assert_eq!(resolve_segment_url(Some(&base), "1.ts").unwrap(), "https://a.example/x/1.ts");
+        assert_eq!(resolve_segment_url(None, "https://b.example/1.ts").unwrap(), "https://b.example/1.ts");
+        assert!(matches!(resolve_segment_url(None, "1.ts"), Err(DownloadError::EmptyPlaylist)));
+        assert!(matches!(resolve_segment_url(Some(&base), "//["), Err(DownloadError::EmptyPlaylist)));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_playlist_ends_with_an_error() {
+        let base = serve_for_test(vec![("list.m3u8", b"#EXTM3U\n//[\n".to_vec())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        for url in [format!("{base}/list.m3u8"), "no address".into()] {
+            assert!(download_hls(&Client::new(), &url, &dir.path().join("x"), Default::default(), |_, _| {}).await.is_err());
+        }
     }
 
     /// Answers the requests in order with these raw answers and returns what was asked.

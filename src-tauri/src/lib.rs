@@ -1,6 +1,7 @@
 pub mod audio_undo;
 pub mod batch_tags;
 pub mod beam;
+pub(crate) mod child_job;
 pub mod clips;
 pub mod downloader;
 pub mod file_edit;
@@ -24,6 +25,7 @@ pub mod tag_journal;
 mod taskbar;
 pub mod temp_files;
 pub mod tempo_key;
+pub mod thumb_server;
 #[cfg(target_os = "windows")]
 mod toast;
 pub mod trace;
@@ -42,7 +44,7 @@ use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
 use crate::downloader::workfiles::InUse;
 use crate::models::{
-    AppConfig, AudioFormat, AudioQuality, DownloadBatchRequest, FfmpegStatus, ResolveResult, StreamProtocol, TrackInfo,
+    AppConfig, AudioFormat, AudioQuality, DownloadBatchRequest, DuplicateStatus, FfmpegStatus, ResolveResult, StreamProtocol, TrackInfo,
 };
 use crate::soundcloud::api::SoundCloudClient;
 use crate::storage::config::{load_config, save_config};
@@ -118,7 +120,82 @@ fn tell_page_shown(app: &AppHandle, shown: bool) {
     }
 }
 
+/// Stops the GPU compositor of the page while the window is in the tray. The page itself is not suspended
+/// (`TrySuspend`), because that would stop the music too.
+fn set_webview_awake(app: &AppHandle, awake: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(window) = app.get_webview_window("main") {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let _ = window.with_webview(move |webview| {
+            let controller = webview.controller();
+            let level = if awake { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW };
+            // SAFETY: Tauri runs this on the thread that owns the WebView
+            unsafe {
+                let _ = controller.SetIsVisible(awake);
+                // Missing in old WebView2 versions
+                let _ = controller
+                    .CoreWebView2()
+                    .and_then(|page| page.cast::<ICoreWebView2_19>())
+                    .and_then(|page| page.SetMemoryUsageTargetLevel(level));
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, awake);
+}
+
+/// How long the window has to stay in the tray before its memory is given back.
+const TRAY_TRIM_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn is_in_tray(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|w| !w.is_visible().unwrap_or(true))
+}
+
+/// Not while a song plays, which could stutter, and not during downloads.
+fn trim_memory(app: &AppHandle) {
+    let is_downloading = !app.state::<AppState>().active_batches.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if !is_in_tray(app) || smtc::is_playing() || is_downloading {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(window) = app.get_webview_window("main") {
+        // SAFETY: Tauri runs this on the thread that owns the WebView
+        let _ = window.with_webview(|webview| drop(unsafe { empty_working_sets(&webview.environment()) }));
+    }
+}
+
+/// Hands the memory that Phazmo and its WebView2 do not touch now back to Windows; it comes back as it is used.
+#[cfg(target_os = "windows")]
+unsafe fn empty_working_sets(environment: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment) -> windows_core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment8;
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            ProcessStatus::EmptyWorkingSet,
+            Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA},
+        },
+    };
+    use windows_core::Interface;
+    let _ = EmptyWorkingSet(GetCurrentProcess());
+    let processes = environment.cast::<ICoreWebView2Environment8>()?.GetProcessInfos()?;
+    let mut count = 0;
+    processes.Count(&mut count)?;
+    for i in 0..count {
+        let mut pid = 0;
+        processes.GetValueAtIndex(i)?.ProcessId(&mut pid)?;
+        if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid as u32) {
+            let _ = EmptyWorkingSet(process);
+            let _ = CloseHandle(process);
+        }
+    }
+    Ok(())
+}
+
 fn show_main_window(app: &AppHandle) {
+    set_webview_awake(app, true);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -218,7 +295,7 @@ async fn resolve_link(state: &AppState, url: &str, split: bool) -> Result<Resolv
         }
         Ok(res)
     } else {
-        resolve_universal(&state.sc.http, url, split).await
+        resolve_universal(&state.sc.http, Some(&state.daemon), url, split).await
     }
 }
 
@@ -246,15 +323,40 @@ async fn resolve_url(
     } else {
         None
     };
-    let archive = state.archive.clone();
+    let (archive, cache) = (state.archive.clone(), state.library_cache.clone());
     tokio::task::spawn_blocking(move || {
-        if storage::json_file::is_unread(&DuplicateArchive::archive_path()) {
-            archive.blocking_write().reload_if_unread();
-        }
         // A copy, so a slow folder does not hold up downloads that want to add to the history
-        let known = archive.blocking_read().clone();
-        result.duplicate_count = known.annotate_tracks(&mut result.tracks, &PathBuf::from(out_dir), pl_sub.as_deref());
+        let mut known = archive.blocking_read().clone();
+        // Asked only now: right after the start the line above waits until the history is read
+        if storage::json_file::is_unread(&DuplicateArchive::archive_path()) {
+            let mut archive = archive.blocking_write();
+            archive.reload_if_unread();
+            known = archive.clone();
+        }
+        result.duplicate_count = known.annotate_tracks(&mut result.tracks, &PathBuf::from(out_dir), pl_sub.as_deref(), |path, meta| {
+            library::cached_artist(&cache, path, meta)
+        });
         result
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The same check for tracks that are already open, after the user has chosen another folder.
+#[tauri::command]
+async fn check_duplicates(
+    state: State<'_, AppState>,
+    mut tracks: Vec<TrackInfo>,
+    output_dir: String,
+    playlist_folder: Option<String>,
+) -> Result<Vec<DuplicateStatus>, String> {
+    let known = state.archive.read().await.clone();
+    let cache = state.library_cache.clone();
+    tokio::task::spawn_blocking(move || {
+        known.annotate_tracks(&mut tracks, &PathBuf::from(output_dir), playlist_folder.as_deref(), |path, meta| {
+            library::cached_artist(&cache, path, meta)
+        });
+        tracks.into_iter().map(|t| t.duplicate_status).collect()
     })
     .await
     .map_err(|e| e.to_string())
@@ -400,8 +502,10 @@ async fn load_queue() -> (Option<String>, Option<String>) {
 
 /// Problems with the settings or history files found at start.
 #[tauri::command]
-fn get_storage_notices() -> Vec<String> {
-    storage::json_file::notices()
+async fn get_storage_notices(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    // The history is read in the background and may have something to tell
+    drop(state.archive.read().await);
+    Ok(storage::json_file::notices())
 }
 
 #[tauri::command]
@@ -558,6 +662,7 @@ async fn read_source_link(path: String) -> Result<Option<String>, String> {
 #[tauri::command]
 async fn read_local_audio(path: String) -> Result<tauri::ipc::Response, String> {
     let p = PathBuf::from(path.trim());
+    local_media::check_local_path(&p)?;
     let meta = tokio::fs::metadata(&p)
         .await
         .map_err(|e| format!("Could not open the file: {}", e))?;
@@ -602,7 +707,7 @@ fn read_local_tags(path: &std::path::Path) -> LocalTags {
 
 /// Length from what FFmpeg prints about a file.
 async fn ffmpeg_duration_ms(path: &std::path::Path) -> Option<u64> {
-    let out = background_ffmpeg(&detect_ffmpeg().await.path?).arg("-i").arg(path).output().await.ok()?;
+    let out = child_job::output(background_ffmpeg(&detect_ffmpeg().await.path?).arg("-i").arg(path)).await.ok()?;
     let text = String::from_utf8_lossy(&out.stderr);
     let seconds = text.lines().find_map(|line| clock_seconds(line.trim_start().strip_prefix("Duration:")?))?;
     Some((seconds * 1000.0).round() as u64)
@@ -1002,22 +1107,68 @@ async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+/// The window is opaque, so Windows can show it without blending. Only the glass effect makes it see-through,
+/// the same way `"transparent": true` would.
+#[cfg(target_os = "windows")]
+fn apply_window_glass(window: &tauri::WebviewWindow, enabled: bool) -> bool {
+    use tauri::window::Color;
+    use windows::Win32::Graphics::{
+        Dwm::{DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND},
+        Gdi::{CreateRectRgn, DeleteObject},
+    };
+    static IS_GLASS: AtomicBool = AtomicBool::new(false);
+    if IS_GLASS.load(Ordering::Relaxed) == enabled {
+        return enabled;
+    }
+    // Mica needs Windows 11 (build >= 22000)
+    let is_glass = enabled && window_vibrancy::apply_mica(window, Some(true)).is_ok();
+    if !is_glass {
+        let _ = window_vibrancy::clear_mica(window);
+    }
+    if let Ok(hwnd) = window.hwnd() {
+        // SAFETY: the region lives until the call is over
+        unsafe {
+            // An empty region: nothing is blurred, but the alpha of the page counts
+            let region = CreateRectRgn(0, 0, -1, -1);
+            let blur = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                fEnable: is_glass.into(),
+                hRgnBlur: region,
+                fTransitionOnMaximized: false.into(),
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &blur);
+            let _ = DeleteObject(region.into());
+        }
+    }
+    // The solid one is `backgroundColor` in tauri.conf.json
+    let _ = window.set_background_color(Some(if is_glass { Color(0, 0, 0, 0) } else { Color(0x0c, 0x0c, 0x10, 0xff) }));
+    IS_GLASS.store(is_glass, Ordering::Relaxed);
+    is_glass
+}
+
+/// `false` makes the page solid.
 #[tauri::command]
 async fn set_window_glass(window: tauri::WebviewWindow, enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
-        // Mica needs Windows 11 (build >= 22000). When it does not work, `false` makes the page solid.
-        let applied = enabled && window_vibrancy::apply_mica(&window, Some(true)).is_ok();
-        if !applied {
-            let _ = window_vibrancy::clear_mica(&window);
-        }
-        Ok(applied)
+        Ok(apply_window_glass(&window, enabled))
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (window, enabled);
         Ok(false)
     }
+}
+
+/// Folder with the settings, lyrics, playlists and pictures.
+#[tauri::command]
+fn get_app_data_dir() -> Result<String, String> {
+    Ok(storage::config::app_config_dir().to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn open_app_data_dir() -> Result<(), String> {
+    open_folder(get_app_data_dir()?).await
 }
 
 #[tauri::command]
@@ -1097,6 +1248,23 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The start of the window comes before the first connection to YouTube.
+const PREWARM_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const PRUNE_DELAY: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The window opens without waiting for the download history. The lock is taken before this returns, so whoever
+/// needs the history waits until it is read, and nobody can use or save an empty one in its place.
+fn load_archive_in_background() -> Arc<RwLock<DuplicateArchive>> {
+    let archive = Arc::new(RwLock::new(DuplicateArchive::default()));
+    let mut guard = archive.clone().try_write_owned().expect("nobody else has the lock yet");
+    tauri::async_runtime::spawn_blocking(move || match std::panic::catch_unwind(DuplicateArchive::load) {
+        Ok(saved) => *guard = saved,
+        // Never replace a file with a history that was not read
+        Err(_) => storage::json_file::set_unread(&DuplicateArchive::archive_path(), true),
+    });
+    archive
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Log any unexpected Rust panic to %APPDATA%\SoundDrop\crash.log instead of dying silently
@@ -1112,6 +1280,8 @@ pub fn run() {
             .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
     }));
 
+    child_job::init();
+
     let cfg = load_config();
     universal::matches::set_enabled(cfg.remember_matches);
     use_audio_settings(&cfg);
@@ -1119,7 +1289,7 @@ pub fn run() {
         cfg.cached_client_id.clone(),
         cfg.oauth_token.clone(),
     ));
-    let archive = Arc::new(RwLock::new(DuplicateArchive::load()));
+    let archive = load_archive_in_background();
     let daemon = Arc::new(WarmYtDlpDaemon::new());
     let daemon_prewarm = daemon.clone();
     let http_prewarm = sc.http.clone();
@@ -1150,10 +1320,14 @@ pub fn run() {
         })
         .setup(|app| {
             app.state::<AppState>().beam.connect_window(app.handle().clone());
-            // Prune temp audio cache off the main thread so window startup is instant
-            tauri::async_runtime::spawn_blocking(|| {
-                prune_audio_cache_lru(&temp_files::temp_dir());
-                library::prune_thumbnails();
+            // Later, so it does not compete for the disk with WebView2 and the first list of the library
+            tauri::async_runtime::spawn(async {
+                tokio::time::sleep(PRUNE_DELAY).await;
+                let _ = tokio::task::spawn_blocking(|| {
+                    prune_audio_cache_lru(&temp_files::temp_dir());
+                    library::prune_thumbnails();
+                })
+                .await;
             });
             // Use native Windows 11 Mica backdrop only when enabled in config (auto-falls back
             // cleanly on Windows 10 where Mica is unsupported).
@@ -1164,9 +1338,9 @@ pub fn run() {
                     .config
                     .try_read()
                     .map(|c| c.window_glass)
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 if glass_on {
-                    let _ = window_vibrancy::apply_mica(&window, Some(true));
+                    apply_window_glass(&window, true);
                 }
             }
 
@@ -1186,6 +1360,7 @@ pub fn run() {
 
             // Pre-warm Arch 5 yt_dlp daemon silently in background (auto-bootstraps embedded Python once if needed)
             tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(PREWARM_DELAY).await;
                 daemon_prewarm.ensure_ready_background(http_prewarm).await;
             });
 
@@ -1200,20 +1375,26 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
                 tell_page_shown(window.app_handle(), false);
+                set_webview_awake(window.app_handle(), false);
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let st = app.state::<AppState>();
                     // Waits when the settings are being saved right now, so the last change counts
                     if !st.config.read().await.minimize_to_tray {
                         quit_app(app.clone());
-                    } else if !st.tray_notified.swap(true, Ordering::Relaxed) {
+                        return;
+                    }
+                    if !st.tray_notified.swap(true, Ordering::Relaxed) {
                         #[cfg(target_os = "windows")]
                         toast::show_running_in_background();
                     }
+                    tokio::time::sleep(TRAY_TRIM_DELAY).await;
+                    trim_memory(&app);
                 });
             }
         })
         .manage(state)
+        .manage(thumb_server::start())
         .invoke_handler(tauri::generate_handler![
             detect_installed_browsers,
             get_config,
@@ -1221,6 +1402,7 @@ pub fn run() {
             check_ffmpeg,
             install_ffmpeg,
             resolve_url,
+            check_duplicates,
             start_download,
             cancel_downloads,
             cancel_track,
@@ -1236,6 +1418,7 @@ pub fn run() {
             fetch_waveform,
             compute_waveform_peaks,
             crate::downloader::waveform::compute_spectral_waveform,
+            crate::downloader::waveform::compute_waveform_slice,
             crate::downloader::analysis::analyze_track_structure,
             crate::downloader::quality::quick_audio_metrics,
             preview::load_audio_preview,
@@ -1265,7 +1448,6 @@ pub fn run() {
             pictures::set_folder_picture,
             playlists::add_tracks_to_local_playlist,
             playlists::remove_tracks_from_local_playlist,
-            playlists::add_collections_to_local_playlist,
             playlists::remove_collection_from_local_playlist,
             playlists::toggle_favorite_track,
             smtc::smtc_set_metadata,
@@ -1318,6 +1500,9 @@ pub fn run() {
             updater::cancel_app_update,
             open_external_url,
             open_folder,
+            get_app_data_dir,
+            open_app_data_dir,
+            thumb_server::get_thumb_server_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Phazmo");
@@ -1335,6 +1520,15 @@ mod tests {
         let stopped = tokio::spawn(std::future::pending::<()>());
         stopped.abort();
         assert_eq!(task_error(stopped.await.unwrap_err()), "The download was stopped.");
+    }
+
+    #[test]
+    fn the_data_folder_is_the_one_with_the_settings() {
+        let dir = PathBuf::from(get_app_data_dir().unwrap());
+        assert_eq!(storage::config::config_path(), dir.join("config.json"));
+        if std::env::var_os("PHAZMO_DATA_DIR").is_none() {
+            assert!(dir.is_absolute() && dir.ends_with("SoundDrop"));
+        }
     }
 
     #[test]

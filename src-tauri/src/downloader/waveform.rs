@@ -20,8 +20,7 @@ pub async fn compute_waveform_peaks_ffmpeg(
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
 
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::child_job::spawn(&mut cmd)
         .map_err(|e| format!("Waveform FFmpeg spawn failed: {}", e))?;
     let mut stdout = child
         .stdout
@@ -96,23 +95,29 @@ fn downsample_peak_blocks(blocks: &[u16], target_bars: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Mono samples of the whole file at `rate`, handed over piece by piece so a long set never sits in memory.
+/// Mono samples of the file at `rate`, handed over piece by piece so a long set never sits in memory.
+/// `part` is the start and the length in seconds of the only stretch to read; None reads all.
 /// `on_samples` collects its result in `state`. It runs on a thread for blocking work, because a long set keeps it busy.
 pub(crate) async fn stream_mono<S: Send + 'static>(
     ffmpeg_path: &str,
     input_path: &Path,
     rate: u32,
+    part: Option<(f64, f64)>,
     mut state: S,
     mut on_samples: impl FnMut(&mut S, &[f32]) + Send + 'static,
 ) -> Result<S, String> {
     let mut cmd = background_ffmpeg(ffmpeg_path);
-    cmd.args(["-loglevel", "error", "-threads", "2", "-i"])
+    cmd.args(["-loglevel", "error", "-threads", "2"]);
+    if let Some((start, length)) = part {
+        cmd.args(["-ss", &format!("{start:.6}"), "-t", &format!("{length:.6}")]);
+    }
+    cmd.arg("-i")
         .arg(input_path)
         .args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+    let mut child = crate::child_job::spawn(&mut cmd).map_err(|e| format!("Could not start FFmpeg: {e}"))?;
     let mut stdout = child.stdout.take().ok_or("FFmpeg output unavailable")?;
 
     let read_all = async move {
@@ -155,7 +160,11 @@ pub struct SpectralWaveform {
     pub high: Vec<f32>,
     pub rms: Vec<f32>,
     pub peak: Vec<f32>,
+    /// Where the first bar stands in the file; not 0 only for a slice
+    pub start_sec: f64,
     pub duration_sec: f64,
+    /// What counts as 1: the loudest band, RMS and peak. A slice drawn next to this waveform needs the same.
+    pub loudest: [f32; 3],
 }
 
 /// Sums of squares over a stretch of audio.
@@ -185,6 +194,8 @@ struct SpectralBuilder {
     blocks: Vec<Block>,
     open: Block,
     block_len: u32,
+    /// Samples at the start that only settle the filters
+    warm_up: u64,
     total: u64,
 }
 
@@ -200,8 +211,14 @@ impl SpectralBuilder {
             blocks: Vec::with_capacity(Self::MAX_BLOCKS),
             open: Block::default(),
             block_len: 16,
+            warm_up: 0,
             total: 0,
         }
+    }
+
+    /// For a short stretch of a file: down to one sample per block.
+    fn for_slice(warm_up: u64) -> Self {
+        Self { block_len: 1, warm_up, ..Self::new() }
     }
 
     fn push(&mut self, samples: &[f32]) {
@@ -220,12 +237,16 @@ impl SpectralBuilder {
             let mid = follow(m2, mid_k, mid);
             let high = s - follow(h1, mid_k, s);
             let high = high - follow(h2, mid_k, high);
+            if self.warm_up > 0 {
+                self.warm_up -= 1;
+                continue;
+            }
+            self.total += 1;
             self.open.add(&Block { energy: [low * low, mid * mid, high * high, s * s], peak: s.abs(), samples: 1 });
             if self.open.samples == self.block_len {
                 self.close_block();
             }
         }
-        self.total += samples.len() as u64;
     }
 
     fn close_block(&mut self) {
@@ -241,8 +262,8 @@ impl SpectralBuilder {
         }
     }
 
-    /// A clip too short for `bins` bars gets fewer of them.
-    fn finish(mut self, bins: usize) -> SpectralWaveform {
+    /// A clip too short for `bins` bars gets fewer of them. Without `loudest` the loudest bars become 1.
+    fn finish(mut self, bins: usize, start_sec: f64, loudest: Option<[f32; 3]>) -> SpectralWaveform {
         if self.open.samples > 0 {
             self.blocks.push(self.open);
         }
@@ -260,16 +281,23 @@ impl SpectralBuilder {
             let gain = if loudest > 1e-5 { 1.0 / loudest } else { 0.0 };
             bars.iter().map(|b| (value(b) * gain).clamp(0.0, 1.0)).collect()
         };
-        let loudest_band = bars.iter().flat_map(|b| &b.0[..3]).copied().fold(0.0, f32::max);
-        let loudest_rms = bars.iter().map(|b| b.0[3]).fold(0.0, f32::max);
-        let loudest_peak = bars.iter().map(|b| b.1).fold(0.0, f32::max);
+        let loudest = loudest.unwrap_or_else(|| {
+            [
+                bars.iter().flat_map(|b| &b.0[..3]).copied().fold(0.0, f32::max),
+                bars.iter().map(|b| b.0[3]).fold(0.0, f32::max),
+                bars.iter().map(|b| b.1).fold(0.0, f32::max),
+            ]
+        });
+        let [loudest_band, loudest_rms, loudest_peak] = loudest;
         SpectralWaveform {
             low: scaled(&|b| b.0[0], loudest_band),
             mid: scaled(&|b| b.0[1], loudest_band),
             high: scaled(&|b| b.0[2], loudest_band),
             rms: scaled(&|b| b.0[3], loudest_rms),
             peak: scaled(&|b| b.1, loudest_peak),
+            start_sec,
             duration_sec: self.total as f64 / SPECTRAL_RATE as f64,
+            loudest,
         }
     }
 }
@@ -282,11 +310,45 @@ pub async fn compute_spectral_waveform(path: String, bins: Option<usize>) -> Res
         return Err("Audio file not found for waveform".into());
     }
     let ff = detect_ffmpeg().await.path.ok_or("FFmpeg not installed")?;
-    let builder = stream_mono(&ff, &target, SPECTRAL_RATE, SpectralBuilder::new(), SpectralBuilder::push).await?;
+    let builder = stream_mono(&ff, &target, SPECTRAL_RATE, None, SpectralBuilder::new(), SpectralBuilder::push).await?;
     if builder.total < 2 {
         return Err("The file has no audio to draw.".into());
     }
-    Ok(builder.finish(bins.unwrap_or(2000).clamp(128, 4000)))
+    Ok(builder.finish(bins.unwrap_or(2000).clamp(128, 12_000), 0.0, None))
+}
+
+/// The filters forget what was before within this time.
+const WARM_UP_SEC: f64 = 0.05;
+
+/// A short stretch of the same waveform in more detail, for a deep zoom. `loudest` comes from the whole waveform.
+#[tauri::command]
+pub async fn compute_waveform_slice(
+    path: String,
+    start_sec: f64,
+    length_sec: f64,
+    bins: usize,
+    loudest: [f32; 3],
+) -> Result<SpectralWaveform, String> {
+    let target = PathBuf::from(path);
+    if !target.is_file() {
+        return Err("Audio file not found for waveform".into());
+    }
+    if !(start_sec.is_finite() && length_sec.is_finite() && length_sec > 0.0) {
+        return Err("Not a part of the recording.".into());
+    }
+    let ff = detect_ffmpeg().await.path.ok_or("FFmpeg not installed")?;
+    slice_of(&ff, &target, start_sec.max(0.0), length_sec, bins, loudest).await
+}
+
+async fn slice_of(ff: &str, path: &Path, start: f64, length: f64, bins: usize, loudest: [f32; 3]) -> Result<SpectralWaveform, String> {
+    let warm_up = start.min(WARM_UP_SEC);
+    let builder = SpectralBuilder::for_slice((warm_up * SPECTRAL_RATE as f64).round() as u64);
+    let part = Some((start - warm_up, length + warm_up));
+    let builder = stream_mono(ff, path, SPECTRAL_RATE, part, builder, SpectralBuilder::push).await?;
+    if builder.total < 2 {
+        return Err("This part has no audio to draw.".into());
+    }
+    Ok(builder.finish(bins.clamp(128, 12_000), start, Some(loudest)))
 }
 
 #[cfg(test)]
@@ -298,7 +360,7 @@ mod tests {
         let mut builder = SpectralBuilder::new();
         // Uneven pieces, like reads from a pipe
         pcm.chunks(1777).for_each(|c| builder.push(c));
-        builder.finish(bins)
+        builder.finish(bins, 0.0, None)
     }
 
     fn sine(freq: f32, t: f32) -> f32 {
@@ -336,6 +398,61 @@ mod tests {
     }
 
     #[test]
+    fn many_bins_place_a_click_to_a_few_milliseconds() {
+        let w = spectral(60.0, 12_000, |t| if (30.0..30.002).contains(&t) { 1.0 } else { 0.0 });
+        assert_eq!(w.peak.len(), 12_000);
+        let at = w.peak.iter().position(|v| *v == 1.0).unwrap() as f32 * 60.0 / 12_000.0;
+        assert!((at - 30.0).abs() < 0.01, "{at}");
+    }
+
+    #[test]
+    fn a_slice_has_the_levels_of_the_whole_and_shows_single_milliseconds() {
+        let rate = SPECTRAL_RATE as usize;
+        let click = 10 * rate + 5000;
+        let pcm: Vec<f32> = (0..30 * rate)
+            .map(|i| if i == click { 1.0 } else { sine(500.0, i as f32 / rate as f32) * 0.5 })
+            .collect();
+        let mut whole = SpectralBuilder::new();
+        whole.push(&pcm);
+        let whole = whole.finish(12_000, 0.0, None);
+        // One second from 10 s, with the warm-up before it
+        let warm_up = rate / 20;
+        let mut slice = SpectralBuilder::for_slice(warm_up as u64);
+        pcm[10 * rate - warm_up..11 * rate].chunks(1777).for_each(|c| slice.push(c));
+        let slice = slice.finish(2000, 10.0, Some(whole.loudest));
+        assert_eq!((slice.start_sec, slice.duration_sec, slice.peak.len()), (10.0, 1.0, 2000));
+        let at = slice.peak.iter().position(|v| *v == 1.0).unwrap() as f64 / 2000.0;
+        assert!((at - 5000.0 / rate as f64).abs() < 0.001, "{at}");
+        assert!((mean(&slice.mid[1000..]) - mean(&whole.mid[6000..])).abs() < 0.1);
+        let tallest = |v: &[f32]| v.iter().copied().fold(0.0, f32::max);
+        assert!((tallest(&slice.peak[1000..]) - tallest(&whole.peak[6000..])).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FFmpeg"]
+    async fn a_slice_of_a_file_lies_exactly_over_its_waveform() {
+        let ff = detect_ffmpeg().await.path.expect("FFmpeg");
+        let dir = std::env::temp_dir().join(format!("phazmo_slice_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.wav", "a.flac", "a.mp3", "a.m4a", "a.opus"] {
+            let path = dir.join(name);
+            // A 20 ms burst every 0.7 s, for two minutes
+            let source = "aevalsrc='if(lt(mod(t,0.7),0.02),0.8*sin(2*PI*2000*t),0)':s=48000:d=120";
+            let made = background_ffmpeg(&ff).args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", source]).arg(&path).status().await;
+            assert!(made.unwrap().success(), "{name}");
+            let whole = stream_mono(&ff, &path, SPECTRAL_RATE, None, Vec::new(), |all: &mut Vec<f32>, s: &[f32]| all.extend_from_slice(s));
+            let whole = whole.await.unwrap();
+            let slice = slice_of(&ff, &path, 91.3, 0.5, 2000, [1.0; 3]).await.unwrap();
+            let first = |v: &[f32]| v.iter().position(|s| s.abs() > 0.4).unwrap() as f64;
+            let expected = first(&whole[(91.3 * SPECTRAL_RATE as f64) as usize..]) / SPECTRAL_RATE as f64;
+            let found = first(&slice.peak) * slice.duration_sec / slice.peak.len() as f64;
+            println!("{name}: whole {expected:.4}, slice {found:.4}");
+            assert!((found - expected).abs() < 0.002, "{name}: {found} instead of {expected}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn spectral_waveform_of_silence_and_of_a_tiny_clip() {
         let w = spectral(1.0, 200, |_| 0.0);
         assert!(w.peak.len() == 200 && w.peak.iter().chain(&w.low).chain(&w.rms).all(|v| *v == 0.0));
@@ -347,6 +464,8 @@ mod tests {
     fn spectral_json_uses_the_names_the_window_reads() {
         let json = serde_json::to_value(spectral(1.0, 128, |t| sine(80.0, t))).unwrap();
         assert_eq!(json["durationSec"], 1.0);
+        assert_eq!(json["startSec"], 0.0);
+        assert_eq!(json["loudest"].as_array().map(Vec::len), Some(3));
         for list in ["low", "mid", "high", "rms", "peak"] {
             assert_eq!(json[list].as_array().map(Vec::len), Some(128), "{list}");
         }

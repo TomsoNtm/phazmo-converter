@@ -387,7 +387,7 @@ mod tests {
             assert_eq!((track.artist.as_str(), track.album.as_deref()), (artist, Some(album)));
             assert!(track.year.is_some() && track.duration_ms > 0 && track.artwork_url_hi_res.is_some());
         }
-        let album = super::super::ytdlp::resolve_universal(&http, "https://brokeforfree.bandcamp.com/album/bff", true).await.unwrap();
+        let album = super::super::ytdlp::resolve_universal(&http, None, "https://brokeforfree.bandcamp.com/album/bff", true).await.unwrap();
         println!("{} | {} | {:?} | {} {}", album.artist, album.title, album.artwork_url, album.tracks[0].artist, album.tracks[0].duration_ms);
         assert_eq!((album.artist.as_str(), album.tracks[0].artist.as_str()), ("Broke For Free", "Broke For Free"));
         assert!(album.tracks.iter().all(|t| t.duration_ms > 0 && t.artwork_url.is_some()));

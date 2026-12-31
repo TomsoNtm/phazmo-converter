@@ -1,12 +1,11 @@
 /** ASCII Cover Morph: a new cover on the deck gathers from loose characters, turns into a mosaic of itself and sharpens. */
 import "./asciiCoverMorph.css";
+import { activeAccent } from "./accentTheme";
 import { boostSpin, MONO } from "./asciiArt";
 import { fitCanvas, type SharpCanvas } from "./canvas";
 import { $ } from "./dom";
 
 const CHARS = " .:-=+*#%@";
-const AMBER = "#e78a53";
-const CREAM = "#ffd5b8";
 const TEAL = "#5f8787";
 const BACKDROP = "#0c0b0e";
 
@@ -91,6 +90,7 @@ function drawLoose({ ctx, w, h }: SharpCanvas, n: number, cells: Cell[], elapsed
   const tick = Math.floor(elapsed / 45);
   const scan = (elapsed / 260) % 1.4;
   Object.assign(ctx, { font: cellFont(w / n), textAlign: "center", textBaseline: "middle" });
+  const { primary, tint } = activeAccent();
   cells.forEach(({ dx, dy, late }, i) => {
     if (!isLoose(i)) return;
     const col = i % n;
@@ -98,7 +98,7 @@ function drawLoose({ ctx, w, h }: SharpCanvas, n: number, cells: Cell[], elapsed
     const wave = 0.5 + 0.5 * Math.sin((col + row) * 0.55 - elapsed * 0.014 + late * 2);
     const isScanned = Math.abs(row / n - scan) < 0.09;
     ctx.globalAlpha = (1 - spread) * (isScanned ? 1 : 0.35 + wave * 0.6);
-    ctx.fillStyle = isScanned ? CREAM : wave > 0.55 ? AMBER : TEAL;
+    ctx.fillStyle = isScanned ? tint : wave > 0.55 ? primary : TEAL;
     const char = CHARS[1 + (Math.floor(late * 97) + tick * (1 + (i % 3))) % (CHARS.length - 1)];
     ctx.fillText(char, ((col + 0.5) / n + dx * spread) * w, ((row + 0.5) / n + dy * spread) * h);
   });
@@ -181,7 +181,7 @@ export function initAsciiCoverMorph(): CoverMorph {
           ctx.drawImage(cover, x, y, cellW, cellH, x, y, cellW, cellH);
           if (age > 110) return;
           ctx.globalAlpha = 0.6 * (1 - age / 110);
-          ctx.fillStyle = CREAM;
+          ctx.fillStyle = activeAccent().tint;
           ctx.fillRect(x, y, cellW, cellH);
           ctx.globalAlpha = 1;
         });
@@ -201,7 +201,7 @@ export function initAsciiCoverMorph(): CoverMorph {
         ctx.fillRect(0, 0, w, h);
         if (mosaic && !flash) {
           flash = frameEl.animate(
-            [{ borderColor: AMBER, boxShadow: "0 0 16px 1px rgba(231, 138, 83, 0.6)" }, { boxShadow: "0 0 16px 1px rgba(231, 138, 83, 0)" }],
+            [{ borderColor: activeAccent().primary, boxShadow: `0 0 16px 1px rgba(${activeAccent().rgb}, 0.6)` }, { boxShadow: `0 0 16px 1px rgba(${activeAccent().rgb}, 0)` }],
             { duration: SHARPEN_MS, easing: "ease-out" },
           );
         }

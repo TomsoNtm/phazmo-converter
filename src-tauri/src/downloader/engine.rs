@@ -119,7 +119,7 @@ where
                 }
                 let slots = batch.free_slots().await;
                 let cancelled = job.cancel.load(Ordering::Relaxed);
-                if cancelled || (control.is_ready() && !batch.hold_if_no_space(&job.item)) {
+                if cancelled || (control.is_ready() && !batch.hold_if_no_space(&job.item).await) {
                     break (!cancelled).then_some(slots);
                 }
             };
@@ -366,10 +366,11 @@ impl<F: Fn(DownloadProgressEvent)> Batch<F> {
         (seconds * per_sec * 1.2) as u64
     }
 
-    fn hold_if_no_space(&self, item: &DownloadTrackRequest) -> bool {
+    async fn hold_if_no_space(&self, item: &DownloadTrackRequest) -> bool {
         let (reserved, own) = (self.reserved_bytes.clone(), self.expected_bytes(item));
         let needed = move || reserved.load(Ordering::Relaxed) + own;
-        self.control.hold_if_disk_full(&self.target_dir, needed) || self.control.hold_if_disk_full(&std::env::temp_dir(), || 0)
+        self.control.hold_if_disk_full(&self.target_dir, needed).await
+            || self.control.hold_if_disk_full(&std::env::temp_dir(), || 0).await
     }
 
     /// True when the queue now waits for the connection or free space and the track should be repeated.
@@ -379,7 +380,7 @@ impl<F: Fn(DownloadProgressEvent)> Batch<F> {
         }
         if is_disk_full(err) {
             // The drive said no although the numbers looked fine: ask for more room than before
-            return self.hold_if_no_space(item);
+            return self.hold_if_no_space(item).await;
         }
         self.control.hold_if_offline(&self.sc.http).await
     }
@@ -603,14 +604,18 @@ where
     if let Some(err) = shared.as_ref().and_then(|s| s.recent_error()) {
         return Err(err);
     }
-    let is_recent = |path: &Path| {
-        let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        age.is_some_and(|age| age.as_secs() < 7200)
-    };
     let match_spec = first.url.strip_prefix("ytmatch::");
     // Only doubtful matches are forgotten after a restart, and those have to be checked again
     let is_match_forgotten = match_spec.is_some_and(|spec| matches::lookup(spec).is_none());
-    if !is_match_forgotten && cached.exists() && (shared.as_ref().is_some_and(|s| s.is_ready) || is_recent(&cached)) {
+    let is_ready = shared.as_ref().is_some_and(|s| s.is_ready);
+    let is_usable = {
+        let cached = cached.clone();
+        move || {
+            let Ok(meta) = std::fs::metadata(&cached) else { return false };
+            is_ready || meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 7200)
+        }
+    };
+    if !is_match_forgotten && tokio::task::spawn_blocking(is_usable).await.unwrap_or(false) {
         // The temp folder is cleaned after 30 minutes; a file waiting for FFmpeg must survive that
         let file = InUse::new(&cached);
         // Nothing to download, so the parts can be cut side by side
@@ -631,7 +636,8 @@ where
         let (artwork, music, better) = tokio::join!(cover(batch, track), music_part(batch, job, &page_url), checked);
         // SponsorBlock times belong to the first video only
         let (file, music) = better?.map_or((SourceFile::Kept(file), music), |other| (SourceFile::Own(other), (None, None)));
-        let codec = detect_downloaded_codec(file.path(), first.codec.clone());
+        let (path, fallback) = (file.path().to_path_buf(), first.codec.clone());
+        let codec = tokio::task::spawn_blocking(move || detect_downloaded_codec(&path, fallback)).await.map_err(|e| e.to_string())?;
         return Ok(Source { file, codec, artwork, music });
     }
 

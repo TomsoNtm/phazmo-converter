@@ -16,19 +16,20 @@ use crate::storage::json_file;
 use crate::temp_files::{temp_dir, TempFile};
 use crate::{data_url, parallel, path_ext_lower, recycle, tag_journal, AppState};
 use lofty::prelude::TaggedFileExt;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::RwLock;
 
 /// Tags read before, by path. An entry counts only while the size and time of the file are the same.
 pub type LibraryCache = Arc<RwLock<HashMap<String, Arc<LibraryTrack>>>>;
 
-const MAX_CACHE_ENTRIES: usize = 20_000;
+const MAX_CACHE_ENTRIES: usize = 100_000;
 const MAX_DEPTH: u32 = 8;
 /// So many songs of a folder tell what kind of folder it is.
 const KIND_SAMPLE: usize = 8;
@@ -53,6 +54,7 @@ pub struct LibraryFolder {
 struct FoundFolder {
     folder: LibraryFolder,
     subfolders: usize,
+    created: Option<SystemTime>,
     /// Its first songs by name
     sample: FoundFiles,
 }
@@ -73,8 +75,8 @@ pub async fn list_library(state: State<'_, AppState>, dir: String, recursive: Op
     let recursive = recursive.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         let root = Path::new(&dir);
-        let (folders, files) = if is_default && !root.exists() {
-            Default::default() // made by the first download
+        let (folders, files) = if is_default && is_not_made_yet(root)? {
+            Default::default()
         } else {
             read_folder(root, recursive)?
         };
@@ -92,6 +94,19 @@ pub async fn list_library(state: State<'_, AppState>, dir: String, recursive: Op
     .map_err(|e| e.to_string())?
 }
 
+/// The first download makes the library folder, so until then it counts as empty.
+/// A drive that is not connected is an error: an empty library would look like a reset one.
+fn is_not_made_yet(root: &Path) -> Result<bool, String> {
+    if !matches!(root.try_exists(), Ok(false)) {
+        return Ok(false);
+    }
+    if root.ancestors().last().is_some_and(Path::exists) {
+        Ok(true)
+    } else {
+        Err(format!("The drive with the library folder is not connected: {}", root.display()))
+    }
+}
+
 /// The folders directly in `dir`, for the sidebar. A recursive `list_library` has none.
 #[tauri::command]
 pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Result<Vec<LibraryFolder>, String> {
@@ -99,8 +114,8 @@ pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Re
     let cache = state.library_cache.clone();
     tokio::task::spawn_blocking(move || {
         let root = Path::new(&dir);
-        if is_default && !root.exists() {
-            return Ok(Vec::new()); // made by the first download
+        if is_default && is_not_made_yet(root)? {
+            return Ok(Vec::new());
         }
         load_saved_once(&cache);
         let folders = describe_folders(read_folder(root, false)?.0, &cache);
@@ -204,6 +219,7 @@ fn read_folder(root: &Path, recursive: bool) -> Result<(Vec<FoundFolder>, FoundF
             folders.push(FoundFolder {
                 subfolders: subfolders.iter().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count(),
                 sample: sample.filter_map(|e| Some((e.path(), entry_file_meta(e).filter(Metadata::is_file)?))).collect(),
+                created: meta.created().ok(),
                 folder: LibraryFolder {
                     track_count: songs.len(),
                     path: path.to_string_lossy().to_string(),
@@ -216,7 +232,8 @@ fn read_folder(root: &Path, recursive: bool) -> Result<(Vec<FoundFolder>, FoundF
             });
         }
     }
-    folders.sort_by_key(|f| std::cmp::Reverse(f.folder.modified_ms));
+    // Newest first. Not by the time of the last change: moving a song changes it in both folders, and they would jump around
+    folders.sort_by_cached_key(|f| (Reverse(f.created), f.folder.name.to_lowercase()));
     Ok((folders, files))
 }
 
@@ -269,6 +286,14 @@ fn folder_kind(name: &str, subfolders: usize, track_count: usize, songs: &[Arc<L
     } else {
         "folder"
     }
+}
+
+/// The artist tag of a file, empty without one. None when the cache does not know this version of the file.
+/// Blocking.
+pub(crate) fn cached_artist(cache: &LibraryCache, path: &Path, meta: &Metadata) -> Option<String> {
+    let known = cache.blocking_read();
+    let track = known.get(path.to_string_lossy().as_ref())?;
+    (track.modified_ms == modified_ms(meta) && track.size_bytes == meta.len()).then(|| track.artist.clone())
 }
 
 /// Reads the file at the first call only: the answer stays with the cached track.
@@ -395,7 +420,7 @@ fn collect_audio_files(dir: &Path, depth: u32, out: &mut FoundFiles) {
 
 /// Size and time from the directory listing itself (no extra disk access per file on Windows);
 /// symlinks are followed.
-fn entry_file_meta(entry: &DirEntry) -> Option<Metadata> {
+pub(crate) fn entry_file_meta(entry: &DirEntry) -> Option<Metadata> {
     let meta = entry.metadata().ok()?;
     if meta.is_symlink() {
         std::fs::metadata(entry.path()).ok()
@@ -620,35 +645,75 @@ mod folder_events {
     }
 }
 
-const THUMBNAIL_SIDE: u32 = 160;
+const THUMBNAIL_SIDE: u32 = 256;
+/// For tiles that take no more than about this many pixels of the screen.
+const SMALL_THUMBNAIL_SIDE: u32 = 128;
+const THUMBNAIL_QUALITY: u8 = 82;
+/// Starts the name of every saved thumbnail, before its size. Change it with the quality, so old files are not used.
+const THUMBNAIL_PREFIX: &str = "v3_";
 /// Stored in place of a picture, so a song without a cover is not opened again.
 const NO_COVER: &[u8] = b"none";
-/// About 100 MB
+/// A few hundred MB
 const MAX_THUMBNAILS: usize = 20_000;
 
 fn thumbnails_dir() -> PathBuf {
     temp_dir().join("thumbs")
 }
 
-/// Small JPEG of a song's cover, made once for each version of the file. Blocking.
-pub(crate) fn cover_thumbnail(path: &Path) -> Option<Vec<u8>> {
-    cover_thumbnail_in(&thumbnails_dir(), path)
+/// Scrolling fast asks for many covers at once; only a few are decoded at a time, and each file by one thread.
+struct CoverSlots {
+    /// The thumbnails being made now.
+    busy: Mutex<Vec<PathBuf>>,
+    freed: Condvar,
 }
 
-fn cover_thumbnail_in(dir: &Path, path: &Path) -> Option<Vec<u8>> {
+const MAX_COVER_SLOTS: usize = 8;
+static COVER_SLOTS: CoverSlots = CoverSlots::new();
+
+impl CoverSlots {
+    const fn new() -> Self {
+        Self { busy: Mutex::new(Vec::new()), freed: Condvar::new() }
+    }
+
+    /// Waits for a free slot and for whoever makes the same file. Blocking.
+    fn take(&self, file: &Path) -> CoverSlot<'_> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let is_taken = |busy: &mut Vec<PathBuf>| busy.len() >= MAX_COVER_SLOTS || busy.iter().any(|f| f == file);
+        self.freed.wait_while(busy, is_taken).unwrap_or_else(|e| e.into_inner()).push(file.to_path_buf());
+        CoverSlot { slots: self, file: file.to_path_buf() }
+    }
+}
+
+struct CoverSlot<'a> {
+    slots: &'a CoverSlots,
+    file: PathBuf,
+}
+
+impl Drop for CoverSlot<'_> {
+    fn drop(&mut self) {
+        self.slots.busy.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| *f != self.file);
+        // All of them: a single one could be waiting for another file
+        self.slots.freed.notify_all();
+    }
+}
+
+/// Small JPEG of a song's cover, made once for each version of the file. Blocking.
+pub(crate) fn cover_thumbnail(path: &Path, is_small: bool) -> Option<Vec<u8>> {
+    cover_thumbnail_in(&thumbnails_dir(), path, if is_small { SMALL_THUMBNAIL_SIDE } else { THUMBNAIL_SIDE })
+}
+
+fn cover_thumbnail_in(dir: &Path, path: &Path, side: u32) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let meta = std::fs::metadata(path).ok()?;
     let digest = Sha256::digest(format!("{}|{}|{}", path.to_string_lossy(), modified_ms(&meta), meta.len()));
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let file = dir.join(name + ".jpg");
+    let file = dir.join(format!("{THUMBNAIL_PREFIX}{side}_{name}.jpg"));
     // Anything else is a damaged file
     let saved = || std::fs::read(&file).ok().filter(|bytes| bytes == NO_COVER || bytes.starts_with(&[0xff, 0xd8]));
     let bytes = saved().or_else(|| {
-        // Scrolling fast asks for many covers at once; decode only a few at a time
-        static SLOTS: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
-        let _slot = SLOTS[usize::from(digest[0]) % SLOTS.len()].lock().unwrap_or_else(|e| e.into_inner());
+        let _slot = COVER_SLOTS.take(&file);
         saved().or_else(|| {
-            let made = std::panic::catch_unwind(|| read_cover_thumbnail(path, THUMBNAIL_SIDE)).ok().flatten();
+            let made = std::panic::catch_unwind(|| read_cover_thumbnail(path, side, THUMBNAIL_QUALITY)).ok().flatten();
             // A file that cannot be read just now may still have a cover
             let bytes = made.or_else(|| (has_pictures(path) == Some(false)).then(|| NO_COVER.to_vec()))?;
             let part = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -662,13 +727,20 @@ fn cover_thumbnail_in(dir: &Path, path: &Path) -> Option<Vec<u8>> {
     (bytes != NO_COVER).then_some(bytes)
 }
 
-/// Deletes the oldest thumbnails when there are too many.
+/// Deletes thumbnails in a size that is no longer used, and the oldest ones when there are too many.
 pub(crate) fn prune_thumbnails() {
-    prune_oldest(&thumbnails_dir(), MAX_THUMBNAILS);
+    prune_thumbnails_in(&thumbnails_dir(), MAX_THUMBNAILS);
 }
 
-fn prune_oldest(dir: &Path, max: usize) {
-    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
+fn prune_thumbnails_in(dir: &Path, max: usize) {
+    let (mut files, old): (Vec<_>, Vec<_>) = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .partition(|file| file.file_name().to_string_lossy().starts_with(THUMBNAIL_PREFIX));
+    for file in old {
+        let _ = std::fs::remove_file(file.path());
+    }
     if files.len() <= max {
         return;
     }
@@ -681,7 +753,7 @@ fn prune_oldest(dir: &Path, max: usize) {
 /// Thumbnail of an embedded cover for library rows and the mini player.
 #[tauri::command]
 pub async fn get_library_cover(path: String) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || cover_thumbnail(Path::new(&path)).map(|jpeg| data_url("image/jpeg", &jpeg)))
+    tokio::task::spawn_blocking(move || cover_thumbnail(Path::new(&path), false).map(|jpeg| data_url("image/jpeg", &jpeg)))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1053,6 +1125,31 @@ mod tests {
     }
 
     #[test]
+    fn new_folders_come_first_and_stay_in_place_when_a_song_is_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["techno", "Ambient", "House", "breaks"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::fs::write(dir.path().join("House/a.mp3"), b"x").unwrap();
+        let names = || read_folder(dir.path(), false).unwrap().0.into_iter().map(|f| f.folder.name).collect::<Vec<_>>();
+        assert_eq!(names(), ["breaks", "House", "Ambient", "techno"]);
+        std::fs::rename(dir.path().join("House/a.mp3"), dir.path().join("techno/a.mp3")).unwrap();
+        assert_eq!(names(), ["breaks", "House", "Ambient", "techno"]);
+    }
+
+    #[test]
+    fn a_missing_drive_is_not_an_empty_library() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(is_not_made_yet(dir.path()), Ok(false));
+        assert_eq!(is_not_made_yet(&dir.path().join("Music/Phazmo")), Ok(true));
+        #[cfg(windows)]
+        if let Some(drive) = ('D'..='Z').map(|c| format!("{c}:\\")).find(|d| matches!(Path::new(d).try_exists(), Ok(false))) {
+            assert!(is_not_made_yet(&Path::new(&drive).join("Music")).unwrap_err().contains("not connected"));
+        }
+    }
+
+    #[test]
     fn folder_kinds_follow_the_tags() {
         let song = |album: &str, artist: &str| {
             let mut track = read_library_track(Path::new("missing.mp3"), &std::fs::metadata(".").unwrap());
@@ -1162,25 +1259,79 @@ mod tests {
             return; // no FFmpeg here
         }
         let files = || std::fs::read_dir(thumbs.path()).unwrap().flatten().map(|f| f.path()).collect::<Vec<_>>();
-        assert_eq!(cover_thumbnail_in(thumbs.path(), &song), None);
+        assert_eq!(cover_thumbnail_in(thumbs.path(), &song, THUMBNAIL_SIDE), None);
         assert_eq!(std::fs::read(&files()[0]).unwrap(), NO_COVER);
         std::fs::remove_file(&files()[0]).unwrap();
 
         edit_tags(&song, &TagEdit { cover: Some(small_jpeg(9)), ..Default::default() }).unwrap();
-        let made = cover_thumbnail_in(thumbs.path(), &song).unwrap();
+        let made = cover_thumbnail_in(thumbs.path(), &song, THUMBNAIL_SIDE).unwrap();
         assert_eq!(files().len(), 1);
+        assert!(files()[0].file_name().unwrap().to_str().unwrap().starts_with("v3_256_"));
+        let picture = image::load_from_memory(&made).unwrap();
+        assert_eq!(picture.width().max(picture.height()), 256);
+        assert!(made.windows(2).any(|w| w == [0xff, 0xc0]), "baseline, not progressive");
         std::fs::write(&files()[0], b"\xff\xd8saved").unwrap();
-        assert_eq!(cover_thumbnail_in(thumbs.path(), &song).unwrap(), b"\xff\xd8saved");
+        assert_eq!(cover_thumbnail_in(thumbs.path(), &song, THUMBNAIL_SIDE).unwrap(), b"\xff\xd8saved");
         std::fs::write(&files()[0], b"").unwrap();
-        assert_eq!(cover_thumbnail_in(thumbs.path(), &song).unwrap(), made, "a damaged file is made again");
+        assert_eq!(cover_thumbnail_in(thumbs.path(), &song, THUMBNAIL_SIDE).unwrap(), made, "a damaged file is made again");
 
         for n in 0..9 {
-            std::fs::write(thumbs.path().join(format!("{n}.jpg")), b"x").unwrap();
+            std::fs::write(thumbs.path().join(format!("{THUMBNAIL_PREFIX}{n}.jpg")), b"x").unwrap();
         }
-        prune_oldest(thumbs.path(), 10);
+        prune_thumbnails_in(thumbs.path(), 10);
         assert_eq!(files().len(), 10);
-        prune_oldest(thumbs.path(), 5);
+        prune_thumbnails_in(thumbs.path(), 5);
         assert_eq!(files().len(), 4);
+    }
+
+    #[test]
+    fn covers_share_the_slots_and_each_is_made_once() {
+        use std::sync::atomic::AtomicUsize;
+        let (slots, working, most) = (CoverSlots::new(), AtomicUsize::new(0), AtomicUsize::new(0));
+        let files: Vec<PathBuf> = (0..64).map(|n| PathBuf::from((n / 2).to_string())).collect();
+        let done = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for file in &files {
+                scope.spawn(|| {
+                    let _slot = slots.take(file);
+                    if done.lock().unwrap().contains(file) {
+                        return;
+                    }
+                    most.fetch_max(working.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    working.fetch_sub(1, Ordering::SeqCst);
+                    done.lock().unwrap().push(file.clone());
+                });
+            }
+        });
+        assert_eq!((done.lock().unwrap().len(), most.load(Ordering::SeqCst)), (32, MAX_COVER_SLOTS));
+        assert!(slots.busy.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_artist_comes_from_the_cache_while_the_file_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        std::fs::write(&song, b"x").unwrap();
+        let meta = std::fs::metadata(&song).unwrap();
+        let cache = LibraryCache::default();
+        assert_eq!(cached_artist(&cache, &song, &meta), None);
+        let track = LibraryTrack { artist: "The xx".into(), ..read_library_track(&song, &meta) };
+        cache.blocking_write().insert(track.path.clone(), Arc::new(track));
+        assert_eq!(cached_artist(&cache, &song, &meta).as_deref(), Some("The xx"));
+        std::fs::write(&song, b"longer").unwrap();
+        assert_eq!(cached_artist(&cache, &song, &std::fs::metadata(&song).unwrap()), None);
+    }
+
+    #[test]
+    fn thumbnails_of_older_versions_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["0011.jpg", "v2_128_0011.jpg", "v3_128_0011.jpg", "v3_256_0011.jpg"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        prune_thumbnails_in(dir.path(), 10);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|f| f.file_name()).collect();
+        assert_eq!(left, ["v3_128_0011.jpg", "v3_256_0011.jpg"]);
     }
 
     #[cfg(windows)]

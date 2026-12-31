@@ -184,6 +184,19 @@ class BeamClientTest {
     }
 
     @Test
+    fun asksForLyricsWhereThePcSaysTheyAre() {
+        fun path(json: String) = BeamClient.parseManifest("""{"files":[{"filename":"A.mp3","downloadPath":"/file/0",$json}]}""").single().lyricsPath
+        assertEquals("/words/0?token=1", path(""""lyricsPath":"/words/0?token=1""""))
+        assertEquals(listOf(null, null, null), listOf(""""lyricsPath":null""", """"lyricsPath":"/a b"""", """"hasLyrics":true""").map(::path))
+
+        withServer({ Answer("HTTP/1.1 200 OK\r\nContent-Length: 1", byteArrayOf('x'.code.toByte())) }) { address, requests ->
+            BeamClient.fetchLyrics(address, BeamFile("A.mp3", 1, "/file/0", true, "/words/0"))
+            BeamClient.fetchLyrics(address, BeamFile("A.mp3", 1, "/file/0", true))
+            assertEquals(listOf("/words/0", "/lyrics/0"), requests.map { it.split(' ')[1] })
+        }
+    }
+
+    @Test
     fun reportsAWrongPinAndGivesUpOnADeadServer() {
         withServer({ Answer("HTTP/1.1 403 Forbidden\r\nContent-Length: 0", ByteArray(0)) }) { address, requests ->
             assertThrows(BeamPinException::class.java) { BeamClient.fetchManifest(address) }

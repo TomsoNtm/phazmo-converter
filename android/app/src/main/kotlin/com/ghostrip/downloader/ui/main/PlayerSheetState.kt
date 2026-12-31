@@ -46,7 +46,6 @@ internal class PlayerSheetState(savedIsOpen: MutableState<Boolean>, private val 
         private set
 
     val isVisible by derivedStateOf { isOpen || progress > 0f }
-    val coversScreen by derivedStateOf { progress == 1f }
 
     /** The bar and its cover, in the pixels of the screen. */
     var bar by mutableStateOf(Rect.Zero)

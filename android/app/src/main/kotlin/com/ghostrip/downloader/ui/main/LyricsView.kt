@@ -9,7 +9,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -63,6 +62,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ghostrip.downloader.R
@@ -72,14 +72,14 @@ import com.ghostrip.downloader.data.Lyrics
 import com.ghostrip.downloader.data.TrackTags
 import com.ghostrip.downloader.data.lineSoonAt
 import com.ghostrip.downloader.data.wordProgress
+import com.ghostrip.downloader.ui.AppButton
+import com.ghostrip.downloader.ui.ButtonLook
 import com.ghostrip.downloader.ui.ChevronDown
+import com.ghostrip.downloader.ui.EmptyNote
 import com.ghostrip.downloader.ui.Lyrics
 import com.ghostrip.downloader.ui.pressScale
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
-import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.FgBright
-import com.ghostrip.downloader.ui.theme.FgMuted
-import com.ghostrip.downloader.ui.theme.FgNormal
 import java.io.IOException
 
 /** The line stands out a moment before it is sung. */
@@ -89,26 +89,30 @@ private const val LEAD_MS = 200L
 private const val WORD_EDGE = 0.1f
 
 /** Words of the sung line that are still to come. */
-private val UnsungWord = FgBright.copy(alpha = 0.42f)
+private val UnsungWord = FgBright.copy(alpha = 0.72f)
+
+/** Bright enough to read ahead; what is over steps back. */
+private val ComingLine = FgBright.copy(alpha = 0.52f)
+private val PastLine = FgBright.copy(alpha = 0.36f)
 
 internal enum class LyricsStatus { SEARCHING, FOUND, NONE, NO_ANSWER }
 
 /** The lyrics of one track, for the open player. */
 internal class LyricsState(val status: LyricsStatus, val lines: List<LyricLine>, val retry: () -> Unit)
 
-/** Null while lyrics are switched off. */
+/** Null while they are not wanted. Without [asksInternet] only what is on the phone already. */
 @Composable
-internal fun rememberLyrics(item: PlayerItem, durationMs: Long, enabled: Boolean): LyricsState? {
+internal fun rememberLyrics(item: PlayerItem, durationMs: Long, enabled: Boolean, asksInternet: Boolean): LyricsState? {
     if (!enabled) return null
     val context = LocalContext.current
     var tries by remember(item) { mutableIntStateOf(0) }
     val retry = { tries++; Unit }
     var state by remember(item) { mutableStateOf(LyricsState(LyricsStatus.SEARCHING, emptyList(), retry)) }
-    LaunchedEffect(item, tries) {
+    LaunchedEffect(item, tries, asksInternet) {
         state = LyricsState(LyricsStatus.SEARCHING, emptyList(), retry)
         val track = TrackTags.info(context, item.uri, item.sizeBytes, item.fileName)
         state = try {
-            val lines = Lyrics.find(context, item.uri, track, durationMs)
+            val lines = Lyrics.find(context, item.uri, track, durationMs, asksInternet)
             LyricsState(if (lines != null) LyricsStatus.FOUND else LyricsStatus.NONE, lines.orEmpty(), retry)
         } catch (_: IOException) {
             LyricsState(LyricsStatus.NO_ANSWER, emptyList(), retry)
@@ -124,11 +128,13 @@ internal fun rememberLyrics(item: PlayerItem, durationMs: Long, enabled: Boolean
 @Composable
 internal fun LyricsView(
     lines: List<LyricLine>,
-    player: InAppPlayer,
+    player: LyricsPlayer,
     isShown: Boolean,
     isReading: Boolean,
     onReadingChange: (Boolean) -> Unit,
     modifier: Modifier,
+    /** Of a line with a time; the rest follows it. */
+    textSize: TextUnit = 22.sp,
 ) {
     val isTimed = lines.first().ms != null
     val position = remember(lines) { mutableLongStateOf(player.currentPositionMs) }
@@ -156,7 +162,7 @@ internal fun LyricsView(
     }
 
     Box(modifier) {
-        LyricsList(lines, list, active, isTimed, isReading, position::longValue) { line ->
+        LyricsList(lines, list, active, isTimed, isReading, position::longValue, textSize) { line ->
             onReadingChange(false)
             line.ms?.let(player::seekTo)
             position.longValue = player.currentPositionMs
@@ -214,6 +220,7 @@ private fun LyricsList(
     isTimed: Boolean,
     isReading: Boolean,
     positionMs: () -> Long,
+    textSize: TextUnit,
     onLineClick: (LyricLine) -> Unit,
 ) {
     // The text ends above the button that is there while the user reads
@@ -237,9 +244,9 @@ private fun LyricsList(
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = padding) {
             itemsIndexed(lines) { index, line ->
                 if (isTimed) {
-                    TimedLine(line, isActive = index == active, positionMs) { onLineClick(line) }
+                    TimedLine(line, isActive = index == active, isPast = index < active, positionMs, textSize) { onLineClick(line) }
                 } else {
-                    Text(line.text, color = FgBright, fontSize = 17.sp, lineHeight = 26.sp, modifier = Modifier.fillMaxWidth())
+                    Text(line.text, color = FgBright, fontSize = textSize * (17f / 22f), lineHeight = textSize * (26f / 22f), modifier = Modifier.fillMaxWidth())
                 }
             }
         }
@@ -247,17 +254,21 @@ private fun LyricsList(
 }
 
 @Composable
-private fun TimedLine(line: LyricLine, isActive: Boolean, positionMs: () -> Long, onClick: () -> Unit) {
-    val activeColor = if (line.words != null) UnsungWord else FgBright
-    val color by animateColorAsState(if (isActive) activeColor else FgMuted.copy(alpha = 0.7f), tween(200), label = "lyricLine")
+private fun TimedLine(line: LyricLine, isActive: Boolean, isPast: Boolean, positionMs: () -> Long, textSize: TextUnit, onClick: () -> Unit) {
+    val lineColor = when {
+        isActive -> if (line.words != null) UnsungWord else FgBright
+        isPast -> PastLine
+        else -> ComingLine
+    }
+    val color by animateColorAsState(lineColor, tween(200), label = "lyricLine")
     val wordsAlpha = animateFloatAsState(if (isActive && line.words != null) 1f else 0f, tween(200), label = "lyricWords")
     var layout by remember(line) { mutableStateOf<WordsLayout?>(null) }
     Text(
         text = line.text.ifEmpty { "♪" },
         onTextLayout = { result -> layout = line.words?.let { WordsLayout(result, it) } },
         color = color,
-        fontSize = 22.sp,
-        lineHeight = 29.sp,
+        fontSize = textSize,
+        lineHeight = textSize * (29f / 22f),
         fontWeight = FontWeight.Bold,
         modifier = Modifier
             .fillMaxWidth()
@@ -317,50 +328,19 @@ private fun DrawScope.drawSungWords(layout: WordsLayout, ms: Long, alpha: Float)
     }
 }
 
-/** Says whether there are lyrics; when there are, it switches between them and the cover. */
+/** Stands where the lyrics would be: they are being looked for, or there are none. */
 @Composable
-internal fun LyricsButton(state: LyricsState, isOpen: Boolean, onToggle: () -> Unit) {
-    val isOn = state.status == LyricsStatus.FOUND && isOpen
-    val accent = LocalPlayerAccent.current
-    val color = when {
-        isOn -> accent
-        state.status == LyricsStatus.FOUND || state.status == LyricsStatus.NO_ANSWER -> FgNormal
-        else -> FgMuted
-    }
-    val onClick = when (state.status) {
-        LyricsStatus.FOUND -> onToggle
-        LyricsStatus.NO_ANSWER -> state.retry
-        else -> null
-    }
-    Box(
-        modifier = Modifier
-            .height(48.dp)
-            .then(if (onClick != null) Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = onClick) else Modifier),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(if (isOn) accent.copy(alpha = 0.14f) else Color(0x14FFFFFF))
-                .border(1.dp, if (isOn) accent.copy(alpha = 0.6f) else BorderSubtle, CircleShape)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Rounded.Lyrics, contentDescription = null, tint = color, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = stringResource(
-                    when (state.status) {
-                        LyricsStatus.SEARCHING -> R.string.lyrics_searching
-                        LyricsStatus.FOUND -> R.string.lyrics
-                        LyricsStatus.NONE -> R.string.lyrics_none
-                        LyricsStatus.NO_ANSWER -> R.string.lyrics_retry
-                    },
-                ),
-                color = color,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+internal fun LyricsNote(state: LyricsState, onAskInternet: (() -> Unit)?, modifier: Modifier = Modifier) {
+    when (state.status) {
+        LyricsStatus.SEARCHING -> EmptyNote(stringResource(R.string.lyrics_searching), modifier = modifier)
+        LyricsStatus.NO_ANSWER -> EmptyNote(stringResource(R.string.lyrics_no_answer), modifier = modifier) {
+            AppButton(stringResource(R.string.btn_retry), state.retry, look = ButtonLook.QUIET)
         }
+        else -> EmptyNote(
+            title = stringResource(R.string.lyrics_none),
+            text = if (onAskInternet != null) stringResource(R.string.settings_lyrics_hint) else null,
+            modifier = modifier,
+            action = onAskInternet?.let { { AppButton(stringResource(R.string.lyrics_search_online), it, look = ButtonLook.QUIET) } },
+        )
     }
 }

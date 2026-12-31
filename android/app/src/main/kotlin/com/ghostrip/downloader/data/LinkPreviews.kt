@@ -4,16 +4,16 @@ import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import com.ghostrip.downloader.engine.LinkPreview
 import com.ghostrip.downloader.engine.UrlResolver
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
 
 /** The titles and covers of links, kept in memory: the main screen, the share sheet and the queue ask for the same ones. */
 object LinkPreviews {
@@ -29,6 +29,11 @@ object LinkPreviews {
     private fun key(rawUrl: String) = UrlResolver.extractUrl(rawUrl) ?: rawUrl
 
     fun cached(rawUrl: String): LinkPreview? = previews.get(key(rawUrl))
+
+    /** For a link whose title is known without asking its site. */
+    fun remember(rawUrl: String, preview: LinkPreview) {
+        previews.put(key(rawUrl), preview)
+    }
 
     /** Null when the site does not answer; the next call asks again. */
     suspend fun load(rawUrl: String): LinkPreview? {

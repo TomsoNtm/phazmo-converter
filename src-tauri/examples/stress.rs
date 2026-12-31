@@ -37,7 +37,7 @@ async fn main() {
 
     let sc = Arc::new(SoundCloudClient::new(None, String::new()));
     let resolving = Instant::now();
-    let list = resolve_universal(&sc.http, &url, true).await.expect("resolve");
+    let list = resolve_universal(&sc.http, None, &url, true).await.expect("resolve");
     println!("resolved {} tracks in {:.1}s", list.tracks.len(), resolving.elapsed().as_secs_f32());
 
     let tracks: Vec<DownloadTrackRequest> = list

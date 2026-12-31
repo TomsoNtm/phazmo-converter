@@ -156,7 +156,7 @@ async function copy() {
       key: "usb",
       durationMs: 10_000,
       ...(report.copied > 0
-        ? { actionLabel: "Open Folder", onAction: () => { invoke("open_folder", { path: report.folder }).catch((err) => host.showToast(friendlyError(err).text, { type: "error" })); } }
+        ? { actionLabel: "Open in Explorer", onAction: () => { invoke("open_folder", { path: report.folder }).catch((err) => host.showToast(friendlyError(err).text, { type: "error" })); } }
         : {}),
     });
     modal.classList.add("hidden");

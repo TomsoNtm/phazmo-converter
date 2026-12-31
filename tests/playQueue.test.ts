@@ -54,8 +54,9 @@ test("renamed and deleted files", () => {
   const q = started(b);
   q.add([c], false);
   q.rename([{ path: "b", newPath: "b2" }, { path: "c", newPath: "c2" }]);
+  assert.deepEqual(q.snapshot().upcoming, []);
   assert.equal(q.move(1, "off")?.path, "c2");
-  assert.equal(q.move(1, "off")?.path, "c2");
+  assert.equal(q.move(1, "off", true), null, "it has just played from Up Next");
   q.start(b, [a, b, c]);
   q.remove("b");
   assert.equal(q.move(1, "off")?.path, "c");
@@ -85,6 +86,34 @@ test("the snapshot shows the current track, Up Next and the rest of the list", (
   q.move(1, "off"); // x, from Up Next
   assert.equal(q.snapshot().current?.path, "x");
   assert.deepEqual(paths(q.snapshot().upcoming), ["b", "c"]);
+});
+
+test("a track added by hand is not shown again in the list, and does not play twice", () => {
+  const q = started(a, [a, b, c, x]);
+  q.add([c], false);
+  assert.deepEqual([paths(q.snapshot().upNext), paths(q.snapshot().upcoming)], [["c"], ["b", "x"]]);
+  assert.equal(q.move(1, "off")?.path, "c");
+  assert.equal(q.move(1, "off")?.path, "b");
+  assert.deepEqual(paths(q.snapshot().upcoming), ["x"], "c does not come back after its turn");
+  assert.equal(q.move(1, "off")?.path, "x");
+  assert.equal(q.move(1, "off", true), null);
+  // The next round has all of them
+  assert.deepEqual([1, 1, 1].map(() => q.move(1, "all", true)?.path), ["a", "b", "c"]);
+});
+
+test("a track taken out of Up Next returns to its place in the list", () => {
+  const q = started(a);
+  q.add([b], false);
+  assert.deepEqual(paths(q.snapshot().upcoming), ["c"]);
+  q.removeUpNext(0);
+  assert.deepEqual(paths(q.snapshot().upcoming), ["b", "c"]);
+});
+
+test("a jump lands on the track that is shown, also when others are hidden", () => {
+  const q = started(a, [a, b, c, x]);
+  q.add([b], false);
+  assert.equal(q.jumpToUpcoming(0)?.path, "c");
+  assert.deepEqual(paths(q.snapshot().upcoming), ["x"]);
 });
 
 test("an empty queue has an empty snapshot", () => {
@@ -171,4 +200,50 @@ test("the current track follows new tags, renames and deletes", () => {
   assert.equal(q.snapshot().current?.path, "x2");
   q.remove("x2");
   assert.equal(q.snapshot().current, null);
+});
+
+test("with Loop All the snapshot goes on from the start of the list", () => {
+  const q = started(c);
+  assert.deepEqual(q.snapshot().upcoming, [], "Loop is off");
+  q.setLoop("one");
+  assert.deepEqual(q.snapshot().upcoming, []);
+  q.setLoop("all");
+  assert.deepEqual(paths(q.snapshot().upcoming), ["a", "b"]);
+  assert.equal(q.jumpToUpcoming(1)?.path, "b");
+  assert.deepEqual(paths(q.snapshot().upcoming), ["c"], "only the last track wraps");
+  const alone = started(x, [x]);
+  alone.setLoop("all");
+  assert.deepEqual(alone.snapshot().upcoming, []);
+});
+
+test("with shuffle and Loop All the next round plays as it was shown", () => {
+  for (let i = 0; i < 20; i++) {
+    const q = started(a);
+    q.setShuffle(true);
+    q.setLoop("all");
+    q.move(1, "all");
+    const last = q.move(1, "all")!.path;
+    const shown = paths(q.snapshot().upcoming);
+    assert.equal(shown.length, 2);
+    assert.deepEqual(paths(q.snapshot().upcoming), shown, "asked again");
+    if (i % 2) {
+      assert.equal(q.jumpToUpcoming(0)?.path, shown[0]);
+    } else assert.equal(q.move(1, "all")?.path, shown[0]);
+    assert.notEqual(shown[0], last);
+    // The last track of the old round is somewhere in the new one
+    const rest = paths(q.snapshot().upcoming);
+    assert.deepEqual([...rest].sort(), ["a", "b", "c"].filter((p) => p !== shown[0]));
+  }
+});
+
+test("a deleted file is not in the next round", () => {
+  const q = started(c);
+  q.setShuffle(true);
+  q.setLoop("all");
+  q.move(1, "all");
+  q.move(1, "all");
+  const [first] = paths(q.snapshot().upcoming);
+  q.remove(first);
+  assert.ok(!paths(q.snapshot().upcoming).includes(first));
+  assert.notEqual(q.move(1, "all")?.path, first);
 });

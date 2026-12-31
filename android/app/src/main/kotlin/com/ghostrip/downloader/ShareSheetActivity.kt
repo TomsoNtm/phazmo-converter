@@ -1,6 +1,7 @@
 package com.ghostrip.downloader
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
@@ -55,8 +56,9 @@ import com.ghostrip.downloader.engine.UrlResolver
 import com.ghostrip.downloader.service.DownloadCoordinator
 import com.ghostrip.downloader.service.DownloadService
 import com.ghostrip.downloader.ui.Download
-import com.ghostrip.downloader.ui.FormatPicker
 import com.ghostrip.downloader.ui.main.LinkCover
+import com.ghostrip.downloader.ui.main.QualityChip
+import com.ghostrip.downloader.ui.main.QualitySheet
 import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
 import com.ghostrip.downloader.ui.theme.BorderSubtle
@@ -71,6 +73,8 @@ class ShareSheetActivity : ComponentActivity() {
     /** Starts the download that waited for the answer. After a refusal too: a folder chosen by the user works without it. */
     private var onAnswer: (() -> Unit)? = null
     private val storagePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { onAnswer?.invoke() }
+
+    override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
 
     /** Leaving the sheet closes it. `noHistory` would do that too, but then the permission answer never arrives. */
     override fun onStop() {
@@ -142,6 +146,8 @@ private fun ShareBottomSheetContent(
     onStartDownload: (AudioFormat) -> Unit,
 ) {
     var selectedFormat by remember { mutableStateOf(initialFormat) }
+    var isQualityOpen by remember { mutableStateOf(false) }
+    if (isQualityOpen) QualitySheet(selectedFormat, onSelect = { selectedFormat = it }, onClose = { isQualityOpen = false })
     // The title comes while the user still picks the format
     val preview by produceState(LinkPreviews.cached(url), url) { value = LinkPreviews.load(url) }
 
@@ -222,7 +228,10 @@ private fun ShareBottomSheetContent(
 
                 Spacer(Modifier.height(14.dp))
 
-                FormatPicker(selected = selectedFormat, onSelect = { selectedFormat = it }, textGap = 0.dp)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.quality_title), color = FgMuted, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    QualityChip(selectedFormat) { isQualityOpen = true }
+                }
 
                 Spacer(Modifier.height(14.dp))
 

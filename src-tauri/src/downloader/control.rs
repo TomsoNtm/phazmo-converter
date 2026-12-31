@@ -99,10 +99,10 @@ impl QueueControl {
 
     /// Hold the queue when `dir` has less than `needed` bytes plus a margin. Unknown free space never holds.
     /// `needed` is asked again while waiting: files that were being made then may be finished by now.
-    pub fn hold_if_disk_full(self: &Arc<Self>, dir: &Path, needed: impl Fn() -> u64 + Send + 'static) -> bool {
-        let needed = move || needed() + DISK_MARGIN;
+    pub async fn hold_if_disk_full(self: &Arc<Self>, dir: &Path, needed: impl Fn() -> u64 + Send + Sync + 'static) -> bool {
+        let needed = Arc::new(move || needed() + DISK_MARGIN);
         let needed_bytes = needed();
-        let Some(free) = free_space(dir).filter(|free| *free < needed_bytes) else { return false };
+        let Some(free) = free_space_of(dir.to_path_buf()).await.filter(|free| *free < needed_bytes) else { return false };
         let reason = Hold::DiskFull {
             path: dir.to_string_lossy().to_string(),
             free_bytes: free,
@@ -110,11 +110,16 @@ impl QueueControl {
         };
         let dir: PathBuf = dir.to_path_buf();
         self.hold_until(reason, move || {
-            let gone = free_space(&dir).is_none_or(|free| free >= needed());
-            async move { gone }
+            let (dir, needed) = (dir.clone(), needed.clone());
+            async move { free_space_of(dir).await.is_none_or(|free| free >= needed()) }
         });
         true
     }
+}
+
+/// A sleeping or slow drive must not keep an async thread waiting.
+async fn free_space_of(dir: PathBuf) -> Option<u64> {
+    tokio::task::spawn_blocking(move || free_space(&dir)).await.ok().flatten()
 }
 
 /// Neutral addresses on purpose: a refusal by YouTube must not look like a missing connection.
@@ -186,8 +191,8 @@ mod tests {
     async fn full_disk_holds_with_numbers() {
         let c = Arc::new(QueueControl::default());
         let dir = std::env::temp_dir();
-        assert!(!c.hold_if_disk_full(&dir, || 0) || free_space(&dir).unwrap() < DISK_MARGIN);
-        assert!(c.hold_if_disk_full(&dir, || u64::MAX / 2));
+        assert!(!c.hold_if_disk_full(&dir, || 0).await || free_space(&dir).unwrap() < DISK_MARGIN);
+        assert!(c.hold_if_disk_full(&dir, || u64::MAX / 2).await);
         assert!(!c.is_ready());
         assert!(matches!(&*c.subscribe().borrow(), Some(Hold::DiskFull { free_bytes, .. }) if *free_bytes > 0));
     }
@@ -197,7 +202,7 @@ mod tests {
         let c = Arc::new(QueueControl::default());
         let reserved = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX / 2));
         let now = reserved.clone();
-        assert!(c.hold_if_disk_full(&std::env::temp_dir(), move || now.load(Ordering::Relaxed)));
+        assert!(c.hold_if_disk_full(&std::env::temp_dir(), move || now.load(Ordering::Relaxed)).await);
         reserved.store(0, Ordering::Relaxed);
         let run = AtomicBool::new(false);
         assert!(tokio::time::timeout(Duration::from_secs(5), c.wait_ready(&run)).await.is_ok());

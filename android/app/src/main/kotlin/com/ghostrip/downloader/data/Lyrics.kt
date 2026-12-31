@@ -4,10 +4,6 @@ import android.content.Context
 import android.net.Uri
 import com.ghostrip.downloader.BuildConfig
 import com.ghostrip.downloader.engine.TrackMatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -15,6 +11,10 @@ import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** A word, or a syllable when the file has times for them. [text] ends with the space after it, if there is one. */
 data class LrcWord(val ms: Long, val endMs: Long, val text: String)
@@ -58,18 +58,24 @@ object Lyrics {
     fun received(context: Context) = ReceivedLyrics(File(context.filesDir, "lyrics"))
 
     /** The lines in the order they are sung, or null when nobody has written them down. Throws [IOException] when the database does not answer. */
-    suspend fun find(context: Context, uri: Uri, track: TrackInfo, durationMs: Long): List<LyricLine>? = withContext(Dispatchers.IO) {
-        received(context).read(uri.toString())?.let(::linesOf)?.let { return@withContext it }
+    suspend fun find(context: Context, uri: Uri, track: TrackInfo, durationMs: Long, asksInternet: Boolean = true): List<LyricLine>? = withContext(Dispatchers.IO) {
+        findText(context, uri, track, durationMs, asksInternet)?.let(::linesOf)
+    }
+
+    /** The same as the text of a `.lrc` file. Without [asksInternet] only what the phone already has. */
+    suspend fun findText(context: Context, uri: Uri, track: TrackInfo, durationMs: Long, asksInternet: Boolean): String? = withContext(Dispatchers.IO) {
+        received(context).read(uri.toString())?.takeIf { linesOf(it) != null }?.let { return@withContext it }
         val file = File(File(context.cacheDir, "lyrics"), key(track, durationMs))
         val saved = runCatching { file.readText() }.getOrNull()
-        val text = saved ?: lyricsSearches(track).firstNotNullOfOrNull { fetch(it, durationMs / 1000) }
+        val searches = if (asksInternet) lyricsSearches(track) else emptyList()
+        val text = saved ?: searches.firstNotNullOfOrNull { fetch(it, durationMs / 1000) }
         if (saved == null && text != null) {
             runCatching {
                 file.parentFile?.mkdirs()
                 file.writeText(text)
             }
         }
-        text?.let(::linesOf)
+        text?.takeIf { linesOf(it) != null }
     }
 
     private fun linesOf(text: String) = parseLrc(text).takeIf { lines -> lines.any { it.text.isNotEmpty() } }

@@ -4,10 +4,10 @@ use crate::lyrics_store::LyricsStore;
 use crate::report;
 use crate::storage::{config::app_config_dir, json_file};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter};
@@ -54,6 +54,8 @@ pub struct BeamSessionInfo {
 #[serde(rename_all = "camelCase")]
 pub struct BeamStatus {
     pub connected: bool,
+    /// A file or the ZIP is on its way right now.
+    pub sending: bool,
     pub sent: usize,
     pub total: usize,
     /// Closed after too many wrong PINs.
@@ -146,6 +148,8 @@ struct Session {
     pin: String,
     wrong_pins: StdMutex<u32>,
     connected: AtomicBool,
+    /// Downloads that run right now
+    transfers: AtomicUsize,
     progress: StdMutex<Vec<Progress>>,
     shutdown: watch::Sender<bool>,
     history: Arc<SentHistory>,
@@ -161,6 +165,15 @@ struct Progress {
     done: bool,
 }
 
+/// Counts as a running download until it is dropped, also when the phone breaks it off.
+struct Transfer<'a>(&'a AtomicUsize);
+
+impl Drop for Transfer<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 enum Access {
     Granted,
     NoPin,
@@ -172,6 +185,13 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Takes equally long wherever the first difference is, so the time of an answer tells nothing about the PIN.
+fn is_same_secret(given: &str, secret: &str) -> bool {
+    let (given, secret) = (given.as_bytes(), secret.as_bytes());
+    let differences = secret.iter().enumerate().fold(0u8, |sum, (i, byte)| sum | (byte ^ given.get(i).copied().unwrap_or(0)));
+    std::hint::black_box(differences) == 0 && given.len() == secret.len()
+}
+
 impl Session {
     fn check(&self, token: Option<&str>) -> Access {
         let mut wrong = lock(&self.wrong_pins);
@@ -180,7 +200,7 @@ impl Session {
         }
         match token {
             None => Access::NoPin,
-            Some(pin) if pin == self.pin => Access::Granted,
+            Some(pin) if is_same_secret(pin, &self.pin) => Access::Granted,
             Some(_) => {
                 *wrong += 1;
                 if *wrong >= MAX_WRONG_PINS {
@@ -203,6 +223,11 @@ impl Session {
         !was_done && progress[idx].done
     }
 
+    fn transfer(&self) -> Transfer<'_> {
+        self.transfers.fetch_add(1, Ordering::Relaxed);
+        Transfer(&self.transfers)
+    }
+
     fn is_new(&self, idx: usize) -> bool {
         !self.history.contains(&self.files[idx].key)
     }
@@ -210,6 +235,7 @@ impl Session {
     fn status(&self) -> BeamStatus {
         BeamStatus {
             connected: self.connected.load(Ordering::Relaxed),
+            sending: self.transfers.load(Ordering::Relaxed) > 0,
             sent: lock(&self.progress).iter().filter(|p| p.done).count(),
             total: self.files.len(),
             locked: *lock(&self.wrong_pins) >= MAX_WRONG_PINS,
@@ -329,6 +355,7 @@ async fn serve(
         pin: format!("{:06}", (uuid::Uuid::new_v4().as_u128() % 900_000) + 100_000),
         wrong_pins: StdMutex::new(0),
         connected: AtomicBool::new(false),
+        transfers: AtomicUsize::new(0),
         progress: StdMutex::new(vec![Progress::default(); files.len()]),
         shutdown: tx,
         history,
@@ -348,11 +375,14 @@ async fn serve(
                     }
                 }
                 accept_res = listener.accept() => {
-                    let Ok((stream, _)) = accept_res else {
+                    let Ok((stream, peer)) = accept_res else {
                         // Out of sockets, for example: do not ask again at full speed
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     };
+                    if !lan::is_local_peer(peer.ip()) {
+                        continue;
+                    }
                     let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                     let session = session_task.clone();
                     tokio::spawn(async move {
@@ -579,7 +609,7 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
                     "filename": f.filename,
                     "sizeBytes": f.size_bytes,
                     "downloadPath": format!("/file/{}?token={}", i, session.pin),
-                    // The text is at /lyrics/{id}
+                    "lyricsPath": format!("/lyrics/{}?token={}", i, session.pin),
                     "hasLyrics": has_lyrics.get(i).copied().unwrap_or(false),
                 })
             })
@@ -663,6 +693,8 @@ async fn send_file(
         return stream.shutdown().await;
     }
 
+    // Listening is not saving
+    let _transfer = (!inline).then(|| session.transfer());
     file.seek(std::io::SeekFrom::Start(start)).await?;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut position = start;
@@ -674,7 +706,6 @@ async fn send_file(
         }
         write_all(stream, &buffer[..n]).await?;
         position += n as u64;
-        // Listening is not saving
         if !inline && session.add_sent(idx, start, position, size) {
             session.history.record([session.files[idx].key.clone()]);
         }
@@ -696,6 +727,8 @@ const ZIP_FLAGS: u16 = 0x0800;
 
 struct ZipEntry {
     idx: usize,
+    /// The lyrics of the song `idx`; `None` for the song itself.
+    lyrics: Option<String>,
     name: String,
     size: u64,
     offset: u64,
@@ -854,27 +887,44 @@ async fn pass_file(path: &Path, size: u64, mut stream: Option<&mut TcpStream>) -
     Ok(crc.finalize())
 }
 
-/// Every file of the session in one download, or with `only_new=1` those no phone has yet.
-async fn send_zip(stream: &mut TcpStream, request: &Request, session: &Session) -> std::io::Result<()> {
+/// Lyrics by index of their song.
+async fn lyrics_of(session: &Arc<Session>, songs: Vec<usize>) -> HashMap<usize, String> {
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || {
+        let paths: Vec<&Path> = songs.iter().map(|&idx| session.files[idx].path.as_path()).collect();
+        let has_lyrics = session.lyrics.which_have(&paths);
+        let with_lyrics = songs.iter().zip(has_lyrics).filter(|(_, has)| *has);
+        with_lyrics.filter_map(|(&idx, _)| Some((idx, session.lyrics.read(&session.files[idx].path)?))).collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Every file of the session in one download, or with `only_new=1` those no phone has yet. Songs with lyrics get
+/// them in a `.lrc` file of the same name, where players on the phone look for them.
+async fn send_zip(stream: &mut TcpStream, request: &Request, session: &Arc<Session>) -> std::io::Result<()> {
     let mut taken = HashSet::new();
     let mut entries = Vec::new();
     let mut offset = 0;
     let only_new = request.has("only_new=1");
-    for (idx, file) in session.files.iter().enumerate() {
-        if only_new && !session.is_new(idx) {
-            continue;
-        }
+    let songs: Vec<usize> = (0..session.files.len()).filter(|&idx| !only_new || session.is_new(idx)).collect();
+    let mut lyrics = lyrics_of(session, songs.clone()).await;
+    for idx in songs {
+        let file = &session.files[idx];
         // A file deleted since Beam was opened is left out
         let Some(meta) = tokio::fs::metadata(&file.path).await.ok().filter(|m| m.is_file()) else { continue };
-        let entry = ZipEntry {
-            idx,
-            name: unique_name(&file.filename, &mut taken),
-            size: meta.len(),
-            offset,
-            modified: dos_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
+        let modified = dos_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+        let name = unique_name(&file.filename, &mut taken);
+        let lrc_name = Path::new(&name).with_extension("lrc").to_string_lossy().into_owned();
+        let mut add = |name: String, size: u64, lyrics: Option<String>| {
+            let entry = ZipEntry { idx, lyrics, name, size, offset, modified };
+            offset += local_header(&entry, 0).len() as u64 + entry.size;
+            entries.push(entry);
         };
-        offset += local_header(&entry, 0).len() as u64 + entry.size;
-        entries.push(entry);
+        add(name, meta.len(), None);
+        if let Some(text) = lyrics.remove(&idx) {
+            add(unique_name(&lrc_name, &mut taken), text.len() as u64, Some(text));
+        }
     }
     if entries.is_empty() {
         let reason = if only_new { "Nothing new since last time" } else { "File not found" };
@@ -892,8 +942,16 @@ async fn send_zip(stream: &mut TcpStream, request: &Request, session: &Session) 
         return stream.shutdown().await;
     }
 
+    let _transfer = session.transfer();
     let mut directory = Vec::new();
     for entry in &entries {
+        if let Some(text) = &entry.lyrics {
+            let crc = crc32fast::hash(text.as_bytes());
+            write_all(stream, &local_header(entry, crc)).await?;
+            write_all(stream, text.as_bytes()).await?;
+            directory.extend(central_header(entry, crc));
+            continue;
+        }
         let path = &session.files[entry.idx].path;
         let crc = pass_file(path, entry.size, None).await?;
         write_all(stream, &local_header(entry, crc)).await?;
@@ -906,14 +964,14 @@ async fn send_zip(stream: &mut TcpStream, request: &Request, session: &Session) 
     directory.extend(zip_end(entries.len(), offset, directory_size));
     write_all(stream, &directory).await?;
     // Without its end the ZIP cannot be opened, so only now are the tracks on the phone
-    for entry in &entries {
+    for entry in entries.iter().filter(|e| e.lyrics.is_none()) {
         session.add_sent(entry.idx, 0, entry.size, entry.size);
     }
     session.history.record(entries.iter().map(|e| session.files[e.idx].key.clone()));
     stream.shutdown().await
 }
 
-const PAGE_STYLE: &str = "body{margin:0;background:#0d0c10;color:#f4f2ef;font-family:system-ui,-apple-system,sans-serif;padding:20px;}h1{font-size:20px;margin:0 0 6px;color:#e78a53;}p{margin:0 0 18px;color:#9a96a0;font-size:13px;}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 14px;margin-bottom:8px;border-radius:12px;background:#16151c;border:1px solid rgba(255,255,255,.08);color:#f4f2ef;text-decoration:none;}.row:active{background:#221d1a;border-color:#e78a53;}.track{margin-bottom:14px;}.track .row{margin-bottom:6px;}audio{display:block;width:100%;height:40px;}.all{display:block;text-align:center;padding:13px 14px;margin-bottom:16px;border-radius:12px;background:#e78a53;color:#121116;font-weight:700;text-decoration:none;}.name{font-size:14px;font-weight:600;word-break:break-word;}.sz{font-family:monospace;font-size:12px;color:#e78a53;white-space:nowrap;}form{display:flex;gap:8px;max-width:320px;}input{flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#16151c;color:#f4f2ef;font:600 18px monospace;letter-spacing:4px;}button{padding:12px 20px;border:0;border-radius:12px;background:#e78a53;color:#121116;font-size:15px;font-weight:700;}.tabs{display:flex;gap:8px;margin-bottom:12px;}.tabs a{flex:1;text-align:center;padding:9px;border-radius:12px;background:#16151c;border:1px solid rgba(255,255,255,.08);color:#9a96a0;font-size:13px;font-weight:600;text-decoration:none;}.tabs a.on{border-color:#e78a53;color:#f4f2ef;}form.send{max-width:none;margin-bottom:6px;}.send input{font:16px system-ui,sans-serif;letter-spacing:0;}.send button{padding:10px 16px;}#sent{margin-bottom:12px;min-height:16px;}";
+const PAGE_STYLE: &str = "body{margin:0;background:#0d0c10;color:#f4f2ef;font-family:system-ui,-apple-system,sans-serif;padding:20px;}h1{font-size:20px;margin:0 0 6px;color:#e78a53;}p{margin:0 0 18px;color:#9a96a0;font-size:13px;}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:13px 14px;margin-bottom:8px;border-radius:12px;background:#16151c;border:1px solid rgba(255,255,255,.08);color:#f4f2ef;text-decoration:none;}.row:active{background:#221d1a;border-color:#e78a53;}.track{display:flex;gap:8px;margin-bottom:8px;}.track .row{flex:1;min-width:0;margin:0;}.play{flex:none;display:flex;align-items:center;justify-content:center;width:48px;padding:0;background:#16151c;border:1px solid rgba(255,255,255,.08);}.play::before{content:'';box-sizing:border-box;width:12px;height:14px;border:solid transparent;border-width:7px 0 7px 12px;border-left-color:#e78a53;}.play[aria-pressed=true]{border-color:#e78a53;}.play[aria-pressed=true]::before{border:solid #e78a53;border-width:0 4px;}audio{display:block;position:sticky;bottom:12px;width:100%;height:44px;}audio[hidden]{display:none;}.all{display:block;text-align:center;padding:13px 14px;margin-bottom:16px;border-radius:12px;background:#e78a53;color:#121116;font-weight:700;text-decoration:none;}.name{font-size:14px;font-weight:600;word-break:break-word;}.sz{font-family:monospace;font-size:12px;color:#e78a53;white-space:nowrap;}form{display:flex;gap:8px;max-width:320px;}input{flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:#16151c;color:#f4f2ef;font:600 18px monospace;letter-spacing:4px;}button{padding:12px 20px;border:0;border-radius:12px;background:#e78a53;color:#121116;font-size:15px;font-weight:700;}.tabs{display:flex;gap:8px;margin-bottom:12px;}.tabs a{flex:1;text-align:center;padding:9px;border-radius:12px;background:#16151c;border:1px solid rgba(255,255,255,.08);color:#9a96a0;font-size:13px;font-weight:600;text-decoration:none;}.tabs a.on{border-color:#e78a53;color:#f4f2ef;}form.send{max-width:none;margin-bottom:6px;}.send input{font:16px system-ui,sans-serif;letter-spacing:0;}.send button{padding:10px 16px;}#sent{margin-bottom:12px;min-height:16px;}";
 
 fn page(content: &str) -> String {
     format!(
@@ -928,8 +986,8 @@ fn pin_page(error: &str) -> String {
     ))
 }
 
-/// Only one player at a time.
-const PLAYER_SCRIPT: &str = "<script>document.addEventListener('play',e=>{for(const a of document.querySelectorAll('audio'))if(a!==e.target)a.pause()},true)</script>";
+/// One player for the whole page. It loads a track only when its button is tapped.
+const PLAYER: &str = "<audio id='player' controls preload='none' hidden></audio><script>{const p=document.getElementById('player');let b=null;const show=on=>b&&b.setAttribute('aria-pressed',on);document.addEventListener('click',e=>{const t=e.target.closest('.play');if(!t)return;if(t!==b){show(false);b=t;p.src=t.dataset.src;p.hidden=false}else if(!p.paused){p.pause();return}p.play().catch(()=>{})});p.addEventListener('play',()=>show(true));for(const n of ['pause','error'])p.addEventListener(n,()=>show(false))}</script>";
 
 fn size_text(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
@@ -956,9 +1014,9 @@ fn list_page(session: &Session, only_new: bool) -> String {
         }
         shown_bytes += f.size_bytes;
         rows.push_str(&format!(
-            "<div class='track'><a class='row' href='/file/{i}?token={pin}' download><span class='name'>{}</span><span class='sz'>{} ↓</span></a><audio controls preload='none' src='/file/{i}?token={pin}&amp;inline=1'></audio></div>",
-            html_escape(&f.filename),
-            size_text(f.size_bytes)
+            "<div class='track'><button type='button' class='play' data-src='/file/{i}?token={pin}&amp;inline=1' aria-label=\"Play {name}\" aria-pressed='false'></button><a class='row' href='/file/{i}?token={pin}' download><span class='name'>{name}</span><span class='sz'>{} ↓</span></a></div>",
+            size_text(f.size_bytes),
+            name = html_escape(&f.filename),
         ));
     }
     let count = session.files.len();
@@ -974,7 +1032,7 @@ fn list_page(session: &Session, only_new: bool) -> String {
     };
     let send = session.receiver.as_ref().map(|_| send_bar(pin)).unwrap_or_default();
     page(&format!(
-        "<p>{count} {} ready over local Wi-Fi. Tap a track to save it, or play it here.</p>{send}{tabs}{download}{rows}{PLAYER_SCRIPT}",
+        "<p>{count} {} ready over local Wi-Fi. Tap a track to save it, or play it here.</p>{send}{tabs}{download}{rows}{PLAYER}",
         if count == 1 { "track" } else { "tracks" }
     ))
 }
@@ -1069,6 +1127,15 @@ mod tests {
     }
 
     #[test]
+    fn only_the_whole_pin_is_the_pin() {
+        assert!(is_same_secret("123456", "123456"));
+        for wrong in ["", "123457", "023456", "12345", "1234567", "123456\0", "zażółć"] {
+            assert!(!is_same_secret(wrong, "123456"), "{wrong}");
+        }
+        assert!(!is_same_secret("12345", "12345\0"));
+    }
+
+    #[test]
     fn qr_code_is_dark_on_light() {
         let svg = qr_svg("http://192.168.1.2:5000/?token=123456");
         assert!(svg.contains("<rect x=\"0\" y=\"0\"") && svg.contains("fill=\"#f4f2ef\""));
@@ -1103,11 +1170,11 @@ mod tests {
     #[tokio::test]
     async fn status_counts_only_complete_files() {
         let beam = Beam::new().await;
-        assert_eq!(beam.session.status(), BeamStatus { connected: false, sent: 0, total: 2, locked: false });
+        assert_eq!(beam.session.status(), BeamStatus { connected: false, sending: false, sent: 0, total: 2, locked: false });
 
         beam.get(&beam.file(0), &[("Range", "bytes=-10")]).await.bytes().await.unwrap();
         beam.get(&beam.file(0), &[("Range", "bytes=0-99999")]).await.bytes().await.unwrap();
-        assert_eq!(beam.session.status(), BeamStatus { connected: true, sent: 0, total: 2, locked: false });
+        assert_eq!(beam.session.status(), BeamStatus { connected: true, sending: false, sent: 0, total: 2, locked: false });
         beam.get(&beam.file(0), &[("Range", "bytes=100000-")]).await.bytes().await.unwrap();
         assert_eq!(beam.session.status().sent, 1);
 
@@ -1152,6 +1219,8 @@ mod tests {
         let manifest = get(format!("/api/manifest?token={pin}")).await.unwrap().text().await.unwrap();
         let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert_eq!([0, 1, 2].map(|i| manifest["files"][i]["hasLyrics"].as_bool()), [Some(true), Some(true), Some(false)]);
+        assert_eq!(manifest["files"][0]["downloadPath"], format!("/file/0?token={pin}"));
+        assert_eq!(manifest["files"][0]["lyricsPath"], format!("/lyrics/0?token={pin}"));
 
         let kept = get(format!("/lyrics/0?token={pin}")).await.unwrap();
         assert_eq!((kept.status().as_u16(), header(&kept, "content-type").as_str()), (200, TEXT));
@@ -1161,6 +1230,22 @@ mod tests {
             assert_eq!(get(format!("/lyrics/{missing}?token={pin}")).await.unwrap().status(), 404, "{missing}");
         }
         assert_eq!(session.status().sent, 0, "lyrics are not a song");
+
+        let zip = get(format!("/all.zip?token={pin}")).await.unwrap();
+        let length: usize = header(&zip, "content-length").parse().unwrap();
+        let body = zip.bytes().await.unwrap();
+        assert_eq!(body.len(), length);
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).unwrap();
+        let mut files = Vec::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text).unwrap(); // checks the CRC
+            files.push((entry.name().to_string(), text));
+        }
+        let expected = [("kept.mp3", "audio"), ("kept.lrc", words), ("old.mp3", "audio"), ("old.lrc", "[00:01.00]Hej"), ("none.mp3", "audio")];
+        assert_eq!(files, expected.map(|(name, text)| (name.to_string(), text.to_string())));
+        assert_eq!(session.status().sent, 3);
 
         for denied in ["/lyrics/0", "/lyrics/0?token=000000"] {
             let answer = get(denied.into()).await.unwrap();
@@ -1224,7 +1309,8 @@ mod tests {
         assert_eq!(header(&saved, "content-type"), "application/octet-stream");
 
         let list = beam.get(&format!("/?token={}", beam.session.pin), &[]).await.text().await.unwrap();
-        assert!(list.contains("&amp;inline=1'></audio>") && list.contains("Download all (.zip) · 0.2 MB"));
+        assert_eq!((list.matches("<audio").count(), list.matches("&amp;inline=1'").count()), (1, 2), "one player for every track");
+        assert!(list.contains("Download all (.zip) · 0.2 MB"));
     }
 
     #[tokio::test]
@@ -1267,7 +1353,7 @@ mod tests {
     /// Places past 4 GB, without writing 4 GB.
     #[test]
     fn a_large_zip_gets_the_64_bit_records() {
-        let entry = ZipEntry { idx: 0, name: "a".into(), size: 10, offset: ZIP64_FROM + 5, modified: (0, 0x21) };
+        let entry = ZipEntry { idx: 0, lyrics: None, name: "a".into(), size: 10, offset: ZIP64_FROM + 5, modified: (0, 0x21) };
         let central = central_header(&entry, 0);
         assert_eq!(central.len(), 46 + 1 + 12);
         assert_eq!(central[central.len() - 8..], (ZIP64_FROM + 5).to_le_bytes());
@@ -1291,6 +1377,7 @@ mod tests {
             let url = format!("http://127.0.0.1:{port}/{url}?token={}", session.pin);
             let mut res = Client::new().get(&url).send().await.unwrap();
             assert!(res.chunk().await.unwrap().is_some());
+            assert!(session.status().sending);
             state.stop().await;
             let rest = async {
                 while res.chunk().await?.is_some() {}
@@ -1298,7 +1385,7 @@ mod tests {
             };
             let rest = tokio::time::timeout(Duration::from_secs(10), rest).await.expect("the connection is closed");
             assert!(rest.is_err(), "{url}: the file was not sent to its end");
-            assert_eq!(session.status().sent, 0);
+            assert_eq!((session.status().sent, session.status().sending), (0, false));
         }
     }
 

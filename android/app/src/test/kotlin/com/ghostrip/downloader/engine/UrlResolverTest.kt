@@ -96,15 +96,26 @@ class UrlResolverTest {
     }
 
     @Test
+    fun readsAllArtistsOfAYouTubeMusicSong() {
+        fun link(text: String, page: String) = """{"text":"$text","navigationEndpoint":{"browseEndpoint":{"browseId":"$page"}}}"""
+        fun column(runs: String) = """{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[$runs]}}}"""
+        val details = listOf(link("Daft Punk", "UC1"), """{"text":" oraz "}""", link("Nile Rodgers", "UC2"), """{"text":" • "}""", link("Random Access Memories", "MPREb_1"), """{"text":"6:10"}""")
+        val body = """{"musicResponsiveListItemRenderer":{"playlistItemData":{"videoId":"abc"},
+            "flexColumns":[${column("""{"text":"Get Lucky"}""")},${column(details.joinToString(","))}]}}"""
+        val song = UrlResolver.parseYouTubeMusicSongs(body).single()
+        assertEquals(listOf("Daft Punk", "Daft Punk, Nile Rodgers", 370.0), listOf(song.uploader, song.artists, song.durationSec))
+    }
+
+    @Test
     fun readsYtDlpSearchLines() {
         val output = """
             some log line
-            {"title":"Lucky","uploader":null,"channel":"Radiohead","duration":259.0,"view_count":10,"url":"https://y/1","webpage_url":null}
+            {"title":"Lucky","uploader":null,"channel":"Radiohead","duration":259.0,"view_count":10,"description":"Provided to YouTube by XL","url":"https://y/1","webpage_url":null}
             {"title":"Live stream","uploader":"Somebody","duration":null,"url":"https://y/2"}
         """.trimIndent()
         assertEquals(
             listOf(
-                MatchCandidate("https://y/1", "Lucky", "Radiohead", 259.0, viewCount = 10),
+                MatchCandidate("https://y/1", "Lucky", "Radiohead", 259.0, viewCount = 10, description = "Provided to YouTube by XL"),
                 MatchCandidate("https://y/2", "Live stream", "Somebody", null),
             ),
             UrlResolver.parseYtDlpSearch(output),

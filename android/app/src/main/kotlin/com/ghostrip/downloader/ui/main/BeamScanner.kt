@@ -2,6 +2,7 @@ package com.ghostrip.downloader.ui.main
 
 import android.util.Size
 import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -63,9 +64,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import java.util.concurrent.Executors
 
-/** The camera over the whole app, until it sees the QR code of Phazmo Beam. The permission must be there already. */
+/** The camera over the whole app, until it sees the QR code of Phazmo Beam, or another one that [accepts] knows. The permission must be there already. */
 @Composable
-internal fun BeamScanner(onFound: (String) -> Unit, onFailure: () -> Unit, onClose: () -> Unit) {
+internal fun BeamScanner(
+    onFound: (String) -> Unit,
+    onFailure: () -> Unit,
+    onClose: () -> Unit,
+    accepts: (String) -> Boolean = { BeamClient.parseAddress(it) != null },
+    @StringRes title: Int = R.string.beam_scan_title,
+    @StringRes aim: Int = R.string.beam_scan_aim,
+    @StringRes wrong: Int = R.string.beam_scan_wrong,
+) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -102,7 +111,7 @@ internal fun BeamScanner(onFound: (String) -> Unit, onFailure: () -> Unit, onClo
                 previewView.post {
                     // Pictures that were already waiting may show the code once more
                     if (isFound) return@post
-                    if (BeamClient.parseAddress(text) != null) {
+                    if (accepts(text)) {
                         isFound = true
                         currentOnFound(text)
                     } else {
@@ -140,11 +149,11 @@ internal fun BeamScanner(onFound: (String) -> Unit, onFailure: () -> Unit, onClo
         ) {
             Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 PlayerButton(Icons.Rounded.Close, stringResource(R.string.cd_close_scanner), onClose, iconSize = 24.dp)
-                Text(stringResource(R.string.beam_scan_title), color = FgBright, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(title), color = FgBright, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
             Box(Modifier.weight(1f))
             Text(
-                text = stringResource(if (isWrongCode) R.string.beam_scan_wrong else R.string.beam_scan_aim),
+                text = stringResource(if (isWrongCode) wrong else aim),
                 color = if (isWrongCode) AccentOrange else FgNormal,
                 fontSize = 15.sp,
                 textAlign = TextAlign.Center,

@@ -33,12 +33,10 @@ enum AcoustIdOutcome {
 #[tauri::command]
 pub async fn identify_audio_track(state: State<'_, AppState>, path: String) -> Result<IdentifiedTrack, String> {
     let path = PathBuf::from(path);
-    if !path.is_file() {
-        return Err("Audio file not found.".into());
-    }
     let user_key = state.config.read().await.acoustid_user_key.trim().to_string();
     let file = path.clone();
-    let (seconds, query) = tokio::task::spawn_blocking(move || length_and_query(&file)).await.map_err(|e| e.to_string())?;
+    let read = tokio::task::spawn_blocking(move || file.is_file().then(|| length_and_query(&file))).await;
+    let (seconds, query) = read.map_err(|e| e.to_string())?.ok_or("Audio file not found.")?;
     let mut hint: Option<String> = None;
     if user_key.is_empty() {
         hint = Some("Add a free AcoustID key in Settings for audio fingerprinting.".into());
@@ -90,7 +88,7 @@ pub async fn raw_fingerprint(ffmpeg: &str, path: &Path, seconds: Option<u32>) ->
         cmd.args(["-t", &seconds.to_string()]);
     }
     cmd.arg("-i").arg(path).arg("-vn");
-    let out = cmd.args(["-ac", "1", "-ar", "11025", "-f", "s16le", "pipe:1"]).output().await.ok()?;
+    let out = crate::child_job::output(cmd.args(["-ac", "1", "-ar", "11025", "-f", "s16le", "pipe:1"])).await.ok()?;
     if !out.status.success() || out.stdout.len() < 4096 {
         return None;
     }

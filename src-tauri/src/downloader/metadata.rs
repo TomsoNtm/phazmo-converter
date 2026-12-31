@@ -532,16 +532,28 @@ pub fn read_source_info(path: &Path) -> SourceInfo {
     }
 }
 
-/// Small square-ish JPEG preview of a file's embedded cover.
-pub fn read_cover_thumbnail(path: &Path, max_side: u32) -> Option<Vec<u8>> {
+/// Small square-ish baseline JPEG of a file's embedded cover, without EXIF or ICC data.
+pub fn read_cover_thumbnail(path: &Path, max_side: u32, quality: u8) -> Option<Vec<u8>> {
     let (file, _) = open_tagged(path, ParseOptions::new().read_properties(false)).ok()?;
     let tag = file.primary_tag().or_else(|| file.first_tag())?;
     let img = image::load_from_memory(tag.pictures().first()?.data()).ok()?;
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-        .encode_image(&img.thumbnail(max_side, max_side).to_rgb8())
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode_image(&fit_in_square(&img.into_rgb8(), max_side)?)
         .ok()?;
     Some(out)
+}
+
+/// The picture with its longer side as long as `side`.
+fn fit_in_square(img: &image::RgbImage, side: u32) -> Option<image::RgbImage> {
+    use fast_image_resize::{images::{Image, ImageRef}, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+    let (w, h) = img.dimensions();
+    let scaled = |length: u32| ((length as f64 * side as f64 / w.max(h) as f64).round() as u32).max(1);
+    let src = ImageRef::new(w, h, img.as_raw(), PixelType::U8x3).ok()?;
+    let mut small = Image::new(scaled(w), scaled(h), PixelType::U8x3);
+    let how = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    Resizer::new().resize(&src, &mut small, &how).ok()?;
+    image::RgbImage::from_raw(small.width(), small.height(), small.into_vec())
 }
 
 /// FFmpeg drops ID3 frames it does not know when re-encoding. Copy the source tag first so cue

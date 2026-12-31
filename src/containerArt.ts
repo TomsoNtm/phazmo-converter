@@ -1,6 +1,7 @@
 /** Pictures of albums, playlists and folders: the chosen one, then the cover from the source, then one made here. Three shapes tell them apart; the source of the music is never shown. */
 import { invoke } from "@tauri-apps/api/core";
 import { HEART_FILLED_ICON, FOLDER_ICON, NOTE_ICON } from "./icons";
+import { folderIconSvg } from "./folderColors";
 import type { LibraryFolder } from "./types";
 
 export type ArtKind = LibraryFolder["kind"] | "favorites";
@@ -56,8 +57,8 @@ function loadPicture(file: string): Promise<string | null> {
   return src;
 }
 
-/** `paths` are songs that may have a cover: as many are read as the picture needs. `file` is a picture kept by the engine, which comes first. `color` is for the folder icon. */
-export function createArt(kind: ArtKind, paths: string[], load: CoverLoader, file?: string | null, color?: string): HTMLElement {
+/** `paths` are songs that may have a cover: as many are read as the picture needs. `file` is a picture kept by the engine, which comes first. `color` and `icon` are the look of a playlist of the user. */
+export function createArt(kind: ArtKind, paths: string[], load: CoverLoader, file?: string | null, color?: string, icon?: string): HTMLElement {
   if (file) {
     const art = part("span", `c-art ${kind === "folder" ? "is-pictured" : `is-${kind}`}`);
     const cover = part("span", "c-cover");
@@ -66,14 +67,14 @@ export function createArt(kind: ArtKind, paths: string[], load: CoverLoader, fil
     whenSeen(art, async () => {
       const src = await loadPicture(file);
       if (src) cover.replaceChildren(picture(src));
-      else art.replaceWith(createArt(kind, paths, load, null, color));
+      else art.replaceWith(createArt(kind, paths, load, null, color, icon));
     });
     return art;
   }
   const art = part("span", `c-art is-${kind}`);
   if (kind === "folder" || kind === "favorites") {
     if (color) art.style.color = color;
-    art.innerHTML = kind === "folder" ? FOLDER_ICON : HEART_FILLED_ICON;
+    art.innerHTML = kind === "favorites" ? HEART_FILLED_ICON : icon ? folderIconSvg(icon) : FOLDER_ICON;
     return art;
   }
   const cover = part("span", "c-cover");
@@ -93,4 +94,10 @@ export function createArt(kind: ArtKind, paths: string[], load: CoverLoader, fil
     cover.replaceChildren(...collageOf(covers).map(picture));
   });
   return art;
+}
+
+/** Another color for the folder icon inside of `box`; a picture has none. */
+export function tintFolderArt(box: Element | undefined, color: string) {
+  const art = box?.querySelector<HTMLElement>(".c-art.is-folder");
+  if (art) art.style.color = color;
 }

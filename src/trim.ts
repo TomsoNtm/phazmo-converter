@@ -1,4 +1,4 @@
-import { formatMs, parseTimeString } from "./text";
+import { formatMs, parseTimeString } from "./text.ts";
 
 /** Rules shared by the deck and the Library trim window. The engine uses the same limits (ffmpeg.rs). */
 export const MIN_CLIP_SEC = 0.1;
@@ -19,17 +19,85 @@ export const clampStart = (sec: number, end: number): number => Math.max(0, Math
 export const clampEnd = (sec: number, start: number, total: number): number =>
   Math.min(total, Math.max(sec, start + MIN_CLIP_SEC));
 
-/** Length of the fades as they are heard and saved: each takes at most half of the clip. */
-export function fadeLengths(start: number, end: number, fadeIn: number, fadeOut: number): { fadeIn: number; fadeOut: number } {
-  const longest = Math.max(MIN_CLIP_SEC, end - start) * 0.5;
-  const real = (sec: number) => (sec > MIN_FADE_SEC ? Math.min(sec, longest) : 0);
-  return { fadeIn: real(fadeIn), fadeOut: real(fadeOut) };
+/** Play starts from the beginning of the selection when less than this is left. */
+const PLAY_AGAIN_SEC = 0.02;
+
+/** Where a click puts the playhead. Never on the very end, because a player that is sent there reports `ended`. */
+export const cursorAt = (sec: number, total: number): number => Math.max(0, Math.min(sec, total - PLAY_AGAIN_SEC));
+
+/** Play starts at the playhead, also outside of the selection. Only from the end of the clip or of the file it starts over. */
+export const playFrom = (cursor: number, start: number, end: number, total: number): number =>
+  Math.abs(cursor - end) <= PLAY_AGAIN_SEC || cursor >= total - PLAY_AGAIN_SEC / 2 ? start : cursor;
+
+/** The arrow keys stop at the edge of the part the playhead stands in. */
+export const stepCursor = (cursor: number, step: number, start: number, end: number, total: number): number =>
+  step < 0 ? Math.max(cursor < start ? 0 : start, cursor + step) : cursorAt(Math.min(cursor > end ? total : end, cursor + step), total);
+
+/**
+ * The selection with one edge set at `sec`. When that is on the other side of the other edge, the other one goes to its end
+ * of the file. Null where no clip would be left.
+ */
+export function edgeAt(which: "start" | "end", sec: number, start: number, end: number, total: number): { start: number; end: number } | null {
+  if (which === "start") {
+    if (sec > total - MIN_CLIP_SEC) return null;
+    return { start: Math.max(0, sec), end: sec > end - MIN_CLIP_SEC ? total : end };
+  }
+  if (sec < MIN_CLIP_SEC) return null;
+  return { start: sec < start + MIN_CLIP_SEC ? 0 : start, end: sec >= total - PLAY_AGAIN_SEC ? total : sec };
 }
+
+/** Playback stops where it runs into the end of the selection, but not when the user has put it behind that end. */
+export function createEndWatch() {
+  let isBehind = false;
+  return {
+    /** The playhead was put somewhere. */
+    place(sec: number, end: number) { isBehind = sec >= end; },
+    /** The end was put on the playhead. */
+    reset() { isBehind = false; },
+    isReached(sec: number, end: number): boolean {
+      if (sec < end) isBehind = false;
+      return sec >= end && !isBehind;
+    },
+  };
+}
+
 /** The engine leaves out shorter fades. */
 const MIN_FADE_SEC = 0.05;
+const clipLength = (start: number, end: number) => Math.max(MIN_CLIP_SEC, end - start || 0);
 
-/** Loudness factor of the fades at `sec`, from 0 to 1. */
+/** Length of the fades as they are heard and saved: together they fit in the clip, and Fade In comes first. */
+export function fadeLengths(start: number, end: number, fadeIn: number, fadeOut: number): { fadeIn: number; fadeOut: number } {
+  const real = (sec: number, longest: number) => {
+    const length = Math.min(sec, longest);
+    return length > MIN_FADE_SEC ? length : 0;
+  };
+  const clip = clipLength(start, end);
+  const first = real(fadeIn, clip);
+  return { fadeIn: first, fadeOut: real(fadeOut, clip - first) };
+}
+
+/** Longest fade beside the other one, in the tenths of a second that the selects show. */
+export const longestFade = (start: number, end: number, otherFade: number): number =>
+  Math.max(0, Math.floor((clipLength(start, end) - (otherFade || 0)) * 10 + 1e-6) / 10);
+
+const FADE_HANDLE_OFFSET_PX = 12;
+const FADE_HANDLE_EDGE_PX = 7;
+const FADE_HANDLE_GAP_PX = 14;
+/** Where the two diamonds stand: beside the ends of their fades, always inside of the waveform and never on each other,
+ * so that a fade over the whole clip can still be pulled back. */
+export function fadeHandlePlaces(inPx: number, outPx: number, width: number): [number, number] {
+  const last = width - FADE_HANDLE_EDGE_PX;
+  const inside = (x: number) => Math.max(FADE_HANDLE_EDGE_PX, Math.min(last, x));
+  const [a, b] = [inside(inPx + FADE_HANDLE_OFFSET_PX), inside(outPx - FADE_HANDLE_OFFSET_PX)];
+  if (Math.abs(a - b) >= FADE_HANDLE_GAP_PX) return [a, b];
+  let low = Math.min(a, b);
+  if (low + FADE_HANDLE_GAP_PX > last) low = Math.max(a, b) - FADE_HANDLE_GAP_PX;
+  return a <= b ? [low, low + FADE_HANDLE_GAP_PX] : [low + FADE_HANDLE_GAP_PX, low];
+}
+
+/** Loudness factor of the fades at `sec`, from 0 to 1. Outside of the selection nothing fades. */
 export function fadeGain(sec: number, start: number, end: number, fadeInSec: number, fadeOutSec: number): number {
+  if (sec < start || sec > end) return 1;
   const { fadeIn, fadeOut } = fadeLengths(start, end, fadeInSec, fadeOutSec);
   const up = fadeIn ? (sec - start) / fadeIn : 1;
   const down = fadeOut ? (end - sec) / fadeOut : 1;
@@ -63,6 +131,8 @@ export function bindTimeEdit(el: HTMLElement, opts: { get: () => number | null; 
     const shown = formatMs(current);
     const inp = document.createElement("input");
     inp.type = "text";
+    inp.autocomplete = "off";
+    inp.spellcheck = false;
     inp.className = "time-inline-input";
     inp.value = shown;
     inp.style.width = `${Math.max(9, shown.length + 1)}ch`;

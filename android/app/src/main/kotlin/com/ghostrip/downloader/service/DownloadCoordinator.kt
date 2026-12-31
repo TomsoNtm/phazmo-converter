@@ -12,6 +12,7 @@ import com.ghostrip.downloader.engine.DownloaderEngine
 import com.ghostrip.downloader.engine.EngineVersion
 import com.ghostrip.downloader.engine.LinkPreview
 import com.ghostrip.downloader.engine.UrlResolver
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,7 +27,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.UUID
 
 enum class JobStatus {
     QUEUED,
@@ -72,6 +72,10 @@ data class DownloadJobUi(
     val notFoundIds: Set<String> = emptySet(),
     /** Waits because the site refuses for now, which the user may cut short. */
     val canSkipWait: Boolean = false,
+    /** Only mobile data is there, and the user wants Wi-Fi; they may allow it for this time. */
+    val waitsForWifi: Boolean = false,
+    /** Finished, but [detail] says something the user has to know, e.g. that some songs were not found. */
+    val needsAttention: Boolean = false,
 ) {
     /** The title of the link; null while only its address is known. */
     val name: String? get() = title.takeIf { it != url }
@@ -86,9 +90,18 @@ data class DownloadJobUi(
 }
 
 /** Every job that would still run on its own, stopped so that the user can resume it. */
-internal fun List<DownloadJobUi>.pausePending(stage: String, detail: String): List<DownloadJobUi> = map {
+internal fun List<DownloadJobUi>.pausePending(stage: String, detail: String, waitsForWifi: Boolean = false): List<DownloadJobUi> = map {
     if (it.isPending) {
-        it.copy(status = JobStatus.PAUSED, stage = stage, detail = detail, progress = 0f, canRetry = true, current = null, canSkipWait = false)
+        it.copy(
+            status = JobStatus.PAUSED,
+            stage = stage,
+            detail = detail,
+            progress = 0f,
+            canRetry = true,
+            current = null,
+            canSkipWait = false,
+            waitsForWifi = waitsForWifi,
+        )
     } else {
         it
     }
@@ -112,6 +125,10 @@ internal fun List<DownloadJobUi>.inQueueOrder(): List<DownloadJobUi> {
     return groups[0].orEmpty() + groups[1].orEmpty().asReversed() + groups[2].orEmpty().asReversed() +
         groups[3].orEmpty() + groups[4].orEmpty()
 }
+
+/** What is still to be done or to be looked at. Finished songs are in the library, and cancelled ones are gone. */
+internal fun List<DownloadJobUi>.unsettled(): List<DownloadJobUi> =
+    inQueueOrder().filter { it.isPending || it.status == JobStatus.PAUSED || it.status == JobStatus.ERROR || (it.status == JobStatus.DONE && it.needsAttention) }
 
 /** The paused jobs in the order in which they were added; the list itself holds the newest first. */
 internal fun List<DownloadJobUi>.paused(): List<DownloadJobUi> = filter { it.status == JobStatus.PAUSED }.asReversed()
@@ -148,10 +165,22 @@ object DownloadCoordinator {
     private val _skippedWaits = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val skippedWaits: SharedFlow<String> = _skippedWaits.asSharedFlow()
 
+    /** The user has said "download anyway"; holds until the queue is empty. */
+    private val _mobileAllowed = MutableStateFlow(false)
+    val mobileAllowed: StateFlow<Boolean> = _mobileAllowed.asStateFlow()
+
+    /** The job the service works on, also while a cancelled one is still stopping. */
+    private val _runningJob = MutableStateFlow<String?>(null)
+    val runningJob: StateFlow<String?> = _runningJob.asStateFlow()
+
     private var unfinishedJobsRestored = false
 
     private val _libraryTracks = MutableStateFlow<List<LibraryTrackItem>>(emptyList())
     val libraryTracks: StateFlow<List<LibraryTrackItem>> = _libraryTracks.asStateFlow()
+
+    /** False until the folder was read once, so that no screen says it is empty before. */
+    private val _libraryLoaded = MutableStateFlow(false)
+    val libraryLoaded: StateFlow<Boolean> = _libraryLoaded.asStateFlow()
 
     private val _customFolderAvailable = MutableStateFlow(true)
     val customFolderAvailable: StateFlow<Boolean> = _customFolderAvailable.asStateFlow()
@@ -202,6 +231,7 @@ object DownloadCoordinator {
             val prefs = AppPrefs(appCtx)
             _customFolderAvailable.value = prefs.getCustomFolderUri() == null || prefs.isCustomFolderReadable()
             _libraryTracks.value = prefs.loadLibraryTracks()
+            _libraryLoaded.value = true
         }
     }
 
@@ -270,6 +300,14 @@ object DownloadCoordinator {
         }
     }
 
+    fun setMobileAllowed(isAllowed: Boolean) {
+        _mobileAllowed.value = isAllowed
+    }
+
+    fun setRunningJob(jobId: String?) {
+        _runningJob.value = jobId
+    }
+
     fun skipWait(jobId: String) {
         _skippedWaits.tryEmit(jobId)
     }
@@ -283,13 +321,8 @@ object DownloadCoordinator {
         updateJob(jobId) { if (it.isPending) transform(it) else it }
     }
 
-    fun pausePendingJobs(stage: String, detail: String) {
-        _jobs.update { it.pausePending(stage, detail) }
-    }
-
-    /** Paused jobs stay: half of a long list may still have to be downloaded. */
-    fun clearFinishedJobs() {
-        _jobs.update { list -> list.filter { it.isPending || it.status == JobStatus.PAUSED } }
+    fun pausePendingJobs(stage: String, detail: String, waitsForWifi: Boolean = false) {
+        _jobs.update { it.pausePending(stage, detail, waitsForWifi) }
     }
 
     fun removeJob(jobId: String) {

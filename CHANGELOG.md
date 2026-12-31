@@ -5,6 +5,48 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-31
+
+The last release of 2026: a calmer interface on Desktop and Android, a smoother Library, waveform zoom down to half a second, and a full round of security and stability fixes.
+
+### Desktop: Library & Performance
+- **144 FPS Cover Grid**: scrolling a maximized grid of 2,000 tracks now averages the full 144 FPS of a 144 Hz screen, with window glass on.
+- **Faster covers**: a screen of new thumbnails is ready about 40% sooner (`fast_image_resize`, covers on the screen first), served by a small local thumbnail server in 128 or 256 px depending on the tile size.
+- **Light in the tray**: a few seconds after hiding, idle Phazmo hands its physical memory back to Windows (6 MB left in our test). It never does this while a song plays or a download runs.
+- **Faster links and spectrograms**: a normal YouTube video link is analyzed natively in about 0.1 s instead of starting `yt-dlp`, and a spectrogram that was already opened comes back at once.
+- **Playlists**: your folders are now called Playlists and are one flat list of tracks, with custom colors and 20 icons. Collections and playlists can be dragged into your own order.
+- **Search**: several words are matched across title, artist and the other fields.
+
+### Desktop: Clean Cockpit UI
+- **Downloader**: a calmer deck header with one clickable quality pill and a `⇄` button for the audio source.
+- **Settings**: grouped into cards, with `DJ Tools (BPM & Key)` and a collapsed `Advanced` section. Custom accent color for the whole app.
+- **Library**: click a column header to sort. Numbers line up, the format column is gone, and Camelot key colors stay. Darker sidebar, clearer popovers and a shorter right-click menu.
+- **Listening Mode**: darker background behind the lyrics, a Cover view, no repeated songs in Up Next, and a clear exit button.
+- **Downloads**: the drawer is sorted into three groups.
+- **Command palette (`Ctrl+K`)**: grouped results, online search, and the shortcuts `G` `D` (Downloader) and `G` `L` (Library).
+- **Safer Quick Trim and simpler Beam**: `SAVE COPY` is the main button of Quick Trim, and Beam starts with the Phazmo app on the phone.
+
+### Desktop: Waveform, Audio & Sources
+- **Deep waveform zoom**: down to 0.5 s with a sharp picture read from the file, on the deck and in Quick Trim.
+- **Click to seek**: a click on the waveform only moves the playhead and does not start playback. `Set Start` / `Set End` (`I` / `O`) set the selection at the playhead.
+- **Fades and volume**: Fade In / Out can be as long as the clip, and the volume slider follows a natural curve.
+- **Switch Audio Source**: searches YouTube Music and YouTube at the same time, and takes your own query or link.
+- **Better matching**: `- Topic` and other official uploads with a clearly wrong length are no longer preferred.
+
+### Security & Stability
+- **Links and files**: only `http` / `https` links reach `yt-dlp`, always after a `--` separator, and `%` in output paths is escaped.
+- **Network paths**: the media and thumbnail servers refuse `..` and raw network paths (`\\host\share`), which could leak Windows credentials (NTLMv2). Mapped network drives such as `Z:\` keep working.
+- **Beam**: accepts only devices from the local network and compares the PIN in constant time.
+- **Stability**: a malformed HLS playlist no longer causes a panic, helper programs always end together with Phazmo, and USB and disk work no longer blocks the rest of the app.
+
+### Android
+- **New clean layout**: rebuilt screens with playlists, a queue and a sleep timer.
+- **Car Display (`Ekran w samochodzie`)**: shows the phone's music with synced lyrics on an Android car head unit, with a quick button in the player. The car can take a newer Phazmo straight from the phone.
+- **Safer car updates**: an APK whose signature cannot be verified, or an older version, is refused.
+- **Crash-safe library**: the last good state is kept as `.bak` and restored when the file is damaged.
+- **Reliable services**: the car wake lock has a time limit, connection replies (`PONG`) go out first, and downloads stop cleanly.
+- **Same matching as Desktop**: track scoring follows the same rules on both.
+
 ## [0.7.7] - 2026-12-30
 
 Major performance, memory, and workflow upgrade for Phazmo Desktop — virtualized 144 FPS Library browsing, native disk caches, Windows taskbar playback buttons, safer atomic tag writes, and direct file organization.

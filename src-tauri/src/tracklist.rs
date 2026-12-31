@@ -1,5 +1,6 @@
 //! Song lists typed by people: pasted tracklists, and chapter times from a video, its description or a paste.
 
+use crate::library::cached_artist;
 use crate::models::{
     DuplicateStatus, ResolveResult, StreamCandidate, StreamCodec, StreamKind, StreamProtocol, TrackInfo,
 };
@@ -272,10 +273,21 @@ pub async fn parse_tracklist(
     create_playlist_subfolder: bool,
 ) -> Result<TracklistResult, String> {
     let mut res = to_playlist(&text)?;
+    let (archive, cache) = (state.archive.clone(), state.library_cache.clone());
     let folder = create_playlist_subfolder.then(|| res.list.title.clone());
-    let archive = state.archive.read().await;
-    res.list.duplicate_count = archive.annotate_tracks(&mut res.list.tracks, Path::new(&output_dir), folder.as_deref());
-    Ok(res)
+    tokio::task::spawn_blocking(move || {
+        // A copy, so a slow folder does not hold up downloads that want to add to the history
+        let known = archive.blocking_read().clone();
+        res.list.duplicate_count = known.annotate_tracks(
+            &mut res.list.tracks,
+            Path::new(&output_dir),
+            folder.as_deref(),
+            |path, meta| cached_artist(&cache, path, meta),
+        );
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -356,8 +368,8 @@ pub async fn detect_track_chapters(state: State<'_, AppState>, url: String) -> R
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
     cmd.kill_on_drop(true);
-    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "--skip-download", &url]);
-    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", "--skip-download", "--", &url]);
+    let out = crate::child_job::output(&mut cmd).await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(stderr.lines().find(|l| l.starts_with("ERROR:")).unwrap_or("The page could not be read.").to_string());

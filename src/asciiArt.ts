@@ -1,4 +1,5 @@
 /** The moving ASCII art: the ambient pattern behind the window, the CD of the empty deck and the equalizer strip. */
+import { activeAccent, DEFAULT_ACCENT } from "./accentTheme";
 import { fitCanvas, type SharpCanvas } from "./canvas";
 import { $ } from "./dom";
 import { EQ_BANDS, SpectrumMeter, type Spectrum } from "./spectrum";
@@ -6,11 +7,11 @@ import { barSlots } from "./waveform";
 
 type Rgb = readonly [number, number, number];
 const TEAL: Rgb = [95, 135, 135];
-const AMBER: Rgb = [231, 138, 83];
 const CREAM: Rgb = [255, 232, 214];
-export const COLORS = [TEAL, AMBER, CREAM];
+const accentRgb = () => activeAccent().rgb.split(",").map(Number) as unknown as Rgb;
+export const COLORS = [TEAL, accentRgb(), CREAM];
 /** Places in `COLORS`. */
-const IS_TEAL = 0, IS_AMBER = 1, IS_CREAM = 2;
+const IS_TEAL = 0, IS_ACCENT = 1, IS_CREAM = 2;
 const COLOR_CSS = COLORS.map((rgb) => `rgb(${rgb.join()})`);
 
 export const MONO = `"Cascadia Mono", "Consolas", monospace`;
@@ -63,6 +64,11 @@ class CharGrid {
     data[p + 1] = color[1];
     data[p + 2] = color[2];
     data[p + 3] = Math.round(alpha * 255);
+  }
+
+  /** The colours are other ones now, so every character is drawn again. */
+  forget() {
+    this.grid = null;
   }
 
   draw({ ctx }: SharpCanvas) {
@@ -119,7 +125,7 @@ function drawAmbient(now: number) {
       const norm = (val - 0.42) / 0.58;
       const char = Math.min(AMBIENT_CHARS.length - 1, Math.max(1, Math.floor(norm * (AMBIENT_CHARS.length - 1))));
       // Teal and amber ribbons
-      ambientGrid.set(r * cols + c, char, w1 > 0.25 ? IS_AMBER : IS_TEAL, (0.04 + norm * 0.13) * verticalFade);
+      ambientGrid.set(r * cols + c, char, w1 > 0.25 ? IS_ACCENT : IS_TEAL, (0.04 + norm * 0.13) * verticalFade);
     }
   }
   ambientGrid.draw(canvas);
@@ -269,7 +275,7 @@ export function drawDisc(target = discCanvas, partOf?: (point: number) => boolea
     if (part === "flash") discGrid.set(cell, char, IS_CREAM, 1);
     else if (!part) continue;
     else if (lum > 0.78) discGrid.set(cell, char, IS_CREAM, 0.82 + lum * 0.18);
-    else if (lum > 0.52) discGrid.set(cell, char, IS_AMBER, 0.65 + lum * 0.30);
+    else if (lum > 0.52) discGrid.set(cell, char, IS_ACCENT, 0.65 + lum * 0.30);
     else discGrid.set(cell, char, IS_TEAL, 0.42 + lum * 0.48);
   }
   discGrid.draw(canvas);
@@ -312,9 +318,10 @@ function drawEqualizer(now: number, isDownloading: boolean, isPlaying: boolean, 
     const fill = ctx.createLinearGradient(0, floor, 0, floor - lamps * lamp);
     fill.addColorStop(0, "#5f8787");
     fill.addColorStop(0.25, "#5f8787");
-    fill.addColorStop(0.6, "#e78a53");
-    fill.addColorStop(0.85, "#e78a53");
-    fill.addColorStop(0.9, "#ffb07c");
+    const { primary, tint } = activeAccent();
+    fill.addColorStop(0.6, primary);
+    fill.addColorStop(0.85, primary);
+    fill.addColorStop(0.9, primary === DEFAULT_ACCENT ? "#ffb07c" : tint);
     eqLook = { w, h, dpr, fill, slots: barSlots(w, dpr, EQ_BANDS) };
   }
   let isChanged = isResized;
@@ -364,6 +371,17 @@ let isStageShown = true;
 let isCovered = false;
 let isBoosted = false;
 let start = () => {};
+let drawStill = () => {};
+
+/** Brings the pictures to the accent of the app; those that stand still are drawn once. */
+export function syncAsciiAccent() {
+  COLORS[IS_ACCENT] = accentRgb();
+  COLOR_CSS[IS_ACCENT] = `rgb(${COLORS[IS_ACCENT].join()})`;
+  ambientGrid.forget();
+  discGrid.forget();
+  eqLook = null;
+  drawStill();
+}
 
 /** The Library and Settings tabs have no moving picture, and the pattern behind them stands still. */
 export function setAsciiStage(shown: boolean) {
@@ -394,7 +412,7 @@ export function startAsciiArt(host: AsciiArtHost) {
   // Windows' "no animations" setting is not asked on purpose: the CD of the empty deck always spins
   const isStill = () => document.hidden || !isWindowShown || !isStageShown || isCovered;
   /** One picture without movement, for a new size while nothing moves. */
-  const drawStill = () => {
+  drawStill = () => {
     if (isRunning || document.hidden || !isWindowShown) return;
     drawAmbient(0);
     if (idleStage.offsetParent !== null && !isDiscTaken) drawDisc();
@@ -443,7 +461,7 @@ export function startAsciiArt(host: AsciiArtHost) {
     start();
   });
   document.addEventListener("visibilitychange", start);
-  const resized = new ResizeObserver(drawStill);
+  const resized = new ResizeObserver(() => drawStill());
   [document.body, idleStage, eqStrip].forEach((el) => resized.observe(el));
   start();
 }

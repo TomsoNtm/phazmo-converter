@@ -127,8 +127,8 @@ export async function openChapters() {
     showPaste(true);
     return;
   }
-  sub.textContent = "Scanning chapters…";
-  showMessage("Detecting chapters…");
+  sub.textContent = "";
+  showMessage("Looking for chapters…");
   try {
     const res = await invoke<{ source: "chapters" | "description" | "none"; chapters: Chapter[] }>("detect_track_chapters", { url });
     if (seq !== scanSeq) return;

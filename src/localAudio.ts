@@ -1,42 +1,66 @@
 /** Local audio and covers from the Rust `phazmo-media` scheme (local_media.rs), which streams a file in parts.
  * Where a later edit of the file must not touch the player, small files play from a Blob. */
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { rememberSeenThumb } from "./coverGrid";
 import type { LibraryTrack } from "./types";
 
 export const STREAM_MIN_BYTES = 24 * 1024 * 1024;
 export const shouldStream = (item: LibraryTrack) => item.sizeBytes >= STREAM_MIN_BYTES;
-
-/** Play starts from the beginning of the selection when less than this is left. */
-export const PLAY_AGAIN_SEC = 0.02;
 
 /** `v` pins the file version: after a change on disk the old URL fails instead of mixing two versions. */
 export type DiskAudio = Pick<LibraryTrack, "path" | "sizeBytes" | "modifiedMs">;
 export const localStreamUrl = (item: DiskAudio) =>
   `${convertFileSrc(item.path, "phazmo-media")}?v=${item.modifiedMs}-${item.sizeBytes}`;
 
-/** The small cover of a file. `v` makes it a new address, and so a new picture, after every change of the file. */
-export const thumbUrl = (item: DiskAudio) =>
-  `${convertFileSrc("thumb", "phazmo-media")}?path=${encodeURIComponent(item.path)}&v=${item.modifiedMs}-${item.sizeBytes}`;
+let thumbEndpoint = convertFileSrc("thumb", "phazmo-media");
+/** Small covers come from the server of thumb_server.rs, whose requests do not wait for the UI thread. The scheme stays as the way out. */
+export async function connectThumbServer() {
+  try {
+    thumbEndpoint = `${await invoke<string>("get_thumb_server_url")}/cover`;
+  } catch (err) {
+    console.warn("Cover server:", err);
+  }
+}
+
+/** The small cover of a file. `v` makes it a new address, and so a new picture, after every change of the file: the browser keeps each for good. */
+export const thumbUrl = (item: DiskAudio, isSmall = false) =>
+  `${thumbEndpoint}?path=${encodeURIComponent(item.path)}&v=${item.modifiedMs}-${item.sizeBytes}${isSmall ? "&s=128" : ""}`;
+
+/** The small cover as a data URL, so equal covers can be told; null when the file has none. Throws when the server cannot answer. */
+export async function readThumb(item: DiskAudio): Promise<string | null> {
+  const answer = await fetch(thumbUrl(item));
+  if (answer.status === 404) return null;
+  if (!answer.ok) throw new Error(`Cover: ${answer.status}`);
+  const blob = await answer.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
 
 /** Files known to have no cover are not asked for it again. */
 const withoutThumb = new Set<string>();
+export const hasNoThumb = (url: string) => withoutThumb.has(url);
+export const rememberNoThumb = (url: string) => { withoutThumb.add(url); };
 /**
  * The cover as an `<img>`, or null when the file is known to have none; `onMissing` runs when that turns out later.
- * `start` may put off the loading.
+ * `load` may put off the loading.
  */
-export function createThumb(item: DiskAudio, onMissing: (img: HTMLImageElement) => void, start = (load: () => void) => load()): HTMLImageElement | null {
+export function createThumb(item: DiskAudio, onMissing: (img: HTMLImageElement) => void, load = (img: HTMLImageElement, url: string) => { img.src = url; }): HTMLImageElement | null {
   const url = thumbUrl(item);
-  if (withoutThumb.has(url)) return null;
+  if (hasNoThumb(url)) return null;
   const img = document.createElement("img");
   img.alt = "";
   img.draggable = false;
   img.decoding = "async";
-  img.loading = "lazy";
+  img.onload = () => rememberSeenThumb(url);
   img.onerror = () => {
-    withoutThumb.add(url);
+    rememberNoThumb(url);
     onMissing(img);
   };
-  start(() => { img.src = url; });
+  load(img, url);
   return img;
 }
 

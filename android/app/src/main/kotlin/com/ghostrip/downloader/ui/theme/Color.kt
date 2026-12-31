@@ -7,6 +7,8 @@ import androidx.compose.ui.graphics.Color
 val BgDark = Color(0xFF121215)
 val PanelDark = Color(0xD9161619)
 val RecessedDark = Color(0xFF0D0D10)
+/** Things that lie over a screen, like the small player. */
+val RaisedDark = Color(0xFF1B1A21)
 val BorderSubtle = Color(0x16FFFFFF)     // rgba(255, 255, 255, 0.085)
 val BorderHighlight = Color(0x2BFFFFFF)  // rgba(255, 255, 255, 0.17)
 

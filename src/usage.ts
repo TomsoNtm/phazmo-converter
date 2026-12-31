@@ -1,26 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
-import { $ } from "./dom";
+import { $, setText } from "./dom";
 import { formatBytes } from "./text";
 import type { UsagePart } from "./types";
 
-/** CPU and memory of Phazmo and its tools, at the bottom of the queue panel. Measured only while the panel is open. */
-const usageEl = $<HTMLDivElement>("queue-usage");
+/** CPU and memory of Phazmo and its tools, in Settings under Advanced. Measured only while they can be seen there. */
+const totalEl = $<HTMLSpanElement>("usage-total");
+const partsEl = $<HTMLDivElement>("usage-parts");
 const INTERVAL_MS = 2000;
 let timer: number | null = null;
 let run = 0;
+let isRunning = false;
 
 const percent = (cpu: number | null) => (cpu === null ? "–" : `${cpu < 10 ? cpu.toFixed(1) : Math.round(cpu)}%`);
 
 function render(parts: UsagePart[]) {
-  usageEl.classList.toggle("hidden", !parts.length);
+  if (parts.length === 0) return setText(totalEl, "Not available");
   const cpu = parts.some((p) => p.cpu === null) ? null : parts.reduce((sum, p) => sum + (p.cpu ?? 0), 0);
-  const rows: [string, string, string][] = [
-    ["Resource use", percent(cpu), formatBytes(parts.reduce((sum, p) => sum + p.memory, 0))],
-    ...parts.map((p): [string, string, string] => [
-      p.name === "ffmpeg" && p.count > 1 ? `${p.name} ×${p.count}` : p.name, percent(p.cpu), formatBytes(p.memory),
-    ]),
-  ];
-  usageEl.replaceChildren(...rows.flat().map((text) => {
+  setText(totalEl, `${percent(cpu)} · ${formatBytes(parts.reduce((sum, p) => sum + p.memory, 0))}`);
+  const cells = parts.flatMap((p) => [
+    p.name === "ffmpeg" && p.count > 1 ? `${p.name} ×${p.count}` : p.name, percent(p.cpu), formatBytes(p.memory),
+  ]);
+  partsEl.replaceChildren(...cells.map((text) => {
     const cell = document.createElement("span");
     cell.textContent = text;
     return cell;
@@ -28,7 +28,8 @@ function render(parts: UsagePart[]) {
 }
 
 export function startUsage() {
-  stopUsage();
+  if (isRunning) return;
+  isRunning = true;
   const mine = run;
   const tick = async () => {
     const parts = await invoke<UsagePart[]>("resource_usage").catch(() => []);
@@ -41,6 +42,7 @@ export function startUsage() {
 }
 
 export function stopUsage() {
+  isRunning = false;
   run++;
   if (timer !== null) window.clearTimeout(timer);
   timer = null;

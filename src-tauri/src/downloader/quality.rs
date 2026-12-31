@@ -1,8 +1,10 @@
 use crate::downloader::ffmpeg::{background_ffmpeg, clock_seconds, decode_mono, detect_ffmpeg};
+use crate::local_media::modified_ms;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,7 +63,7 @@ pub fn parse_ebur128_summary(stderr: &str) -> (Option<f32>, Option<f32>) {
 async fn measure_loudness_lufs(ffmpeg_path: &str, path: &Path) -> (Option<f32>, Option<f32>) {
     let mut cmd = background_ffmpeg(ffmpeg_path);
     cmd.args(["-threads", "2", "-i"]).arg(path).args(["-vn", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"]);
-    match cmd.output().await {
+    match crate::child_job::output(&mut cmd).await {
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             parse_ebur128_summary(&stderr)
@@ -216,7 +218,7 @@ async fn read_properties(ffmpeg_path: &str, path: &Path) -> AudioProperties {
     let mut props = read.await.ok().flatten().unwrap_or_default();
 
     if props.bitrate_kbps == 0 || props.sample_rate_hz == 0 || props.duration_sec <= 0.0 {
-        if let Ok(out) = background_ffmpeg(ffmpeg_path).arg("-i").arg(path).output().await {
+        if let Ok(out) = crate::child_job::output(background_ffmpeg(ffmpeg_path).arg("-i").arg(path)).await {
             let (duration, bitrate, rate) = parse_ffmpeg_probe_stderr(&String::from_utf8_lossy(&out.stderr));
             if props.duration_sec <= 0.0 {
                 props.duration_sec = duration.unwrap_or(0.0);
@@ -265,13 +267,83 @@ async fn draw_spectrogram(ffmpeg_path: &str, path: &Path) -> Option<String> {
         "png",
         "pipe:1",
     ]);
-    let out = cmd.output().await.ok()?;
+    let out = crate::child_job::output(&mut cmd).await.ok()?;
     let is_drawn = out.status.success() && !out.stdout.is_empty();
     is_drawn.then(|| format!("data:image/png;base64,{}", crate::encode_base64(&out.stdout)))
 }
 
+/// One version of a file: path, time of the last change in ms, size.
+type FileVersion = (PathBuf, u64, u64);
+
+fn file_version(path: &Path) -> Option<FileVersion> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), modified_ms(&meta), meta.len()))
+}
+
+/// The reports used last, newest at the end. A picture makes one about 200 KB.
+struct ReportCache(VecDeque<(FileVersion, AudioQualityReport)>);
+
+static REPORTS: Mutex<ReportCache> = Mutex::new(ReportCache(VecDeque::new()));
+
+impl ReportCache {
+    const MAX: usize = 16;
+
+    fn get(&mut self, version: &FileVersion, with_picture: bool) -> Option<AudioQualityReport> {
+        let at = self.0.iter().position(|(known, _)| known == version)?;
+        if with_picture && self.0[at].1.spectrogram_data_url.is_none() {
+            return None;
+        }
+        let entry = self.0.remove(at)?;
+        let mut report = entry.1.clone();
+        self.0.push_back(entry);
+        if !with_picture {
+            report.spectrogram_data_url = None;
+        }
+        Some(report)
+    }
+
+    /// The numbers of a report that has no picture yet.
+    fn numbers(&self, version: &FileVersion) -> Option<AudioQualityReport> {
+        self.0.iter().find(|(known, _)| known == version).map(|(_, report)| report.clone())
+    }
+
+    fn put(&mut self, version: FileVersion, report: AudioQualityReport) {
+        // The small label may be measured while the window with the picture is open
+        if report.spectrogram_data_url.is_none() && self.get(&version, true).is_some() {
+            return;
+        }
+        // An older version of the same file is of no use either
+        self.0.retain(|(known, _)| known.0 != version.0);
+        if self.0.len() >= Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((version, report));
+    }
+}
+
+/// `measure_audio_file`, but only once for each version of a file.
+pub async fn analyze_audio_file(ffmpeg_path: &str, path: &Path, include_spectrogram: bool) -> Result<AudioQualityReport, String> {
+    let reports = || REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let version = file_version(path);
+    if let Some(known) = version.as_ref().and_then(|v| reports().get(v, include_spectrogram)) {
+        return Ok(known);
+    }
+    let numbers = version.as_ref().filter(|_| include_spectrogram).and_then(|v| reports().numbers(v));
+    let report = match numbers {
+        // The small label has measured them already
+        Some(numbers) => AudioQualityReport { spectrogram_data_url: draw_spectrogram(ffmpeg_path, path).await, ..numbers },
+        None => measure_audio_file(ffmpeg_path, path, include_spectrogram).await?,
+    };
+    // Not when a part failed, and not when the file changed in the meantime
+    let is_whole = report.integrated_lufs.is_some() && report.spectrogram_data_url.is_some() == include_spectrogram;
+    if let Some(version) = version.filter(|v| is_whole && file_version(path).as_ref() == Some(v)) {
+        reports().put(version, report.clone());
+    }
+    Ok(report)
+}
+
 /// Analyze real acoustic frequency cutoff (and optionally render an in-app Mini-Spek spectrogram PNG).
-pub async fn analyze_audio_file(
+async fn measure_audio_file(
     ffmpeg_path: &str,
     path: &Path,
     include_spectrogram: bool,
@@ -281,7 +353,8 @@ pub async fn analyze_audio_file(
     }
     let props = read_properties(ffmpeg_path, path).await;
     let spectrogram = async { if include_spectrogram { draw_spectrogram(ffmpeg_path, path).await } else { None } };
-    // Side by side, so the window waits only for the slowest of the three
+    // Side by side, so the window waits only for the slowest of the three. One FFmpeg with `asplit` gives the same
+    // numbers and picture, but runs both filters one after the other: 1.7 s instead of 1.2 s for a 4-minute song
     let (cutoff, (integrated_lufs, true_peak_db), spectrogram_data_url) = tokio::join!(
         measure_cutoff(ffmpeg_path, path, props.duration_sec),
         measure_loudness_lufs(ffmpeg_path, path),
@@ -356,6 +429,58 @@ mod tests {
                 "cutoffKhz": 20.0, "integratedLufs": -9.4, "truePeakDb": null, "tier": "hq", "badge": "TRUE HQ (~20 kHz)"
             })
         );
+    }
+
+    #[test]
+    fn a_report_is_kept_for_one_version_of_a_file() {
+        let version = |name: &str, ms: u64| (PathBuf::from(name), ms, 10);
+        let report = |picture: Option<&str>| AudioQualityReport {
+            cutoff_khz: 20.0,
+            tier: "hq".into(),
+            badge: String::new(),
+            bitrate_kbps: 320,
+            sample_rate_hz: 44100,
+            duration_sec: 60.0,
+            integrated_lufs: Some(-9.4),
+            true_peak_db: None,
+            spectrogram_data_url: picture.map(Into::into),
+        };
+        let mut cache = ReportCache(VecDeque::new());
+        cache.put(version("a", 1), report(None));
+        assert!(cache.get(&version("a", 1), false).is_some());
+        assert!(cache.get(&version("a", 1), true).is_none(), "the picture is still missing");
+        assert_eq!(cache.numbers(&version("a", 1)).unwrap().integrated_lufs, Some(-9.4), "but not the numbers");
+        cache.put(version("a", 1), report(Some("png")));
+        cache.put(version("a", 1), report(None));
+        assert_eq!(cache.get(&version("a", 1), true).unwrap().spectrogram_data_url.as_deref(), Some("png"));
+        assert_eq!(cache.get(&version("a", 1), false).unwrap().spectrogram_data_url, None);
+        assert!(cache.get(&version("a", 2), false).is_none(), "the file has changed");
+
+        for n in 0..ReportCache::MAX as u64 - 1 {
+            cache.put(version(&n.to_string(), 1), report(None));
+        }
+        assert!(cache.get(&version("a", 1), false).is_some(), "used last");
+        cache.put(version("new", 1), report(None));
+        assert_eq!(cache.0.len(), ReportCache::MAX);
+        assert!(cache.get(&version("0", 1), false).is_none(), "the oldest one goes first");
+        assert!(cache.get(&version("a", 1), false).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_second_look_at_a_file_starts_no_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.flac");
+        if !crate::downloader::metadata::tests::make_sine(&song, &["-c:a", "flac"]) {
+            return; // no FFmpeg here
+        }
+        let ffmpeg = detect_ffmpeg().await.path.unwrap();
+        let first = analyze_audio_file(&ffmpeg, &song, true).await.unwrap();
+        assert!(first.spectrogram_data_url.is_some());
+        let second = analyze_audio_file("no such program", &song, true).await.unwrap();
+        assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value(&second).unwrap());
+
+        std::fs::write(&song, b"changed").unwrap();
+        assert!(analyze_audio_file("no such program", &song, true).await.is_err());
     }
 
     fn synth_signal(freqs: &[f32], sr: f32, secs: f32) -> Vec<f32> {

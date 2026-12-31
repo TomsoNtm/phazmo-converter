@@ -1,11 +1,11 @@
 package com.ghostrip.downloader.ui.main
 
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlin.random.Random
 
 class PlayQueueTest {
     private val list = listOf("a", "b", "c", "d", "e")
@@ -106,5 +106,81 @@ class PlayQueueTest {
             assertEquals(position, jumped.position)
             assertEquals(shuffled.inOrder, jumped.inOrder)
         }
+    }
+
+    @Test
+    fun addedTracksPlayBeforeTheRestOfTheList() {
+        val queue = PlayQueue(list, 1).addQueued(listOf("x")).addQueued(listOf("y")).addNext(listOf("z"))
+        assertEquals(listOf("a", "b", "z", "x", "y", "c", "d", "e"), queue.inOrder)
+        assertEquals(3, queue.queued)
+        assertEquals("b", queue.current)
+        val next = queue.next()!!
+        assertEquals("z", next.current)
+        assertEquals(2, next.queued)
+        assertEquals(listOf("z", "x", "y", "c", "d", "e"), playedToTheEnd(next))
+    }
+
+    @Test
+    fun addedTracksAreNotShuffled() {
+        repeat(20) { seed ->
+            val queue = PlayQueue(list, 1).addQueued(listOf("x", "y")).shuffled(Random(seed))
+            assertEquals(listOf("b", "x", "y"), queue.inOrder.take(3))
+            assertEquals(2, queue.queued)
+            assertEquals(7, queue.inOrder.toSet().size)
+            assertEquals(listOf("b", "x", "y", "c", "d", "e"), playedToTheEnd(queue.inListOrder()))
+        }
+        val later = PlayQueue(list, 1).shuffled(Random(4)).addNext(listOf("x"))
+        assertEquals(listOf("b", "x"), later.inOrder.take(2))
+    }
+
+    @Test
+    fun aJumpKeepsTheAddedTracks() {
+        val queue = PlayQueue(list, 0).addQueued(listOf("x", "y"))
+        // Over them, into the rest of the list
+        val ahead = queue.at(queue.inOrder.indexOf("c"))
+        assertEquals(listOf("c", "x", "y", "d", "e"), playedToTheEnd(ahead))
+        assertEquals(2, ahead.queued)
+        // To the second one: the first is skipped
+        val second = queue.at(2)
+        assertEquals("y", second.current)
+        assertEquals(0, second.queued)
+        assertEquals(listOf("y", "b", "c", "d", "e"), playedToTheEnd(second))
+        // Back
+        val back = PlayQueue(list, 2).addQueued(listOf("x")).previous()!!
+        assertEquals(listOf("b", "x", "c", "d", "e"), playedToTheEnd(back))
+    }
+
+    @Test
+    fun aMovedTrackStaysInItsOwnPart() {
+        val queue = PlayQueue(list, 0).addQueued(listOf("x", "y", "z"))
+        assertEquals(listOf("a", "y", "z", "x", "b", "c", "d", "e"), queue.move(1, 3).inOrder)
+        assertEquals(listOf("a", "y", "z", "x", "b", "c", "d", "e"), queue.move(1, 7).inOrder)
+        assertEquals(listOf("a", "x", "y", "z", "e", "b", "c", "d"), queue.move(7, 1).inOrder)
+        assertEquals(3, queue.move(7, 1).queued)
+        // The current track and the ones before it stay
+        assertEquals(queue, queue.move(0, 3))
+        val shuffled = PlayQueue(list, 2).shuffled(Random(2))
+        val moved = shuffled.move(4, 1)
+        assertEquals("c", moved.current)
+        assertEquals(shuffled.inOrder[4], moved.inOrder[1])
+        assertEquals(list.toSet(), moved.inOrder.toSet())
+    }
+
+    @Test
+    fun clearTakesOnlyTheAddedTracks() {
+        assertEquals(PlayQueue(list, 1), PlayQueue(list, 1).addQueued(listOf("x", "y")).clearQueued())
+        val shuffled = PlayQueue(list, 1).shuffled(Random(6))
+        assertEquals(shuffled, shuffled.addQueued(listOf("x", "y")).clearQueued())
+        val one = PlayQueue(list, 1).addQueued(listOf("x", "y")).withoutPosition(2)
+        assertEquals(1, one.queued)
+        assertEquals(listOf("b", "y", "c", "d", "e"), playedToTheEnd(one))
+    }
+
+    @Test
+    fun theSameSongTwiceInTheQueueHasTwoKeys() {
+        val coming = comingUp(PlayQueue(list, 0).addQueued(listOf("c", "c"))) { it }
+        assertEquals(listOf("c", "c", "b", "c", "d", "e"), coming.map { it.second })
+        assertEquals(coming.size, coming.map { it.first }.toSet().size)
+        assertEquals(listOf(true, true, false, false, false, false), coming.map { it.third })
     }
 }

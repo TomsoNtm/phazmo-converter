@@ -1,8 +1,9 @@
+use crate::child_job;
 use crate::trace;
 use crate::universal::arch6::{
     download_query_range_streaming, extract_youtube_video_id, Arch6Client, RangeSource, AGE_RESTRICTED, TRY_LATER, UA_VISIONOS,
 };
-use crate::universal::cancelled;
+use crate::universal::{cancelled, output_template};
 use crate::universal::checksum;
 use crate::universal::js_runtime;
 use crate::universal::ytdlp::is_ytdlp_fresh;
@@ -128,7 +129,7 @@ def get_ydl(profile, qjs=None, aac=False):
 # Downloads nobody waits for any more
 dropped = set()
 
-def download(rid, url, dest, fast, aac, qjs, timeout):
+def download(rid, url, dest, outtmpl, fast, aac, qjs, timeout):
     deadline = time.monotonic() + timeout
     reported = [0.0]
     def report(p):
@@ -157,7 +158,7 @@ def download(rid, url, dest, fast, aac, qjs, timeout):
         "nopart": True,
         "source_address": "0.0.0.0",
         "concurrent_fragment_downloads": 4,
-        "outtmpl": dest,
+        "outtmpl": outtmpl,
     }
     if fast:
         opts["extractor_args"] = {"youtube": {"player_client": ["default", "-tv_samsung"]}}
@@ -212,7 +213,7 @@ def handle_request(req):
     aac = bool(req.get("aac"))
     try:
         if cmd == "download":
-            reply = download(rid, url, dest, fast, aac, req.get("qjs"), req.get("timeout", 60))
+            reply = download(rid, url, dest, req.get("outtmpl", dest), fast, aac, req.get("qjs"), req.get("timeout", 60))
         elif cmd == "search":
             reply = search(url)
         elif cmd == "client_config":
@@ -471,7 +472,7 @@ impl WarmYtDlpDaemon {
             #[cfg(target_os = "windows")]
             cmd.creation_flags(CREATE_NO_WINDOW_LOW_PRIO);
             cmd.kill_on_drop(true);
-            if cmd.args(["-c", PYTHON_CHECK]).output().await.is_ok_and(|out| out.status.success()) {
+            if child_job::output(cmd.args(["-c", PYTHON_CHECK])).await.is_ok_and(|out| out.status.success()) {
                 found = Some(exe);
                 break;
             }
@@ -607,8 +608,7 @@ impl WarmYtDlpDaemon {
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let mut child = cmd
-            .spawn()
+        let mut child = child_job::spawn(&mut cmd)
             .map_err(|e| format!("Failed to spawn warm yt_dlp daemon: {}", e))?;
         let mut stdin = child
             .stdin
@@ -782,7 +782,8 @@ impl WarmYtDlpDaemon {
                 serde_json::json!({
                     "cmd": "download",
                     "url": page_url,
-                    "dest": part.to_string_lossy().to_string(),
+                    "dest": part.to_string_lossy(),
+                    "outtmpl": output_template(&part),
                     "fast": fast,
                     "aac": prefer_aac,
                     "qjs": qjs.map(|p| p.to_string_lossy()),

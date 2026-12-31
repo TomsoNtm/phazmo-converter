@@ -24,7 +24,7 @@ const RULES: [RegExp, string | ((raw: string) => string)][] = [
   [/(?:http|error)\D{0,12}(?:404|410)\b|video unavailable|private video|video is (?:private|unavailable|not available)|(?:has been|was) removed|no longer available/, "Track not found. It may be private or deleted"],
   [/os error 112\b|no space left|not enough space|disk (?:is )?full/, "The disk is full. Free some space, then Retry"],
   [/os error 32\b|used by another process/, "The file is open in another program. Close it, then Retry"],
-  [/output folder|opening output/, "Could not write to the save folder. Check that its drive is connected"],
+  [/output folder|opening output/, "Could not write to the library folder. Check that its drive is connected"],
   [/os error 5\b|access is denied|permission denied/, "Windows refused access to this file or folder"],
   [/audio file not found|file not found on disk|file does not exist|no such file or directory|os error [23]\b/, "The source file was moved or deleted"],
   [/ffmpeg[^]*(?:invalid data found|moov atom not found)/, "The audio file is damaged or incomplete"],

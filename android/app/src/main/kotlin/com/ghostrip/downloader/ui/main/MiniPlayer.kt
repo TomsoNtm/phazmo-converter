@@ -3,11 +3,12 @@ package com.ghostrip.downloader.ui.main
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -18,9 +19,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,8 +37,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -50,19 +55,18 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ghostrip.downloader.R
-import com.ghostrip.downloader.data.fileLabel
-import com.ghostrip.downloader.ui.Close
+import com.ghostrip.downloader.ui.Pause
+import com.ghostrip.downloader.ui.PlayArrow
 import com.ghostrip.downloader.ui.SkipNext
 import com.ghostrip.downloader.ui.rememberLast
-import com.ghostrip.downloader.ui.theme.AccentOnOrange
 import com.ghostrip.downloader.ui.theme.AccentOrange
+import com.ghostrip.downloader.ui.theme.BorderSubtle
 import com.ghostrip.downloader.ui.theme.FgBright
 import com.ghostrip.downloader.ui.theme.FgMuted
+import com.ghostrip.downloader.ui.theme.RaisedDark
+import kotlin.math.abs
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlin.math.abs
-
-internal val MiniPlayerBackground = Color(0xFF17171B)
 
 internal const val ENTER_MS = 220
 internal const val EXIT_MS = 160
@@ -77,22 +81,35 @@ internal fun swipeStep(offset: Float, threshold: Float, hasNext: Boolean, hasPre
     else -> 0
 }
 
-/** The bar above the tabs. A tap anywhere but on the buttons or a pull upwards unfolds the full player. */
+/** The corners of the bar; the full player grows out of the same shape. */
+internal val BAR_CORNER = 18.dp
+
+/**
+ * Floats over the end of the list. A tap anywhere but on the buttons or a pull upwards unfolds the full player.
+ * [isHidden] while something else needs its place.
+ */
 @Composable
-internal fun MiniPlayer(player: InAppPlayer, sheet: PlayerSheetState) {
-    // Stays on the bar while it folds away
+internal fun MiniPlayer(player: InAppPlayer, sheet: PlayerSheetState, isHidden: Boolean, modifier: Modifier = Modifier) {
+    // Stays on the bar while it goes away
     val item = rememberLast(player.current) ?: return
+    val isShown = player.current != null && !isHidden
 
     AnimatedVisibility(
-        visible = player.current != null,
-        enter = expandVertically(tween(ENTER_MS)) + fadeIn(tween(ENTER_MS)),
-        exit = shrinkVertically(tween(EXIT_MS)) + fadeOut(tween(EXIT_MS)),
+        visible = isShown,
+        enter = slideInVertically(tween(ENTER_MS)) { it } + fadeIn(tween(ENTER_MS)),
+        exit = slideOutVertically(tween(EXIT_MS)) { it } + fadeOut(tween(EXIT_MS)),
+        modifier = modifier,
     ) {
-        Column(
+        val shape = RoundedCornerShape(BAR_CORNER)
+        Box(
             modifier = Modifier
+                .padding(8.dp)
                 .fillMaxWidth()
-                .onGloballyPositioned { if (player.current != null) sheet.bar = it.boundsInRoot() }
-                .background(MiniPlayerBackground)
+                .onGloballyPositioned { if (isShown) sheet.bar = it.boundsInRoot() }
+                .shadow(12.dp, shape)
+                .clip(shape)
+                .background(RaisedDark)
+                .border(1.dp, BorderSubtle, shape)
                 .draggable(
                     state = rememberDraggableState(sheet::dragBy),
                     orientation = Orientation.Vertical,
@@ -100,43 +117,26 @@ internal fun MiniPlayer(player: InAppPlayer, sheet: PlayerSheetState) {
                 )
                 .clickable(onClickLabel = stringResource(R.string.cd_open_now_playing), onClick = sheet::open),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .drawBehind {
-                        drawRect(Color(0xFF2A2A2F))
-                        if (player.durationMs > 0) {
-                            val part = (player.currentPositionMs.toFloat() / player.durationMs).coerceIn(0f, 1f)
-                            drawRect(AccentOrange, size = Size(size.width * part, size.height))
-                        }
-                    },
-            )
             Row(
-                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                modifier = Modifier.heightIn(min = 60.dp).padding(start = 9.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TrackThumbnail(
                     uri = item.uri,
                     sizeBytes = item.sizeBytes,
-                    size = 40.dp,
+                    size = 42.dp,
                     modifier = Modifier
-                        .onGloballyPositioned { if (player.current != null) sheet.barCover = it.boundsInRoot() }
+                        .onGloballyPositioned { if (isShown) sheet.barCover = it.boundsInRoot() }
                         // The full player takes the cover over as soon as it starts to unfold
                         .graphicsLayer { alpha = if (sheet.progress > 0f) 0f else 1f },
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(11.dp))
                 SwipeableTitle(item, player, Modifier.weight(1f))
                 Spacer(Modifier.width(4.dp))
-                PlayTile(
-                    isPlaying = player.isPlaying,
+                PlayerButton(
+                    icon = if (player.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    description = stringResource(if (player.isPlaying) R.string.cd_pause else R.string.cd_play),
                     onClick = player::togglePlaying,
-                    touchSize = 48.dp,
-                    size = 40.dp,
-                    corner = 12.dp,
-                    iconSize = 24.dp,
-                    background = AccentOrange,
-                    tint = AccentOnOrange,
                 )
                 PlayerButton(
                     icon = Icons.Rounded.SkipNext,
@@ -144,14 +144,21 @@ internal fun MiniPlayer(player: InAppPlayer, sheet: PlayerSheetState) {
                     enabled = player.hasNext,
                     onClick = player::next,
                 )
-                PlayerButton(
-                    icon = Icons.Rounded.Close,
-                    description = stringResource(R.string.cd_close_player),
-                    tint = FgMuted,
-                    iconSize = 20.dp,
-                    onClick = player::stop,
-                )
             }
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = BAR_CORNER)
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .drawBehind {
+                        drawRect(Color(0x1AFFFFFF))
+                        if (player.durationMs > 0) {
+                            val part = (player.currentPositionMs.toFloat() / player.durationMs).coerceIn(0f, 1f)
+                            drawRect(AccentOrange, size = Size(size.width * part, size.height))
+                        }
+                    },
+            )
         }
     }
 }
@@ -209,7 +216,7 @@ private fun SwipeableTitle(item: PlayerItem, player: InAppPlayer, modifier: Modi
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = info.artist ?: fileLabel(item.fileName, item.sizeBytes),
+                text = info.artist.orEmpty(),
                 color = FgMuted,
                 fontSize = 13.sp,
                 maxLines = 1,
@@ -229,8 +236,9 @@ internal fun PlayerButton(
     enabled: Boolean = true,
     tint: Color = FgBright,
     iconSize: Dp = 26.dp,
+    size: Dp = 48.dp,
 ) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(48.dp)) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(size)) {
         Icon(
             imageVector = icon,
             contentDescription = description,

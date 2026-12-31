@@ -1,18 +1,34 @@
+use crate::library::entry_file_meta;
 use crate::models::{DuplicateStatus, TrackInfo};
 use crate::parallel;
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::config::app_config_dir;
 use crate::storage::json_file::{self, Loaded};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
-#[derive(Debug, Clone, Default, Serialize)]
+/// What `archive.json` is without a version: every file written before 0.8.0.
+fn default_v1() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DuplicateArchive {
+    /// Tells a later version how `normalized_keys` were made.
+    #[serde(default = "default_v1")]
+    pub version: u32,
     pub track_ids: HashSet<u64>,
     pub normalized_keys: HashSet<String>,
+}
+
+impl Default for DuplicateArchive {
+    fn default() -> Self {
+        Self { version: default_v1(), track_ids: HashSet::new(), normalized_keys: HashSet::new() }
+    }
 }
 
 impl DuplicateArchive {
@@ -49,6 +65,7 @@ impl DuplicateArchive {
         };
         let ((ids, bad_ids), (keys, bad_keys)) = (list("track_ids"), list("normalized_keys"));
         let archive = Self {
+            version: saved.get("version").and_then(Value::as_u64).and_then(|v| v.try_into().ok()).unwrap_or_else(default_v1),
             track_ids: ids.iter().filter_map(Value::as_u64).collect(),
             normalized_keys: keys.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         };
@@ -103,11 +120,13 @@ impl DuplicateArchive {
 
     /// Annotate every track in a resolved list with its DuplicateStatus
     /// (checking within-playlist duplicates, output folder files, and archive history).
+    /// `known_artist` tells the artist tag of a file without opening it, if it can. Blocking.
     pub fn annotate_tracks(
         &self,
         tracks: &mut [TrackInfo],
         output_dir: &Path,
         playlist_subfolder: Option<&str>,
+        known_artist: impl Fn(&Path, &Metadata) -> Option<String> + Sync,
     ) -> usize {
         let mut seen_ids = HashSet::<u64>::new();
         let mut seen_keys = HashSet::<String>::new();
@@ -126,7 +145,12 @@ impl DuplicateArchive {
             let in_folder = (!key.is_empty() && folder_stems.contains_key(&key))
                 || folder_stems
                     .get(&normalize_text(&track.suggested_filename))
-                    .is_some_and(|files| files.iter().any(|f| file_artist_matches(f, &track.artist)));
+                    .is_some_and(|files| files.iter().any(|(path, meta)| {
+                        match meta.as_ref().and_then(|meta| known_artist(path, meta)) {
+                            Some(tagged) => is_same_artist(&tagged, &track.artist),
+                            None => file_artist_matches(path, &track.artist),
+                        }
+                    }));
             (key, in_folder)
         });
         let mut dup_count = 0usize;
@@ -165,8 +189,7 @@ impl DuplicateArchive {
 /// not count as already downloaded. Files without an artist tag still match by name.
 pub(crate) fn file_artist_matches(path: &Path, artist: &str) -> bool {
     use lofty::prelude::*;
-    let wanted = normalize_text(artist);
-    let tagged = normalize_text(
+    is_same_artist(
         lofty::probe::Probe::open(path)
             .map(|p| p.options(lofty::config::ParseOptions::new().read_properties(false).read_cover_art(false)))
             .and_then(|p| p.read())
@@ -176,12 +199,21 @@ pub(crate) fn file_artist_matches(path: &Path, artist: &str) -> bool {
             .and_then(|t| t.artist())
             .as_deref()
             .unwrap_or(""),
-    );
+        artist,
+    )
+}
+
+fn is_same_artist(tagged: &str, wanted: &str) -> bool {
+    let (tagged, wanted) = (normalize_text(tagged), normalize_text(wanted));
     wanted.is_empty() || tagged.is_empty() || tagged.contains(&wanted) || wanted.contains(&tagged)
 }
 
 /// Audio files directly in `dir`, without the unfinished ones Phazmo is still working on.
 pub(crate) fn audio_files(dir: &Path) -> Vec<PathBuf> {
+    audio_entries(dir).iter().map(DirEntry::path).collect()
+}
+
+fn audio_entries(dir: &Path) -> Vec<DirEntry> {
     let audio_exts = ["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -195,16 +227,17 @@ pub(crate) fn audio_files(dir: &Path) -> Vec<PathBuf> {
                 && !name.starts_with(crate::downloader::workfiles::WORK_PREFIX)
                 && entry.file_type().is_ok_and(|t| !t.is_dir())
         })
-        .map(|entry| entry.path())
         .collect()
 }
 
-fn scan_folder_stems(dir: &Path, stems: &mut HashMap<String, Vec<PathBuf>>) {
-    for path in audio_files(dir) {
+/// With size and time from the directory listing, so no file is opened.
+fn scan_folder_stems(dir: &Path, stems: &mut HashMap<String, Vec<(PathBuf, Option<Metadata>)>>) {
+    for entry in audio_entries(dir) {
+        let path = entry.path();
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let norm = normalize_text(stem);
             if !norm.is_empty() {
-                stems.entry(norm).or_default().push(path);
+                stems.entry(norm).or_default().push((path, entry_file_meta(&entry)));
             }
         }
     }
@@ -252,6 +285,22 @@ pub fn normalize_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_without_a_version_is_version_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.json");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            DuplicateArchive::load_from(&path)
+        };
+        let old = load(r#"{"track_ids":[7],"normalized_keys":["a|b"]}"#);
+        assert_eq!((old.version, old.track_ids.len(), old.normalized_keys.len()), (1, 1, 1));
+        assert_eq!(serde_json::to_value(&old).unwrap()["version"], 1);
+        assert_eq!(load(r#"{"version":2,"track_ids":[],"normalized_keys":[]}"#).version, 2);
+        let plain: DuplicateArchive = serde_json::from_str(r#"{"track_ids":[],"normalized_keys":[]}"#).unwrap();
+        assert_eq!((plain.version, DuplicateArchive::default().version), (1, 1));
+    }
     use crate::models::TrackInfo;
 
     fn dummy_track(id: u64, artist: &str, title: &str) -> TrackInfo {
@@ -297,7 +346,7 @@ mod tests {
             dummy_track(100, "Artist C", "Song Three"),       // InArchive dup!
         ];
 
-        let dups = archive.annotate_tracks(&mut tracks, dir.path(), None);
+        let dups = archive.annotate_tracks(&mut tracks, dir.path(), None, |_, _| None);
         assert_eq!(dups, 3);
         assert_eq!(tracks[0].duplicate_status, DuplicateStatus::None);
         assert_eq!(tracks[1].duplicate_status, DuplicateStatus::InPlaylist);
@@ -360,9 +409,18 @@ mod tests {
             ..dummy_track(id, artist, "Intro")
         };
         let mut tracks = vec![by_title(1, "Alt-J"), by_title(2, "The xx")];
-        DuplicateArchive::default().annotate_tracks(&mut tracks, dir.path(), None);
+        let archive = DuplicateArchive::default();
+        archive.annotate_tracks(&mut tracks, dir.path(), None, |_, _| None);
         assert_eq!(tracks[0].duplicate_status, DuplicateStatus::None);
         assert_eq!(tracks[1].duplicate_status, DuplicateStatus::InFolder);
+
+        // A known artist is used without opening the file
+        archive.annotate_tracks(&mut tracks, dir.path(), None, |path, meta| {
+            assert!(path == flac && meta.len() == std::fs::metadata(&flac).unwrap().len());
+            Some("Alt-J".into())
+        });
+        assert_eq!(tracks[0].duplicate_status, DuplicateStatus::InFolder);
+        assert_eq!(tracks[1].duplicate_status, DuplicateStatus::None);
     }
 
     #[test]

@@ -1,25 +1,33 @@
-/** Sidebar of the Library: All Tracks, Favorites, the folders of the user and the collections on the disk. */
-import { createArt, type CoverLoader } from "./containerArt";
+/** Sidebar of the Library: All Tracks, Favorites, the playlists of the user and the collections on the disk. */
+import { createArt, tintFolderArt, type CoverLoader } from "./containerArt";
 import { setDetails } from "./details";
 import { $ } from "./dom";
 import { HEART_FILLED_ICON, LIBRARY_ICON, PLUS_ICON, SIDEBAR_ICON } from "./icons";
-import { folderColor } from "./folderColors";
-import { endLibraryDrag, libraryDrag, makeCollectionDraggable } from "./libraryDrag";
-import { addToFolder, askForNewFolder, favorites, userFolders } from "./playlists";
+import { folderColor, getFolderIcon } from "./folderColors";
+import { endLibraryDrag, libraryDrag, makeSideItemDraggable, type LibraryDrag } from "./libraryDrag";
+import { askForNewFolder, favorites, FAVORITES_ID, reorderFolders, userFolders } from "./playlists";
 import { loadSidebarCollapsed, saveSidebarCollapsed } from "./sessionState";
+import { moveKey } from "./sideOrder";
 import type { LibraryFolder, LocalPlaylist } from "./types";
 
-/** What a click opens. */
+/** What a click opens and a double click plays. */
 export type SideTarget = { kind: "all" } | { kind: "list"; list: LocalPlaylist } | { kind: "disk"; folder: LibraryFolder };
 
 interface SidebarHost {
   open(target: SideTarget): void;
+  play(target: SideTarget): void;
   menu(e: MouseEvent, target: SideTarget): void;
+  /** Right click in the sidebar beside its items. */
+  backgroundMenu(e: MouseEvent): void;
   isActive(target: SideTarget): boolean;
-  /** Songs in a folder of the user */
+  /** Songs in a playlist of the user */
   countOf(list: LocalPlaylist): number;
+  /** Put the dragged tracks, and those of a dragged collection, on a playlist. */
+  addToPlaylist(id: string, drag: LibraryDrag): void;
   /** Move files on the disk; an empty `dir` is the library folder itself. */
   moveTracks(paths: string[], dir: string): void;
+  /** All collections in the order the user has just set */
+  reorderCollections(paths: string[]): void;
   loadCover: CoverLoader;
   changeRoot(): void;
 }
@@ -49,6 +57,7 @@ function createItem(target: SideTarget, name: string, count: number | null, art:
   b.type = "button";
   b.className = "side-item";
   b.setAttribute("aria-label", name);
+  b.dataset.tip = name; // shown while the sidebar has only the icons
   const label = document.createElement("span");
   label.className = "side-name";
   label.textContent = name;
@@ -59,9 +68,12 @@ function createItem(target: SideTarget, name: string, count: number | null, art:
     n.textContent = String(count);
     b.append(n);
   }
-  b.addEventListener("click", () => host.open(target));
+  // The second click of a double click has nothing more to open
+  b.addEventListener("click", (e) => { if (e.detail < 2) host.open(target); });
+  b.addEventListener("dblclick", () => host.play(target));
   b.addEventListener("contextmenu", (e) => host.menu(e, target));
-  if (target.kind === "disk") makeCollectionDraggable(b, target.folder.path);
+  if (target.kind === "disk") makeSideItemDraggable(b, "collections", target.folder.path);
+  if (target.kind === "list" && target.list.id !== FAVORITES_ID) makeSideItemDraggable(b, "folders", target.list.id);
   if (target.kind === "list") b.dataset.drop = target.list.id;
   else b.dataset.move = target.kind === "disk" ? target.folder.path : "";
   return b;
@@ -98,14 +110,14 @@ export interface SidebarData {
 }
 let data: SidebarData = { trackCount: 0, collections: [], root: "", stats: "" };
 
-/** Without `next` only the folders of the user and the open place are brought up to date. */
+/** Without `next` only the playlists of the user and the open place are brought up to date. */
 export function renderSidebar(next: Partial<SidebarData> = {}) {
   data = { ...data, ...next };
-  const listItem = (list: LocalPlaylist, art: () => HTMLElement, color?: string) => {
+  const listItem = (list: LocalPlaylist, art: () => HTMLElement, ...look: string[]) => {
     const target: SideTarget = { kind: "list", list };
     const count = host.countOf(list);
     // The whole list is in the click, so it has to be the newest one
-    return itemFor(`list|${list.id}`, target, [list, count, color], () => createItem(target, list.name, count, art()));
+    return itemFor(`list|${list.id}`, target, [list, count, ...look], () => createItem(target, list.name, count, art()));
   };
   const all: SideTarget = { kind: "all" };
   place(main, [
@@ -116,9 +128,10 @@ export function renderSidebar(next: Partial<SidebarData> = {}) {
   place(foldersEl, folders.length > 0
     ? folders.map((list) => {
         const color = folderColor(list.id);
-        return listItem(list, () => createArt("folder", [], host.loadCover, list.picture, color), color);
+        const icon = getFolderIcon(list.id);
+        return listItem(list, () => createArt("folder", [], host.loadCover, list.picture, color, icon), color, icon);
       })
-    : [hint("Mix tracks and collections in one folder")]);
+    : [hint("Group tracks or albums into playlists")]);
   place(collectionsEl, data.collections.length > 0
     ? data.collections.map((folder) => {
         const target: SideTarget = { kind: "disk", folder };
@@ -132,44 +145,96 @@ export function renderSidebar(next: Partial<SidebarData> = {}) {
   statsEl.textContent = data.stats;
 }
 
+/** Only the look of the icon, for a color that is still being chosen; the next render brings the saved one. */
+export function previewPlaylistColor(id: string, color: string) {
+  tintFolderArt(items.get(`list|${id}`)?.el, color);
+}
+
 function syncCollapsed() {
   view.classList.toggle("side-collapsed", isCollapsed);
   btnCollapse.setAttribute("aria-expanded", String(!isCollapsed));
   btnCollapse.setAttribute("aria-label", isCollapsed ? "Show the names" : "Show only icons");
 }
 
-/** Folders of the user and Favorites put what is dragged on their list. Collections and All Tracks move the files, so they take only tracks. */
+const keyOf = (el: HTMLElement) => el.dataset.drop ?? el.dataset.move ?? "";
+/** A line between two items is still meant this far outside of the section. */
+const SECTION_MARGIN_PX = 12;
+
+/** Where the dragged item of the sidebar would go in its own section; null when the pointer is not there. */
+function newPlaceAt(y: number): { order: string[]; isSame: boolean; line: HTMLElement; isAfter: boolean } | null {
+  const moving = libraryDrag()?.moving;
+  if (!moving) return null;
+  const box = moving.section === "folders" ? foldersEl : collectionsEl;
+  const { top, bottom } = box.getBoundingClientRect();
+  // Below the last section there is only empty space
+  if (y < top - SECTION_MARGIN_PX || (box.nextElementSibling && y > bottom + SECTION_MARGIN_PX)) return null;
+  const els = [...box.querySelectorAll<HTMLElement>(".side-item")];
+  if (els.length === 0) return null;
+  const next = els.find((el) => {
+    const rect = el.getBoundingClientRect();
+    return y < rect.top + rect.height / 2;
+  });
+  const keys = els.map(keyOf);
+  const order = moveKey(keys, moving.key, next ? keyOf(next) : null);
+  return { order, isSame: order === keys, line: next ?? els[els.length - 1], isAfter: !next };
+}
+
+/** Playlists of the user and Favorites put what is dragged on their list. Collections and All Tracks move the files, so they take only tracks.
+ * An item dragged inside of its own section only changes its place there, which a line shows. */
 function bindDrop(sidebar: HTMLElement) {
   let over: HTMLElement | null = null;
-  const mark = (el: HTMLElement | null) => {
-    if (el === over) return;
-    over?.classList.remove("is-drop");
+  let overClass = "";
+  const mark = (el: HTMLElement | null, className = "is-drop") => {
+    if (el === over && className === overClass) return;
+    if (overClass) over?.classList.remove(overClass);
     over = el;
-    over?.classList.add("is-drop");
+    overClass = className;
+    over?.classList.add(className);
   };
-  const targetOf = (e: DragEvent) =>
-    (e.target as Element).closest<HTMLElement>(libraryDrag()?.paths.length ? "[data-drop], [data-move]" : "[data-drop]");
+  const targetOf = (e: DragEvent) => {
+    const drag = libraryDrag();
+    if (drag?.moving?.section === "folders") return null; // a playlist does not go into another one
+    return (e.target as Element).closest<HTMLElement>(drag?.paths.length ? "[data-drop], [data-move]" : "[data-drop]");
+  };
   sidebar.addEventListener("dragover", (e) => {
     if (!libraryDrag()) return; // a link from another program goes to the Downloader, as everywhere
-    const target = targetOf(e);
-    mark(target);
     e.stopPropagation();
+    const place = newPlaceAt(e.clientY);
+    if (place) {
+      mark(place.isSame ? null : place.line, place.isAfter ? "drop-after" : "drop-before");
+      e.preventDefault();
+      e.dataTransfer!.dropEffect = "move";
+      return;
+    }
+    const target = targetOf(e);
+    // On a collection or All Tracks the files go to another folder of the disk; a playlist only lists them
+    const isMove = target?.dataset.move !== undefined;
+    mark(target, isMove ? "is-drop-move" : "is-drop");
     if (target) {
       e.preventDefault();
-      e.dataTransfer!.dropEffect = "copy";
+      // Windows drags a track as a copy only, and the browser refuses a drop with an effect that is not allowed
+      const canMove = /move|all|uninitialized/i.test(e.dataTransfer!.effectAllowed);
+      e.dataTransfer!.dropEffect = isMove && canMove ? "move" : "copy";
     } else e.dataTransfer!.dropEffect = "none";
   });
   sidebar.addEventListener("dragleave", (e) => { if (!sidebar.contains(e.relatedTarget as Node | null)) mark(null); });
   sidebar.addEventListener("drop", (e) => {
     const drag = libraryDrag();
+    const place = newPlaceAt(e.clientY);
     const target = targetOf(e);
     mark(null);
     if (!drag) return;
     e.preventDefault(); // tells the handler of the window that this drop is done
     endLibraryDrag();
+    if (place) {
+      if (place.isSame) return;
+      if (drag.moving?.section === "collections") return host.reorderCollections(place.order);
+      reorderFolders(place.order);
+      return renderSidebar();
+    }
     if (!target) return;
     const { drop: id, move: dir } = target.dataset;
-    if (id) addToFolder(id, drag);
+    if (id) host.addToPlaylist(id, drag);
     else if (dir !== undefined) host.moveTracks(drag.paths, dir);
   });
 }
@@ -186,7 +251,10 @@ export function bindSidebar(sidebarHost: SidebarHost) {
   btnNew.innerHTML = PLUS_ICON;
   btnNew.addEventListener("click", askForNewFolder);
   $<HTMLButtonElement>("btn-lib-folder").addEventListener("click", () => host.changeRoot());
-  bindDrop($<HTMLElement>("lib-sidebar"));
+  const sidebar = $<HTMLElement>("lib-sidebar");
+  // The menu of an item stops the event, so this one gets only the rest
+  sidebar.addEventListener("contextmenu", (e) => host.backgroundMenu(e));
+  bindDrop(sidebar);
   syncCollapsed();
   renderSidebar();
 }

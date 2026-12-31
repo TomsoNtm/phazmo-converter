@@ -530,9 +530,10 @@ object UrlResolver {
 
     private fun parseSong(row: JSONObject): MatchCandidate? {
         val videoId = row.optJSONObject("playlistItemData")?.optString("videoId").orEmpty()
-        val title = columnRuns(row, 0).joinToString("")
+        val title = columnRuns(row, 0).joinToString("") { it.optString("text") }
         if (videoId.isEmpty() || title.isEmpty()) return null
-        val details = columnRuns(row, 1).map { it.trim() }.filter { it.isNotEmpty() && it != "•" && it != "·" }
+        val runs = columnRuns(row, 1)
+        val details = runs.map { it.optString("text").trim() }.filter { it.isNotEmpty() && it != "•" && it != "·" }
         return MatchCandidate(
             url = "https://music.youtube.com/watch?v=$videoId",
             title = title,
@@ -540,16 +541,20 @@ object UrlResolver {
                 .orEmpty().replace(" oraz ", ", "),
             durationSec = details.asReversed().firstNotNullOfOrNull(::parseClock),
             isYtmSong = true,
+            // The names of the artists are links to their pages
+            artists = runs.filter { run ->
+                run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty().startsWith("UC")
+            }.joinToString(", ") { it.optString("text") },
         )
     }
 
-    private fun columnRuns(row: JSONObject, column: Int): List<String> {
+    private fun columnRuns(row: JSONObject, column: Int): List<JSONObject> {
         val runs = row.optJSONArray("flexColumns")?.optJSONObject(column)
             ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
             ?.optJSONObject("text")
             ?.optJSONArray("runs")
             ?: return emptyList()
-        return (0 until runs.length()).mapNotNull { runs.optJSONObject(it)?.optString("text") }
+        return (0 until runs.length()).mapNotNull(runs::optJSONObject)
     }
 
     /** "4:03" or "1:02:03" */
@@ -573,6 +578,7 @@ object UrlResolver {
                 uploader = text(entry, "uploader") ?: text(entry, "channel") ?: "",
                 durationSec = entry.optDouble("duration").takeIf { it > 0 },
                 viewCount = entry.optLong("view_count"),
+                description = text(entry, "description").orEmpty(),
             )
         }.toList()
 

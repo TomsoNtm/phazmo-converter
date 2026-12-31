@@ -1,4 +1,4 @@
-/** Listening mode: the playing song over the whole window or screen, as song card and lyrics, song card and equalizer, or lyrics only. */
+/** Listening mode: the playing song over the whole window or screen, as song card only, song card and lyrics, song card and equalizer, or lyrics only. */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -29,14 +29,14 @@ interface ListeningHost extends LyricsHost {
 let host: ListeningHost;
 let lyrics: LyricsList;
 
-type Mode = "showcase" | "spectrum" | "lyrics";
-const MODES: Mode[] = ["showcase", "spectrum", "lyrics"];
+type Mode = "cover" | "showcase" | "spectrum" | "lyrics";
+const MODES: Mode[] = ["cover", "showcase", "spectrum", "lyrics"];
 const MODE_KEY = "phazmo_listening_mode";
 let mode: Mode = MODES.find((m) => m === localStorage.getItem(MODE_KEY)) ?? "showcase";
 
 const root = $<HTMLElement>("listening");
-const backdrop = $<HTMLImageElement>("ls-backdrop");
-const cover = $<HTMLImageElement>("ls-cover");
+/** It lies beside this mode and not in it, so it is told about its look. */
+const upNextDrawer = $<HTMLElement>("up-next-drawer");
 const titleEl = $<HTMLHeadingElement>("ls-title");
 const artistEl = $<HTMLParagraphElement>("ls-artist");
 const topTitle = $<HTMLSpanElement>("ls-top-title");
@@ -53,9 +53,38 @@ const btnMute = $<HTMLButtonElement>("btn-ls-mute");
 const volume = $<HTMLInputElement>("ls-vol");
 const seekTrack = $<HTMLDivElement>("ls-seek");
 const seekFill = $<HTMLDivElement>("ls-seek-fill");
+/** The dot and the time under the mouse. */
+const seekThumb = document.getElementById("ls-seek-thumb");
+const seekTip = document.getElementById("ls-seek-tip");
 const timeNow = $<HTMLSpanElement>("ls-time-cur");
 const timeAll = $<HTMLSpanElement>("ls-time-dur");
 const modeButtons = [...document.querySelectorAll<HTMLButtonElement>("#ls-modes button")];
+
+/** A picture in two layers: the new one fades in over the old one. library.css has the fade. */
+class FadingPicture {
+  private front: HTMLImageElement;
+  private back: HTMLImageElement;
+  constructor(img: HTMLImageElement) {
+    this.front = img;
+    this.back = img.cloneNode() as HTMLImageElement;
+    this.back.removeAttribute("id");
+    this.back.classList.add("is-back");
+    img.after(this.back);
+  }
+  /** `src` has to be decoded, or the old picture would leave too early. */
+  show(src: string) {
+    if (this.front.getAttribute("src") === src) return;
+    [this.front, this.back] = [this.back, this.front];
+    this.front.src = src;
+    this.front.classList.remove("is-back");
+    this.back.classList.add("is-back");
+  }
+}
+const pictures = ["ls-backdrop", "ls-cover"].map((id) => new FadingPicture($<HTMLImageElement>(id)));
+/** The names of the next song wait this long for its cover, so both change together. */
+const COVER_WAIT_MS = 250;
+/** The song whose cover the pictures hold. */
+let coverKey: string | null = null;
 
 let shownKey: string | null = null;
 let isSeeking = false;
@@ -69,7 +98,7 @@ let isWindowShown = true;
 
 function setAccent(color: string) {
   currentAccent = color;
-  root.style.setProperty("--ls-accent", color);
+  for (const el of [root, upNextDrawer]) el.style.setProperty("--ls-accent", color);
 }
 
 export const isListeningOpen = () => !root.classList.contains("hidden");
@@ -81,6 +110,7 @@ const tellOpen = (open: boolean) => window.dispatchEvent(new CustomEvent("phazmo
 export function openListening(options?: { fullscreen?: boolean }): void {
   if (isListeningOpen() || !host.track()) return;
   root.classList.remove("hidden");
+  upNextDrawer.classList.add("is-listening");
   setInert(true);
   tellOpen(true);
   setFullscreenWanted(options?.fullscreen === true);
@@ -94,6 +124,7 @@ export function openListening(options?: { fullscreen?: boolean }): void {
 export function closeListening() {
   if (!isListeningOpen()) return;
   root.classList.add("hidden");
+  upNextDrawer.classList.remove("is-listening");
   setInert(false);
   tellOpen(false);
   setFullscreenWanted(false);
@@ -175,6 +206,10 @@ function leaveControls() {
   idleTimer = setTimeout(hideControls, AWAY_MS);
 }
 
+/** Space pauses the song without a control. On one reached with Tab it presses that one, which then has to be seen. */
+const isOnlyPlayPause = (e: KeyboardEvent) =>
+  e.code === "Space" && !(document.body.classList.contains("keyboard-nav") && root.contains(document.activeElement));
+
 /** Only the controls react to the focus; lyrics and equalizer go on while the user works on another monitor. */
 function bindIdleControls() {
   let lastPlace = "";
@@ -200,7 +235,7 @@ function bindIdleControls() {
   };
   window.addEventListener("pointerup", release, true);
   window.addEventListener("pointercancel", release, true);
-  window.addEventListener("keydown", () => { if (isListeningOpen()) wakeControls(); }, true);
+  window.addEventListener("keydown", (e) => { if (isListeningOpen() && !isOnlyPlayPause(e)) wakeControls(); }, true);
   window.addEventListener("blur", leaveControls);
   document.documentElement.addEventListener("mouseleave", leaveControls);
 }
@@ -222,14 +257,10 @@ function syncMode() {
     b.classList.toggle("active", b.dataset.mode === mode);
     b.setAttribute("aria-pressed", String(b.dataset.mode === mode));
   });
-  syncNoLyrics();
+  // Without lyrics the showcase keeps its second column, which then offers to find them
+  root.classList.toggle("is-cover-only", mode === "cover");
   if (mode === "spectrum") startEqualizer();
   else lyrics.center();
-}
-
-/** The showcase of a song without lyrics is only its cover and names. */
-function syncNoLyrics() {
-  root.classList.toggle("is-no-lyrics", mode === "showcase" && !lyrics.hasLyrics);
 }
 
 function syncEqMirror() {
@@ -244,8 +275,9 @@ export function syncListening() {
   if (!track) return closeListening();
   const key = [track.path, track.modifiedMs, track.title, track.artist].join("|");
   if (key !== shownKey) {
+    const isOpening = shownKey === null;
     shownKey = key;
-    showTrack(track, key);
+    showTrack(track, key, isOpening);
   }
   root.classList.toggle("is-playing", host.isPlaying());
   btnPlay.querySelector(".ls-icon-play")!.classList.toggle("hidden", host.isPlaying());
@@ -268,33 +300,55 @@ export function syncListening() {
   if (mode === "spectrum") startEqualizer();
 }
 
-function showTrack(track: LibraryTrack, key: string) {
-  titleEl.textContent = track.title;
-  artistEl.textContent = track.artist || track.ext.toUpperCase();
-  topTitle.textContent = [track.title, track.artist].filter(Boolean).join(" — ");
+function showTrack(track: LibraryTrack, key: string, isOpening: boolean) {
   const isCurrent = () => shownKey === key && isListeningOpen();
+  let hasNames = false;
+  const showNames = () => {
+    if (hasNames) return;
+    hasNames = true;
+    titleEl.textContent = track.title;
+    artistEl.textContent = track.artist || track.ext.toUpperCase();
+    topTitle.textContent = [track.title, track.artist].filter(Boolean).join(" — ");
+    // The cover of another song never stands beside these names
+    if (coverKey !== key) root.classList.remove("has-cover");
+  };
+  if (isOpening) showNames();
+  else setTimeout(() => { if (isCurrent()) showNames(); }, COVER_WAIT_MS);
   let accent = Promise.resolve<string | null>(null);
   const showCover = (src: string | null) => {
+    coverKey = src ? key : null;
+    showNames();
     root.classList.toggle("has-cover", Boolean(src));
     if (!src) return void setAccent(DEFAULT_ACCENT);
-    cover.src = src;
-    backdrop.src = src;
+    for (const picture of pictures) picture.show(src);
     // The thumbnail and the real cover have the same color, so the second one is read only when the first could not be
     accent = accent.then((color) => color ?? readAccent(src));
     accent.then((color) => { if (isCurrent()) setAccent(color ?? DEFAULT_ACCENT); });
   };
   // The thumbnail of the list is too small for a picture of this size, so it only stands in for the real one
   let hasBig = false;
-  host.cover(track).then((src) => { if (isCurrent() && !hasBig) showCover(src); });
+  host.cover(track).then(async (src) => {
+    if (src) await decoded(src);
+    if (isCurrent() && !hasBig) showCover(src);
+  });
   invoke<{ artworkDataUrl?: string } | null>("read_file_tags", { path: track.path })
-    .then((tags) => {
+    .then(async (tags) => {
       if (!isCurrent() || !tags?.artworkDataUrl) return;
+      await decoded(tags.artworkDataUrl);
+      if (!isCurrent()) return;
       hasBig = true;
       showCover(tags.artworkDataUrl);
     })
     .catch(() => {}); // the thumbnail stays
   lyrics.show();
   syncMode();
+}
+
+/** Resolves when the browser can paint the picture at once, or cannot read it at all. */
+function decoded(src: string): Promise<void> {
+  const image = new Image();
+  image.src = src;
+  return image.decode().catch(() => {});
 }
 
 /** The color of a cover, read from a tiny copy of it. Null when it is not a picture that can be read. */
@@ -339,9 +393,11 @@ function eqLookFor({ ctx, w, h, dpr }: SharpCanvas) {
   const was = eqLook;
   if (was && was.w === w && was.h === h && was.dpr === dpr && was.accent === currentAccent && was.isMirrored === isEqMirrored) return was;
   const fill = ctx.createLinearGradient(0, 0, 0, h);
+  // Not white, which would glare in a dark room
+  const tip = `color-mix(in srgb, ${currentAccent} 68%, white)`;
   const stops: [number, string][] = isEqMirrored
-    ? [[0, "#ffffff"], [0.22, currentAccent], [0.5, "rgba(255, 255, 255, 0.28)"], [0.78, currentAccent], [1, "#ffffff"]]
-    : [[0, "#ffffff"], [0.44, currentAccent], [1, "rgba(255, 255, 255, 0.28)"]];
+    ? [[0, tip], [0.22, currentAccent], [0.5, "rgba(255, 255, 255, 0.28)"], [0.78, currentAccent], [1, tip]]
+    : [[0, tip], [0.44, currentAccent], [1, "rgba(255, 255, 255, 0.28)"]];
   for (const [at, color] of stops) fill.addColorStop(at, color);
   return (eqLook = { w, h, dpr, accent: currentAccent, isMirrored: isEqMirrored, fill, slots: barSlots(w, dpr, meter.levels.length) });
 }
@@ -374,7 +430,7 @@ function startEqualizer() {
 
 export function bindListening(listeningHost: ListeningHost) {
   host = listeningHost;
-  lyrics = new LyricsList($<HTMLDivElement>("ls-lyrics"), host, true, syncNoLyrics);
+  lyrics = new LyricsList($<HTMLDivElement>("ls-lyrics"), host, true);
   bindIdleControls();
   syncEqMirror();
   btnEqMirror?.addEventListener("click", () => {
@@ -406,9 +462,17 @@ export function bindListening(listeningHost: ListeningHost) {
     host.setVolume(host.volume() + (e.deltaY < 0 ? 0.05 : -0.05));
   }, { passive: false });
 
-  const secAt = (e: PointerEvent) => {
+  const ratioAt = (e: PointerEvent) => {
     const rect = seekTrack.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))) * host.durationSec();
+    return Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  };
+  const secAt = (e: PointerEvent) => ratioAt(e) * host.durationSec();
+  const showPointer = (e: PointerEvent) => {
+    const isKnown = host.durationSec() > 0;
+    seekTip?.classList.toggle("hidden", !isKnown);
+    if (!isKnown) return;
+    for (const el of [seekThumb, seekTip]) if (el) el.style.left = `${ratioAt(e) * 100}%`;
+    if (seekTip) setText(seekTip, formatSec(secAt(e)));
   };
   seekTrack.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || host.durationSec() <= 0) return;
@@ -417,7 +481,11 @@ export function bindListening(listeningHost: ListeningHost) {
     seekTrack.classList.add("is-scrubbing");
     showTime(secAt(e));
   });
-  seekTrack.addEventListener("pointermove", (e) => { if (isSeeking) showTime(secAt(e)); });
+  seekTrack.addEventListener("pointermove", (e) => {
+    showPointer(e);
+    if (isSeeking) showTime(secAt(e));
+  });
+  seekTrack.addEventListener("pointerleave", () => seekTip?.classList.add("hidden"));
   const finish = (e: PointerEvent) => {
     if (!isSeeking) return;
     isSeeking = false;

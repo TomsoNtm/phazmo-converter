@@ -62,8 +62,6 @@ val Icons.Outlined.LibraryMusic: ImageVector by roundedIcon(
         "S11.12,15,12.5,15ZM4,6H2v14c0,1.1,0.9,2,2,2h14v-2H4V6Z",
 )
 
-val Icons.Rounded.FolderOpen: ImageVector by lineIcon(Line("M4.5,6.5h5l2,2h8v9.5h-15Z", 3f, isFilled = true))
-
 val Icons.Rounded.LibraryMusic: ImageVector by roundedIcon(
     "M20,2L8,2c-1.1,0,-2,0.9,-2,2v12c0,1.1,0.9,2,2,2h12c1.1,0,2,-0.9,2,-2L22,4c0,-1.1,-0.9,-2,-2,-2ZM17,7h-2v5.37" +
     "c0,1.27,-0.9,2.44,-2.16,2.6c-1.69,0.23,-3.11,-1.25,-2.8,-2.95c0.2,-1.1,1.18,-1.95,2.3,-2.02c0.63,-0.04,1.2,0.16,1.66,0.51L14,6" +
@@ -77,6 +75,14 @@ val Icons.Rounded.MusicNote: ImageVector by roundedIcon(
 )
 
 val Icons.Rounded.Lyrics: ImageVector by lineIcon(Line("M4,6.5h16M4,12h11M4,17.5h7", 2.5f))
+
+/** Lines of lyrics with a clock. */
+val Icons.Rounded.LyricsTiming: ImageVector by lineIcon(
+    Line("M4,6h16M4,11.5h6M4,17h5", 2.5f),
+    Line("M16.5,11a4.75,4.75,0,1,0,0.01,0ZM16.5,13.5v2.4l1.6,1", 2f),
+)
+
+val Icons.Rounded.Moon: ImageVector by lineIcon(Line("M19.5,14.2A8,8,0,1,1,9.8,4.5a6.3,6.3,0,0,0,9.7,9.7Z", 2.5f))
 
 val Icons.Rounded.Queue: ImageVector by lineIcon(
     Line("M4,6.5h16M4,12h7.5M4,17.5h7.5", 2.5f),
@@ -136,3 +142,32 @@ val Icons.Rounded.ScanCode: ImageVector by lineIcon(
     Line("M8.6,8.6h1.8v1.8h-1.8ZM13.6,8.6h1.8v1.8h-1.8ZM8.6,13.6h1.8v1.8h-1.8Z", 1.2f, isFilled = true),
     Line("M14.5,14.5h0.01", 2.6f),
 )
+
+/** A car from the front; the button of Car Display. */
+val Icons.Rounded.Car: ImageVector by lineIcon(
+    Line("M5,11.5L6.6,6.9a1.6,1.6,0,0,1,1.5,-1.1h7.8a1.6,1.6,0,0,1,1.5,1.1L19,11.5M4,18.2V13.3a1.8,1.8,0,0,1,1.8,-1.8h12.4a1.8,1.8,0,0,1,1.8,1.8v4.9ZM6,18.5v1.4M18,18.5v1.4", 2.2f),
+    Line("M7.7,14.9h0.01M16.3,14.9h0.01", 2.6f),
+)
+
+/** Two lines to hold a row by. */
+val Icons.Rounded.DragHandle: ImageVector by lineIcon(Line("M5,9.25h14M5,14.75h14", 2.3f))
+
+val Icons.Rounded.Sort: ImageVector by lineIcon(Line("M4,7h16M4,12h11M4,17h6", 2.3f))
+
+val Icons.Rounded.Disc: ImageVector by lineIcon(
+    Line("M12,3.75a8.25,8.25,0,1,0,0.01,0Z", 2.3f),
+    Line("M12,11.2a0.8,0.8,0,1,0,0.01,0Z", 2.3f),
+)
+
+val Icons.Rounded.History: ImageVector by lineIcon(Line("M12,3.75a8.25,8.25,0,1,0,0.01,0ZM12,7.5V12l3,2", 2.3f))
+
+/** A track that goes right after the current one. */
+val Icons.Rounded.PlayNext: ImageVector by lineIcon(
+    Line("M4,6h8M4,18h16M4,12h8", 2.3f),
+    Line("M16,4.5L20.5,7.5L16,10.5Z", 2f, isFilled = true),
+)
+
+/** Takes a track off a list, unlike Delete, which removes the file. */
+val Icons.Rounded.TakeOff: ImageVector by lineIcon(Line("M4,6.5h16M4,12h9M4,17.5h6M15.5,17.5h5", 2.3f))
+
+val Icons.Rounded.Select: ImageVector by lineIcon(Line("M12,3.75a8.25,8.25,0,1,0,0.01,0ZM8.4,12.2l2.5,2.5l4.8,-5", 2.3f))

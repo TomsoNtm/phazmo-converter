@@ -2,10 +2,11 @@
 import { getHarmonicCompatibleKeys, parseCamelotLabel } from "./camelot.ts";
 import { formatBpm, isInTempoRange, keyRelation, matchTempo, mixNote } from "./tempo.ts";
 import { cleanMusicTitleClient, foldText } from "./text.ts";
+import { searchWords } from "./textMatch.ts";
 import type { LibraryTrack } from "./types.ts";
 
 /** "manual" keeps the given order, which is that of a playlist. */
-export type LibrarySort = "manual" | "newest" | "name" | "artist" | "bpm" | "key" | "size";
+export type LibrarySort = "manual" | "newest" | "name" | "artist" | "bpm" | "key" | "size" | "time";
 
 /** Harmonic Mix: the track the others have to fit. */
 export interface HarmonicMix { path: string; key: string; bpm?: number }
@@ -14,6 +15,8 @@ export interface LibraryView {
   /** "all", "dups" or a file extension */
   ext: string;
   sort: LibrarySort;
+  /** The other way round than usual, after a second click on the column. */
+  isReversed?: boolean;
   /** Search text after `foldText` */
   text: string;
   mix: HarmonicMix | null;
@@ -22,6 +25,14 @@ export interface LibraryView {
 }
 
 export const camelotOf = (track: LibraryTrack) => parseCamelotLabel(track.initialKey ?? "").camelot;
+
+/** These start with the largest value, the others go up. */
+const DESCENDING: LibrarySort[] = ["newest", "size"];
+export const isAscending = (sort: LibrarySort, isReversed: boolean) => DESCENDING.includes(sort) === isReversed;
+
+/** What a click on a column does: the same column turns around, another one starts its usual way. */
+export const nextSort = (now: { sort: LibrarySort; isReversed: boolean }, clicked: LibrarySort) =>
+  ({ sort: clicked, isReversed: now.sort === clicked && !now.isReversed });
 
 /** The closest tempo goes on top, the sort menu has no meaning then. */
 export const sortsByTempo = (view: LibraryView) => Boolean(view.mix?.bpm) && view.ext !== "dups";
@@ -36,7 +47,7 @@ export function mixNoteFor(mix: HarmonicMix, track: LibraryTrack): string {
 
 const FOLDER_TILE_MIN_PX = 190;
 const FOLDER_GAP_PX = 7;
-/** Tiles of folders in one row: as many as fit, but never one folder alone in the last row. */
+/** Tiles of nested folders in one row: as many as fit, but never one folder alone in the last row. */
 export function folderColumns(count: number, widthPx: number): number {
   const most = Math.max(1, Math.floor((widthPx + FOLDER_GAP_PX) / (FOLDER_TILE_MIN_PX + FOLDER_GAP_PX)));
   if (count <= most) return most;
@@ -48,16 +59,50 @@ export function folderColumns(count: number, widthPx: number): number {
 const collator = new Intl.Collator();
 const compareText = collator.compare;
 
-/** Title, artist and album without accents, folded once per track. Their edits come as new track objects. */
+/** Every word of the query is in one of the fields, not always the same one. True for an empty query. */
+export function matchesQuery(query: string, ...fields: Array<string | null | undefined>): boolean {
+  const text = fields.map((field) => foldText(field ?? "")).join("\n");
+  return searchWords(query).every((word) => text.includes(word));
+}
+
+/** Title, artist, album and file name without accents, folded once per track. Their edits come as new track objects. */
 const searchTexts = new WeakMap<LibraryTrack, string>();
 function searchTextOf(track: LibraryTrack): string {
   let text = searchTexts.get(track);
   if (text === undefined) {
-    text = [track.title, track.artist, track.album ?? ""].map(foldText).join("\n");
+    text = [track.title, track.artist, track.album ?? "", track.filename].map(foldText).join("\n");
     searchTexts.set(track, text);
   }
   return text;
 }
+
+/** Tracks that have every word of the search in their labels, key or BPM, in the order given. Always a new array. */
+export function tracksWithText(tracks: LibraryTrack[], text: string): LibraryTrack[] {
+  const words = searchWords(text);
+  if (words.length === 0) return [...tracks];
+  return tracks.filter((it) => {
+    const labels = searchTextOf(it);
+    const key = (it.initialKey ?? "").toLowerCase();
+    const bpm = it.bpm ? formatBpm(it.bpm) : "";
+    return words.every((word) => labels.includes(word) || key.includes(word) || bpm.includes(word));
+  });
+}
+
+export const hasSameItems = <T>(a: readonly T[], b: readonly T[]) => a === b || (a.length === b.length && a.every((item, i) => item === b[i]));
+
+function isSameTrack(a: LibraryTrack, b: LibraryTrack): boolean {
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof LibraryTrack>) {
+    if ((a[key] ?? null) !== (b[key] ?? null)) return false;
+  }
+  return true;
+}
+
+/** A scan gives new objects for all tracks. Those that have not changed are replaced by the ones known before, as the folded search texts and the cards belong to these. */
+export const keepSameTracks = (scanned: LibraryTrack[], known: ReadonlyMap<string, LibraryTrack>): LibraryTrack[] =>
+  scanned.map((track) => {
+    const old = known.get(track.path);
+    return old && isSameTrack(old, track) ? old : track;
+  });
 
 const DUP_MAX_LENGTH_DIFF_SEC = 3;
 
@@ -115,18 +160,18 @@ export function lowerQualityDuplicates(tracks: LibraryTrack[], dupGroups: Map<st
   });
 }
 
-/** Ascending by a number; tracks without a value (Infinity) go last. */
-const sortBy = (tracks: LibraryTrack[], value: (t: LibraryTrack) => number): LibraryTrack[] =>
+/** By a number, ascending with `way` 1; tracks without a value (Infinity) go last both ways. */
+const sortBy = (tracks: LibraryTrack[], value: (t: LibraryTrack) => number, way: 1 | -1 = 1): LibraryTrack[] =>
   tracks
     .map((t) => ({ t, v: value(t) }))
-    .sort((a, b) => (a.v === b.v ? compareText(a.t.title, b.t.title) : a.v - b.v))
+    .sort((a, b) => (a.v === b.v ? compareText(a.t.title, b.t.title) : a.v === Infinity || b.v === Infinity ? a.v - b.v : way * (a.v - b.v)))
     .map(({ t }) => t);
 
 export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGroups: Map<string, string>): LibraryTrack[] {
-  const { ext, mix, text } = view;
+  const { ext, mix } = view;
   const byTempo = sortsByTempo(view);
   const compatibleKeys = mix ? getHarmonicCompatibleKeys(mix.key) : null;
-  const shown = tracks.filter((it) => {
+  const shown = tracksWithText(tracks, view.text).filter((it) => {
     if (ext === "dups" ? !dupGroups.has(it.path) : ext !== "all" && it.ext.toLowerCase() !== ext) return false;
     if (mix && compatibleKeys) {
       const key = camelotOf(it);
@@ -135,12 +180,7 @@ export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGrou
       const fit = tempoFit(mix, it);
       if (byTempo && view.tempoRange && fit && !isInTempoRange(fit, view.tempoRange)) return false;
     }
-    return (
-      !text ||
-      searchTextOf(it).includes(text) ||
-      (it.initialKey ?? "").toLowerCase().includes(text) ||
-      (it.bpm ? formatBpm(it.bpm).includes(text) : false)
-    );
+    return true;
   });
 
   if (ext === "dups") {
@@ -154,18 +194,20 @@ export function visibleTracks(tracks: LibraryTrack[], view: LibraryView, dupGrou
       return t.path === mix.path ? -1 : fit ? Math.abs(fit.percent) : Infinity;
     });
   }
+  const way = view.isReversed ? -1 : 1;
   switch (view.sort) {
     case "manual": return shown;
-    case "name": return shown.sort((a, b) => compareText(a.title, b.title));
-    case "artist": return shown.sort((a, b) => compareText(a.artist, b.artist) || compareText(a.title, b.title));
-    case "bpm": return sortBy(shown, (t) => t.bpm || Infinity);
+    case "name": return shown.sort((a, b) => way * compareText(a.title, b.title));
+    case "artist": return shown.sort((a, b) => way * compareText(a.artist, b.artist) || compareText(a.title, b.title));
+    case "bpm": return sortBy(shown, (t) => t.bpm || Infinity, way);
+    case "time": return sortBy(shown, (t) => t.durationSec || Infinity, way);
     case "key":
       // Camelot wheel order: 1A, 1B, 2A…
       return sortBy(shown, (t) => {
         const key = camelotOf(t);
         return key ? parseInt(key, 10) * 2 + (key.endsWith("B") ? 1 : 0) : Infinity;
-      });
-    case "size": return shown.sort((a, b) => b.sizeBytes - a.sizeBytes);
-    default: return shown.sort((a, b) => b.modifiedMs - a.modifiedMs);
+      }, way);
+    case "size": return shown.sort((a, b) => way * (b.sizeBytes - a.sizeBytes));
+    default: return shown.sort((a, b) => way * (b.modifiedMs - a.modifiedMs));
   }
 }

@@ -230,7 +230,7 @@ async function save(goNext: boolean) {
       await showFile();
     } else {
       closeTagEditor();
-      if (changed) host.showToast("Tags saved (lossless)", { type: "ok", key: "tags" });
+      if (changed) host.showToast("Tags saved", { type: "ok", key: "tags" });
     }
   } finally {
     saving = false;
@@ -256,7 +256,7 @@ async function pickCover() {
 }
 
 /** Fill the fields from the acoustic fingerprint. The user saves them. */
-export async function autoIdentify() {
+async function autoIdentify() {
   const path = currentPath;
   if (!path || btnAutoId.disabled) return;
   btnAutoId.disabled = true;

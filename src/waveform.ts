@@ -2,12 +2,23 @@
 import type { SharpCanvas } from "./canvas";
 import type { HotCue, SpectralWave } from "./types";
 import { formatMs, formatSec } from "./text.ts";
+import { activeAccent, DEFAULT_ACCENT } from "./accentTheme.ts";
 
 interface WaveRange { start: number; end: number; now: number }
 /** The part of the recording that is on the screen, in seconds. */
-interface WaveView { start: number; end: number; total: number }
+export interface WaveView { start: number; end: number; total: number }
 
-const BAND_COLORS = { low: "#e78a53", mid: "#ffd5b8", high: "#5f8787" } as const;
+const HIGH_COLOR = "#5f8787";
+/** An accent closer to the color of the highs than this would swallow them. Distance in RGB. */
+const HIGH_CLASH = 70;
+
+/** Low and middle follow the accent of the app. */
+export function bandColors(): { low: string; mid: string; high: string } {
+  const { primary, tint, rgb } = activeAccent();
+  const [r, g, b] = rgb.split(", ").map(Number);
+  const isClash = Math.hypot(r - 0x5f, g - 0x87, b - 0x87) < HIGH_CLASH;
+  return { low: primary, mid: tint, high: isClash ? DEFAULT_ACCENT : HIGH_COLOR };
+}
 const RMS_COLOR = "rgba(255, 250, 245, 0.25)";
 export const CUE_COLORS = ["#34d399", "#38bdf8", "#f472b6", "#fbbf24"] as const;
 
@@ -37,6 +48,8 @@ interface WaveSource {
   /** Bars from 0 to 100 */
   bars: number[];
   spectral: SpectralWave | null;
+  /** Finer bins for a part of the recording; the bars inside of it are drawn from them. */
+  detail?: SpectralWave | null;
 }
 
 interface SilhouetteBar {
@@ -80,12 +93,13 @@ export function barSlots(w: number, dpr: number, count: number): { x: number; wi
 /** The bars of `silhouette`, in the same places as those of the equalizer. */
 export function drawSilhouette({ ctx, w, h, dpr }: SharpCanvas, bars: SilhouetteBar[]) {
   ctx.clearRect(0, 0, w, h);
+  const colors = bandColors();
   const slots = barSlots(w, dpr, bars.length);
   bars.forEach(({ level, bands }, i) => {
     let y = h;
     for (const name of ["low", "mid", "high"] as const) {
       const part = level * h * (bands ? bands[name] : name === "high" ? 1 : 0);
-      ctx.fillStyle = BAND_COLORS[name];
+      ctx.fillStyle = colors[name];
       ctx.fillRect(slots[i].x, y - part, slots[i].width, part);
       y -= part;
     }
@@ -100,10 +114,10 @@ function waveBars(w: number, dpr: number, isSpectral: boolean) {
   return { gap, count, barW: Math.max(1, (w - gap * (count - 1)) / count) };
 }
 
-/** Where the played bars end: the pixel between the last played one and the next, for a view of the whole recording. */
-export function playedEdge({ w, dpr }: SharpCanvas, isSpectral: boolean, now: number, total: number): number {
+/** Where the played bars end: the pixel between the last played one and the next. */
+export function playedEdge({ w, dpr }: SharpCanvas, isSpectral: boolean, now: number, view: WaveView): number {
   const { gap, count, barW } = waveBars(w, dpr, isSpectral);
-  const played = Math.max(0, Math.min(count, Math.floor((now / Math.max(0.01, total)) * count + 0.5)));
+  const played = Math.max(0, Math.min(count, Math.floor(((now - view.start) / Math.max(0.01, view.end - view.start)) * count + 0.5)));
   return played === count ? w : Math.max(0, Math.round(played * (barW + gap) - gap / 2));
 }
 
@@ -112,11 +126,17 @@ export function drawWave(canvas: SharpCanvas, src: WaveSource, view: WaveView, r
   const { ctx, w, h, dpr } = canvas;
   const total = Math.max(0.01, view.total);
   const span = Math.max(0.01, view.end - view.start);
-  const { spectral } = src;
+  const { spectral, detail } = src;
+  // The length by the player may differ by the padding of the file, which is a lot of pixels up close
+  const wholeSec = spectral && Math.abs(spectral.durationSec - total) < 1 ? spectral.durationSec : total;
   const { gap, count, barW } = waveBars(w, dpr, spectral !== null);
+  const colors = bandColors();
   // Runs for every bar of every frame, so nothing in the loop makes an object
   let from = 0, to = 0;
-  const level = (values: number[]) => levelBetween(values, (from / total) * values.length, (to / total) * values.length);
+  /** Where the bins of the bar being drawn start, and how long all of them are */
+  let binsFrom = 0, binsSec = wholeSec;
+  const level = (values: number[]) =>
+    levelBetween(values, ((from - binsFrom) / binsSec) * values.length, ((to - binsFrom) / binsSec) * values.length);
   const bar = (x: number, level: number, color: string, min = 0) => {
     const barH = Math.max(min, level * h * 0.8);
     if (barH <= 0) return;
@@ -132,35 +152,39 @@ export function drawWave(canvas: SharpCanvas, src: WaveSource, view: WaveView, r
     const scale = reveal ? reveal(i, count) : 1;
     const x = i * (barW + gap);
     if (!spectral) {
-      const color = isOutside ? "rgba(255, 255, 255, 0.10)" : isPlayed ? BAND_COLORS.low : BAND_COLORS.high;
+      const color = isOutside ? "rgba(255, 255, 255, 0.10)" : isPlayed ? colors.low : colors.high;
       bar(x, (Math.max(4, level(src.bars)) / 100) * scale, color, 2 * dpr);
       continue;
     }
-    const peak = Math.min(1, Math.max(0.02, level(spectral.peak)));
-    const low = Math.max(0, level(spectral.low)), mid = Math.max(0, level(spectral.mid)), high = Math.max(0, level(spectral.high));
+    const isFine = detail && from >= detail.startSec && to <= detail.startSec + detail.durationSec;
+    const wave = isFine ? detail : spectral;
+    binsFrom = isFine ? detail.startSec : 0;
+    binsSec = isFine ? detail.durationSec : wholeSec;
+    const peak = Math.min(1, Math.max(0.02, level(wave.peak)));
+    const low = Math.max(0, level(wave.low)), mid = Math.max(0, level(wave.mid)), high = Math.max(0, level(wave.high));
     const loudest = Math.max(1e-6, low, mid, high);
     const size = (peak * scale) / loudest;
     const lowMin = low === loudest ? 2 * dpr : 0, midMin = mid === loudest ? 2 * dpr : 0, highMin = high === loudest ? 2 * dpr : 0;
     ctx.globalAlpha = isOutside ? 0.16 : isPlayed ? 1 : 0.6;
     // The strongest band gives the outline, the others stand in front of it
-    if (high > low && high > mid) bar(x, high * size, BAND_COLORS.high, highMin);
+    if (high > low && high > mid) bar(x, high * size, colors.high, highMin);
     if (low >= mid) {
-      bar(x, low * size, BAND_COLORS.low, lowMin);
-      if (high > mid && high <= low) bar(x, high * size, BAND_COLORS.high, highMin);
-      bar(x, mid * size, BAND_COLORS.mid, midMin);
+      bar(x, low * size, colors.low, lowMin);
+      if (high > mid && high <= low) bar(x, high * size, colors.high, highMin);
+      bar(x, mid * size, colors.mid, midMin);
     } else {
-      bar(x, mid * size, BAND_COLORS.mid, midMin);
-      if (high > low && high <= mid) bar(x, high * size, BAND_COLORS.high, highMin);
-      bar(x, low * size, BAND_COLORS.low, lowMin);
+      bar(x, mid * size, colors.mid, midMin);
+      if (high > low && high <= mid) bar(x, high * size, colors.high, highMin);
+      bar(x, low * size, colors.low, lowMin);
     }
-    if (high <= low && high <= mid) bar(x, high * size, BAND_COLORS.high, highMin);
-    bar(x, Math.min(peak, Math.max(0, level(spectral.rms))) * scale * 0.7, RMS_COLOR);
+    if (high <= low && high <= mid) bar(x, high * size, colors.high, highMin);
+    bar(x, Math.min(peak, Math.max(0, level(wave.rms))) * scale * 0.7, RMS_COLOR);
   }
   ctx.globalAlpha = 1;
 }
 
 export function drawPlayhead({ ctx, h, dpr }: SharpCanvas, x: number) {
-  ctx.fillStyle = "#f4f4f6";
+  ctx.fillStyle = "#f2f1f5";
   ctx.fillRect(Math.round(x), 0, Math.max(1.5, 1.5 * dpr), h);
 }
 
@@ -173,44 +197,140 @@ export function drawFade({ ctx, h, dpr }: SharpCanvas, x0: number, x1: number, i
   area.lineTo(isIn ? x0 : x1, 0);
   ctx.fillStyle = "rgba(13, 12, 16, 0.52)";
   ctx.fill(area);
-  ctx.strokeStyle = "rgba(231, 138, 83, 0.85)";
+  ctx.strokeStyle = `rgba(${activeAccent().rgb}, 0.85)`;
   ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
   ctx.stroke(curve);
 }
 
 const BEATS_PER_BAR = 4;
 
-const TICK_STEPS_SEC = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+/** The closest view shows this much, whatever the length of the track. */
+const CLOSEST_VIEW_SEC = 0.5;
+export const maxZoomFor = (totalSec: number): number => Math.max(64, Math.min(4096, Math.ceil((totalSec || 0) / CLOSEST_VIEW_SEC)));
+/** One notch of the wheel changes the zoom by this factor, so every notch feels the same at any zoom. */
+const ZOOM_NOTCH = 1.45;
+/** Share of the way that the zoom animation goes in one frame of a 60 Hz screen. */
+const ZOOM_EASE = 0.24;
+export const clampZoom = (zoom: number, totalSec: number): number => Math.max(1, Math.min(maxZoomFor(totalSec), zoom || 1));
+/** Keeps a view inside of the recording. */
+export function clampCenter(center: number, zoom: number, total: number): number {
+  const half = total / zoom / 2;
+  return Math.max(half, Math.min(total - half, center));
+}
+
+/** What is on the screen at this zoom. */
+export function waveView(total: number, zoom: number, center: number): WaveView {
+  if (total <= 0 || zoom <= 1.001) return { start: 0, end: total > 0 ? total : 1, total };
+  const half = total / zoom / 2;
+  const middle = clampCenter(center, zoom, total);
+  return { start: Math.max(0, middle - half), end: Math.min(total, middle + half), total };
+}
+
+/** A notch of the wheel over the waveform: the new zoom, and the middle of the view that keeps the time under the
+ * pointer (`ratio` from 0 at the left edge to 1) in its place. */
+export function wheelZoom(view: WaveView, zoom: number, ratio: number, isIn: boolean): { zoom: number; center: number } {
+  const next = clampZoom(isIn ? zoom * ZOOM_NOTCH : zoom / ZOOM_NOTCH, view.total);
+  const span = view.total / next;
+  const under = view.start + ratio * (view.end - view.start);
+  return { zoom: next, center: clampCenter(under + (0.5 - ratio) * span, next, view.total) };
+}
+
+/** A step of the zoom animation, `frames` long in frames of 60 Hz: any screen gets to the same place in the same time. The zoom changes by an even factor, and the middle moves by the same share as the
+ * width of the view: that keeps the time under the pointer in its place on the way too. */
+export function stepZoom(zoom: number, center: number, targetZoom: number, targetCenter: number, frames = 1): { zoom: number; center: number } {
+  const ease = 1 - (1 - ZOOM_EASE) ** frames;
+  const next = zoom * (targetZoom / zoom) ** ease;
+  const [from, to] = [1 / zoom, 1 / targetZoom];
+  const share = Math.abs(to / from - 1) < 1e-6 ? ease : (1 / next - from) / (to - from);
+  return { zoom: next, center: center + (targetCenter - center) * share };
+}
+
+/** Whether the zoom animation can jump to its end. Measured against what is on the screen, so that the last jump
+ * stays under a few pixels at any zoom. */
+export function isZoomSettled(zoom: number, targetZoom: number, center: number, targetCenter: number, total: number): boolean {
+  return Math.abs(targetZoom - zoom) <= targetZoom * 0.002 && Math.abs(targetCenter - center) <= (total / targetZoom) * 0.002;
+}
+
+/** The thumb of the bar under a zoomed waveform stays wide enough to grab at any zoom. */
+const MIN_THUMB_PCT = 4;
+/** Place of that thumb in percent: at the ends of the bar for the ends of the recording. */
+export function zoomThumb({ start, end, total }: WaveView): { left: number; width: number } {
+  const hidden = total - (end - start);
+  if (!(hidden > 0)) return { left: 0, width: 100 };
+  const width = Math.min(100, Math.max(MIN_THUMB_PCT, ((end - start) / total) * 100));
+  return { left: Math.max(0, Math.min(100 - width, (start / hidden) * (100 - width))), width };
+}
+
+/** The middle of the view for a thumb that was moved to `left`. */
+export function centerFromThumb(left: number, view: WaveView): number {
+  const span = view.end - view.start;
+  const room = 100 - zoomThumb(view).width;
+  const share = room > 0 ? Math.max(0, Math.min(1, left / room)) : 0;
+  return share * Math.max(0, view.total - span) + span / 2;
+}
+
+/** A finer part of the waveform, with the times it was asked for: the file may end a little earlier. */
+export interface WaveSlice { wave: SpectralWave; start: number; end: number }
+/** Bins wider than this many pixels look like blocks. */
+const WIDEST_BIN_PX = 2;
+const SLICE_BINS = 2000;
+
+/** Whether the bins of the whole recording are too wide for a view of `widthPx` CSS pixels, and the part to load when
+ * `have` does not show it well either: the view with half of its width on both sides, so a small move needs nothing new. */
+export function sliceFor(whole: SpectralWave, have: WaveSlice | null, view: WaveView, widthPx: number): { isNeeded: boolean; wanted: { start: number; end: number; bins: number } | null } {
+  const span = view.end - view.start;
+  const isFine = ({ peak, durationSec }: SpectralWave) => (peak.length / Math.max(0.01, durationSec)) * span >= widthPx / WIDEST_BIN_PX;
+  if (span <= 0 || widthPx <= 0 || isFine(whole)) return { isNeeded: false, wanted: null };
+  if (have && have.start <= view.start && have.end >= view.end && isFine(have.wave)) return { isNeeded: true, wanted: null };
+  const [start, end] = [Math.max(0, view.start - span / 2), Math.min(view.total, view.end + span / 2)];
+  return { isNeeded: true, wanted: { start, end, bins: Math.max(SLICE_BINS, Math.ceil(widthPx * 1.5)) } };
+}
+
+const TICK_STEPS_SEC = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
 const TICK_ROOM_PX = 62;
+/** Times with a fraction are short (without an hour), so they may stand closer. */
+const FINE_TICK_ROOM_PX = 48;
 /** Seconds between two times under the waveform: as many as fit, always on round values. */
-export function timeTickStep(spanSec: number, widthPx: number): number {
-  const fits = (step: number) => (step / Math.max(0.01, spanSec)) * widthPx >= TICK_ROOM_PX;
+export function timeTickStep(spanSec: number, widthPx: number, hasHours = false): number {
+  const fits = (step: number) => (step / Math.max(0.01, spanSec)) * widthPx >= (step < 1 && !hasHours ? FINE_TICK_ROOM_PX : TICK_ROOM_PX);
   return TICK_STEPS_SEC.find(fits) ?? Math.ceil(((TICK_ROOM_PX / Math.max(1, widthPx)) * spanSec) / 3600) * 3600;
+}
+
+/** The times of a view, `widthPx` CSS pixels wide, with their texts: 0:05, or 0:05.9 and 0:05.95 up close. */
+export function timeTicks(view: WaveView, widthPx: number): { sec: number; label: string }[] {
+  const step = timeTickStep(Math.max(0.01, view.end - view.start), widthPx, view.end >= 3600);
+  // Counted in whole steps: adding up fractions would drift and lose the tick at the edge
+  const first = Math.ceil(view.start / step - 1e-6);
+  const last = Math.floor(Math.min(view.end, view.total) / step + 1e-6);
+  return Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => {
+    const sec = Math.round((first + i) * step * 1000) / 1000;
+    return { sec, label: step >= 1 ? formatSec(sec) : formatMs(sec).slice(0, step < 0.1 ? -1 : -2) };
+  });
 }
 
 /** Times at the lower edge: 0:00, 1:00… closer together in a zoomed view. `liftPx` keeps them over the zoom bar. */
 export function drawTimeAxis({ ctx, w, h, dpr }: SharpCanvas, view: WaveView, liftPx = 0) {
   const span = Math.max(0.01, view.end - view.start);
-  const step = timeTickStep(span, w / dpr);
   const bottom = h - Math.round(liftPx * dpr);
   const px = Math.max(1, Math.round(dpr));
   ctx.font = `600 ${Math.round(9 * dpr)}px "Cascadia Mono", Consolas, monospace`;
   ctx.textBaseline = "alphabetic";
   ctx.lineJoin = "round";
   ctx.lineWidth = 3 * dpr;
-  for (let i = Math.ceil(view.start / step); i * step <= Math.min(view.end, view.total); i++) {
-    const x = Math.round(((i * step - view.start) / span) * w);
+  let freeFrom = -Infinity;
+  for (const { sec, label } of timeTicks(view, w / dpr)) {
+    const x = Math.round(((sec - view.start) / span) * w);
     ctx.fillStyle = "rgba(244, 244, 246, 0.30)";
     ctx.fillRect(x, bottom - Math.round(5 * dpr), px, Math.round(5 * dpr));
-    const text = formatSec(i * step);
-    const width = ctx.measureText(text).width;
-    // A time that would be cut at the right edge is left out, the tick stays
-    if (x + width + 6 * dpr > w) continue;
+    const width = ctx.measureText(label).width;
+    // A time that would be cut at the right edge or cover the one before is left out, the tick stays
+    if (x + width + 6 * dpr > w || x + 4 * dpr < freeFrom) continue;
+    freeFrom = x + width + 8 * dpr;
     ctx.textAlign = "left";
     ctx.strokeStyle = "rgba(10, 10, 13, 0.85)";
-    ctx.strokeText(text, x + 4 * dpr, bottom - 3 * dpr);
+    ctx.strokeText(label, x + 4 * dpr, bottom - 3 * dpr);
     ctx.fillStyle = "rgba(201, 201, 206, 0.72)";
-    ctx.fillText(text, x + 4 * dpr, bottom - 3 * dpr);
+    ctx.fillText(label, x + 4 * dpr, bottom - 3 * dpr);
   }
 }
 
@@ -241,16 +361,20 @@ export function drawSnapFlash({ ctx, w, h, dpr }: SharpCanvas, sec: number, view
   if (left <= 0 || sec < view.start || sec > view.end) return;
   const x = ((sec - view.start) / Math.max(0.01, view.end - view.start)) * w;
   const width = (2 + 4 * left) * dpr;
-  ctx.fillStyle = `rgba(255, 213, 184, ${0.4 * left})`;
+  ctx.fillStyle = `rgba(${activeAccent().tintRgb}, ${0.4 * left})`;
   ctx.fillRect(x - width / 2, 0, width, h);
 }
 
 const FLAG_PX = 12;
+/** A zoomed view has a bar at the bottom and its times over it, so the flags move up by the same: `ZOOM_TRACK_PX` of waveZoom.ts, which imports this file. */
+const ZOOMED_FLAG_LIFT_PX = 9;
+const isZoomedView = ({ start, end, total }: WaveView) => total > (end - start) * 1.05;
 /** Line and flag of a cue on a picture of this size; `scale` is the number of its pixels in one CSS pixel. */
 function cuePlace(cue: HotCue, view: WaveView, w: number, h: number, scale: number) {
   const size = Math.round(FLAG_PX * scale);
   const x = Math.round(((cue.startSec - view.start) / Math.max(0.01, view.end - view.start)) * w);
-  return { x, flagX: x + size > w ? x - size : x, flagY: h - 2 * size, size };
+  const lift = isZoomedView(view) ? Math.round(ZOOMED_FLAG_LIFT_PX * scale) : 0;
+  return { x, flagX: x + size > w ? x - size : x, flagY: h - 2 * size - lift, size };
 }
 
 const inView = (cue: HotCue, view: WaveView) => cue.startSec >= view.start && cue.startSec <= view.end;

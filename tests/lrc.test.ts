@@ -99,3 +99,10 @@ test("a line comes sooner, but not before the last word is over", () => {
   const { lines } = parseLrc("[00:01.00]<00:01.00>a <00:02.00>b\n[00:03.00]<00:03.00>c <00:03.50>d<00:04.00>\n[00:05.00]e");
   assert.deepEqual([0.9, 2.9, 3, 4.7, 4.9].map((sec) => lineSoonAt(lines, sec, 0.2)), [0, 0, 1, 1, 2]);
 });
+
+test("an empty row starts a new verse", () => {
+  const verses = (text: string) => parseLrc(text).lines.map((l) => l.startsVerse === true);
+  assert.deepEqual(verses("\n[00:01.00]a\n[00:02.00]b\n\n\n[00:03.00]c\n[00:04.00]d"), [false, false, true, false]);
+  assert.deepEqual(verses("[00:01.00]a\n\n[00:02.00]b\n\n[00:03.00]c\n\n[00:04.00]d"), [false, false, false, false], "rows with a space between all of them are no verses");
+  assert.deepEqual(verses("[00:01.00]a\n[00:02.00]b\n\n[00:03.00]\n[00:04.00]c"), [false, false, false, false], "the line without words is the gap");
+});

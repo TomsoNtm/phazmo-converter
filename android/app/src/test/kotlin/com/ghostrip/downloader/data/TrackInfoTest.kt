@@ -1,9 +1,7 @@
 package com.ghostrip.downloader.data
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TrackInfoTest {
@@ -19,13 +17,22 @@ class TrackInfoTest {
     }
 
     @Test
-    fun searchIgnoresAccentsAndTheOrderOfWords() {
-        val info = TrackInfo("Ślad", "Kombii")
-        assertTrue(matchesSearch("slad KOMB", info, "a.mp3"))
-        assertTrue(matchesSearch("", info, "a.mp3"))
-        assertTrue(matchesSearch("lodz", TrackInfo("Łódź", null), "a.mp3"))
-        assertTrue(matchesSearch("never", null, "Rick_Astley - Never.mp3"))
-        assertFalse(matchesSearch("slad rick", info, "a.mp3"))
+    fun theDiscIsPartOfTheTrackNumber() {
+        assertEquals(1003, trackNumber("3/12", null))
+        assertEquals(2003, trackNumber("3/12", "2/2"))
+        assertEquals(2003, trackNumber("2003", "2"))
+        assertNull(trackNumber("0", "1"))
+        assertNull(trackNumber("A1", null))
+        assertNull(trackNumber(null, "1"))
+    }
+
+    @Test
+    fun savedTagsComeBackTheSame() {
+        val tags = mapOf(
+            "content://a|12" to TrackInfo("Ślad", "Kombii", "C.D.", "Kombii", 1002, 201_000L),
+            "content://b|7" to TrackInfo("a \"b\"", null),
+        )
+        assertEquals(tags, decodeTags(encodeTags(tags)))
     }
 
     @Test

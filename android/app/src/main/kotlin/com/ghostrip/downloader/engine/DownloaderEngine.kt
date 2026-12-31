@@ -548,7 +548,7 @@ class DownloaderEngine(private val appContext: Context) {
         }
     }
 
-    private fun receiveFiles(
+    private suspend fun receiveFiles(
         jobId: String,
         address: BeamAddress,
         chosen: Set<String>?,

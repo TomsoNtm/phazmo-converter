@@ -202,7 +202,7 @@ async fn convert(ffmpeg: &str, from: &Path, to: &Path, cancel: &AtomicBool) -> R
         _ => cmd.args(["-c:a", "pcm_s16le"]),
     };
     let out = tokio::select! {
-        out = cmd.arg(to).output() => out.map_err(|e| e.to_string())?,
+        out = crate::child_job::output(cmd.arg(to)) => out.map_err(|e| e.to_string())?,
         _ = cancelled(cancel) => {
             return Err(CANCELLED.into());
         }
@@ -219,6 +219,11 @@ async fn convert(ffmpeg: &str, from: &Path, to: &Path, cancel: &AtomicBool) -> R
     .map_err(|e| e.to_string())?
 }
 
+/// A drive that is slow or was pulled out can keep Windows busy for seconds, so nothing asks it on an async thread.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())
+}
+
 async fn run(
     req: UsbCopyRequest,
     ffmpeg: Option<String>,
@@ -229,15 +234,15 @@ async fn run(
         return Err("No tracks to copy.".into());
     }
     let dest = PathBuf::from(req.dest_dir.trim());
-    if !dest.is_dir() {
-        return Err("The chosen folder does not exist.".into());
-    }
-    let (req, plan) = tokio::task::spawn_blocking(move || {
-        let plan = estimate(&req);
-        (req, plan)
+    let (req, plan) = blocking({
+        let dest = dest.clone();
+        move || {
+            let plan = dest.is_dir().then(|| estimate(&req));
+            (req, plan)
+        }
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
+    let plan = plan.ok_or("The chosen folder does not exist.")?;
     if !plan.fits {
         let mb = |b: u64| b.div_ceil(1024 * 1024);
         let free = plan.free_bytes.unwrap_or(0);
@@ -247,7 +252,11 @@ async fn run(
     if converts && ffmpeg.is_none() {
         return Err("FFmpeg is required to convert OPUS files.".into());
     }
-    let folder = new_folder(&dest, &req.name)?;
+    let folder = blocking({
+        let name = req.name.clone();
+        move || new_folder(&dest, &name)
+    })
+    .await??;
 
     let total = req.tracks.len();
     let width = total.to_string().len().max(3);
@@ -322,7 +331,8 @@ async fn run(
                 report.failed += 1;
                 report.first_error.get_or_insert_with(|| error.clone());
                 report.errors.push(UsbCopyError { path: track.path.clone(), error });
-                if !folder.is_dir() {
+                let made = folder.clone();
+                if !blocking(move || made.is_dir()).await? {
                     report.first_error = Some("The drive was removed.".into());
                     report.failed = total - report.copied;
                     return Ok(report);
@@ -341,13 +351,14 @@ async fn run(
     }
 
     if listed.is_empty() {
-        let _ = std::fs::remove_dir(&folder); // only works while it is empty
+        let _ = blocking(move || std::fs::remove_dir(&folder)).await; // only works while it is empty
         return Ok(report);
     }
     let stem = part_name(&folder);
     let playlist = folder.join(format!("{stem}.m3u8"));
     let text = m3u8(listed.iter().map(|(track, name)| (track, name.clone())));
-    match std::fs::write(&playlist, text) {
+    let file = playlist.clone();
+    match blocking(move || std::fs::write(&file, text)).await? {
         Ok(()) => report.playlist = Some(playlist.to_string_lossy().into_owned()),
         Err(e) => {
             report.first_error.get_or_insert_with(|| format!("Could not save the playlist: {e}"));

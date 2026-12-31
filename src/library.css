@@ -5,7 +5,7 @@
 /* Sidebar */
 .lib-sidebar {
   width: var(--side-w); flex-shrink: 0; min-height: 0; display: flex; flex-direction: column;
-  border-right: 1px solid var(--border); background: rgba(10, 10, 13, 0.42);
+  border-right: 1px solid var(--border); background: #08090c;
 }
 .side-top, .side-head { display: flex; align-items: center; justify-content: space-between; }
 .side-top { padding: 12px 10px 6px 18px; }
@@ -18,14 +18,22 @@
 .side-btn:hover { color: var(--fg-bright); background: rgba(255, 255, 255, 0.07); }
 .side-scroll { flex: 1; min-height: 0; overflow: hidden auto; padding: 0 8px 12px; }
 .side-item {
-  display: flex; align-items: center; gap: 10px; width: 100%; height: 34px; padding: 0 9px 0 7px; border: none; border-radius: 7px;
+  position: relative; display: flex; align-items: center; gap: 10px; width: 100%; height: 34px; padding: 0 9px 0 7px; border: none; border-radius: 7px;
   background: none; color: var(--fg); font-size: 12.5px; font-weight: 550; text-align: left; cursor: pointer; transition: background 0.12s, color 0.12s;
 }
 .side-item:hover { background: rgba(255, 255, 255, 0.055); color: var(--fg-bright); }
-.side-item.active { background: rgba(231, 138, 83, 0.13); color: var(--fg-bright); }
-.side-item.is-drop { background: rgba(231, 138, 83, 0.22); box-shadow: inset 0 0 0 1.5px var(--primary); color: var(--fg-bright); }
-/* Whole collections go only to folders of the user and Favorites; tracks go everywhere */
-body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacity: 0.38; }
+.side-item.active { background: rgba(var(--primary-rgb), 0.13); color: var(--fg-bright); }
+.side-item.is-drop { background: rgba(var(--primary-rgb), 0.22); box-shadow: inset 0 0 0 1.5px var(--primary); color: var(--fg-bright); }
+/* The files themselves go there, to another folder of the disk */
+.side-item.is-drop-move { background: rgba(var(--primary-rgb), 0.1); outline: 1.5px dashed var(--primary); outline-offset: -1.5px; color: var(--fg-bright); }
+/* Line where the dragged item goes */
+.side-item:is(.drop-before, .drop-after)::before { content: ""; position: absolute; left: 4px; right: 4px; height: 2px; border-radius: 1px; background: var(--primary); pointer-events: none; }
+.side-item.drop-before::before { top: -1px; }
+.side-item.drop-after::before { bottom: -1px; }
+/* Whole collections go only to playlists of the user and Favorites; tracks go everywhere */
+body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]), body.lib-moving-folders #side-main .side-item { opacity: 0.38; }
+/* An item of the sidebar can also change its place among the others */
+body.lib-moving-collections #side-collections .side-item { opacity: 1; }
 .side-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .side-count { font-family: var(--mono); font-size: 10.5px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
 .side-icon { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--muted); }
@@ -40,7 +48,16 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 .side-collapsed :is(.side-name, .side-count, .side-hint, .side-foot, .side-title) { display: none; }
 .side-collapsed .side-top { justify-content: center; padding: 12px 0 6px; }
 .side-collapsed .side-head { justify-content: center; margin: 8px 0 2px; border-top: 1px solid var(--border); padding-top: 6px; height: auto; min-height: 7px; }
-.side-collapsed .side-item { justify-content: center; padding: 0; }
+.side-collapsed .side-item { justify-content: center; padding: 0; anchor-name: --side-item; anchor-scope: --side-item; }
+/* The name beside the picture. Fixed, because the list scrolls and would cut it off */
+.side-collapsed .side-item::after {
+  content: attr(data-tip); position: fixed; position-anchor: --side-item; left: calc(anchor(right) + 9px); top: anchor(center); translate: 0 -50%; z-index: 50;
+  max-width: 260px; padding: 4px 9px; border-radius: 6px; background: #18171c; border: 1px solid var(--border-hi); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  color: var(--fg-bright); font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  visibility: hidden; opacity: 0; pointer-events: none; transition: opacity 0.1s;
+}
+.side-collapsed .side-item:is(.is-drop, .is-drop-move)::after, body:not(.lib-dragging) .side-collapsed .side-item:hover::after,
+body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: visible; opacity: 1; }
 
 /* Pictures of collections: folder, record in its sleeve, pile of cards. --art is the side of the cover */
 .c-art { --art: 24px; position: relative; display: inline-block; width: var(--art); height: var(--art); flex-shrink: 0; color: var(--primary); }
@@ -85,6 +102,7 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 .lib-hero-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .lib-hero-path { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 4px; }
 .lib-hero-name { font-size: 24px; font-weight: 750; line-height: 1.32; letter-spacing: -0.012em; color: var(--fg-bright); overflow-wrap: anywhere; }
+.lib-back-btn.hidden + .lib-crumbs { margin-left: -5px; } /* the names stand under each other */
 .lib-hero .lib-summary { font-size: 11px; }
 .lib-hero.is-plain :is(.lib-hero-art, .lib-hero-path) { display: none; }
 .lib-hero.is-plain .lib-hero-name { font-size: 19px; }
@@ -96,7 +114,7 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 }
 :is(.hero-shuffle, .hero-more):hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
 .hero-play { border-color: transparent; background: var(--primary); color: var(--primary-fg); }
-.hero-play:hover:not(:disabled) { background: #f09761; }
+.hero-play:hover:not(:disabled) { background: var(--primary-hi); }
 .hero-more { width: 32px; padding: 0; }
 :is(.hero-play, .hero-shuffle):disabled { opacity: 0.4; cursor: default; }
 @container stage (max-width: 620px) {
@@ -138,7 +156,7 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
   border: none; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; transition: color 0.12s, background 0.12s;
 }
 .lib-views button:hover { color: var(--fg-bright); }
-.lib-views button.active { background: rgba(231, 138, 83, 0.14); color: var(--primary); }
+.lib-views button.active { background: rgba(var(--primary-rgb), 0.14); color: var(--primary); }
 .lib-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 0 9px; }
 .lib-filter-pop { padding: 12px; gap: 8px; }
 .lib-filter-pop .lib-toggle { align-self: flex-start; margin-top: 4px; }
@@ -156,7 +174,7 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
   .lib-views button { width: 22px; }
 }
 
-/* Cards of the collections inside of a folder: as many in a row as fit, counted by `folderColumns` */
+/* Cards of the folders inside of a folder of the disk: as many in a row as fit, counted by `folderColumns` */
 .lib-folder-grid { display: grid; gap: 7px; margin-bottom: 12px; grid-template-columns: repeat(var(--folder-cols, auto-fill), minmax(min(190px, 100%), 1fr)); }
 .lib-folder-item {
   display: flex; align-items: center; gap: 11px; min-width: 0; padding: 7px 10px; border: none; border-radius: 9px;
@@ -165,23 +183,22 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 .lib-folder-item:hover { background: rgba(255, 255, 255, 0.075); }
 .lib-folder-item .c-art { --art: 42px; }
 .lib-folder-item .lib-item-meta > * { display: block; }
-.lib-folder-item.is-gone { opacity: 0.5; cursor: default; }
 
-/* Rows. The parts: number or checkbox, cover, names, (artist,) heart, BPM and key, format, size, time */
+/* Rows. The parts: number or checkbox, cover, names, (artist,) heart, BPM and key, size, time */
 .lib-list-full { counter-reset: row; }
 .lib-list-full:not(.is-grid) {
-  --cols: 24px 38px minmax(0, 1fr) 26px 44px 62px 44px;
+  --cols: 24px 38px minmax(0, 1fr) 26px 62px 44px;
   font-variant-numeric: tabular-nums;
 }
-.lib-list-full.has-musical:not(.is-grid) { --cols: 24px 38px minmax(0, 1fr) 26px 157px 44px 62px 44px; }
-.is-table.lib-list-full { --cols: 24px 20px minmax(0, 2fr) minmax(0, 1.15fr) 26px 44px 66px 44px; }
-.is-table.lib-list-full.has-musical { --cols: 24px 20px minmax(0, 2fr) minmax(0, 1.15fr) 26px 157px 44px 66px 44px; }
+.lib-list-full.has-musical:not(.is-grid) { --cols: 24px 38px minmax(0, 1fr) 26px 157px 62px 44px; }
+.is-table.lib-list-full { --cols: 24px 20px minmax(0, 2fr) minmax(0, 1.15fr) 26px 66px 44px; }
+.is-table.lib-list-full.has-musical { --cols: 24px 20px minmax(0, 2fr) minmax(0, 1.15fr) 26px 157px 66px 44px; }
 .lib-item { position: relative; counter-increment: row; cursor: pointer; }
 .lib-list-full:not(.is-grid) :is(.lib-item, .lib-table-head) { display: grid; grid-template-columns: var(--cols); align-items: center; column-gap: 12px; padding: 0 10px; }
 .lib-list-full:not(.is-grid) .lib-item { height: 52px; border-radius: 7px; }
 .lib-list-full:not(.is-grid) .lib-item:hover { background: rgba(255, 255, 255, 0.045); }
-.lib-list-full:not(.is-grid) .lib-item.is-selected { background: rgba(231, 138, 83, 0.13); }
-.lib-list-full:not(.is-grid) .lib-item.playing { background: rgba(231, 138, 83, 0.09); }
+.lib-list-full:not(.is-grid) .lib-item.is-selected { background: rgba(var(--primary-rgb), 0.13); }
+.lib-list-full:not(.is-grid) .lib-item.playing { background: rgba(var(--primary-rgb), 0.09); }
 .lib-item.playing .lib-item-title { color: var(--primary); }
 .lib-item-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lib-list-full:not(.is-grid) .lib-item-sub { font-family: inherit; font-size: 11.5px; }
@@ -208,10 +225,17 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 .lib-cell, .lib-cell-artist, .lib-musical-tags, .lib-tile-play { display: none; }
 .lib-list-full:not(.is-grid) .lib-cell { display: block; text-align: right; white-space: nowrap; }
 .lib-item .lib-cell { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
-.lib-list-full:not(.is-grid) .lib-cell-format { text-align: left; }
 .has-musical:not(.is-grid) .lib-musical-tags { display: grid; grid-template-columns: 74px 78px; align-items: center; gap: 5px; text-align: center; }
+/* Quiet text in the rows. The key is a button, so it gets its box under the mouse, and all keys in Harmonic Mix, which is about them */
+.lib-item .lib-musical-tags :is(.musical-pill, .bpm-badge) { border-color: transparent; background: none; font-size: 10.5px; font-weight: 500; transition: background 0.12s, border-color 0.12s, color 0.12s; }
+.lib-item .lib-musical-tags .musical-pill { color: var(--fg); }
+.lib-item .lib-musical-tags .bpm-badge { color: color-mix(in srgb, var(--pill-fg) 62%, var(--fg)); }
+.lib-item .lib-musical-tags .bpm-badge:hover { filter: none; transform: none; }
+:is(.lib-item .lib-musical-tags .bpm-badge:hover, body.keyboard-nav .lib-item .lib-musical-tags .bpm-badge:focus-visible, .lib-stage:has(#pill-harmonic:not(.hidden)) .lib-item .lib-musical-tags .bpm-badge) {
+  border-color: var(--pill-bd); background: var(--pill-bg); color: var(--pill-fg);
+}
 
-/* On hover the buttons stand where the format, the size and the time are */
+/* On hover the buttons stand where the size and the time are */
 .lib-row-actions {
   position: absolute; right: 6px; top: 50%; transform: translateY(-50%); z-index: 3;
   display: flex; align-items: center; opacity: 0; pointer-events: none; transition: opacity 0.12s;
@@ -220,12 +244,9 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 .lib-item:is(:hover, :focus-within) .lib-cell { visibility: hidden; }
 .lib-row-actions .lib-action-btn {
   position: relative; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0;
-  border-color: transparent; background: none; color: var(--fg);
+  border-color: transparent; background: none; color: var(--muted);
 }
-.lib-row-actions .lib-action-btn:hover { border-color: transparent; background: rgba(255, 255, 255, 0.09); color: var(--fg-bright); }
-.lib-row-actions .lib-action-btn.danger:is(:hover, .confirming) { background: rgba(248, 113, 113, 0.14); color: var(--danger); }
-.lib-row-actions .confirming { width: auto; padding: 0 10px; }
-.lib-row-actions:has(.confirming) > :not(.confirming) { display: none; }
+.lib-row-actions .lib-action-btn:hover { border-color: transparent; background: rgba(255, 255, 255, 0.07); color: var(--fg-bright); }
 /* Name of the icon: over its upper edge, so it stays inside of the row */
 :is(.lib-row-actions, .export-actions) [data-tip]::after {
   content: attr(data-tip); position: absolute; left: 50%; bottom: calc(100% - 3px); transform: translate(-50%, 2px); z-index: 1;
@@ -268,20 +289,16 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
   font-family: var(--mono); font-size: 10.5px; font-weight: 600; color: var(--muted);
 }
 .lib-table-head :is(.lib-head-num, .lib-musical-tags > *) { text-align: center; }
+.lib-head-names { display: flex; gap: 14px; }
+.lib-head-names > button { min-width: 0; padding: 0; border: none; background: none; font: inherit; color: var(--muted); }
+.is-table .lib-head-names > :last-child { display: none; }
+.lib-head-arrow { display: inline-block; margin-left: 3px; vertical-align: -1px; }
 .lib-table-head .lib-cell-artist { font-size: 10.5px; color: var(--muted); }
 .lib-table-head button { cursor: pointer; }
 .lib-table-head button:hover { color: var(--fg-bright); }
 .lib-table-head button.active { color: var(--primary); }
 
-/* Narrow list, for example beside the lyrics: first the format goes, then BPM and key */
-@container stage (max-width: 660px) {
-  .lib-list-full:not(.is-grid) .lib-cell-format { display: none; }
-  .lib-row-actions > :nth-child(n + 4):not(:last-child) { display: none; } /* Mini-Spek and Explorer are in the menu too */
-  .lib-list-full:not(.is-grid) { --cols: 24px 38px minmax(0, 1fr) 26px 62px 44px; }
-  .lib-list-full.has-musical:not(.is-grid) { --cols: 24px 38px minmax(0, 1fr) 26px 157px 62px 44px; }
-  .is-table.lib-list-full { --cols: 24px 20px minmax(0, 2fr) minmax(0, 1.15fr) 26px 66px 44px; }
-  .is-table.lib-list-full.has-musical { --cols: 24px 20px minmax(0, 2fr) minmax(0, 1.15fr) 26px 157px 66px 44px; }
-}
+/* Narrow list, for example beside the lyrics: BPM and key go */
 @container stage (max-width: 580px) {
   .has-musical:not(.is-grid) .lib-musical-tags { display: none; }
   .lib-list-full.has-musical:not(.is-grid) { --cols: 24px 38px minmax(0, 1fr) 26px 62px 44px; }
@@ -289,46 +306,77 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 }
 
 /* Grid: covers for listening, without the wall of data */
-.is-grid.lib-list-full { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--grid-tile-size, 144px), 1fr)); gap: 16px 14px; align-items: start; }
-.is-grid.lib-list-full > * { margin-top: 0; }
-.is-grid > :is(.lib-folder-grid, .lib-dup-group-head, .lib-empty) { grid-column: 1 / -1; margin-bottom: 0; }
-.is-grid .lib-art-wrap { width: 100%; height: auto; aspect-ratio: 1; border-radius: 10px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); }
+.is-grid > .lib-folder-grid { margin-bottom: 16px; }
+/* The cards never leave this box: coverCards.ts moves them and changes what they show. Each one is laid out and painted by itself */
+.lib-pool { position: relative; }
+.lib-pool > * { position: absolute; left: 0; top: 0; }
+/* What lies on the cover keeps to its own corner and never meets the others, also on the smallest cover of 72 px */
+.lib-card { --corner: clamp(5px, calc(var(--card-w) * 0.055), 8px); width: var(--card-w); height: var(--card-h); contain: strict; overflow-clip-margin: 6px; } /* the ring lies outside */
+.lib-pool > .lib-dup-group-head { right: 0; margin: 0; }
+/* Not `.hidden`: the `:has(:not(.hidden))` rules would then style the whole window again in every tenth frame of a scroll */
+.lib-pool > .is-off, .lib-card .is-off { display: none !important; }
+.lib-card .lib-art { display: block; border: none; }
+.lib-card.no-cover .lib-art, .lib-card:not(.no-cover) .lib-art-placeholder, .lib-card:not(.playing) .lib-eq-overlay,
+.lib-card .heart-btn:not(.is-liked) svg:last-child, .lib-card .is-liked svg:first-child,
+.lib-card:not(.is-running) .lib-tile-play svg:last-child, .lib-card.is-running .lib-tile-play svg:first-child { display: none; }
+.lib-card:not(.is-running) .lib-eq-overlay span { animation-play-state: paused; transform: scaleY(0.32); }
+.is-grid .lib-art-wrap { width: 100%; height: auto; aspect-ratio: 1; border-radius: 10px; background: var(--recessed); outline: 1px solid rgba(255, 255, 255, 0.08); outline-offset: -1px; }
 .is-grid .lib-art-wrap :is(.lib-art, .lib-art-placeholder) { border-radius: 10px; }
 .is-grid .lib-art-placeholder svg { width: 30%; height: 30%; opacity: 0.5; }
-/* Hover has no transitions: with a fast mouse the tiles left behind would still be fading. Not `contain: paint`, which would cut the ring and the shadow */
-.is-grid .lib-item { contain: layout; }
+/* Hover has no transitions: with a fast mouse the tiles left behind would still be fading */
 .is-grid .lib-item:hover .lib-art-wrap { background: #000; }
 .is-grid .lib-item:hover .lib-art { opacity: 0.72; }
+/* A cover on its way is an empty dark tile; the note is only for songs without one. coverCards.ts fades it in */
+.is-grid .lib-card.art-loading .lib-art { opacity: 0; }
 .is-grid .lib-item.playing .lib-art-wrap { outline: 2px solid var(--primary); outline-offset: 2px; }
-.is-grid .lib-item.is-selected .lib-art-wrap { outline: 2px solid rgba(231, 138, 83, 0.7); outline-offset: 2px; }
-.is-grid .lib-eq-overlay { inset: auto auto 8px 8px; width: 34px; height: 28px; padding-bottom: 6px; border-radius: 7px; background: rgba(10, 10, 14, 0.78); }
+.is-grid .lib-item.is-selected .lib-art-wrap { outline: 2px solid rgba(var(--primary-rgb), 0.7); outline-offset: 2px; }
+.is-grid .lib-eq-overlay { inset: auto auto var(--corner) var(--corner); width: clamp(24px, 24%, 34px); height: clamp(22px, 20%, 28px); padding-bottom: 5px; border-radius: 7px; background: rgba(10, 10, 14, 0.78); }
+.is-grid .lib-eq-overlay span { max-height: 14px; }
 .is-grid .lib-tile-play {
-  position: absolute; left: 50%; top: 50%; width: min(44px, 42%); aspect-ratio: 1; display: flex; align-items: center; justify-content: center; border-radius: 50%;
-  background: var(--primary); color: var(--primary-fg); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  opacity: 0; transform: translate(-50%, -50%); pointer-events: none;
+  position: absolute; right: var(--corner); bottom: var(--corner); width: clamp(30px, 26%, 42px); aspect-ratio: 1; display: flex; align-items: center; justify-content: center; border-radius: 50%;
+  background: var(--primary); color: var(--primary-fg); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  opacity: 0; pointer-events: none;
 }
 .is-grid .lib-tile-play svg { width: 41%; height: 41%; }
 .is-grid .lib-item:hover .lib-tile-play { opacity: 1; }
-.is-grid .lib-lead { position: absolute; left: 8px; top: 8px; z-index: 4; width: 18px; height: 18px; }
+.is-grid .lib-lead { position: absolute; left: var(--corner); top: var(--corner); z-index: 4; width: 24px; height: 24px; }
 .is-grid .lib-lead::before { display: none; }
-.is-grid .lib-select-cb .check-box { background-color: rgba(10, 10, 14, 0.75); }
-.is-grid .lib-select-cb input:checked + .check-box { background-color: var(--primary); }
-.is-grid .lib-heart { position: absolute; right: 6px; top: 6px; z-index: 4; background: rgba(10, 10, 14, 0.62); }
+.is-grid .lib-select-cb .check-box { width: 18px; height: 18px; border-radius: 5px; border-color: rgba(255, 255, 255, 0.6); background-color: rgba(10, 10, 14, 0.5); }
+.is-grid .lib-select-cb:hover .check-box { border-color: #fff; }
+.is-grid .lib-select-cb input:checked + .check-box { border-color: transparent; background-color: var(--primary); }
+.is-grid .lib-heart { position: absolute; right: var(--corner); top: var(--corner); z-index: 4; width: 24px; height: 24px; border-radius: 50%; background: rgba(10, 10, 14, 0.5); }
+.is-grid .lib-heart:not(.is-liked) { color: rgba(255, 255, 255, 0.82); }
+.is-grid .lib-heart:hover { background: rgba(10, 10, 14, 0.72); }
+.is-grid .lib-heart:not(.is-liked):hover { color: #fff; }
 .is-grid .lib-item .lib-item-meta { margin-top: 8px; }
 .is-grid .lib-item-title { font-size: 12.5px; }
 .is-grid .lib-item .lib-item-sub { font-family: inherit; font-size: 11.5px; }
-.is-grid .lib-item .lib-sub-rest { display: none; }
 .is-grid .lib-item .lib-mix-note { display: block; overflow: hidden; text-overflow: ellipsis; }
-.is-grid .lib-item > .lib-row-actions { display: none; }
 
 /* Menus: long ones scroll instead of leaving the window */
 .lib-ctx-menu { max-height: calc(100vh - 16px); overflow-y: auto; }
 .lib-ctx-menu > * { flex-shrink: 0; }
+.lib-ctx-menu .dm-select-opt { padding-block: 5px; }
+.lib-ctx-menu .dm-select-opt:is(.is-marked, .is-open) { background: rgba(255, 255, 255, 0.06); color: var(--fg-bright); }
+.lib-ctx-menu .dm-select-opt.danger.is-marked { background: rgba(248, 113, 113, 0.12); color: var(--danger); }
+.lib-ctx-head { padding: 6px 10px 2px; font-size: 10.5px; font-weight: 600; color: var(--muted); cursor: default; }
+.ctx-arrow { margin-right: -2px; font-size: 14px; line-height: 1; color: var(--muted); }
+.dm-select-opt:is(:hover, .is-marked, .is-open) > .ctx-arrow { color: var(--fg-bright); }
+.lib-ctx-sub { min-width: 160px; }
 .ctx-colors { padding: 7px 10px 9px; font-size: 12px; font-weight: 500; color: var(--fg); cursor: default; }
 .ctx-dots { display: flex; gap: 10px; margin-top: 8px; }
 .ctx-dot { width: 14px; height: 14px; padding: 0; border: none; border-radius: 50%; background: currentColor; cursor: pointer; transition: box-shadow 0.12s; }
 .ctx-dot:hover { box-shadow: 0 0 0 2px #151419, 0 0 0 3px rgba(255, 255, 255, 0.35); }
-.ctx-dot[aria-checked="true"] { box-shadow: 0 0 0 2px #151419, 0 0 0 4px currentColor; }
+.ctx-dot[aria-checked="true"], .color-well.is-custom { box-shadow: 0 0 0 2px #151419, 0 0 0 4px currentColor; }
+.color-well { position: relative; flex-shrink: 0; background: conic-gradient(#e05252, #d9a441, #38b87c, #4f8ff7, #9d74f7, #e85d8a, #e05252); }
+.color-well.is-custom { background: currentColor; }
+.color-well input { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: none; opacity: 0; cursor: pointer; }
+body.keyboard-nav .color-well:focus-within { outline: 2px solid var(--primary); outline-offset: 5px; }
+.ctx-icons { display: grid; grid-template-columns: repeat(7, 24px); gap: 2px; margin: 6px -4px 0; }
+.ctx-icon { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; transition: color 0.12s, background 0.12s; }
+.ctx-icon svg { width: 14px; height: 14px; }
+.ctx-icon:hover { background: rgba(255, 255, 255, 0.08); color: var(--fg-bright); }
+.ctx-icon[aria-checked="true"] { background: rgba(var(--primary-rgb), 0.16); color: var(--primary); }
 .dm-select-opt:disabled { opacity: 0.4; pointer-events: none; }
 .folder-popover { width: 224px; }
 .folder-popover-list { display: flex; flex-direction: column; gap: 2px; max-height: 240px; overflow-y: auto; }
@@ -353,6 +401,9 @@ body.lib-dragging:not(.lib-dragging-tracks) .side-item:not([data-drop]) { opacit
 }
 /* Over the listening mode, between its two rows of controls */
 .app-shell:has(.listening:not(.hidden)) .up-next { top: anchor(--ls-top bottom); bottom: anchor(--ls-bottom top); z-index: 61; }
+/* There the cover gives the colors, and its blurred picture shows through */
+.up-next.is-listening { --primary: var(--ls-accent); background: rgba(13, 12, 16, 0.88); backdrop-filter: blur(40px); }
+.up-next.is-listening .un-item.is-now { background: color-mix(in srgb, var(--primary) 13%, transparent); }
 .up-next.hidden { transform: translateX(105%); pointer-events: none; transition-duration: 120ms; transition-timing-function: ease-in; }
 @starting-style { .up-next { transform: translateX(105%); } }
 .un-top { display: flex; align-items: center; justify-content: space-between; padding: 13px 14px 10px 16px; border-bottom: 1px solid var(--border); }
@@ -370,7 +421,7 @@ button.un-pick { cursor: pointer; }
 .un-title { font-size: 12.5px; font-weight: 600; color: var(--fg-bright); }
 .un-artist { font-size: 11px; color: var(--muted); }
 .un-time { font-family: var(--mono); font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.un-item.is-now { background: rgba(231, 138, 83, 0.09); }
+.un-item.is-now { background: rgba(var(--primary-rgb), 0.09); }
 .un-item.is-now .un-title { color: var(--primary); }
 .un-buttons { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); display: flex; opacity: 0; pointer-events: none; }
 .un-item:is(:hover, :focus-within) .un-buttons { opacity: 1; pointer-events: auto; }
@@ -383,3 +434,11 @@ button.un-pick { cursor: pointer; }
 .un-item.drop-before { box-shadow: 0 -2px 0 var(--primary); }
 .un-item.drop-after { box-shadow: 0 2px 0 var(--primary); }
 .un-note { padding: 4px 8px 8px; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+
+/* Listening mode: covers change with a crossfade. The new one comes early and the old one leaves late, so the background never shines through */
+.listening .ls-cover { display: block; }
+.listening :is(.ls-cover, .ls-cover-empty), .listening .ls-backdrop { transition: opacity 420ms ease-out; }
+.listening :is(.ls-cover, .ls-backdrop).is-back { opacity: 0; transition-timing-function: ease-in; }
+.listening:not(.has-cover) .ls-cover, .listening.has-cover .ls-cover-empty { opacity: 0; }
+/* Its time stands clear of the higher bar */
+.ls-seek .mini-seek-tip { bottom: 18px; font-size: 11px; }

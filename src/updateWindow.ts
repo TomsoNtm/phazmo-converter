@@ -171,7 +171,7 @@ async function runAppUpdateCheck(manual = false) {
     if (manual) {
       depUpdateState.textContent = "";
       btnCheckUpdate.textContent = "Check Updates";
-      showToast(`Update check failed: ${err}`);
+      showToast(`Update check failed: ${friendlyError(err).text}`, { type: "error" });
     }
   } finally {
     btnCheckUpdate.disabled = false;

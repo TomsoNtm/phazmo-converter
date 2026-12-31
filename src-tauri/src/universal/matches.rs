@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Raise it when the scoring rules change: automatic matches are then searched again.
-const RULES_VERSION: u32 = 1;
+const RULES_VERSION: u32 = 2;
 const MAX_ENTRIES: usize = 20_000;
 
 /// The recording chosen for a track and what looks wrong about it.

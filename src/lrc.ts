@@ -12,6 +12,8 @@ export interface LyricLine {
   /** Seconds from the start; null in lyrics without times. */
   sec: number | null;
   text: string;
+  /** A new verse: the file has an empty row before it. */
+  startsVerse?: true;
   /** Together they give `text`. */
   words?: LrcWord[];
 }
@@ -87,15 +89,27 @@ function readRow(row: string): LyricLine[] {
   });
 }
 
+/** An empty row after every line is only the style of the file, not verses. */
+function dropFalseVerses(lines: LyricLine[]) {
+  const count = lines.filter((line) => line.startsVerse).length;
+  if (count > lines.length / 2) for (const line of lines) delete line.startsVerse;
+}
+
 /** When some lines have times, those without them are left out. */
 export function parseLrc(text: string): Lyrics {
   const offsetSec = Number(/^\[offset:\s*([+-]?\d+)\s*\]/im.exec(text)?.[1] ?? 0) / 1000;
   const timed: LyricLine[] = [];
   const plain: LyricLine[] = [];
+  let isAfterGap = false;
   for (const raw of text.replace(/^\uFEFF/, "").split(/\r?\n|\r/)) {
     const row = raw.trim();
     const lines = readRow(row);
-    if (lines.length > 0) timed.push(...lines);
+    if (!row) isAfterGap = timed.length > 0;
+    if (lines.length > 0) {
+      if (isAfterGap && lines[0].text) for (const line of lines) line.startsVerse = true;
+      isAfterGap = false;
+      timed.push(...lines);
+    }
     else if (!INFO.test(row)) plain.push({ sec: null, text: row });
   }
   if (timed.length === 0) {
@@ -110,6 +124,7 @@ export function parseLrc(text: string): Lyrics {
     line.words?.forEach((w) => { w.time = shift(w.time); w.end = shift(w.end); });
   }
   timed.sort((a, b) => a.sec! - b.sec!);
+  dropFalseVerses(timed);
   // One word in every line is only a line with an end
   const hasWordSync = timed.some((line) => line.words && line.words.length > 1);
   timed.forEach((line, i) => {

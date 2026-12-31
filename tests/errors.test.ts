@@ -20,7 +20,7 @@ test("known errors become a sentence", () => {
     ["ERROR: Unsupported URL: https://example.com/", "This link is not supported. Paste a link to a track or a playlist."],
     ["ERROR: [generic] '' is not a valid URL", "This link is not supported. Paste a link to a track or a playlist."],
     ["File not found on disk.", "The source file was moved or deleted"],
-    ["Could not create the output folder: The system cannot find the path specified. (os error 3)", "Could not write to the save folder. Check that its drive is connected"],
+    ["Could not create the output folder: The system cannot find the path specified. (os error 3)", "Could not write to the library folder. Check that its drive is connected"],
     ["Could not save the finished file: There is not enough space on the disk. (os error 112)", "The disk is full. Free some space, then Retry"],
     ["Could not save the finished file: Access is denied. (os error 5)", "Windows refused access to this file or folder"],
     ["FFmpeg failed: [mov,mp4 @ 000001f2c4a1b2c0] moov atom not found", "The audio file is damaged or incomplete"],

@@ -132,7 +132,7 @@ async fn live_regression_spotify_instant_track_and_album() {
     let t0 = std::time::Instant::now();
     let res = resolve_universal(
         &http,
-        "https://open.spotify.com/intl-pl/track/4s402UuUcXEjnXDsQcQVNH?si=1ab3a7fe9af247f7",
+        None, "https://open.spotify.com/intl-pl/track/4s402UuUcXEjnXDsQcQVNH?si=1ab3a7fe9af247f7",
         true,
     )
     .await
@@ -158,7 +158,7 @@ async fn live_regression_spotify_instant_track_and_album() {
     // 2. Regression: 3-artist Spotify collab ("nie ucz ojca dzieci robić") that previously returned 0 YT results
     let collab = resolve_universal(
         &http,
-        "https://open.spotify.com/intl-pl/track/1o88SkWo3YHpCQMpudajEz?si=c2e8a9b8ec864867",
+        None, "https://open.spotify.com/intl-pl/track/1o88SkWo3YHpCQMpudajEz?si=c2e8a9b8ec864867",
         true,
     )
     .await
@@ -184,7 +184,7 @@ async fn live_regression_spotify_instant_track_and_album() {
     // 3. Regression: "Jedna Karta" previously failed with YouTube HTTP 403 Forbidden without JS runtime
     let jk = resolve_universal(
         &http,
-        "https://open.spotify.com/intl-pl/track/38xHdn2qcCBkfNt0e0dZqs?si=bfb7b4aa65064025",
+        None, "https://open.spotify.com/intl-pl/track/38xHdn2qcCBkfNt0e0dZqs?si=bfb7b4aa65064025",
         true,
     )
     .await
@@ -212,7 +212,7 @@ async fn live_regression_spotify_instant_track_and_album() {
     // 4. Regression: CO! CO! CO! (auto-translated on YT to WHAT! WHAT! WHAT!) must match YT Music Song -Y_r2vZZNtE!
     let coco = resolve_universal(
         &http,
-        "https://open.spotify.com/intl-pl/track/3Ww6Yj4BpHXIw7NXYb8bge?si=f892a13ffe13465b",
+        None, "https://open.spotify.com/intl-pl/track/3Ww6Yj4BpHXIw7NXYb8bge?si=f892a13ffe13465b",
         true,
     )
     .await
@@ -239,7 +239,7 @@ async fn live_regression_spotify_instant_track_and_album() {
     let t1 = std::time::Instant::now();
     let alb = resolve_universal(
         &http,
-        "https://open.spotify.com/album/4yP0hdKOZPNshxUOjY0cZj",
+        None, "https://open.spotify.com/album/4yP0hdKOZPNshxUOjY0cZj",
         true,
     )
     .await
@@ -247,4 +247,37 @@ async fn live_regression_spotify_instant_track_and_album() {
     println!("Spotify album '{}' ({} tracks) resolved in {:.2}s", alb.title, alb.tracks.len(), t1.elapsed().as_secs_f32());
     assert_eq!(alb.kind, "playlist");
     assert_eq!(alb.tracks.len(), 14);
+}
+
+/// The fast way has to give the same track as yt-dlp. `cargo test --test live_universal -- --ignored same_track --nocapture`
+#[tokio::test]
+#[ignore]
+async fn test_live_fast_youtube_link_gives_the_same_track_as_ytdlp() {
+    let (http, daemon) = (Client::new(), sounddrop_lib::universal::daemon::WarmYtDlpDaemon::new());
+    daemon.arch6.prewarm(&http).await;
+    for link in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://music.youtube.com/watch?v=4D7u5KF7SP8",
+        "https://youtu.be/g2DE56UK1QI?si=abc",
+        "https://www.youtube.com/shorts/rArpPMQQ9SI",
+        "https://www.youtube.com/watch?v=9bZkp7q19f0&t=10s",
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    ] {
+        let started = std::time::Instant::now();
+        assert!(daemon.arch6.describe_video(&http, link).await.is_ok(), "{link}");
+        println!("{link}: {} ms", started.elapsed().as_millis());
+        let tracks = futures_util::future::join_all([Some(&daemon), None].map(|daemon| resolve_universal(&http, daemon, link, true))).await;
+        let [fast, slow] = [0, 1].map(|i| {
+            let mut list = serde_json::to_value(tracks[i].as_ref().unwrap()).unwrap();
+            let track = &mut list["tracks"][0];
+            // Counted on, and the same picture as JPEG or WebP
+            track["playbackCount"].take();
+            for key in ["artworkUrl", "artworkUrlHiRes"] {
+                track[key] = json!(track[key].as_str().unwrap().replace("vi_webp", "vi").replace(".webp", ".jpg"));
+            }
+            list["artworkUrl"].take();
+            list
+        });
+        assert_eq!(fast, slow, "{link}");
+    }
 }

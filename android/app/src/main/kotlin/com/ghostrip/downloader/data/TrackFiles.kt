@@ -11,11 +11,11 @@ import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.ghostrip.downloader.R
+import java.io.File
+import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import java.io.File
-import kotlin.coroutines.resume
 
 sealed interface DeleteResult {
     data object Deleted : DeleteResult
@@ -29,6 +29,34 @@ object TrackFiles {
     suspend fun openInOtherApp(context: Context, uri: Uri, mimeType: String?): Boolean =
         start(context, uri, R.string.chooser_listen) { shared ->
             Intent(Intent.ACTION_VIEW).setDataAndType(shared, mimeType ?: "audio/*")
+        }
+
+    /** Hands [uris] to an app the user picks. */
+    suspend fun share(context: Context, uris: List<Uri>): Boolean {
+        val shared = uris.mapNotNull { shareable(context, it) }
+        if (shared.isEmpty()) return false
+        return runCatching {
+            val target = if (shared.size == 1) {
+                Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, shared.single())
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(shared))
+            }
+            target.setType("audio/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            target.clipData = ClipData.newRawUri(null, shared.first()).apply { shared.drop(1).forEach { addItem(ClipData.Item(it)) } }
+            val chooser = Intent.createChooser(target, context.getString(R.string.track_share))
+            context.startActivity(chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.isSuccess
+    }
+
+    /**
+     * One question of Android about all [uris] together, which then deletes them by itself. Null where it cannot ask that way:
+     * before Android 11, and for files of a chosen folder.
+     */
+    fun deleteQuestion(context: Context, uris: List<Uri>): IntentSender? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && uris.isNotEmpty() && uris.all { it.authority == MediaStore.AUTHORITY }) {
+            runCatching { MediaStore.createDeleteRequest(context.contentResolver, uris).intentSender }.getOrNull()
+        } else {
+            null
         }
 
     private suspend fun start(context: Context, uri: Uri, title: Int, intent: (Uri) -> Intent): Boolean {

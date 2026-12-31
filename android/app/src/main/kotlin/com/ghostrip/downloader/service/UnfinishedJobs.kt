@@ -63,25 +63,25 @@ internal data class UnfinishedJob(
             },
         ).toString()
 
-        /** An empty list when the text is damaged. */
-        fun decode(json: String): List<UnfinishedJob> = runCatching {
-            val items = JSONArray(json)
-            (0 until items.length()).map { items.getJSONObject(it) }.map { item ->
-                UnfinishedJob(
-                    id = item.getString("id"),
-                    url = item.getString("url"),
-                    title = item.getString("title"),
-                    format = AudioFormat.valueOf(item.getString("format")),
-                    savedIds = strings(item.getJSONArray("savedIds")),
-                    isBeam = item.getBoolean("isBeam"),
-                    beamPaths = item.optJSONArray("beamPaths")?.let(::strings),
-                    // Not there in a queue saved by an older version
-                    artist = UrlResolver.text(item, "artist"),
-                    coverUrl = UrlResolver.text(item, "coverUrl"),
-                    total = item.optInt("total").takeIf { it > 0 },
-                )
-            }
-        }.getOrDefault(emptyList())
+        /** Leaves out an entry that is damaged; an empty list when the whole text is. */
+        fun decode(json: String): List<UnfinishedJob> {
+            val items = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+            return (0 until items.length()).mapNotNull { i -> runCatching { read(items.getJSONObject(i)) }.getOrNull() }
+        }
+
+        private fun read(item: JSONObject) = UnfinishedJob(
+            id = item.getString("id"),
+            url = item.getString("url"),
+            title = item.getString("title"),
+            format = AudioFormat.valueOf(item.getString("format")),
+            savedIds = strings(item.getJSONArray("savedIds")),
+            isBeam = item.getBoolean("isBeam"),
+            beamPaths = item.optJSONArray("beamPaths")?.let(::strings),
+            // Not there in a queue saved by an older version
+            artist = UrlResolver.text(item, "artist"),
+            coverUrl = UrlResolver.text(item, "coverUrl"),
+            total = item.optInt("total").takeIf { it > 0 },
+        )
 
         private fun strings(array: JSONArray): List<String> = (0 until array.length()).map(array::getString)
     }

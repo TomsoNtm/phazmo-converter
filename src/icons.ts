@@ -21,6 +21,7 @@ export const SHUFFLE_ICON = svg(13, 2.4, `<path d="M16 3h5v5M4 20 21 3M21 16v5h-
 export const MORE_ICON = svg(15, 0, `<circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>`, "currentColor");
 export const UP_ICON = svg(11, 2.6, `<path d="m6 15 6-6 6 6"/>`);
 export const DOWN_ICON = svg(11, 2.6, `<path d="m6 9 6 6 6-6"/>`);
+export const SPEAKER_ICON = svg(14, 2.25, `<path d="M11 5 6 9H3v6h3l5 4zM15.5 9a4.2 4.2 0 0 1 0 6M18.5 6a8.5 8.5 0 0 1 0 12"/>`);
 export const SPINNER = `<span class="spinner spinner-xs"></span>`;
 
 /** Buttons of a Library row. */
@@ -28,8 +29,5 @@ export const ACTION_ICONS = {
   add: action(`<path d="M12 5v14M5 12h14"/>`),
   tags: action(`<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9z"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/>`),
   trim: action(`<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>`),
-  bpm: action(`<path d="M2 12h4l3-8 5 16 3-8h5"/>`),
-  spectrum: action(`<path d="M4 20v-6M9 20V8M14 20V4M19 20v-9"/>`),
   folder: action(FOLDER),
-  delete: action(`<path d="M4 6.5h16M9 6V3.5h6V6M6.5 6.5 7.5 21h9l1-14.5M10.5 11v5.5M13.5 11v5.5"/>`),
 };

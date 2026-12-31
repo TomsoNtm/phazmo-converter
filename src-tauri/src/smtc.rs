@@ -3,6 +3,7 @@
 //! The commands only queue messages. One thread keeps their order and does the slow work, such as
 //! reading covers. When Windows has no media controls, everything here does nothing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager};
@@ -23,6 +24,12 @@ enum Message {
     Metadata(Metadata),
     Playback { is_playing: bool, position_sec: Option<f64> },
     Clear,
+}
+
+static PLAYING: AtomicBool = AtomicBool::new(false);
+/// As the page said last.
+pub(crate) fn is_playing() -> bool {
+    PLAYING.load(Ordering::Relaxed)
 }
 
 static WORKER: OnceLock<Sender<Message>> = OnceLock::new();
@@ -64,6 +71,7 @@ pub fn smtc_set_metadata(
 /// Without `position_sec` the position in the panel stays as it is.
 #[tauri::command]
 pub fn smtc_set_playback(is_playing: bool, position_sec: Option<f64>) -> Result<(), String> {
+    PLAYING.store(is_playing, Ordering::Relaxed);
     crate::taskbar::set_playing(is_playing);
     send(Message::Playback { is_playing, position_sec });
     Ok(())
@@ -72,6 +80,7 @@ pub fn smtc_set_playback(is_playing: bool, position_sec: Option<f64>) -> Result<
 /// Take Phazmo out of the media panel until the next `smtc_set_metadata`.
 #[tauri::command]
 pub fn smtc_clear() -> Result<(), String> {
+    PLAYING.store(false, Ordering::Relaxed);
     crate::taskbar::set_playing(false);
     send(Message::Clear);
     Ok(())
@@ -235,7 +244,7 @@ mod platform {
         let path = Path::new(path);
         let read = || {
             if !crate::IMAGE_EXTS.contains(&crate::path_ext_lower(path).as_str()) {
-                return read_cover_thumbnail(path, COVER_SIDE);
+                return read_cover_thumbnail(path, COVER_SIDE, 85);
             }
             let mut jpeg = Vec::new();
             let picture = image::open(path).ok()?.thumbnail(COVER_SIDE, COVER_SIDE).to_rgb8();

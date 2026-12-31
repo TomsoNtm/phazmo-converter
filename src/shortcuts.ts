@@ -4,6 +4,8 @@ import { $ } from "./dom";
 const GROUPS: [string, [string[], string][]][] = [
   ["Anywhere", [
     [["Ctrl", "K"], "Command palette"],
+    [["G", "D"], "Go to the Downloader (one key after the other)"],
+    [["G", "L"], "Go to the Library"],
     [["Ctrl", "V"], "Analyze the link in the clipboard"],
     [["Space"], "Play or pause"],
     [["←", "→"], "Skip 2 s, with Shift 10 s"],
@@ -17,16 +19,17 @@ const GROUPS: [string, [string[], string][]][] = [
   ]],
   ["Downloader", [
     [["Enter"], "Open the link, or search YouTube for a song name"],
-    [["Ctrl", "Enter"], "Download or export what is on the deck"],
+    [["Ctrl", "Enter"], "Download or export what is on the deck; in the link field, open the link and download it at once"],
   ]],
   ["Trimming", [
-    [["I"], "Set the start here"],
-    [["O"], "Set the end here"],
+    [["I"], "Set the start at the playhead"],
+    [["O"], "Set the end at the playhead"],
     [["Alt", "← →"], "Move the edge by 10 ms, with Shift 100 ms (on the deck and in Quick Trim)"],
-    [["L"], "Loop the selection (Downloader)"],
-    [["S"], "Snap to beat on or off"],
-    [["1–4"], "Set a hot cue or jump to it (DJ Tools)"],
+    [["L"], "Loop the selection (on the deck and in Quick Trim)"],
+    [["S"], "Snap to beat on or off (Beat Tools)"],
+    [["1–4"], "Set a hot cue or jump to it (Beat Tools)"],
     [["Shift", "1–4"], "Remove a hot cue, also with a right click on it"],
+    [["Click"], "Move the playhead; Space plays from there"],
     [["Scroll"], "Zoom the waveform"],
     [["Shift", "Scroll"], "Move the zoomed view"],
     [["Double-click"], "Zoom out"],

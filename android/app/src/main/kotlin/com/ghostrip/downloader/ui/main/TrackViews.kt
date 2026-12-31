@@ -37,7 +37,7 @@ import com.ghostrip.downloader.ui.theme.RecessedDark
 @Composable
 internal fun rememberTrackInfo(uri: Uri, sizeBytes: Long, fileName: String): TrackInfo {
     val context = LocalContext.current
-    val info by produceState(TrackTags.cachedInfo(uri, sizeBytes) ?: trackInfo(null, null, fileName), uri, sizeBytes) {
+    val info by produceState(TrackTags.cachedInfo(uri, sizeBytes) ?: trackInfo(null, null, fileName), uri, sizeBytes, TrackTags.edits[uri.toString()]) {
         value = TrackTags.info(context, uri, sizeBytes, fileName)
     }
     return info
@@ -48,6 +48,15 @@ internal fun rememberCover(uri: Uri, sizeBytes: Long, large: Boolean): State<Ima
     val context = LocalContext.current
     return produceState(TrackTags.cachedCover(uri, sizeBytes, large), uri, sizeBytes) {
         value = TrackTags.cover(context, uri, sizeBytes, large)
+    }
+}
+
+/** The cover for a big tile, between the size of a row and of the full player. */
+@Composable
+internal fun rememberTile(uri: Uri, sizeBytes: Long): State<ImageBitmap?> {
+    val context = LocalContext.current
+    return produceState(TrackTags.cachedTile(uri, sizeBytes) ?: TrackTags.cachedCover(uri, sizeBytes, large = false), uri, sizeBytes) {
+        value = TrackTags.tile(context, uri, sizeBytes)
     }
 }
 
