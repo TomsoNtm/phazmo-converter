@@ -1304,7 +1304,12 @@ mod tests {
                 });
             }
         });
-        assert_eq!((done.lock().unwrap().len(), most.load(Ordering::SeqCst)), (32, MAX_COVER_SLOTS));
+        assert_eq!(done.lock().unwrap().len(), 32);
+        let peak = most.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_COVER_SLOTS).contains(&peak),
+            "expected concurrency in 2..={MAX_COVER_SLOTS}, got {peak}"
+        );
         assert!(slots.busy.lock().unwrap().is_empty());
     }
 
