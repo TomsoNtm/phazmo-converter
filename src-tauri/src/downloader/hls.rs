@@ -119,7 +119,7 @@ where
         }
 
         file.flush().await?;
-        on_progress(100.0, mbps(downloaded, start));
+        on_progress(100.0, 0.0); // nothing is moving any more
         Ok(())
     };
     tokio::select! {
@@ -201,7 +201,8 @@ where
                     progress.1 += bytes.len() as u64;
                     *progress
                 };
-                on_progress(done as f32 / total_segments as f32 * 100.0, mbps(total, start));
+                let speed = if done < total_segments { mbps(total, start) } else { 0.0 };
+                on_progress(done as f32 / total_segments as f32 * 100.0, speed);
                 Ok::<_, DownloadError>(bytes)
             })
             .buffered(8)
@@ -250,10 +251,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("x.raw");
         let http = Client::new();
-        let last = std::sync::Mutex::new(0.0);
-        download_hls(&http, &format!("{base}/list.m3u8"), &dest, Default::default(), |pct, _| *last.lock().unwrap() = pct).await.unwrap();
+        let last = std::sync::Mutex::new((0.0, 1.0));
+        download_hls(&http, &format!("{base}/list.m3u8"), &dest, Default::default(), |pct, speed| *last.lock().unwrap() = (pct, speed)).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), [b"0".to_vec(), vec![b'a'; 300_000], b"bc".to_vec()].concat());
-        assert_eq!(*last.lock().unwrap(), 100.0);
+        assert_eq!(*last.lock().unwrap(), (100.0, 0.0), "a finished download has no speed");
 
         let gone = serve_for_test(vec![("list.m3u8", b"a\nb\n".to_vec()), ("a", b"a".to_vec())]).await;
         assert!(download_hls(&http, &format!("{gone}/list.m3u8"), &dest, Default::default(), |_, _| {}).await.is_err());

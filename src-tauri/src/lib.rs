@@ -40,6 +40,7 @@ use crate::downloader::engine::run_download_batch;
 use crate::downloader::ffmpeg::{background_ffmpeg, clock_seconds, detect_ffmpeg, download_ffmpeg};
 use crate::downloader::metadata::{detect_mime_type, musical_tags, open_tagged, MAX_COVER_BYTES};
 use crate::downloader::musical_key;
+use crate::downloader::speed::ProgressThrottle;
 use crate::downloader::quality::{analyze_audio_file, AudioQualityReport};
 use crate::downloader::waveform::compute_waveform_peaks_ffmpeg;
 use crate::downloader::workfiles::InUse;
@@ -47,12 +48,11 @@ use crate::models::{
     AppConfig, AudioFormat, AudioQuality, DownloadBatchRequest, DuplicateStatus, FfmpegStatus, ResolveResult, StreamProtocol, TrackInfo,
 };
 use crate::soundcloud::api::SoundCloudClient;
-use crate::storage::config::{load_config, save_config};
+use crate::storage::config::{load_config, reload_if_unread, save_config};
 use crate::storage::dedup::DuplicateArchive;
 use crate::universal::daemon::WarmYtDlpDaemon;
 use crate::universal::ytdlp::{hash_str_to_u64, is_soundcloud_url, resolve_universal};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -96,6 +96,30 @@ impl AppState {
         let mut cache = self.library_cache.write().await;
         for p in paths {
             cache.remove(p);
+        }
+    }
+
+    fn is_downloading(&self) -> bool {
+        !self.active_batches.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Windows does not rename or delete a folder while one inside of it is watched. Returns what was watched.
+    fn stop_watching(&self, folder: &Path) -> Option<(String, bool)> {
+        let key = |path: &str| playlists::dir_key(path) + "\\";
+        let mut watch = self.library_watch.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped = watch.take_if(|(dir, _)| key(dir).starts_with(&key(&folder.to_string_lossy())));
+        drop(watch);
+        if stopped.is_some() {
+            library::wake_watcher();
+        }
+        stopped
+    }
+
+    fn watch_again(&self, place: Option<(String, bool)>) {
+        let mut watch = self.library_watch.lock().unwrap_or_else(|e| e.into_inner());
+        if watch.is_none() && place.is_some() {
+            *watch = place;
+            library::wake_watcher();
         }
     }
 
@@ -236,7 +260,28 @@ fn detect_installed_browsers() -> Vec<crate::universal::ytdlp::BrowserCookieSour
 
 #[tauri::command]
 async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+    let reloaded = tokio::task::spawn_blocking(reload_if_unread).await.map_err(|e| e.to_string())?;
+    if let Some(config) = reloaded {
+        state.sc.set_oauth_token(config.oauth_token.clone()).await;
+        universal::matches::set_enabled(config.remember_matches);
+        use_audio_settings(&config);
+        *state.config.write().await = config;
+    }
     Ok(state.config.read().await.clone())
+}
+
+/// Where new songs of a watched playlist go. `None` or an empty name: a folder named after the playlist.
+#[tauri::command]
+async fn set_watched_playlist_folder(state: State<'_, AppState>, url: String, folder_name: Option<String>) -> Result<AppConfig, String> {
+    let name = folder_name.map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+    let mut guard = state.config.write().await;
+    let mut config = guard.clone();
+    let playlist = config.watched_playlists.iter_mut().find(|w| w.url == url).ok_or("This playlist is not watched any more.")?;
+    playlist.folder_name = name.map(|name| soundcloud::api::sanitize_filename(&name));
+    let to_save = config.clone();
+    tokio::task::spawn_blocking(move || save_config(&to_save)).await.map_err(|e| e.to_string())??;
+    *guard = config.clone();
+    Ok(config)
 }
 
 fn use_audio_settings(config: &AppConfig) {
@@ -306,6 +351,7 @@ async fn resolve_url(
     output_dir: Option<String>,
     smart_artist_split: Option<bool>,
     create_playlist_subfolder: Option<bool>,
+    playlist_folder: Option<String>,
 ) -> Result<ResolveResult, String> {
     let cfg = state.config.read().await.clone();
     let split = smart_artist_split.unwrap_or(cfg.smart_artist_split);
@@ -319,7 +365,8 @@ async fn resolve_url(
 
     // Run 3-layer duplicate detection
     let pl_sub = if result.kind != "track" && use_sub {
-        Some(result.title.clone())
+        // Downloads of a watched playlist may go to a folder with another name
+        Some(playlist_folder.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| result.title.clone()))
     } else {
         None
     };
@@ -399,34 +446,10 @@ async fn start_download(
 
     tokio::spawn(async move {
         let app_emit = app_clone.clone();
-        // Throttle IPC download-progress events: min 120 ms or >= 2% delta; stage changes pass immediately
-        let last_emitted = Arc::new(std::sync::Mutex::new(
-            HashMap::<String, (String, f32, std::time::Instant)>::new(),
-        ));
+        let throttle = std::sync::Mutex::new(ProgressThrottle::default());
         let batch = run_download_batch(sc, daemon, archive, queue, cancel_flags, request, move |ev| {
-            let is_terminal = matches!(ev.stage.as_str(), "done" | "error" | "cancelled");
-            let should_emit = {
-                let mut map = last_emitted.lock().unwrap_or_else(|e| e.into_inner());
-                let now = std::time::Instant::now();
-                if is_terminal {
-                    map.remove(&ev.job_id);
-                    true
-                } else if let Some((prev_stage, prev_pct, prev_time)) = map.get(&ev.job_id) {
-                    let stage_changed = *prev_stage != ev.stage;
-                    let pct_delta = (ev.progress - *prev_pct).abs() >= 2.0;
-                    let time_elapsed = now.duration_since(*prev_time).as_millis() >= 120;
-                    if stage_changed || pct_delta || time_elapsed {
-                        map.insert(ev.job_id.clone(), (ev.stage.clone(), ev.progress, now));
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    map.insert(ev.job_id.clone(), (ev.stage.clone(), ev.progress, now));
-                    true
-                }
-            };
-            if should_emit {
+            let passes = throttle.lock().unwrap_or_else(|e| e.into_inner()).passes(&ev, std::time::Instant::now());
+            if passes {
                 let _ = app_emit.emit("download-progress", ev);
             }
         });
@@ -519,12 +542,17 @@ async fn clear_saved_queue() {
     let _ = tokio::fs::remove_file(state).await;
 }
 
+/// Does nothing unless the user wants these files.
 #[tauri::command]
 async fn write_playlist_file(
+    state: State<'_, AppState>,
     output_dir: String,
     title: String,
     entries: Vec<storage::playlist_file::PlaylistEntry>,
 ) -> Result<usize, String> {
+    if !state.config.read().await.write_playlist_m3u8 {
+        return Ok(0);
+    }
     tokio::task::spawn_blocking(move || storage::playlist_file::write(&PathBuf::from(output_dir), &title, &entries))
         .await
         .map_err(|e| e.to_string())?
@@ -1215,20 +1243,51 @@ async fn open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+const TRAY_ID: &str = "phazmo-tray";
+const TRAY_TOOLTIP: &str = "Phazmo";
+/// Windows shows no more UTF-16 units than this.
+const MAX_TRAY_TOOLTIP: usize = 127;
+
+/// One line that fits. An empty text gives the name of the app.
+fn tray_tooltip(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return TRAY_TOOLTIP.into();
+    }
+    if text.encode_utf16().count() <= MAX_TRAY_TOOLTIP {
+        return text;
+    }
+    let mut left = MAX_TRAY_TOOLTIP - 1; // for the dots
+    let fits = |c: &char| left.checked_sub(c.len_utf16()).map(|rest| left = rest).is_some();
+    let cut: String = text.chars().take_while(fits).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Text at the tray icon: the song that plays or the state of the downloads.
+#[tauri::command]
+fn set_tray_tooltip(app: tauri::AppHandle, tooltip: String) -> Result<(), String> {
+    let tray = app.tray_by_id(TRAY_ID).ok_or("There is no tray icon.")?;
+    tray.set_tooltip(Some(tray_tooltip(&tooltip))).map_err(|e| e.to_string())
+}
+
 /// Close (×) hides the window to the tray, so downloads keep running. A left click on the icon brings it
-/// back, the right-click menu offers Open and Quit.
+/// back, the right-click menu also controls playback, which the page does (`tray-play-pause`, `tray-next`).
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let open_item = MenuItem::with_id(app, "tray_open", "Open Phazmo", true, None::<&str>)?;
+    let play_item = MenuItem::with_id(app, "tray_play_pause", "Play / Pause", true, None::<&str>)?;
+    let next_item = MenuItem::with_id(app, "tray_next", "Next Track", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Phazmo", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
-    let mut tray = TrayIconBuilder::with_id("phazmo-tray")
-        .tooltip("Phazmo")
+    let menu = Menu::with_items(app, &[&open_item, &play_item, &next_item, &quit_item])?;
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(TRAY_TOOLTIP)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray_open" => show_main_window(app),
+            "tray_play_pause" => drop(app.emit("tray-play-pause", ())),
+            "tray_next" => drop(app.emit("tray-next", ())),
             "tray_quit" => quit_app(app.clone()),
             _ => {}
         })
@@ -1399,6 +1458,7 @@ pub fn run() {
             detect_installed_browsers,
             get_config,
             update_config,
+            set_watched_playlist_folder,
             check_ffmpeg,
             install_ffmpeg,
             resolve_url,
@@ -1430,6 +1490,8 @@ pub fn run() {
             resolve_local_file,
             library::delete_library_file,
             library::move_library_files,
+            file_edit::rename_library_folder,
+            file_edit::delete_library_folder,
             analyze_audio_quality,
             read_local_image_data_url,
             library::watch_library,
@@ -1448,6 +1510,7 @@ pub fn run() {
             pictures::set_folder_picture,
             playlists::add_tracks_to_local_playlist,
             playlists::remove_tracks_from_local_playlist,
+            playlists::reorder_local_playlist,
             playlists::remove_collection_from_local_playlist,
             playlists::toggle_favorite_track,
             smtc::smtc_set_metadata,
@@ -1462,6 +1525,9 @@ pub fn run() {
             set_window_glass,
             file_edit::read_file_tags,
             file_edit::save_file_tags,
+            downloader::metadata::read_track_cover_base64,
+            downloader::metadata::export_track_cover,
+            downloader::metadata::set_track_cover_base64,
             file_edit::trim_local_file,
             file_edit::normalize_local_file,
             start_file_drag,
@@ -1482,6 +1548,8 @@ pub fn run() {
             search_yt_sources,
             analyze_bpm_key,
             library_export::export_library_playlist,
+            library_export::cancel_rekordbox_export,
+            set_tray_tooltip,
             identify::identify_audio_track,
             clips::export_drag_slice,
             clips::analyze_clip_musical,
@@ -1520,6 +1588,15 @@ mod tests {
         let stopped = tokio::spawn(std::future::pending::<()>());
         stopped.abort();
         assert_eq!(task_error(stopped.await.unwrap_err()), "The download was stopped.");
+    }
+
+    #[test]
+    fn the_tray_tooltip_is_one_short_line() {
+        assert_eq!(tray_tooltip(" \n"), "Phazmo");
+        assert_eq!(tray_tooltip("A —\n Song "), "A — Song");
+        assert_eq!(tray_tooltip(&"ż".repeat(127)), "ż".repeat(127));
+        // An emoji takes two units and is never cut in half
+        assert_eq!(tray_tooltip(&format!("a{}", "🔥".repeat(70))), format!("a{}…", "🔥".repeat(62)));
     }
 
     #[test]

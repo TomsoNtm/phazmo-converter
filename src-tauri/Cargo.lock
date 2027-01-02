@@ -3449,8 +3449,9 @@ dependencies = [
 
 [[package]]
 name = "sounddrop"
-version = "0.8.0"
+version = "0.8.2"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "dirs",
  "drag",

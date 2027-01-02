@@ -8,6 +8,8 @@ export interface NavPlace {
   playlistId: string | null;
   /** True when viewing All Tracks (recursive across library root). */
   allTracks: boolean;
+  /** Where the list of the place was scrolled to when it was left. */
+  scrollTop?: number;
 }
 
 export const NAV_HISTORY_LIMIT = 100;
@@ -61,6 +63,14 @@ export function parentInsideRoot(dir: string, root: string): string | null {
   return /^[a-z]:$/i.test(parent) ? `${parent}${dir[parent.length]}` : parent;
 }
 
+/** The path of a folder or a file after the folder `from` has become `to`; the same path when it is not in there. */
+export function movedPath(path: string, from: string, to: string): string {
+  const depth = depthBelow(path, from);
+  if (depth < 0) return path;
+  const names = splitPath(path).names.slice(splitPath(path).names.length - depth).map((n) => n.text);
+  return [to.replace(/[\\/]+$/, ""), ...names].join("\\");
+}
+
 const samePlace = (a: NavPlace, b: NavPlace) =>
   a.tab === b.tab && a.playlistId === b.playlistId && a.allTracks === b.allTracks && pathKey(a.dir) === pathKey(b.dir);
 
@@ -108,6 +118,22 @@ export class NavHistory {
   current(): NavPlace | null {
     const place = this.places[this.index];
     return place ? { ...place } : null;
+  }
+
+  /** Call before leaving the current place, so that Back and Forward return to the same spot. */
+  saveScroll(scrollTop: number) {
+    const place = this.places[this.index];
+    if (place && Number.isFinite(scrollTop)) place.scrollTop = Math.max(0, scrollTop);
+  }
+
+  /** Where the current place was left; 0 for one that was not scrolled. */
+  scrollTop(): number {
+    return this.places[this.index]?.scrollTop ?? 0;
+  }
+
+  /** A folder has another name now: Back and Forward still lead to it. */
+  renameDir(from: string, to: string) {
+    this.places = this.places.map((place) => ({ ...place, dir: movedPath(place.dir, from, to) }));
   }
 
   reset() {

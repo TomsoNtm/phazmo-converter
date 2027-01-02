@@ -50,6 +50,11 @@ pub fn add_notice(text: String) {
     NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push(text);
 }
 
+/// The problem went away by itself.
+pub fn drop_notice(text: &str) {
+    NOTICES.lock().unwrap_or_else(|e| e.into_inner()).retain(|notice| notice != text);
+}
+
 pub fn notices() -> Vec<String> {
     NOTICES.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }

@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { fitCanvas, type SharpCanvas } from "./canvas";
 import { accentOf, DEFAULT_ACCENT } from "./coverAccent";
-import { $, setText } from "./dom";
+import { $, setText, setTip } from "./dom";
 import { LyricsList, type LyricsHost } from "./lyrics";
 import type { LoopMode } from "./playQueue";
 import { SpectrumMeter, type Spectrum } from "./spectrum";
@@ -150,7 +150,7 @@ function setFullscreenWanted(isWanted: boolean) {
 function syncFullscreenButton() {
   btnFullscreen.classList.toggle("active", wantsFullscreen);
   btnFullscreen.setAttribute("aria-pressed", String(wantsFullscreen));
-  btnFullscreen.setAttribute("aria-label", wantsFullscreen ? "Back to the window" : "Full screen");
+  setTip(btnFullscreen, wantsFullscreen ? "Back to the window" : "Full screen");
   dragRegions.forEach((el) => el.toggleAttribute("data-tauri-drag-region", !wantsFullscreen));
 }
 
@@ -164,16 +164,26 @@ let ownsFullscreen = false;
 function syncFullscreen() {
   fullscreenChain = fullscreenChain.then(async () => {
     const appWindow = getCurrentWindow();
-    if (wantsFullscreen) {
-      if (await appWindow.isFullscreen()) return;
+    let isFullscreen = await appWindow.isFullscreen();
+    if (wantsFullscreen && !isFullscreen) {
       await appWindow.setFullscreen(true);
-      ownsFullscreen = true;
-    } else if (ownsFullscreen) {
+      ownsFullscreen = isFullscreen = true;
+    } else if (!wantsFullscreen && ownsFullscreen) {
       await appWindow.setFullscreen(false);
-      ownsFullscreen = false;
+      ownsFullscreen = isFullscreen = false;
     }
-    document.body.classList.toggle("win-fullscreen", ownsFullscreen);
+    showFullscreen(isFullscreen);
   }).catch(() => {}); // in a plain browser there is no window to change
+}
+
+/** The look of the window follows what it really is, also when somebody else made it fill the screen. */
+const showFullscreen = (isFullscreen: boolean) => document.body.classList.toggle("win-fullscreen", isFullscreen);
+
+function followWindowFullscreen() {
+  try {
+    const appWindow = getCurrentWindow();
+    appWindow.onResized(async () => showFullscreen(await appWindow.isFullscreen())).catch(() => {});
+  } catch {} // in a plain browser there is no window to ask
 }
 
 /** The controls hide when the mouse rests this long. */
@@ -287,7 +297,7 @@ export function syncListening() {
   ] as const) {
     btn.classList.toggle("active", isOn);
     btn.setAttribute("aria-pressed", String(isOn));
-    btn.setAttribute("aria-label", source.getAttribute("aria-label")!);
+    setTip(btn, source.getAttribute("aria-label")!);
   }
   loopOne.classList.toggle("hidden", host.loop() !== "one");
   volume.value = String(host.volume());
@@ -447,6 +457,7 @@ export function bindListening(listeningHost: ListeningHost) {
   $<HTMLButtonElement>("btn-mini-listening").addEventListener("click", () => openListening({ fullscreen: false }));
   for (const btn of [btnFullscreen, $<HTMLButtonElement>("btn-mini-fullscreen")]) btn.addEventListener("click", toggleListeningFullscreen);
   syncFullscreenButton();
+  followWindowFullscreen();
   for (const id of ["btn-ls-close", "btn-ls-listening"]) $<HTMLButtonElement>(id).addEventListener("click", closeListening);
   modeButtons.forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode as Mode)));
   for (const [id, source] of [

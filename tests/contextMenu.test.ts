@@ -146,3 +146,35 @@ test("a submenu goes to the side with room", () => {
   assert.equal(submenuLeft(700, 850, 150, 1000), 553);
   assert.equal(submenuLeft(60, 210, 180, 300), 207, "no room at all: placeInWindow moves it");
 });
+
+test("a mild removal, and a deletion that says what happens to the file", () => {
+  show([
+    { label: "Remove from Playlist", warn: true, run: () => {} },
+    { sep: true },
+    { label: "Delete File from Disk", danger: true, hint: "Moves it to the Recycle Bin", run: () => {} },
+  ]);
+  const [remove, , erase] = menu.children;
+  assert.equal(remove.names.has("warn"), true);
+  assert.equal(remove.names.has("danger"), false);
+  assert.equal(erase.names.has("warn"), false);
+  assert.deepEqual(erase.children[0].children.map((c) => c.textContent), ["Delete File from Disk", "Moves it to the Recycle Bin"]);
+  closeMenu();
+});
+
+test("a color or an icon is picked without closing the menu", () => {
+  const picked: string[] = [];
+  show([
+    { label: "Color", colors: [{ name: "Red", value: "#ff0000" }, { name: "Blue", value: "#0000ff" }], current: "#ff0000", preview: () => {}, pick: (c) => picked.push(c) },
+    { label: "Icon", icons: [{ name: "disc", svg: "" }, { name: "star", svg: "" }], current: "disc", pick: (n) => picked.push(n) },
+  ]);
+  const [dots, icons] = menu.children.map((group) => group.children[1].children);
+  const checked = (buttons: FakeElement[]) => buttons.slice(0, 2).map((b) => b.attributes.get("aria-checked"));
+  dots[1].click();
+  icons[1].click();
+  dots[0].click();
+  assert.deepEqual(picked, ["#0000ff", "star", "#ff0000"]);
+  assert.ok(isMenuOpen());
+  assert.deepEqual([checked(dots), checked(icons)], [["true", "false"], ["false", "true"]]);
+  assert.deepEqual([dots[0].names.has("is-active"), dots[1].names.has("is-active")], [true, false]);
+  closeMenu();
+});

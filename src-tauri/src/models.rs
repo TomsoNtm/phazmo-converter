@@ -185,6 +185,17 @@ pub struct WatchedPlaylist {
     pub format: AudioFormat,
     pub quality: AudioQuality,
     pub last_synced_ms: u64,
+    /// Folder for new songs when it is not named after the playlist.
+    #[serde(default)]
+    pub folder_name: Option<String>,
+}
+
+impl WatchedPlaylist {
+    /// Name of its folder in the library folder.
+    pub fn folder(&self) -> String {
+        let chosen = self.folder_name.as_deref().map(str::trim).filter(|name| !name.is_empty());
+        crate::soundcloud::api::sanitize_filename(chosen.unwrap_or(self.title.trim()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,9 +244,10 @@ pub struct AppConfig {
     /// Look for new tracks in watched playlists when the app starts.
     #[serde(default)]
     pub sync_on_start: bool,
-    /// Keep an .m3u8 in the source order inside each playlist folder.
-    #[serde(default = "default_true")]
-    pub playlist_file: bool,
+    /// Keep an .m3u8 in the source order inside each playlist folder. Off by default: it is clutter between the songs.
+    /// The older `playlistFile` was on for everybody, so it says nothing about what the user wants.
+    #[serde(default)]
+    pub write_playlist_m3u8: bool,
     /// Keep confident and manual song matches on disk.
     #[serde(default = "default_true")]
     pub remember_matches: bool,
@@ -291,7 +303,7 @@ impl Default for AppConfig {
             auto_bpm_key: true,
             watched_playlists: Vec::new(),
             sync_on_start: false,
-            playlist_file: true,
+            write_playlist_m3u8: false,
             remember_matches: true,
             paste_tracklist: false,
             key_tag: KeyTag::default(),

@@ -27,11 +27,14 @@ interface BeamStatus {
 interface BeamHost {
   getTargets: () => { path: string }[];
   scopeLabel: (count: number) => string;
-  showToast: (msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; durationMs?: number }) => void;
+  showToast: (msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; durationMs?: number; actionLabel?: string; onAction?: () => void }) => void;
+  /** Asks before × breaks off a transfer. Without it the question is a message with a Stop button. */
+  confirmDialog?: (opts: { title: string; detail: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean }) => Promise<boolean>;
 }
 
 const STATUS_EVERY_MS = 1000;
 const NO_PHONE_HINT_MS = 20_000;
+const HIDDEN_TOAST_MS = 10_000;
 
 const beamModal = $<HTMLDivElement>("beam-modal");
 const beamSub = $<HTMLDivElement>("beam-sub");
@@ -45,20 +48,53 @@ const beamHint = $<HTMLDivElement>("beam-hint");
 const btnBeamLib = $<HTMLButtonElement>("btn-beam-lib");
 
 let statusTimer: number | null = null;
+/** The server is on, with the window shown or not. */
+let isRunning = false;
+let lastStatus: BeamStatus | null = null;
+let host: BeamHost;
 
 export const isBeamOpen = () => !beamModal.classList.contains("hidden");
-/** A phone is connected, so only the × may close the window. */
+/** A phone is connected or a file is on its way. */
 export const isBeamBusy = () => ["connected", "sending"].includes(beamStatus.dataset.state ?? "");
+/** The server goes on behind a hidden window. */
+export const isBeamRunning = () => isRunning;
 
 function stopStatus() {
   if (statusTimer !== null) window.clearInterval(statusTimer);
   statusTimer = null;
 }
 
+export function showBeam() {
+  if (isRunning) beamModal.classList.remove("hidden");
+}
+
+/** Escape and a click beside the window: only the window goes, the phone can go on. */
 export async function closeBeam() {
+  // Wrong PINs have ended this session, so there is nothing to go on
+  if (!isRunning || lastStatus?.locked) return stopBeam();
+  beamModal.classList.add("hidden");
+  host.showToast("Beam goes on", { key: "beam", actionLabel: "Show", onAction: showBeam, durationMs: HIDDEN_TOAST_MS });
+}
+
+/** Closes the window and the server, which breaks off a transfer. */
+export async function stopBeam() {
+  isRunning = false;
+  lastStatus = null;
   beamModal.classList.add("hidden");
   stopStatus();
   await invoke("stop_beam_server").catch(() => {});
+}
+
+/** The ×: asks only while a file is on its way. */
+async function askToStop() {
+  if (!lastStatus?.sending) return stopBeam();
+  const left = lastStatus.total - lastStatus.sent;
+  const detail = `${left} ${left === 1 ? "song has" : "songs have"} not reached the phone yet.`;
+  if (!host.confirmDialog) {
+    host.showToast(`A transfer is running: ${detail}`, { type: "warn", key: "beam", actionLabel: "Stop", onAction: stopBeam });
+    return;
+  }
+  if (await host.confirmDialog({ title: "Stop the Transfer?", detail, confirmLabel: "Stop", cancelLabel: "Keep Sending", danger: true })) await stopBeam();
 }
 
 function showAddress(address: BeamAddress) {
@@ -90,6 +126,7 @@ function renderAddresses(addresses: BeamAddress[]) {
 }
 
 function renderStatus(status: BeamStatus, openedAt: number) {
+  lastStatus = status;
   const { sent, total } = status;
   const [state, text] = status.locked
     ? ["locked", "Too many wrong PINs. Open Phazmo Beam again"]
@@ -120,16 +157,26 @@ function watchStatus(total: number) {
   statusTimer = timer;
 }
 
-export function bindBeam({ getTargets, scopeLabel, showToast }: BeamHost) {
-  $<HTMLButtonElement>("btn-beam-close").addEventListener("click", closeBeam);
-  // A click beside the window must not break off a transfer; the × still does
+export function bindBeam(beamHost: BeamHost) {
+  host = beamHost;
+  const { getTargets, scopeLabel, showToast } = beamHost;
+  $<HTMLButtonElement>("btn-beam-close").addEventListener("click", askToStop);
   beamModal.addEventListener("click", (e) => {
-    if (e.target === beamModal && !isBeamBusy()) closeBeam();
+    if (e.target === beamModal) closeBeam();
   });
   let isStarting = false;
+  /** The files of the running server. */
+  let sentPaths = "";
   btnBeamLib.addEventListener("click", async () => {
     if (isStarting) return;
     const targets = getTargets();
+    const paths = targets.map((t) => t.path);
+    const isSending = lastStatus?.sending === true;
+    // Starting again would break off the transfer, and for the same files there is no need
+    if (isRunning && !lastStatus?.locked && (isSending || paths.join("\n") === sentPaths)) {
+      showBeam();
+      return;
+    }
     if (!targets.length) {
       showToast("No visible audio files to send");
       return;
@@ -138,7 +185,9 @@ export function bindBeam({ getTargets, scopeLabel, showToast }: BeamHost) {
     isStarting = true;
     btnBeamLib.disabled = true;
     try {
-      const info = await invoke<BeamInfo>("start_beam_server", { paths: targets.map((t) => t.path) });
+      const info = await invoke<BeamInfo>("start_beam_server", { paths });
+      isRunning = true;
+      sentPaths = paths.join("\n");
       const missing = targets.length - info.trackCount;
       beamSub.textContent = `${scope} over the local Wi-Fi${missing > 0 ? ` · ${missing} not found on disk` : ""}`;
       renderAddresses(info.addresses);

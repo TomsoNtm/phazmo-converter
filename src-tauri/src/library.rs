@@ -11,7 +11,7 @@ use crate::models::LibraryTrack;
 use crate::lyrics_store::{sidecar, sidecar_shared, LyricsStore};
 use crate::pictures::{Picture, PictureStore};
 use crate::playlists::PlaylistStore;
-use crate::storage::config::app_config_dir;
+use crate::storage::config::{app_config_dir, is_config_unread};
 use crate::storage::json_file;
 use crate::temp_files::{temp_dir, TempFile};
 use crate::{data_url, parallel, path_ext_lower, recycle, tag_journal, AppState};
@@ -30,6 +30,7 @@ use tokio::sync::RwLock;
 pub type LibraryCache = Arc<RwLock<HashMap<String, Arc<LibraryTrack>>>>;
 
 const MAX_CACHE_ENTRIES: usize = 100_000;
+const READ_AT_ONCE: usize = 500;
 const MAX_DEPTH: u32 = 8;
 /// So many songs of a folder tell what kind of folder it is.
 const KIND_SAMPLE: usize = 8;
@@ -76,6 +77,7 @@ pub async fn list_library(state: State<'_, AppState>, dir: String, recursive: Op
     tokio::task::spawn_blocking(move || {
         let root = Path::new(&dir);
         let (folders, files) = if is_default && is_not_made_yet(root)? {
+            check_settings_known()?;
             Default::default()
         } else {
             read_folder(root, recursive)?
@@ -107,6 +109,14 @@ fn is_not_made_yet(root: &Path) -> Result<bool, String> {
     }
 }
 
+/// With default settings in place of unreadable ones the library is somewhere else, not empty.
+fn check_settings_known() -> Result<(), String> {
+    if is_config_unread() {
+        return Err("Your settings could not be read, so the library folder is not known. Your music was not changed. Restart Phazmo.".into());
+    }
+    Ok(())
+}
+
 /// The folders directly in `dir`, for the sidebar. A recursive `list_library` has none.
 #[tauri::command]
 pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Result<Vec<LibraryFolder>, String> {
@@ -115,7 +125,7 @@ pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Re
     tokio::task::spawn_blocking(move || {
         let root = Path::new(&dir);
         if is_default && is_not_made_yet(root)? {
-            return Ok(Vec::new());
+            return check_settings_known().map(|()| Vec::new());
         }
         load_saved_once(&cache);
         let folders = describe_folders(read_folder(root, false)?.0, &cache);
@@ -129,10 +139,19 @@ pub async fn list_library_folders(state: State<'_, AppState>, dir: String) -> Re
 /// Set when the cache knows more than its file.
 static CACHE_CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// The cache on the disk. Another version of Phazmo may read tags in another way, so it starts anew.
+/// Raise it when `read_library_track` reads tags in another way: then every file is opened again. That takes minutes
+/// for a large library, so an update of Phazmo alone is no reason for it.
+const CACHE_FORMAT: u32 = 1;
+/// These versions wrote no format, but read the tags in the same way.
+const SAME_AS_FORMAT_1: [&str; 3] = ["0.7.5", "0.7.7", "0.8.0"];
+
+/// The cache on the disk.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedCache<T> {
+    /// Of Phazmo. Older ones take only a cache with their own.
     version: String,
+    #[serde(default)]
+    format: u32,
     /// With the answer of `has_cover`, when it is known
     tracks: Vec<(T, Option<bool>)>,
 }
@@ -150,7 +169,8 @@ fn load_saved_once(cache: &LibraryCache) {
 fn load_cache_from(path: &Path, cache: &LibraryCache) {
     let Some(text) = json_file::load(path).value() else { return };
     let Ok(saved) = serde_json::from_str::<SavedCache<LibraryTrack>>(&text) else { return }; // written again after the next scan
-    if saved.version != env!("CARGO_PKG_VERSION") {
+    let is_same_format = saved.format == CACHE_FORMAT || (saved.format == 0 && SAME_AS_FORMAT_1.contains(&saved.version.as_str()));
+    if !is_same_format {
         return;
     }
     let mut known = cache.blocking_write();
@@ -188,7 +208,7 @@ pub(crate) fn save_cache(cache: &LibraryCache) {
 fn save_cache_to(path: &Path, cache: &LibraryCache) -> Result<(), String> {
     let known: Vec<_> = cache.blocking_read().values().cloned().collect();
     let tracks = known.iter().map(|t| (t.as_ref(), t.has_cover.get().copied())).collect();
-    json_file::save_atomic(path, &SavedCache { version: env!("CARGO_PKG_VERSION").into(), tracks }, false)
+    json_file::save_atomic(path, &SavedCache { version: env!("CARGO_PKG_VERSION").into(), format: CACHE_FORMAT, tracks }, false)
 }
 
 type FoundFiles = Vec<(PathBuf, Metadata)>;
@@ -327,8 +347,9 @@ fn read_tracks(files: FoundFiles, cache: &LibraryCache) -> Vec<Arc<LibraryTrack>
             }
         }
     }
-    if !to_read.is_empty() {
-        let fresh = parallel::map(&to_read, |(path, meta)| Arc::new(read_library_track(path, meta)));
+    // In parts, so a scan that is cut off by closing Phazmo goes on from there next time
+    for part in to_read.chunks(READ_AT_ONCE) {
+        let fresh = parallel::map(part, |(path, meta)| Arc::new(read_library_track(path, meta)));
         let mut known = cache.blocking_write();
         make_room(&mut known, &tracks, fresh.len(), MAX_CACHE_ENTRIES);
         known.extend(fresh.iter().map(|t| (t.path.clone(), t.clone())));
@@ -402,7 +423,7 @@ pub(crate) fn is_library_file(p: &Path) -> bool {
 }
 
 /// All library files below `dir`. Links to other folders are not followed, so there are no loops.
-fn collect_audio_files(dir: &Path, depth: u32, out: &mut FoundFiles) {
+pub(crate) fn collect_audio_files(dir: &Path, depth: u32, out: &mut FoundFiles) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
         let p = entry.path();
@@ -802,7 +823,7 @@ fn find_file(root: PathBuf, lowercase_name: &str, size_bytes: u64) -> Option<Str
 
 pub(crate) const DELETABLE_EXTS: &[&str] = &["m4a", "mp3", "flac", "opus", "ogg", "wav", "aac"];
 
-fn is_path_within_dir(file: &Path, dir: &Path) -> bool {
+pub(crate) fn is_path_within_dir(file: &Path, dir: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         let f = file.to_string_lossy().to_lowercase();
@@ -940,7 +961,7 @@ fn move_song(song: &Path, dir: &Path, real_dir: &Path, library: &Path) -> Result
 }
 
 /// Move a file, also to another drive. Fails with `AlreadyExists` when `to` is taken.
-fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind::{AlreadyExists, CrossesDevices};
     let mut attempt = 0;
     loop {
@@ -1242,12 +1263,27 @@ mod tests {
             assert_eq!(track.has_cover.get(), is_a.then_some(&true));
         }
 
-        for text in ["{", r#"{"version":"0.0.1","tracks":[]}"#] {
-            std::fs::write(&file, text).unwrap();
-            let empty = LibraryCache::default();
-            load_cache_from(&file, &empty);
-            assert!(empty.blocking_read().is_empty());
+        // An update of Phazmo keeps them, as long as tags are read in the same way
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for (version, format, is_kept) in [
+            ("9.9.9", Some(CACHE_FORMAT), true), ("0.8.0", None, true), ("0.7.7", None, true),
+            ("0.7.2", None, false), ("9.9.9", Some(CACHE_FORMAT + 1), false),
+        ] {
+            let mut other = saved.clone();
+            other["version"] = version.into();
+            other["format"] = format.into();
+            if format.is_none() {
+                other.as_object_mut().unwrap().remove("format");
+            }
+            std::fs::write(&file, other.to_string()).unwrap();
+            let cache = LibraryCache::default();
+            load_cache_from(&file, &cache);
+            assert_eq!(cache.blocking_read().len(), if is_kept { 2 } else { 0 }, "{version} {format:?}");
         }
+        std::fs::write(&file, "{").unwrap();
+        let empty = LibraryCache::default();
+        load_cache_from(&file, &empty);
+        assert!(empty.blocking_read().is_empty());
     }
 
     #[test]
@@ -1470,6 +1506,30 @@ mod tests {
         let lyrics = |name: &str| LyricsStore::in_data_dir(data.path()).read(&file(name));
         assert_eq!(lyrics("Mix/a.mp3").as_deref(), Some("words"));
         assert_eq!((lyrics("Mix/b.mp3").as_deref(), lyrics("b.flac").as_deref()), (Some("b.lrc"), Some("b.lrc")));
+    }
+
+    #[test]
+    fn a_song_moved_to_another_collection_keeps_its_place_in_every_playlist() {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for folder in ["Garage", "Hardbass"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        for name in ["Garage/a.mp3", "Garage/b.mp3", "Garage/c.mp3", "Hardbass/b.mp3"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        let store = PlaylistStore::in_data_dir(data.path());
+        for name in ["One", "Two"] {
+            let id = store.create(name).unwrap().id;
+            store.add(&id, ["Garage/a.mp3", "Garage/b.mp3", "Garage/c.mp3"].map(path).to_vec()).unwrap();
+        }
+        let report = move_to(dir.path(), "Hardbass", &["Garage/b.mp3"]);
+        files_moved(data.path(), &moved_in(&report));
+        for list in store.list().unwrap() {
+            let names: Vec<_> = list.tracks.iter().map(|t| Path::new(t).strip_prefix(dir.path()).unwrap().to_path_buf()).collect();
+            assert_eq!(names, ["Garage/a.mp3", "Hardbass/b (2).mp3", "Garage/c.mp3"].map(PathBuf::from), "{}", list.name);
+            assert!(list.tracks.iter().all(|t| Path::new(t).is_file()));
+        }
     }
 
     #[test]

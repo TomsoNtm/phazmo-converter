@@ -5,6 +5,7 @@ use crate::models::{
 use crate::soundcloud::api::{parse_artist_and_title, sanitize_filename};
 use crate::trace;
 use crate::child_job;
+use crate::downloader::speed::SpeedMeter;
 use crate::universal::{cancelled, output_template, web_url};
 use crate::universal::catalog;
 use crate::universal::checksum;
@@ -2228,7 +2229,7 @@ fn add_download_args(cmd: &mut Command, format: &str, dest_path: &Path, page_url
         "8",
         "--newline",
         "--progress-template",
-        "PROG:%(progress._percent_str)s|%(progress.speed)s",
+        "PROG:%(progress._percent_str)s|%(progress.downloaded_bytes)s",
         "-o",
     ])
     .arg(output_template(dest_path))
@@ -2316,11 +2317,10 @@ async fn run_with_progress(
     let mut stderr = BufReader::new(child.stderr.take().expect("piped"));
 
     let progress = async {
+        let mut meter = SpeedMeter::default();
         while let Some(line) = tokio::time::timeout(MAX_SILENCE, next_line(&mut stdout)).await.map_err(|_| ())? {
-            let Some((percent, speed)) = line.strip_prefix("PROG:").and_then(|p| p.split_once('|')) else { continue };
-            let percent = percent.trim().trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
-            let mbps = speed.trim().parse::<f32>().map_or(0.0, |bps| bps / 1_048_576.0);
-            on_progress(percent.clamp(0.0, 100.0), mbps.max(0.0));
+            let Some((percent, downloaded)) = progress_of(&line) else { continue };
+            on_progress(percent, downloaded.map_or(0.0, |bytes| meter.update(Instant::now(), bytes)));
         }
         Ok::<(), ()>(())
     };
@@ -2346,6 +2346,13 @@ async fn run_with_progress(
     };
     let status = child.wait().await.map_err(|e| format!("yt-dlp did not finish: {}", e))?;
     Ok((status.success(), errors))
+}
+
+/// Percent and bytes so far, when they are known, from a line made by `add_download_args`.
+fn progress_of(line: &str) -> Option<(f32, Option<u64>)> {
+    let (percent, bytes) = line.strip_prefix("PROG:")?.split_once('|')?;
+    let percent = percent.trim().trim_end_matches('%').parse::<f32>().unwrap_or(0.0);
+    Some((percent.clamp(0.0, 100.0), bytes.trim().parse().ok()))
 }
 
 /// An older yt-dlp from the PATH may print file paths in the Windows code page, so a line does not have to be valid UTF-8.
@@ -2418,6 +2425,13 @@ mod tests {
         assert!(next_line(&mut out).await.unwrap().starts_with("Destination"));
         assert_eq!(next_line(&mut out).await.as_deref(), Some("PROG: 50.0%|1048576"));
         assert_eq!(next_line(&mut out).await, None);
+    }
+
+    #[test]
+    fn test_progress_lines_tell_percent_and_bytes() {
+        assert_eq!(progress_of("PROG: 50.0%|1048576"), Some((50.0, Some(1_048_576))));
+        assert_eq!(progress_of("PROG:Unknown %|NA"), Some((0.0, None)));
+        assert_eq!(progress_of("[download] 12.0MiB at 600.42MiB/s"), None);
     }
 
     #[test]

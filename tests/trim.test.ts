@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { formatMs, formatSec, formatTrimTime, parseTimeString } from "../src/text.ts";
-import { createEndWatch, cursorAt, edgeAt, fadeGain, fadeHandlePlaces, fadeLengths, longestFade, playFrom, stepCursor } from "../src/trim.ts";
+import { applyTrimEdge, createEndWatch, cursorAt, edgeAt, fadeGain, fadeHandlePlaces, fadeLengths, longestFade, playFrom, stepCursor } from "../src/trim.ts";
 
 test("a fade may take the whole clip, and two share it", () => {
   assert.deepEqual(fadeLengths(10, 20, 0, 9), { fadeIn: 0, fadeOut: 9 });
@@ -90,4 +90,17 @@ test("the arrow keys stay in the part where the playhead is", () => {
   assert.equal(stepCursor(1, -2, 30, 60, 100), 0);
   assert.equal(stepCursor(80, 2, 30, 60, 100), 82);
   assert.equal(stepCursor(99, 2, 30, 60, 100), cursorAt(100, 100));
+});
+
+test("an edge that is moved takes the playhead along, so it does not stay outside", () => {
+  const at = (which: "start" | "end", sec: number, cursor: number) => applyTrimEdge({ start: 30, end: 60 }, which, sec, 100, cursor);
+  // Set Start behind END: the end goes to the end of the file, and the playhead comes up to the new start
+  assert.deepEqual(at("start", 80, 10), { start: 80, end: 100, cursor: 80 });
+  assert.deepEqual(at("start", 40, 50), { start: 40, end: 60, cursor: null });
+  // Set End before START: the start goes back to 0, and a playhead behind the new end comes just before it
+  assert.deepEqual(at("end", 10, 45), { start: 0, end: 10, cursor: 9.99 });
+  assert.deepEqual(at("end", 10, 5), { start: 0, end: 10, cursor: null });
+  // A typed time that leaves no clip is refused, not squeezed to 0.1 s
+  assert.equal(at("start", 100, 0), null);
+  assert.equal(at("end", 0, 0), null);
 });

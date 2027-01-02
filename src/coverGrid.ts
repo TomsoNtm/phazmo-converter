@@ -34,6 +34,35 @@ export const cardLeft = (column: number, width: number, { columns, tile }: GridS
 export const cardsNeeded = (viewHeight: number, { columns, step }: GridSize): number =>
   (Math.ceil(viewHeight / step) + 1 + 2 * GRID_SPARE_ROWS) * columns;
 
+/** One line of the list: tracks side by side, or the heading of a duplicate group in front of track `from`. */
+export interface ListLine { from: number; to: number; group?: string }
+/** Heights of lines together with the gap under them; `firstHead` is that of a heading on top of the list. */
+export interface LineSizes { columns: number; row: number; head: number; firstHead: number }
+
+/** Puts `count` tracks into lines. `groupOf` tells the group of a track, whose members stand together; every group starts a new line under its heading.
+ * `tops` is where each line starts, and its last entry the end of the list. */
+export function layLines(count: number, { columns, row, head, firstHead }: LineSizes, groupOf?: (index: number) => string | undefined) {
+  const lines: ListLine[] = [];
+  const tops = [0];
+  const add = (line: ListLine, height: number) => {
+    lines.push(line);
+    tops.push(tops[tops.length - 1] + height);
+  };
+  for (let start = 0; start < count; ) {
+    let end = count;
+    const group = groupOf?.(start);
+    if (group !== undefined) {
+      end = start + 1;
+      while (end < count && groupOf!(end) === group) end++;
+      add({ from: start, to: start, group }, start === 0 ? firstHead : head);
+    }
+    for (let from = start; from < end; from += columns) add({ from, to: Math.min(end, from + columns) }, row);
+    // Not where the last line would end: its free places belong to no track, and counting them skips whole groups
+    start = end;
+  }
+  return { lines, tops };
+}
+
 const MAX_SEEN_THUMBS = 5000;
 /** Addresses of covers that have loaded before, the oldest first. The browser still has them, so they need no waiting and no fade. */
 const seenThumbs = new Set<string>();

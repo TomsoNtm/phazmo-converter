@@ -1,7 +1,7 @@
 // node --test tests/*.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
-import { friendlyError } from "../src/errors.ts";
+import { friendlyError, friendlyFolderError } from "../src/errors.ts";
 import { linksInText, toLink } from "../src/text.ts";
 
 const text = (raw: string, online = true) => friendlyError(raw, online).text;
@@ -80,4 +80,12 @@ test("links on separate lines stay separate", () => {
   assert.deepEqual(linksInText("https://a.com/1\r\nhttps://b.com/2\nhttps://a.com/1"), ["https://a.com/1", "https://b.com/2"]);
   assert.deepEqual(linksInText("Look: https://a.com/1, nice"), ["https://a.com/1"]);
   assert.deepEqual(linksInText("just words"), []);
+});
+
+test("a folder that cannot be found is not called a moved file", () => {
+  for (const raw of ["The system cannot find the file specified. (os error 2)", "Error: (os error 3)"]) {
+    assert.equal(friendlyFolderError(raw).text, "Folder not found or drive disconnected", raw);
+  }
+  assert.equal(friendlyFolderError("Access is denied. (os error 5)").text, "Windows refused access to this file or folder");
+  assert.equal(friendlyFolderError("something (os error 32)").text, "The file is open in another program. Close it, then Retry");
 });

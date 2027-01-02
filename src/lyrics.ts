@@ -13,6 +13,38 @@ export interface LyricsHost {
   seek(sec: number): void;
 }
 
+/** One step of the correction of a song whose lyrics run early or late. */
+export const LYRICS_OFFSET_STEP = 0.25;
+const OFFSET_LIMIT_SEC = 30;
+const OFFSETS_KEY = "phazmo_lyrics_offsets";
+/** Seconds added to the player's time, by path. Both lists read them here. */
+let offsets: Map<string, number> | null = null;
+
+function lyricsOffsets(): Map<string, number> {
+  if (offsets) return offsets;
+  offsets = new Map();
+  try {
+    const saved = JSON.parse(localStorage.getItem(OFFSETS_KEY) ?? "{}") as Record<string, unknown>;
+    for (const [path, sec] of Object.entries(saved)) if (typeof sec === "number" && Number.isFinite(sec)) offsets.set(path, sec);
+  } catch {} // a broken storage: the lyrics run as they are written
+  return offsets;
+}
+
+const offsetOf = (path: string) => lyricsOffsets().get(path) ?? 0;
+
+/** Kept in steps of `LYRICS_OFFSET_STEP` and inside of the limit. */
+function saveOffset(path: string, sec: number) {
+  if (!Number.isFinite(sec)) return;
+  const stepped = Math.round(sec / LYRICS_OFFSET_STEP) * LYRICS_OFFSET_STEP;
+  const kept = Math.max(-OFFSET_LIMIT_SEC, Math.min(OFFSET_LIMIT_SEC, stepped));
+  const all = lyricsOffsets();
+  if (kept === 0) all.delete(path);
+  else all.set(path, kept);
+  try {
+    localStorage.setItem(OFFSETS_KEY, JSON.stringify(Object.fromEntries(all)));
+  } catch {}
+}
+
 /** The line stands out a moment before it is sung. */
 const LEAD_SEC = 0.2;
 /** After scrolling by hand the list waits this long, then it goes back to the sung line by itself. */
@@ -203,7 +235,7 @@ export class LyricsList {
         el.type = "button";
         el.addEventListener("click", (e) => {
           const wordEl = (e.target as Element).closest<HTMLElement>(".lrc-word");
-          const to = wordEl ? Number(wordEl.dataset.time) : sec;
+          const to = Math.max(0, (wordEl ? Number(wordEl.dataset.time) : sec) - this.getOffset());
           this.follow();
           this.host.seek(to);
           this.sync(to);
@@ -233,10 +265,23 @@ export class LyricsList {
     }
   }
 
-  /** Follows the player. Called a few times a second; the words then move by themselves. */
+  /** Seconds by which the lyrics of the shown song are ahead of their file; negative: behind it. */
+  getOffset(): number {
+    return this.shownPath === null ? 0 : offsetOf(this.shownPath);
+  }
+
+  /** Remembered for the shown song, in steps of `LYRICS_OFFSET_STEP`. A positive one shows every line earlier. */
+  setOffset(sec: number) {
+    if (this.shownPath === null) return;
+    saveOffset(this.shownPath, sec);
+    this.sync(this.host.positionSec());
+  }
+
+  /** Follows the player. Called a few times a second; the words then move by themselves. `sec` is the time of the player. */
   sync(sec: number) {
-    this.syncLine(sec);
-    this.paintWords(sec);
+    const at = sec + this.getOffset();
+    this.syncLine(at);
+    this.paintWords(at);
     this.runWords();
   }
 
@@ -258,7 +303,7 @@ export class LyricsList {
     const step = () => {
       this.wordFrame = null;
       if (!this.canRunWords()) return;
-      const sec = this.host.positionSec();
+      const sec = this.host.positionSec() + this.getOffset();
       this.syncLine(sec);
       this.paintWords(sec);
       this.wordFrame = requestAnimationFrame(step);
@@ -333,6 +378,9 @@ let lyrics: LyricsList;
 const panel = $<HTMLElement>("lyrics-panel");
 const sub = $<HTMLDivElement>("lyrics-sub");
 const btnDock = $<HTMLButtonElement>("btn-lyrics-dock");
+/** In the bottom player. */
+const btnPlayer = $<HTMLButtonElement>("btn-mini-lyrics");
+const offsetValue = $<HTMLButtonElement>("btn-lyrics-offset");
 
 const DOCK_KEY = "phazmo_lyrics_dock";
 /** Docked: a column beside the Library list, which gets narrower. Floating: a window over it. */
@@ -345,6 +393,8 @@ function syncDock() {
   btnDock.classList.toggle("active", isDocked);
   btnDock.setAttribute("aria-pressed", String(isDocked));
   btnDock.setAttribute("aria-label", isDocked ? "Float over the window" : "Dock beside the Library list");
+  btnPlayer.classList.toggle("active", isLyricsOpen());
+  btnPlayer.setAttribute("aria-pressed", String(isLyricsOpen()));
 }
 
 export function closeLyrics() {
@@ -367,7 +417,33 @@ function showTrack() {
   const track = host.track();
   if (!track) return;
   sub.textContent = [track.title, track.artist].filter(Boolean).join(" · ");
+  syncOffset();
   lyrics.show();
+}
+
+/** "+0.25s"; "0.0s" without a correction. */
+function syncOffset() {
+  const sec = getLyricsOffset();
+  offsetValue.textContent = sec === 0 ? "0.0s" : `${sec > 0 ? "+" : "−"}${Math.abs(sec).toFixed(2)}s`;
+  offsetValue.disabled = sec === 0;
+}
+
+function changeOffset(sec: number) {
+  setLyricsOffset(sec);
+  syncOffset();
+}
+
+/** The correction of the playing song, in seconds. Both lists of lyrics follow it. */
+export function getLyricsOffset(): number {
+  const track = host.track();
+  return track ? offsetOf(track.path) : 0;
+}
+
+export function setLyricsOffset(sec: number) {
+  const track = host.track();
+  if (!track) return;
+  saveOffset(track.path, sec);
+  syncLyricsTime(host.positionSec()); // also while the song is paused
 }
 
 /** The player started another file, or its name changed. */
@@ -385,6 +461,10 @@ export function bindLyrics(lyricsHost: LyricsHost) {
   host = lyricsHost;
   lyrics = new LyricsList($<HTMLDivElement>("lyrics-lines"), host);
   $<HTMLButtonElement>("btn-lyrics-close").addEventListener("click", closeLyrics);
+  btnPlayer.addEventListener("click", toggleLyrics);
+  $<HTMLButtonElement>("btn-lyrics-later").addEventListener("click", () => changeOffset(getLyricsOffset() - LYRICS_OFFSET_STEP));
+  $<HTMLButtonElement>("btn-lyrics-earlier").addEventListener("click", () => changeOffset(getLyricsOffset() + LYRICS_OFFSET_STEP));
+  offsetValue.addEventListener("click", () => changeOffset(0));
   btnDock.addEventListener("click", () => {
     isDocked = !isDocked;
     localStorage.setItem(DOCK_KEY, isDocked ? "1" : "0");

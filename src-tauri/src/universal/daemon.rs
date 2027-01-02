@@ -1,4 +1,5 @@
 use crate::child_job;
+use crate::downloader::speed::SpeedMeter;
 use crate::trace;
 use crate::universal::arch6::{
     download_query_range_streaming, extract_youtube_video_id, Arch6Client, RangeSource, AGE_RESTRICTED, TRY_LATER, UA_VISIONOS,
@@ -139,7 +140,7 @@ def download(rid, url, dest, outtmpl, fast, aac, qjs, timeout):
         if p.get("status") == "downloading" and total and now - reported[0] >= 0.25:
             reported[0] = now
             percent = min(100.0 * (p.get("downloaded_bytes") or 0) / total, 99.5)
-            send({"id": rid, "progress": percent, "speed": p.get("speed") or 0})
+            send({"id": rid, "progress": percent, "downloaded": int(p.get("downloaded_bytes") or 0)})
     def give_up(p):
         # Nobody waits for this download any more, or YouTube throttles it: free the thread
         if rid in dropped or time.monotonic() > deadline:
@@ -284,9 +285,9 @@ struct WorkerResponse {
     /// Percent of a download that is still running; the answer itself comes later.
     #[serde(default)]
     progress: Option<f32>,
-    /// Bytes per second.
+    /// Bytes so far.
     #[serde(default)]
-    speed: f32,
+    downloaded: u64,
     #[serde(default)]
     ok: bool,
     #[serde(default)]
@@ -318,13 +319,14 @@ struct Waiter {
     reply: oneshot::Sender<Reply>,
     /// Percent and MB/s.
     progress: watch::Sender<(f32, f32)>,
+    speed: SpeedMeter,
 }
 
 impl Waiter {
     fn new() -> (Self, oneshot::Receiver<Reply>, watch::Receiver<(f32, f32)>) {
         let (reply, on_reply) = oneshot::channel();
         let (progress, on_progress) = watch::channel((0.0, 0.0));
-        (Self { reply, progress }, on_reply, on_progress)
+        (Self { reply, progress, speed: SpeedMeter::default() }, on_reply, on_progress)
     }
 }
 
@@ -629,8 +631,9 @@ impl WarmYtDlpDaemon {
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Ok(resp) = serde_json::from_str::<WorkerResponse>(&line) {
                     if let Some(percent) = resp.progress {
-                        if let Some(waiter) = pending_map.lock().await.get(&resp.id) {
-                            let _ = waiter.progress.send((percent, resp.speed / 1_048_576.0));
+                        if let Some(waiter) = pending_map.lock().await.get_mut(&resp.id) {
+                            let speed = waiter.speed.update(Instant::now(), resp.downloaded);
+                            let _ = waiter.progress.send((percent, speed));
                         }
                         continue;
                     }
@@ -1054,8 +1057,8 @@ mod tests {
 
     #[test]
     fn test_progress_lines_differ_from_answers() {
-        let line: WorkerResponse = serde_json::from_str(r#"{"id": 7, "progress": 42.5, "speed": 2097152}"#).unwrap();
-        assert_eq!((line.id, line.progress, line.speed), (7, Some(42.5), 2_097_152.0));
+        let line: WorkerResponse = serde_json::from_str(r#"{"id": 7, "progress": 42.5, "downloaded": 2097152}"#).unwrap();
+        assert_eq!((line.id, line.progress, line.downloaded), (7, Some(42.5), 2_097_152));
         let line: WorkerResponse = serde_json::from_str(r#"{"id": 7, "ok": false, "error": "x"}"#).unwrap();
         assert_eq!((line.progress, line.ok), (None, false));
     }
@@ -1090,7 +1093,7 @@ mod tests {
                 let (daemon, url, dest) = (daemon.clone(), url.clone(), dir.path().join(format!("{i}.raw")));
                 tokio::spawn(async move {
                     let seen = std::sync::Mutex::new(Vec::new());
-                    daemon.download_in_daemon(&url, &dest, true, false, None, None, |pct, _| seen.lock().unwrap().push(pct)).await.unwrap();
+                    daemon.download_in_daemon(&url, &dest, true, false, None, None, |pct, mbps| seen.lock().unwrap().push((pct, mbps))).await.unwrap();
                     seen.into_inner().unwrap()
                 })
             })
@@ -1101,7 +1104,9 @@ mod tests {
         assert!(daemon.extract_direct_stream("http://127.0.0.1:1/x", false, false, None).await.is_err());
         assert!(!downloads.iter().any(|d| d.is_finished()), "answered after {:?}", started.elapsed());
         for download in downloads {
-            let seen = download.await.unwrap();
+            let (seen, speeds): (Vec<f32>, Vec<f32>) = download.await.unwrap().into_iter().unzip();
+            // It is 1 MB/s, also in the first blocks
+            assert!(speeds.iter().any(|s| *s > 0.5) && speeds.iter().all(|s| *s < 2.0), "{speeds:?}");
             assert!(seen.len() >= 3 && seen.is_sorted() && seen.iter().any(|p| (20.0..80.0).contains(p)), "{seen:?}");
         }
         let found = daemon.send_rpc(json!({ "cmd": "client_config" }), 20, None, |_, _| {}).await.unwrap().client.unwrap();

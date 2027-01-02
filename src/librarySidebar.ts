@@ -1,7 +1,7 @@
 /** Sidebar of the Library: All Tracks, Favorites, the playlists of the user and the collections on the disk. */
 import { createArt, tintFolderArt, type CoverLoader } from "./containerArt";
 import { setDetails } from "./details";
-import { $ } from "./dom";
+import { $, setTip } from "./dom";
 import { HEART_FILLED_ICON, LIBRARY_ICON, PLUS_ICON, SIDEBAR_ICON } from "./icons";
 import { folderColor, getFolderIcon } from "./folderColors";
 import { endLibraryDrag, libraryDrag, makeSideItemDraggable, type LibraryDrag } from "./libraryDrag";
@@ -103,12 +103,13 @@ function hint(text: string): HTMLElement {
 }
 
 export interface SidebarData {
-  trackCount: number;
+  /** Null while the library is not read */
+  trackCount: number | null;
   collections: LibraryFolder[];
   root: string;
   stats: string;
 }
-let data: SidebarData = { trackCount: 0, collections: [], root: "", stats: "" };
+let data: SidebarData = { trackCount: null, collections: [], root: "", stats: "" };
 
 /** Without `next` only the playlists of the user and the open place are brought up to date. */
 export function renderSidebar(next: Partial<SidebarData> = {}) {
@@ -138,7 +139,7 @@ export function renderSidebar(next: Partial<SidebarData> = {}) {
         return itemFor(`disk|${folder.path}`, target, [folder], () =>
           createItem(target, folder.name, folder.trackCount, createArt(folder.kind, folder.coverPaths, host.loadCover, folder.picture?.file)));
       })
-    : [hint("Downloaded albums and playlists show up here")]);
+    : data.trackCount === null ? [] : [hint("Downloaded albums and playlists show up here")]);
   items.forEach(({ el }, key) => { if (!el.isConnected) items.delete(key); });
   rootEl.textContent = data.root.split(/[\\/]/).filter(Boolean).pop() ?? "";
   setDetails(rootEl, data.root);
@@ -153,7 +154,8 @@ export function previewPlaylistColor(id: string, color: string) {
 function syncCollapsed() {
   view.classList.toggle("side-collapsed", isCollapsed);
   btnCollapse.setAttribute("aria-expanded", String(!isCollapsed));
-  btnCollapse.setAttribute("aria-label", isCollapsed ? "Show the names" : "Show only icons");
+  const name = isCollapsed ? "Show the names" : "Show only icons";
+  setTip(btnCollapse, name);
 }
 
 const keyOf = (el: HTMLElement) => el.dataset.drop ?? el.dataset.move ?? "";
@@ -249,6 +251,7 @@ export function bindSidebar(sidebarHost: SidebarHost) {
   });
   const btnNew = $<HTMLButtonElement>("btn-new-folder");
   btnNew.innerHTML = PLUS_ICON;
+  btnNew.dataset.tip = "New Playlist";
   btnNew.addEventListener("click", askForNewFolder);
   $<HTMLButtonElement>("btn-lib-folder").addEventListener("click", () => host.changeRoot());
   const sidebar = $<HTMLElement>("lib-sidebar");

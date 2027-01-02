@@ -8,14 +8,14 @@ import { $, setText } from "./dom";
 import { friendlyError } from "./errors";
 import { createAudioBlobUrl, createStreamedAudio, decodePeaks, shouldStream } from "./localAudio";
 import { formatMs, formatTrimTime } from "./text";
-import { bindTimeEdit, clampEnd, clampStart, createEndWatch, cursorAt, edgeAt, fadeGain, fadeHandlePlaces, fadeLengths, isTrimmed, longestFade, nudgeSeconds, playFrom, setFadeValue, stepCursor } from "./trim";
+import { applyTrimEdge, bindTimeEdit, clampEnd, clampStart, createEndWatch, cursorAt, fadeGain, fadeHandlePlaces, fadeLengths, isTrimmed, longestFade, nudgeSeconds, playFrom, setFadeValue, stepCursor } from "./trim";
 import type { LibraryTrack, SpectralWave, TrackStructure } from "./types";
-import { beatGrid, checkSpectral, clipText, drawBeatGrid, drawFade, drawPlayhead, drawTimeAxis, drawWave, playedEdge, withoutSilence, type WaveView } from "./waveform";
+import { beatGrid, checkSpectral, clipText, drawBeatGrid, drawFade, drawPlayhead, drawTimeAxis, drawWave, playedEdge, snapReachSec, snapToBeat, withoutSilence, type WaveView } from "./waveform";
 import { createWaveDetail, createWaveZoom, WHOLE_WAVE_BINS, ZOOM_TRACK_PX } from "./waveZoom";
 
 interface TrimHost {
   confirmDialog(opts: { title: string; detail: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean }): Promise<boolean>;
-  showToast(msg: string, opts?: { type?: "error"; key?: string; actionLabel?: string; onAction?: () => void }): void;
+  showToast(msg: string, opts?: { type?: "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number }): void;
   showUndoToast(msg: string, paths: string[]): void;
   /** Gain for an audio element, 0-1 */
   volume(): number;
@@ -26,6 +26,11 @@ interface TrimHost {
   releaseFile(path: string): void;
   /** `newStartSec` is what was cut off at the start of a file that was overwritten; null for a copy. */
   onSaved(path: string, newStartSec: number | null, lengthSec: number): Promise<void>;
+  /** The window was closed with unsaved work. Without this a message with Undo is shown here. */
+  onClosedWithUndo?(title: string, reopen: () => void): void;
+  /** Snap to Beat of the deck, so both have one switch. Without these the window reads and writes the same setting itself. */
+  isSnapOn?(): boolean;
+  toggleSnap?(): void;
 }
 let host: TrimHost;
 
@@ -59,6 +64,10 @@ const endLabel = $<HTMLElement>("lt-end-lbl");
 const clipDuration = $<HTMLSpanElement>("lt-clip-duration");
 const btnCopy = $<HTMLButtonElement>("btn-lt-copy");
 const btnOverwrite = $<HTMLButtonElement>("btn-lt-overwrite");
+/** Only there when the page has it; the S key works without it. */
+const btnSnap = document.getElementById("btn-lt-snap") as HTMLButtonElement | null;
+const SNAP_KEY = "phazmo_snap";
+const UNDO_CLOSE_MS = 10_000;
 
 type Handle = "start" | "end";
 let openPath: string | null = null;
@@ -79,6 +88,10 @@ let scrubSec: number | null = null;
 let isScrubbing = false;
 const endWatch = createEndWatch();
 let loadSeq = 0;
+let openItem: LibraryTrack | null = null;
+let isSaving = false;
+/** The work that was dropped when the window was closed, for Undo. */
+let lastClosed: { item: LibraryTrack; start: number; end: number; total: number; fadeIn: number; fadeOut: number } | null = null;
 
 const zoom = createWaveZoom({
   wrap: waveWrap,
@@ -118,13 +131,84 @@ function stopAudio() {
   syncPlayIcon();
 }
 
+/** Anything that a save would change in the file. */
+const hasChanges = () => isTrimmed(start, end, total) || Number(fadeIn.value) > 0 || Number(fadeOut.value) > 0;
+
+function syncSaveButtons() {
+  // Saving an unchanged file would only encode it again
+  btnCopy.disabled = btnOverwrite.disabled = isSaving || !hasChanges();
+}
+
+/** Closes without a word, for a file that is saved, gone or changed by something else. */
 export function closeTrimWindow() {
   stopAudio();
   zoom.reset();
   detail.clear();
   openPath = null;
+  openItem = null;
   modal.classList.add("hidden");
 }
+
+/** Escape and ×: unsaved work can be brought back with Undo. */
+export function requestCloseTrimWindow() {
+  const item = openItem;
+  const dropped = item && isTrimWindowOpen() && !isSaving && hasChanges()
+    ? { item, start, end, total, fadeIn: Number(fadeIn.value), fadeOut: Number(fadeOut.value) }
+    : null;
+  closeTrimWindow();
+  if (!dropped) return;
+  lastClosed = dropped;
+  // The message of an older close must not bring back the newer one
+  const reopen = () => { if (lastClosed === dropped) reopenLastClosed(); };
+  if (host.onClosedWithUndo) host.onClosedWithUndo(dropped.item.title, reopen);
+  else host.showToast("Trim closed without saving", { key: "trim-closed", actionLabel: "Undo", onAction: reopen, durationMs: UNDO_CLOSE_MS });
+}
+
+/** Opens the last closed work again; false when there is none, or when other unsaved work is open. */
+export function reopenLastClosed(): boolean {
+  const work = lastClosed;
+  if (!work || (isTrimWindowOpen() && hasChanges())) return false;
+  lastClosed = null;
+  // Sets everything up to the loading of the audio before it returns
+  openTrimWindow(work.item);
+  total = work.total;
+  start = work.start;
+  end = work.end;
+  setFadeValue(fadeIn, work.fadeIn);
+  setFadeValue(fadeOut, work.fadeOut);
+  syncCustomSelects();
+  syncSaveButtons();
+  draw();
+  return true;
+}
+
+const isSnapOn = () => (host.isSnapOn ? host.isSnapOn() : localStorage.getItem(SNAP_KEY) === "1");
+
+function syncSnapButton() {
+  if (!btnSnap) return;
+  const isOn = isSnapOn();
+  btnSnap.classList.toggle("hidden", !host.isDj());
+  btnSnap.classList.toggle("active", isOn);
+  btnSnap.setAttribute("aria-pressed", String(isOn));
+}
+
+function toggleSnap() {
+  if (host.toggleSnap) host.toggleSnap();
+  else {
+    const isOn = !isSnapOn();
+    localStorage.setItem(SNAP_KEY, isOn ? "1" : "0");
+    host.showToast(`Snap to Beat is ${isOn ? "on" : "off"}`, { key: "snap" });
+  }
+  syncSnapButton();
+}
+
+/** The nearest beat, when Snap to Beat is on and the beats are known. `reachSec`: how near it has to be. */
+const snapSec = (sec: number, reachSec?: number) => (host.isDj() && isSnapOn() ? Math.min(snapToBeat(beats, sec, reachSec), total) : sec);
+/** Under the pointer only a beat close to it counts. */
+const snapPointed = (sec: number) => {
+  const view = zoom.view();
+  return snapSec(sec, snapReachSec(view.end - view.start, waveWrap.clientWidth));
+};
 
 const cursorSec = () => scrubSec ?? audio?.currentTime ?? start;
 
@@ -161,6 +245,7 @@ function syncLayers({ w, h, dpr }: SharpCanvas, view: WaveView) {
 }
 
 function draw() {
+  syncSaveButtons();
   const canvas = fitCanvas(waveCanvas, waveWrap);
   if (!canvas) return;
   const { ctx, w, h } = canvas;
@@ -226,22 +311,26 @@ function moveHandle(which: Handle, sec: number) {
   draw();
 }
 
-/** Sets START or END at the playhead, or at the place the menu was opened for. */
-function setEdge(which: Handle, at?: number): boolean {
-  const cursor = cursorSec();
-  const sec = at ?? cursor;
-  const next = edgeAt(which, sec, start, end, total);
+/** Sets START or END at `sec`; `refusal` says why when no clip would be left. */
+function setEdge(which: Handle, sec: number, refusal = `Click the waveform where the clip should ${which} first`): boolean {
+  const next = applyTrimEdge({ start, end }, which, sec, total, cursorSec());
   if (!next) {
-    host.showToast(`Click the waveform where the clip should ${which} first`);
+    host.showToast(refusal);
     return false;
   }
   lastHandle = which;
   ({ start, end } = next);
-  if (which === "end" && cursor > end) placeCursor(Math.max(start, end - 1));
+  if (next.cursor !== null) placeCursor(next.cursor);
   endWatch.reset();
   draw();
   return true;
 }
+
+/** Set Start and Set End at the playhead. */
+const setEdgeAtCursor = (which: Handle) => setEdge(which, snapSec(cursorSec()));
+
+const setTypedEdge = (which: Handle, sec: number) =>
+  setEdge(which, sec, which === "start" ? "START has to be before the end of the file" : "END has to be after the start of the file");
 
 function followPlayback() {
   if (frame !== null) cancelAnimationFrame(frame);
@@ -253,6 +342,7 @@ function followPlayback() {
       if (!isLooping) audio.pause();
       audio.currentTime = start;
     }
+    if (!isScrubbing) zoom.follow(audio.currentTime);
     audio.volume = volumeNow();
     if (audio.paused) syncPlayIcon();
     else frame = requestAnimationFrame(tick);
@@ -266,6 +356,7 @@ export async function openTrimWindow(item: LibraryTrack) {
   const isStale = () => mySeq !== loadSeq || openPath !== item.path;
   stopAudio();
   openPath = item.path;
+  openItem = item;
   title.textContent = item.title;
   sub.textContent = item.filename;
   fadeIn.value = "0";
@@ -280,6 +371,8 @@ export async function openTrimWindow(item: LibraryTrack) {
   spectral = null;
   bpm = item.bpm ?? null;
   beats = [];
+  syncSaveButtons();
+  syncSnapButton();
   modal.classList.remove("hidden");
   requestAnimationFrame(draw);
 
@@ -389,6 +482,8 @@ export function handleTrimWindowKey(e: KeyboardEvent) {
     btnPlay.click();
   } else if (nudge !== null) {
     moveHandle(lastHandle, (lastHandle === "start" ? start : end) + nudge);
+  } else if (key === "s" && isPlain && host.isDj()) {
+    toggleSnap();
   } else if (key === "l" && isPlain) {
     toggleLoop();
   } else if ((key === "arrowup" || key === "arrowdown") && isPlain) {
@@ -400,7 +495,7 @@ export function handleTrimWindowKey(e: KeyboardEvent) {
     audio.currentTime = stepCursor(audio.currentTime, step, start, end, total);
     draw();
   } else if ((key === "i" || key === "o") && isPlain) {
-    setEdge(key === "i" ? "start" : "end");
+    setEdgeAtCursor(key === "i" ? "start" : "end");
   } else return;
   e.preventDefault();
 }
@@ -410,11 +505,12 @@ let isAsking = false;
 
 async function save(overwrite: boolean) {
   const path = openPath;
-  if (!path) return;
+  if (!path || isSaving || !hasChanges()) return;
   if (overwrite) host.releaseFile(path);
   const cut = { start, length: end - start };
   stopAudio();
-  btnCopy.disabled = btnOverwrite.disabled = true;
+  isSaving = true;
+  syncSaveButtons();
   const pressed = overwrite ? btnOverwrite : btnCopy;
   const label = pressed.textContent;
   pressed.textContent = "Trimming…";
@@ -427,6 +523,8 @@ async function save(overwrite: boolean) {
       fadeOutSec: Number(fadeOut.value) || null,
       overwrite,
     });
+    // The points of a dropped trim do not fit the new file
+    if (overwrite && lastClosed?.item.path === path) lastClosed = null;
     if (openPath === path) closeTrimWindow(); // it may show another file by now
     if (overwrite) host.showUndoToast("Trimmed & overwritten", [path]);
     else host.showToast("Saved trimmed copy");
@@ -434,7 +532,8 @@ async function save(overwrite: boolean) {
   } catch (err) {
     host.showToast(`Trim failed: ${friendlyError(err).text}`, { type: "error" });
   } finally {
-    btnCopy.disabled = btnOverwrite.disabled = false;
+    isSaving = false;
+    syncSaveButtons();
     pressed.textContent = label;
   }
 }
@@ -442,7 +541,7 @@ async function save(overwrite: boolean) {
 /** The copy is the safe way, so only this one asks first. */
 async function overwriteOriginal() {
   const path = openPath;
-  if (!path || isAsking) return;
+  if (!path || isAsking || !hasChanges()) return;
   pauseTrimWindow();
   isAsking = true;
   const isSure = await host.confirmDialog({
@@ -464,9 +563,9 @@ function secAt(clientX: number): number {
 }
 
 /** Follows the pointer from pointerdown to its release. */
-function trackPointer(el: HTMLElement, e: PointerEvent, onMove: (sec: number) => void, onEnd?: () => void) {
+function trackPointer(el: HTMLElement, e: PointerEvent, onMove: (sec: number, ev: PointerEvent) => void, onEnd?: () => void) {
   el.setPointerCapture(e.pointerId);
-  const move = (ev: PointerEvent) => onMove(secAt(ev.clientX));
+  const move = (ev: PointerEvent) => onMove(secAt(ev.clientX), ev);
   const stop = new AbortController();
   const finish = () => { stop.abort(); onEnd?.(); };
   el.addEventListener("pointermove", move, stop);
@@ -500,8 +599,10 @@ function bindFadeHandle(handle: HTMLElement, select: HTMLSelectElement, isIn: bo
 
 export function bindTrimWindow(h: TrimHost) {
   host = h;
-  $<HTMLButtonElement>("btn-lt-close").addEventListener("click", closeTrimWindow);
-  modal.addEventListener("click", (e) => { if (e.target === modal) closeTrimWindow(); });
+  $<HTMLButtonElement>("btn-lt-close").addEventListener("click", requestCloseTrimWindow);
+  // A click beside the window, also the end of a drag that left it, must not drop unsaved work
+  modal.addEventListener("click", (e) => { if (e.target === modal && !hasChanges()) closeTrimWindow(); });
+  btnSnap?.addEventListener("click", toggleSnap);
   // The window opens a bit smaller, so the picture gets its real size at the end
   modal.addEventListener("transitionend", (e) => { if (e.target === modal.firstElementChild) draw(); });
   btnPlay.addEventListener("click", async () => {
@@ -514,6 +615,7 @@ export function bindTrimWindow(h: TrimHost) {
       audio.volume = volumeNow();
       await audio.play();
       syncPlayIcon();
+      zoom.startFollowing();
       followPlayback();
     } else {
       pauseTrimWindow();
@@ -552,24 +654,25 @@ export function bindTrimWindow(h: TrimHost) {
   });
   btnLoop.addEventListener("click", toggleLoop);
   for (const el of [fadeIn, fadeOut]) el.addEventListener("change", draw);
-  bindTimeEdit(startLabel, { get: () => (total > 0 ? start : null), set: (sec) => moveHandle("start", sec), redraw: draw });
-  bindTimeEdit(endLabel, { get: () => (total > 0 ? end : null), set: (sec) => moveHandle("end", sec), redraw: draw });
-  $<HTMLButtonElement>("btn-lt-set-start").addEventListener("click", () => setEdge("start"));
-  $<HTMLButtonElement>("btn-lt-set-end").addEventListener("click", () => setEdge("end"));
+  bindTimeEdit(startLabel, { get: () => (total > 0 ? start : null), set: (sec) => setTypedEdge("start", sec), redraw: draw });
+  bindTimeEdit(endLabel, { get: () => (total > 0 ? end : null), set: (sec) => setTypedEdge("end", sec), redraw: draw });
+  $<HTMLButtonElement>("btn-lt-set-start").addEventListener("click", () => setEdgeAtCursor("start"));
+  $<HTMLButtonElement>("btn-lt-set-end").addEventListener("click", () => setEdgeAtCursor("end"));
   waveWrap.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     const path = openPath;
     const sec = secAt(e.clientX);
     const item = (label: string, which: Handle) => ({
       label: `${label} · ${formatTrimTime(sec, true)}`,
-      run: () => { if (openPath === path) setEdge(which, sec); },
+      run: () => { if (openPath === path) setEdge(which, snapPointed(sec)); },
     });
     openMenu(e, [item("Set Start Here", "start"), item("Set End Here", "end")]);
   });
   for (const [el, which] of [[handleStart, "start"], [handleEnd, "end"]] as const) {
     el.addEventListener("pointerdown", (e) => {
       e.stopPropagation();
-      trackPointer(el, e, (sec) => moveHandle(which, sec));
+      // Alt holds Snap to Beat off for as long as it is down
+      trackPointer(el, e, (sec, ev) => moveHandle(which, ev.altKey ? sec : snapPointed(sec)));
     });
   }
   bindFadeHandle(fadeHandleIn, fadeIn, true);

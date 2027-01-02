@@ -21,7 +21,7 @@ test("the list goes on after the caller's list changed", () => {
   assert.equal(q.move(1, "off", true)?.path, "c");
   assert.equal(q.move(1, "off", true), null);
   assert.equal(q.move(1, "all", true)?.path, "a");
-  assert.equal(q.move(-1, "off")?.path, "c");
+  assert.equal(q.move(-1, "all")?.path, "c");
 });
 
 test("a track that is not in the list plays alone", () => {
@@ -36,7 +36,8 @@ test("Up Next comes first and the list then goes on from its place", () => {
   q.add([x], false);
   q.move(1, "off");
   assert.equal(q.move(-1, "off")?.path, "b"); // back from Up Next
-  assert.equal(q.move(-1, "off")?.path, "a");
+  // What came from Up Next is not lost on the way back
+  assert.deepEqual([1, 1, 1, 1].map(() => q.move(-1, "off")?.path), ["x", "y", "a", "a"]);
 });
 
 test("shuffle plays every track once and does not repeat the last one at once", () => {
@@ -246,4 +247,76 @@ test("a deleted file is not in the next round", () => {
   q.remove(first);
   assert.ok(!paths(q.snapshot().upcoming).includes(first));
   assert.notEqual(q.move(1, "all")?.path, first);
+});
+
+test("Previous before the first track gives it again, unless the list loops", () => {
+  const q = started(a);
+  assert.equal(q.move(-1, "off")?.path, "a");
+  assert.equal(q.move(-1, "one")?.path, "c");
+  assert.equal(started(a).move(-1, "all")?.path, "c");
+  assert.equal(started(x, [x]).move(-1, "off")?.path, "x");
+});
+
+test("Previous finds a track of Up Next again, and Next goes on with the list", () => {
+  const q = started(a);
+  q.add([x], false);
+  q.move(1, "off"); // x
+  q.move(1, "off"); // b
+  assert.equal(q.move(-1, "off")?.path, "x");
+  assert.equal(q.snapshot().current?.path, "x");
+  assert.equal(q.move(1, "off")?.path, "b");
+  assert.equal(q.move(-1, "off")?.path, "x");
+  assert.equal(q.move(-1, "off")?.path, "a");
+  assert.deepEqual(paths(q.snapshot().upcoming), ["b", "c"]);
+});
+
+test("the way back follows renames, new tags and deletes, and ends with a new list", () => {
+  const q = started(a);
+  q.add([x, y], false);
+  q.move(1, "off"); // x
+  q.move(1, "off"); // y
+  q.move(1, "off"); // b
+  q.rename([{ path: "y", newPath: "y2" }]);
+  q.refresh([{ ...x, title: "New" }]);
+  assert.equal(q.move(-1, "off")?.path, "y2");
+  assert.equal(q.move(-1, "off")?.title, "New");
+  q.move(1, "off"); // b
+  q.remove("x");
+  assert.equal(q.move(-1, "off")?.path, "a");
+  q.start(b, [a, b, c]);
+  assert.equal(q.move(-1, "off")?.path, "a");
+});
+
+test("a track can be taken out of the rest of the list", () => {
+  const q = started(a);
+  assert.equal(q.skipUpcoming("b"), true);
+  assert.deepEqual(paths(q.snapshot().upcoming), ["c"]);
+  assert.equal(q.skipUpcoming("b"), false);
+  assert.equal(q.skipUpcoming("a"), false, "the playing one is not in there");
+  assert.equal(q.move(1, "off", true)?.path, "c");
+  assert.equal(q.move(-1, "off")?.path, "a");
+});
+
+test("a track taken out stays out of the next round, also with shuffle", () => {
+  for (const isShuffled of [false, true]) {
+    const q = started(c);
+    q.setShuffle(isShuffled);
+    q.setLoop("all");
+    if (isShuffled) { q.move(1, "all"); q.move(1, "all"); }
+    const shown = paths(q.snapshot().upcoming);
+    const [gone] = shown;
+    assert.equal(q.skipUpcoming(gone), true);
+    assert.deepEqual(paths(q.snapshot().upcoming), shown.slice(1), "the rest keeps its order");
+    for (let i = 0; i < 6; i++) assert.notEqual(q.move(1, "all")?.path, gone);
+  }
+});
+
+test("Up Next is kept as paths and put back", () => {
+  const q = started(a);
+  q.add([x, y], false);
+  assert.deepEqual(q.exportUpNext(), ["x", "y"]);
+  const next = new PlayQueue();
+  next.add([c], false);
+  next.restoreUpNext([x, y]);
+  assert.deepEqual(next.exportUpNext(), ["x", "y", "c"]);
 });

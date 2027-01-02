@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { toSourceUrl } from "../src/text.ts";
+import { toSourceUrl, withoutTracking } from "../src/text.ts";
 
 const VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
@@ -28,4 +28,12 @@ test("other addresses are refused", () => {
     "https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ", "https://evil.example/?u=soundcloud.com/a/b", "https://youtube.com@evil.example/watch?v=dQw4w9WgXcQ",
     "https://notsoundcloud.com/a/b", "https://open.spotify.com/track/123", `${VIDEO} ${VIDEO}`,
   ]) assert.equal(toSourceUrl(text), null, text);
+});
+
+test("the address of a watched playlist stays the same, however it was shared", () => {
+  const list = "https://www.youtube.com/playlist?list=PL1";
+  assert.equal(withoutTracking(`${list}&si=abc&utm_source=x`), list);
+  assert.equal(withoutTracking("https://soundcloud.com/a/sets/b?si=1&utm_medium=text#t"), "https://soundcloud.com/a/sets/b#t");
+  assert.equal(withoutTracking(`${list}&site=1`), `${list}&site=1`);
+  assert.equal(withoutTracking("just words?si=1"), "just words?si=1");
 });

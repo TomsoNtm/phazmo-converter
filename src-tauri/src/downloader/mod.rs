@@ -7,5 +7,6 @@ pub mod metadata;
 pub mod musical_key;
 pub mod quality;
 pub mod sizes;
+pub mod speed;
 pub mod waveform;
 pub mod workfiles;

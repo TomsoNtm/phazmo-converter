@@ -8,6 +8,8 @@ export interface PlayerSession {
   contextPlaylistId: string | null;
   contextAllTracks: boolean;
   savedAtMs: number;
+  /** What was added to Up Next by hand, in its order. */
+  upNextPaths?: string[];
 }
 
 const SESSION_KEY = "phazmo_session_v1";
@@ -19,12 +21,15 @@ const isTime = (n: unknown): n is number => typeof n === "number" && Number.isFi
 /** Only the known fields, or null when one of them is wrong. */
 function parseSession(value: unknown): PlayerSession | null {
   if (typeof value !== "object" || value === null) return null;
-  const { trackPath, positionSec, contextLabel, contextDir, contextPlaylistId, contextAllTracks, savedAtMs } =
+  const { trackPath, positionSec, contextLabel, contextDir, contextPlaylistId, contextAllTracks, savedAtMs, upNextPaths } =
     value as Record<string, unknown>;
   if (typeof trackPath !== "string" || trackPath === "" || !isTime(positionSec) || !isTime(savedAtMs)) return null;
   if (typeof contextLabel !== "string" || typeof contextDir !== "string" || typeof contextAllTracks !== "boolean") return null;
   if (contextPlaylistId !== null && typeof contextPlaylistId !== "string") return null;
-  return { trackPath, positionSec, contextLabel, contextDir, contextPlaylistId, contextAllTracks, savedAtMs };
+  const session: PlayerSession = { trackPath, positionSec, contextLabel, contextDir, contextPlaylistId, contextAllTracks, savedAtMs };
+  // A broken Up Next is not a reason to forget the song
+  if (Array.isArray(upNextPaths)) session.upNextPaths = upNextPaths.filter((p): p is string => typeof p === "string" && p !== "");
+  return session;
 }
 
 function write(key: string, value: string) {

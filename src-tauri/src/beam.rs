@@ -9,7 +9,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,6 +29,8 @@ const MAX_LINK_BYTES: usize = 2048;
 const MAX_LINK_BODY: usize = 2 * MAX_LINK_BYTES + 64;
 /// A body up to here is read to its end, or closing the connection would lose the answer that says why.
 const MAX_DRAINED_BODY: u64 = 64 * 1024;
+/// A phone that asked for nothing for so long has probably left.
+const PHONE_GONE_AFTER: Duration = Duration::from_secs(45);
 /// Tauri event with a link from the phone.
 const INCOMING_URL_EVENT: &str = "beam-incoming-url";
 
@@ -53,6 +55,7 @@ pub struct BeamSessionInfo {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BeamStatus {
+    /// The phone asked for something a moment ago, or gets something right now.
     pub connected: bool,
     /// A file or the ZIP is on its way right now.
     pub sending: bool,
@@ -147,7 +150,8 @@ struct Session {
     files: Vec<BeamFile>,
     pin: String,
     wrong_pins: StdMutex<u32>,
-    connected: AtomicBool,
+    /// Last sign of a phone with the right PIN
+    last_seen: StdMutex<Option<Instant>>,
     /// Downloads that run right now
     transfers: AtomicUsize,
     progress: StdMutex<Vec<Progress>>,
@@ -166,11 +170,13 @@ struct Progress {
 }
 
 /// Counts as a running download until it is dropped, also when the phone breaks it off.
-struct Transfer<'a>(&'a AtomicUsize);
+struct Transfer<'a>(&'a Session);
 
 impl Drop for Transfer<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        // The time to be gone starts at the end of a long download, not at its start
+        self.0.saw_phone();
+        self.0.transfers.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -225,17 +231,27 @@ impl Session {
 
     fn transfer(&self) -> Transfer<'_> {
         self.transfers.fetch_add(1, Ordering::Relaxed);
-        Transfer(&self.transfers)
+        Transfer(self)
     }
 
     fn is_new(&self, idx: usize) -> bool {
         !self.history.contains(&self.files[idx].key)
     }
 
+    fn saw_phone(&self) {
+        *lock(&self.last_seen) = Some(Instant::now());
+    }
+
     fn status(&self) -> BeamStatus {
+        self.status_at(Instant::now())
+    }
+
+    fn status_at(&self, now: Instant) -> BeamStatus {
+        let sending = self.transfers.load(Ordering::Relaxed) > 0;
+        let is_here = lock(&self.last_seen).is_some_and(|seen| now.saturating_duration_since(seen) <= PHONE_GONE_AFTER);
         BeamStatus {
-            connected: self.connected.load(Ordering::Relaxed),
-            sending: self.transfers.load(Ordering::Relaxed) > 0,
+            connected: sending || is_here,
+            sending,
             sent: lock(&self.progress).iter().filter(|p| p.done).count(),
             total: self.files.len(),
             locked: *lock(&self.wrong_pins) >= MAX_WRONG_PINS,
@@ -354,7 +370,7 @@ async fn serve(
     let session = Arc::new(Session {
         pin: format!("{:06}", (uuid::Uuid::new_v4().as_u128() % 900_000) + 100_000),
         wrong_pins: StdMutex::new(0),
-        connected: AtomicBool::new(false),
+        last_seen: StdMutex::new(None),
         transfers: AtomicUsize::new(0),
         progress: StdMutex::new(vec![Progress::default(); files.len()]),
         shutdown: tx,
@@ -589,7 +605,7 @@ async fn handle_beam_conn(mut stream: TcpStream, session: Arc<Session>) -> std::
         return respond(&mut stream, &request, status, content_type, "", &body).await;
     }
     // Only now is it known that this is the phone, not somebody else in the network
-    session.connected.store(true, Ordering::Relaxed);
+    session.saw_phone();
 
     if request.path == "/api/manifest" {
         let reader = session.clone();
@@ -705,6 +721,7 @@ async fn send_file(
             break;
         }
         write_all(stream, &buffer[..n]).await?;
+        session.saw_phone(); // also while it only listens
         position += n as u64;
         if !inline && session.add_sent(idx, start, position, size) {
             session.history.record([session.files[idx].key.clone()]);
@@ -1290,6 +1307,24 @@ mod tests {
         assert!(!beam.session.status().connected);
         let manifest = beam.get(&format!("/api/manifest?token={}", beam.session.pin), &[]).await;
         assert_eq!(header(&manifest, "access-control-allow-origin"), "", "no web page may read the list");
+        assert!(beam.session.status().connected);
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_left_is_not_connected() {
+        let beam = Beam::new().await;
+        beam.page("").await;
+        let connected_after = |from: Instant, seconds: u64| beam.session.status_at(from + Duration::from_secs(seconds)).connected;
+        let seen = lock(&beam.session.last_seen).unwrap();
+        assert!(connected_after(seen, 0) && connected_after(seen, 45) && !connected_after(seen, 46));
+
+        // Not while a download runs, however long it takes, and the time starts again at its end
+        let transfer = beam.session.transfer();
+        assert!(connected_after(seen, 3600));
+        drop(transfer);
+        let seen = lock(&beam.session.last_seen).unwrap();
+        assert!(connected_after(seen, 45) && !connected_after(seen, 46));
+        beam.page("").await;
         assert!(beam.session.status().connected);
     }
 

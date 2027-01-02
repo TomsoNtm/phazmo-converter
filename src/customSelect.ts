@@ -8,6 +8,7 @@ export function closeActiveDmMenu() {
   if (!activeDmMenu) return;
   activeDmMenu.el.remove();
   activeDmMenu.btn.classList.remove("is-open");
+  activeDmMenu.btn.setAttribute("aria-expanded", "false");
   activeDmMenu = null;
 }
 
@@ -39,6 +40,8 @@ export function enhanceCustomSelects() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `dm-select-btn${isCompact ? " is-compact" : ""}`;
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
     const labelSpan = document.createElement("span");
     const chev = document.createElement("span");
     chev.className = "dm-select-chev";
@@ -61,6 +64,14 @@ export function enhanceCustomSelects() {
     obs.observe(sel, { attributes: true, attributeFilter: ["class", "disabled"] });
     sel.addEventListener("change", refresh);
 
+    // The arrows open a closed list, and must not reach the player under it
+    btn.addEventListener("keydown", (e) => {
+      if ((e.key !== "ArrowDown" && e.key !== "ArrowUp") || e.ctrlKey || e.altKey || e.metaKey || activeDmMenu?.btn === btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      btn.click(); // as from the keyboard: the focus goes to the selected entry
+    });
+
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       if (activeDmMenu?.btn === btn) {
@@ -71,12 +82,15 @@ export function enhanceCustomSelects() {
 
       const menu = document.createElement("div");
       menu.className = "dm-select-menu";
+      menu.setAttribute("role", "listbox");
       if (isCompact) menu.style.minWidth = "78px";
 
       Array.from(sel.options).forEach((opt) => {
         const item = document.createElement("button");
         item.type = "button";
         item.className = `dm-select-opt${opt.value === sel.value ? " is-selected" : ""}`;
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", String(opt.value === sel.value));
         item.innerHTML = `<span></span><span class="dm-select-check">✓</span>`;
         (item.firstElementChild as HTMLElement).textContent = opt.textContent || opt.value;
         item.addEventListener("click", (ev) => {
@@ -102,6 +116,7 @@ export function enhanceCustomSelects() {
       menu.style.left = `${left}px`;
 
       btn.classList.add("is-open");
+      btn.setAttribute("aria-expanded", "true");
       activeDmMenu = { el: menu, btn };
 
       // Opened with the keyboard: arrows move, Enter picks, Tab goes back to the button

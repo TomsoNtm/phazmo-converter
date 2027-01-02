@@ -1,6 +1,7 @@
 /** Up Next drawer: what plays now, what the user has added, and the rest of the list. */
 import { $, setText } from "./dom";
 import { CLOSE_ICON, DOWN_ICON, NOTE_ICON, UP_ICON } from "./icons";
+import { endLibraryDrag, libraryDrag } from "./libraryDrag";
 import { createThumb, thumbUrl } from "./localAudio";
 import type { PlayQueue } from "./playQueue";
 import { formatSec } from "./text";
@@ -13,6 +14,10 @@ interface UpNextHost {
   jump(take: () => LibraryTrack | null): void;
   /** The order was changed here, so the badge has to follow. */
   onChange(): void;
+  /** Gives the rows of "Next from" a button that takes the song out; `onChange` follows. */
+  onRemoveNext?(path: string): void;
+  /** Tracks of the Library were dropped on the panel. */
+  onDropTrack?(paths: string[]): void;
 }
 let host: UpNextHost;
 
@@ -30,6 +35,8 @@ export const isUpNextOpen = () => !drawer.classList.contains("hidden");
 
 function setOpen(isOpen: boolean) {
   drawer.classList.toggle("hidden", !isOpen);
+  // The views under the drawer make room for it
+  document.body.classList.toggle("has-up-next", isOpen);
   for (const btn of toggles) {
     btn.classList.toggle("active", isOpen);
     btn.setAttribute("aria-pressed", String(isOpen));
@@ -114,6 +121,12 @@ function createRow(track: LibraryTrack, kind: RowKind, signature: string, art = 
   }
   el.append(pick);
   if (kind === "added") makeMovable(row);
+  else if (kind === "next" && host.onRemoveNext) {
+    const buttons = document.createElement("span");
+    buttons.className = "un-buttons";
+    buttons.append(smallButton(CLOSE_ICON, "Remove from the list", () => change(() => host.onRemoveNext?.(track.path))));
+    el.append(buttons);
+  }
   return row;
 }
 
@@ -245,10 +258,36 @@ function bindReorder() {
   });
 }
 
+/** Tracks dragged out of the Library may be let go anywhere on the panel. */
+function bindTrackDrop() {
+  const tracksOf = () => {
+    const drag = libraryDrag();
+    return host.onDropTrack && drag && !drag.moving && drag.paths.length > 0 ? drag.paths : null;
+  };
+  drawer.addEventListener("dragover", (e) => {
+    if (!tracksOf()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer!.dropEffect = "copy";
+    drawer.classList.add("is-drop");
+  });
+  drawer.addEventListener("dragleave", (e) => { if (!drawer.contains(e.relatedTarget as Node | null)) drawer.classList.remove("is-drop"); });
+  drawer.addEventListener("drop", (e) => {
+    drawer.classList.remove("is-drop");
+    const paths = tracksOf();
+    if (!paths) return;
+    e.preventDefault();
+    e.stopPropagation();
+    endLibraryDrag();
+    host.onDropTrack!([...paths]);
+  });
+}
+
 export function bindUpNext(upNextHost: UpNextHost) {
   host = upNextHost;
   for (const btn of toggles) btn.addEventListener("click", toggleUpNext);
   $<HTMLButtonElement>("btn-up-next-close").addEventListener("click", closeUpNext);
   bindReorder();
+  bindTrackDrop();
   renderUpNext();
 }

@@ -100,6 +100,14 @@ pub(crate) fn dir_key(dir: &str) -> String {
     path_key(dir).trim_end_matches('\\').to_string()
 }
 
+/// The new path of `dir` when it is the folder `from`, which is now `to`, or one inside of it.
+fn moved_dir(dir: &str, from: &Path, to: &Path) -> Option<String> {
+    let (key, from_key) = (dir_key(dir), dir_key(&from.to_string_lossy()));
+    let is_inside = key.strip_prefix(&from_key).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'));
+    let inner: PathBuf = Path::new(dir).components().skip(from.components().count()).collect();
+    is_inside.then(|| if inner.as_os_str().is_empty() { to.to_path_buf() } else { to.join(inner) }.to_string_lossy().into_owned())
+}
+
 /// A path becomes one line of the file, and never a comment.
 fn is_storable(path: &str) -> bool {
     Path::new(path).is_absolute() && !path.chars().any(char::is_control)
@@ -281,6 +289,38 @@ impl PlaylistStore {
         })
     }
 
+    /// Put the tracks in the order of `paths`. Nothing is added or lost: a track that is not in `paths`, such as one
+    /// whose file is missing now, goes to the end.
+    fn reorder(&self, id: &str, paths: &[String]) -> Result<LocalPlaylist, String> {
+        let mut places = HashMap::new();
+        for (place, path) in paths.iter().enumerate() {
+            places.entry(path_key(path)).or_insert(place);
+        }
+        self.change(id, |list| {
+            list.drop_duplicates();
+            list.tracks.sort_by_cached_key(|track| places.get(&path_key(track)).copied().unwrap_or(usize::MAX));
+        })
+    }
+
+    /// A folder got a new name. Its songs are told to `files_moved`.
+    pub(crate) fn folder_moved(&self, from: &Path, to: &Path) -> Result<(), String> {
+        let _lock = lock();
+        let mut result = Ok(());
+        for id in self.ids()? {
+            let changed = self.load(&id).and_then(|mut list| {
+                let old = list.collections.clone();
+                for dir in &mut list.collections {
+                    if let Some(new) = moved_dir(dir, from, to) {
+                        *dir = new;
+                    }
+                }
+                if list.collections == old { Ok(()) } else { self.save(&list) }
+            });
+            result = result.and(changed);
+        }
+        result
+    }
+
     /// Songs got new names: old and new path.
     pub fn files_moved(&self, moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
         if moved.is_empty() {
@@ -347,6 +387,12 @@ pub async fn add_tracks_to_local_playlist(id: String, paths: Vec<String>) -> Res
 #[tauri::command]
 pub async fn remove_tracks_from_local_playlist(id: String, paths: Vec<String>) -> Result<LocalPlaylist, String> {
     blocking(move |store| store.remove(&id, &paths)).await
+}
+
+/// The order that the user made by hand.
+#[tauri::command]
+pub async fn reorder_local_playlist(id: String, tracks: Vec<String>) -> Result<LocalPlaylist, String> {
+    blocking(move |store| store.reorder(&id, &tracks)).await
 }
 
 #[tauri::command]
@@ -434,6 +480,35 @@ mod tests {
         let lists = store.list().unwrap();
         assert_eq!(lists[0].tracks, [b, d, gone]);
         assert_eq!((lists[1].tracks.len(), lists[1].updated_ms), (0, two.updated_ms));
+    }
+
+    #[test]
+    fn a_new_order_is_saved_and_loses_nothing() {
+        let (dir, store) = setup();
+        let [a, b, c, d, other] = songs(&dir, ["a.mp3", "b.mp3", "c.mp3", "d.mp3", "other.mp3"]);
+        let id = store.create("Mix").unwrap().id;
+        store.add(&id, vec![a.clone(), b.clone(), c.clone(), d.clone()]).unwrap();
+        store.add_collections(&id, vec![other.clone()]).unwrap();
+        // Twice the same track, one that is not in the playlist, and two that are left out
+        let list = store.reorder(&id, &[d.clone(), other.clone(), b.clone(), d.clone()]).unwrap();
+        assert_eq!(list.tracks, [d.clone(), b.clone(), a.clone(), c.clone()]);
+        let saved = store.load(&id).unwrap();
+        assert_eq!((saved.name.as_str(), &saved.tracks, &saved.collections), ("Mix", &list.tracks, &vec![other]));
+
+        assert_eq!(store.reorder(&id, &[a.to_uppercase()]).unwrap().tracks, [a, d, b, c], "the path stays as it was written");
+        assert!(store.reorder("missing", &[]).is_err());
+    }
+
+    #[test]
+    fn collections_follow_a_renamed_folder() {
+        let (dir, store) = setup();
+        let [garage, inner, similar] = songs(&dir, ["Garage", "Garage/UK", "Garage 2"]);
+        let id = store.create("Mix").unwrap().id;
+        store.add_collections(&id, vec![format!("{garage}{}", std::path::MAIN_SEPARATOR), inner, similar.clone()]).unwrap();
+        let to = dir.path().join("Music").join("Żar");
+        store.folder_moved(Path::new(&garage), &to).unwrap();
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        assert_eq!(store.load(&id).unwrap().collections, [text(to.clone()), text(to.join("UK")), similar]);
     }
 
     #[test]

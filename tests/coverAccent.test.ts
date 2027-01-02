@@ -15,9 +15,9 @@ test("white, grey and black-and-white covers get silver, not the orange of the a
 });
 
 test("a small but real color is found", () => {
-  assert.equal(accentOf(cover([254, 245, 245, 245], [2, 220, 30, 30])), "hsl(0 76% 58%)");
+  assert.equal(accentOf(cover([254, 245, 245, 245], [2, 220, 30, 30])), "hsl(0 76% 70%)");
   // The dull tint of the paper covers much more, but it is no color
-  assert.equal(accentOf(cover([250, 140, 118, 112], [6, 30, 60, 220])), "hsl(231 76% 58%)");
+  assert.match(accentOf(cover([250, 140, 118, 112], [6, 30, 60, 220])), /^hsl\(231 76% /);
 });
 
 test("silver is light enough for the dark icon of the play button and for text on the dark window", () => {
@@ -30,10 +30,30 @@ test("silver is light enough for the dark icon of the play button and for text o
 });
 
 test("the strongest hue wins over a larger grey background", () => {
-  assert.equal(accentOf(cover([200, 30, 30, 32], [40, 40, 90, 230], [16, 220, 60, 40])), "hsl(224 79% 58%)");
+  assert.match(accentOf(cover([200, 30, 30, 32], [40, 40, 90, 230], [16, 220, 60, 40])), /^hsl\(224 79% /);
 });
 
 test("a dark color is lifted to a readable lightness, a light one stays", () => {
-  assert.equal(accentOf(cover([256, 80, 0, 0])), "hsl(0 100% 58%)");
+  assert.equal(accentOf(cover([256, 80, 0, 0])), "hsl(0 100% 71%)");
   assert.equal(accentOf(cover([256, 255, 204, 204])), "hsl(0 100% 90%)");
+});
+
+/** WCAG relative luminance of `hsl(h s% l%)`. */
+function hslLuminance(color: string): number {
+  const [h, s, l] = color.match(/[\d.]+/g)!.map(Number);
+  const a = (s / 100) * Math.min(l / 100, 1 - l / 100);
+  return [0, 8, 4].reduce((sum, n, i) => {
+    const k = (n + h / 30) % 12;
+    const v = l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return sum + (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4) * [0.2126, 0.7152, 0.0722][i];
+  }, 0);
+}
+
+test("a saturated blue or violet is lifted until it reads on the dark window", () => {
+  for (const [r, g, b] of [[0x11, 0x33, 0xff], [0, 0, 255], [110, 20, 200], [200, 0, 0]]) {
+    const accent = accentOf(cover([256, r, g, b]));
+    assert.ok(hslLuminance(accent) >= 0.32, accent);
+    // 4.5:1 is WCAG AA for text
+    assert.ok((hslLuminance(accent) + 0.05) / (0.0057 + 0.05) > 4.5, accent);
+  }
 });

@@ -121,3 +121,28 @@ test("a card that keeps its track and look writes nothing", () => {
   card.show(item, look);
   assert.ok(!el.classes.has("is-off"), "comes back after it was hidden");
 });
+
+test("the collection and the format are shown only when given", () => {
+  const { card } = makeCard();
+  const tag = (name: string) => FakeElement.all.find(({ classes }) => classes.has(name))!;
+  const item = song("tagged");
+  card.show(item, look);
+  const [collection, format] = [tag("track-col-tag"), tag("lib-format-tag")];
+  assert.deepEqual([collection.classes.has("is-off"), format.classes.has("is-off")], [true, true]);
+  card.show(item, { ...look, collection: "Techno", format: "FLAC" });
+  assert.deepEqual([collection.classes.has("is-off"), format.classes.has("is-off")], [false, false]);
+  card.show(item, look);
+  assert.deepEqual([collection.classes.has("is-off"), format.classes.has("is-off")], [true, true]);
+});
+
+test("a click with Ctrl or Shift marks the card, when the list can do that", () => {
+  const { card } = makeCard();
+  card.show(song("marked"), look);
+  const marked: string[] = [];
+  const click = (more: Partial<MouseEvent>) => ({ ctrlKey: false, metaKey: false, shiftKey: false, preventDefault() {}, stopPropagation() {}, ...more }) as MouseEvent;
+  const host = { modifiedClick: (_: MouseEvent, item: LibraryTrack) => { marked.push(item.path); } } as never;
+  assert.equal(card.modifiedClick(click({}), host), false);
+  for (const key of ["ctrlKey", "metaKey", "shiftKey"]) assert.equal(card.modifiedClick(click({ [key]: true }), host), true);
+  assert.equal(card.modifiedClick(click({ ctrlKey: true }), {} as never), false, "without it the click plays");
+  assert.deepEqual(marked, ["marked", "marked", "marked"]);
+});

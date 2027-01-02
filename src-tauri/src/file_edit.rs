@@ -13,7 +13,11 @@ use crate::models::{AudioFormat, AudioQuality, StreamCodec};
 use crate::soundcloud::api::sanitize_filename;
 use crate::storage::config::app_config_dir;
 use crate::temp_files::TempFile;
-use crate::{audio_undo, data_url, library, path_ext_lower, preview, tag_journal, AppState};
+use crate::local_media::check_local_path;
+use crate::models::WatchedPlaylist;
+use crate::playlists::{dir_key, PlaylistStore};
+use crate::storage::config::save_config;
+use crate::{audio_undo, data_url, library, path_ext_lower, preview, recycle, tag_journal, AppState};
 use std::path::{Path, PathBuf};
 use tauri::State;
 
@@ -94,6 +98,46 @@ pub async fn read_file_tags(path: String) -> Result<EditableFileTags, String> {
     .await
 }
 
+/// What the tag window sends.
+#[derive(Default)]
+struct FormTags {
+    title: String,
+    artist: String,
+    album: Option<String>,
+    year: Option<u32>,
+    genre: Option<String>,
+    comment: Option<String>,
+    custom_cover_path: Option<String>,
+}
+
+fn write_form(file: &Path, form: FormTags) -> Result<(), String> {
+    let ext = path_ext_lower(file);
+    if format_for_ext(&ext).is_none() {
+        return Err(format!("Tag editing is not supported for .{ext} files."));
+    }
+    // The analysis of BPM and key may write to the same file in the background
+    let tags = lock_tags(file);
+    // Keeps genre, track numbers, BPM/key and the current cover unless replaced below
+    let ExistingTags { mut track, mut artwork, .. } = read_existing_tags(file);
+    if let Some(cover) = form.custom_cover_path {
+        let bytes = std::fs::read(cover).map_err(|e| format!("Failed reading cover: {}", e))?;
+        if !(1..=MAX_COVER_BYTES).contains(&bytes.len()) {
+            return Err("Cover image must be under 8 MB.".into());
+        }
+        artwork = Some(bytes);
+    }
+    track.title = form.title.trim().to_string();
+    track.artist = form.artist.trim().to_string();
+    track.album = form.album.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    track.year = form.year;
+    if let Some(genre) = form.genre {
+        track.genre = Some(genre.trim().to_string());
+    }
+    let comment = form.comment.and_then(|note| changed_comment(file, &note));
+    // One edit, because every one writes the whole file
+    tags.edit(&TagEdit { cover: artwork, comment, ..TagEdit::from_track(&track) }).map_err(|e| e.to_string())
+}
+
 /// Returns the path of the file, which is new when it was renamed.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -114,34 +158,12 @@ pub async fn save_file_tags(
         if !file.is_file() {
             return Err(NOT_FOUND.into());
         }
-        let ext = path_ext_lower(&file);
-        if format_for_ext(&ext).is_none_or(|f| f == AudioFormat::Wav) {
-            return Err(format!("Lossless tag editing is not supported for .{ext} files."));
-        }
-        // The analysis of BPM and key may write to the same file in the background
-        let tags = lock_tags(&file);
-        // Keeps genre, track numbers, BPM/key and the current cover unless replaced below
-        let ExistingTags { mut track, mut artwork, .. } = read_existing_tags(&file);
-        if let Some(cover) = custom_cover_path {
-            let bytes = std::fs::read(cover).map_err(|e| format!("Failed reading cover: {}", e))?;
-            if !(1..=MAX_COVER_BYTES).contains(&bytes.len()) {
-                return Err("Cover image must be under 8 MB.".into());
-            }
-            artwork = Some(bytes);
-        }
-        track.title = title.trim().to_string();
-        track.artist = artist.trim().to_string();
-        track.album = album.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
-        track.year = year;
-        if let Some(genre) = genre {
-            track.genre = Some(genre.trim().to_string());
-        }
-        let comment = comment.and_then(|note| changed_comment(&file, &note));
-        // One edit, because every one writes the whole file
-        tags.edit(&TagEdit { cover: artwork, comment, ..TagEdit::from_track(&track) }).map_err(|e| e.to_string())?;
-        drop(tags); // `rename` locks the file again
+        write_form(&file, FormTags { title, artist, album, year, genre, comment, custom_cover_path })?;
         match new_filename {
-            Some(name) => rename(file, &sanitize_filename(name.trim()), &ext, &app_config_dir()),
+            Some(name) => {
+                let ext = path_ext_lower(&file);
+                rename(file, &sanitize_filename(name.trim()), &ext, &app_config_dir())
+            }
             None => Ok(file),
         }
     })
@@ -191,6 +213,168 @@ fn rename(file: PathBuf, new_stem: &str, ext: &str, data_dir: &Path) -> Result<P
     audio_undo::files_moved(&moved);
     library::files_moved(data_dir, &moved);
     Ok(target)
+}
+
+/// A folder of the library that may be renamed or deleted.
+struct LibraryDir {
+    /// As the window shows it
+    path: PathBuf,
+    /// The long form, which Windows takes at any length
+    real: PathBuf,
+}
+
+impl LibraryDir {
+    /// Never the library folder itself, a folder outside of it or a link to one.
+    fn check(folder: &str, output_dir: &str) -> Result<Self, String> {
+        let given = Path::new(folder.trim());
+        check_local_path(given)?;
+        if !given.is_absolute() {
+            return Err("The collection needs a full path.".into());
+        }
+        let path: PathBuf = given.components().collect(); // without a slash at the end
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| "The collection is no longer on the disk.")?;
+        if !meta.is_dir() {
+            return Err("This is not a folder.".into());
+        }
+        let library = std::fs::canonicalize(output_dir).map_err(|_| "Configured output folder does not exist.")?;
+        let real = std::fs::canonicalize(&path).map_err(|_| "The collection is no longer on the disk.")?;
+        if real == library || !library::is_path_within_dir(&real, &library) {
+            return Err("Only folders inside the library folder can be changed.".into());
+        }
+        Ok(Self { path, real })
+    }
+
+    /// Its songs by the paths that the window uses.
+    fn songs(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        library::collect_audio_files(&self.real, u32::MAX, &mut files);
+        files.iter().filter_map(|(song, _)| Some(self.path.join(song.strip_prefix(&self.real).ok()?))).collect()
+    }
+}
+
+/// Unlike the name of a download it is not repaired: the user should get the name they typed, or an error.
+fn check_folder_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a name for the collection.".into());
+    }
+    if name.starts_with('.') || sanitize_filename(name) != name {
+        return Err("This name cannot be used for a folder. Leave out < > : \" / \\ | ? * and dots at the start or end.".into());
+    }
+    Ok(name)
+}
+
+/// Returns the new path and the songs that moved with the folder.
+fn rename_folder(folder: &str, new_name: &str, output_dir: &str, data_dir: &Path) -> Result<(PathBuf, Vec<(PathBuf, PathBuf)>), String> {
+    let name = check_folder_name(new_name)?;
+    let dir = LibraryDir::check(folder, output_dir)?;
+    let target = dir.path.with_file_name(name);
+    if dir.path == target {
+        return Ok((target, Vec::new()));
+    }
+    let moved: Vec<_> = dir
+        .songs()
+        .into_iter()
+        .filter_map(|song| Some((song.clone(), target.join(song.strip_prefix(&dir.path).ok()?))))
+        .collect();
+    library::move_new(&dir.real, &dir.real.with_file_name(name)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("\"{name}\" already exists."),
+        _ => format!("Could not rename the collection. Stop playback of its songs and try again: {e}"),
+    })?;
+    library::files_moved(data_dir, &moved);
+    let _ = PlaylistStore::in_data_dir(data_dir).folder_moved(&dir.path, &target); // the folder has its new name already
+    Ok((target, moved))
+}
+
+/// Watched playlists go on saving to a folder that got a new name. Returns whether any did.
+fn follow_folder(watched: &mut [WatchedPlaylist], output_dir: &str, from: &Path, new_name: &str) -> bool {
+    let key = dir_key(&from.to_string_lossy());
+    let mut changed = false;
+    for playlist in watched {
+        if dir_key(&Path::new(output_dir).join(playlist.folder()).to_string_lossy()) == key {
+            playlist.folder_name = Some(new_name.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn refuse_while_downloading(state: &AppState) -> Result<(), String> {
+    // A running download would make the old folder again or lose its place
+    if state.is_downloading() { Err("Wait until the downloads are finished.".into()) } else { Ok(()) }
+}
+
+/// The thread of the watcher needs a moment to let the folder go.
+fn wait_for_watcher(is_watched: bool) {
+    if is_watched {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Rename a collection on the disk. Returns its new path.
+#[tauri::command]
+pub async fn rename_library_folder(state: State<'_, AppState>, folder_path: String, new_name: String) -> Result<String, String> {
+    refuse_while_downloading(&state)?;
+    // Held to the end, so nobody saves settings with the old folder in between
+    let mut config = state.config.write().await;
+    let output_dir = config.output_dir.clone();
+    let watch = state.stop_watching(Path::new(&folder_path));
+    let (from, library) = (folder_path.clone(), output_dir.clone());
+    let is_watched = watch.is_some();
+    let renamed = blocking(move || {
+        wait_for_watcher(is_watched);
+        let (target, moved) = rename_folder(&from, &new_name, &library, &app_config_dir())?;
+        {
+            let _lock = tag_journal::lock();
+            tag_journal::files_moved(&tag_journal::app_dir(), "", &moved);
+        }
+        audio_undo::files_moved(&moved);
+        Ok((target, moved))
+    })
+    .await;
+    if renamed.is_err() {
+        state.watch_again(watch);
+    }
+    let (target, moved) = renamed?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if follow_folder(&mut config.watched_playlists, &output_dir, Path::new(folder_path.trim()), &name) {
+        let to_save = config.clone();
+        let _ = blocking(move || save_config(&to_save)).await; // the next change of the settings saves it too
+    }
+    drop(config);
+    let text = |path: &PathBuf| path.to_string_lossy().into_owned();
+    let changed: Vec<String> = moved.iter().flat_map(|(from, to)| [text(from), text(to)]).collect();
+    state.forget_library_entries(&changed).await;
+    Ok(text(&target))
+}
+
+/// `recycle` is replaced in tests. Returns the songs that were in the folder.
+fn delete_folder(folder: &str, output_dir: &str, recycle: impl Fn(&Path) -> Result<(), String>) -> Result<Vec<PathBuf>, String> {
+    let dir = LibraryDir::check(folder, output_dir)?;
+    let songs = dir.songs();
+    recycle(&dir.real)?;
+    Ok(songs)
+}
+
+/// Move a collection with everything in it to the Recycle Bin. It is never deleted for good: without a bin on the
+/// drive the answer is `NO_RECYCLE_BIN`. Playlists and lyrics keep its songs, so restoring the folder restores all.
+#[tauri::command]
+pub async fn delete_library_folder(state: State<'_, AppState>, folder_path: String) -> Result<(), String> {
+    refuse_while_downloading(&state)?;
+    let output_dir = state.config.read().await.output_dir.clone();
+    let watch = state.stop_watching(Path::new(&folder_path));
+    let is_watched = watch.is_some();
+    let deleted = blocking(move || {
+        wait_for_watcher(is_watched);
+        delete_folder(&folder_path, &output_dir, recycle::move_to_recycle_bin)
+    })
+    .await;
+    if deleted.is_err() {
+        state.watch_again(watch);
+    }
+    let songs: Vec<String> = deleted?.iter().map(|song| song.to_string_lossy().into_owned()).collect();
+    state.forget_library_entries(&songs).await;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -350,6 +534,20 @@ async fn existing_tags(path: &Path) -> Result<ExistingTags, String> {
     blocking(move || if path.is_file() { Ok(read_existing_tags(&path)) } else { Err(NOT_FOUND.into()) }).await
 }
 
+/// How far the end of an untouched file may lie before the length from its header. The player leaves out the
+/// padding of the codec, which the header counts, so for lossy files the two differ by up to two codec frames.
+fn end_tolerance(ext: &str) -> f64 {
+    if matches!(ext, "wav" | "flac") { 0.001 } else { 0.06 }
+}
+
+/// An edit that changes nothing would only encode the file once more, with a loss.
+fn check_trim_changes(start: f64, end: f64, duration: f64, fade_in: f64, fade_out: f64, ext: &str) -> Result<(), String> {
+    const EPS: f64 = 0.001;
+    // Without a known length nobody can say that the end was not moved
+    let is_whole = duration > 0.0 && start <= EPS && end >= duration - end_tolerance(ext);
+    if is_whole && fade_in <= EPS && fade_out <= EPS { Err("No trim or fade changes to save".into()) } else { Ok(()) }
+}
+
 #[tauri::command]
 pub async fn trim_local_file(
     state: State<'_, AppState>,
@@ -365,6 +563,8 @@ pub async fn trim_local_file(
     if effective_trim(Some(start_sec), Some(end_sec)).1.is_none() {
         return Err("Trim range is too short.".into());
     }
+    let (fade_in, fade_out) = (fade_in_sec.unwrap_or(0.0), fade_out_sec.unwrap_or(0.0));
+    check_trim_changes(start_sec, end_sec, existing.duration_sec, fade_in, fade_out, &path_ext_lower(&src))?;
     let cut = Cut {
         start: Some(start_sec),
         end: Some(end_sec),
@@ -498,6 +698,121 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "only music is left");
     }
 
+    /// A library with two collections and its text path.
+    fn library() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Garage/UK", "Hardbass"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        for name in ["root.mp3", "Garage/a.mp3", "Garage/UK/b.mp3", "Hardbass/c.mp3"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let text = dir.path().to_string_lossy().into_owned();
+        (dir, text)
+    }
+
+    #[test]
+    fn everything_follows_a_renamed_collection() {
+        use crate::lyrics_store::LyricsStore;
+        let ((dir, root), data) = (library(), tempfile::tempdir().unwrap());
+        let text = |name: &str| dir.path().join(Path::new(name).components().collect::<PathBuf>()).to_string_lossy().into_owned();
+        let (lyrics, playlists) = (LyricsStore::in_data_dir(data.path()), PlaylistStore::in_data_dir(data.path()));
+        let id = playlists.create("Mix").unwrap().id;
+        playlists.add(&id, vec![text("Garage/UK/b.mp3"), text("Hardbass/c.mp3"), text("Garage/a.mp3")]).unwrap();
+        lyrics.save(&dir.path().join("Garage/a.mp3"), "words").unwrap();
+
+        let rename = |from: &str, to: &str| rename_folder(&text(from), to, &root, data.path());
+        assert!(rename("Garage", "hardbass").unwrap_err().contains("already exists"));
+        let (target, moved) = rename_folder(&format!("{}/", text("Garage")), " Żar ", &root, data.path()).unwrap();
+        assert_eq!((target.to_string_lossy().into_owned(), moved.len()), (text("Żar"), 2));
+        rename("Żar", "żar").unwrap(); // only another letter case
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert!(names.contains(&"żar".to_string()) && !names.contains(&"Garage".to_string()), "{names:?}");
+        assert_eq!(playlists.list().unwrap()[0].tracks, [text("żar/UK/b.mp3"), text("Hardbass/c.mp3"), text("żar/a.mp3")]);
+        assert_eq!(lyrics.read(&dir.path().join("żar/a.mp3")).as_deref(), Some("words"));
+        assert_eq!(std::fs::read(dir.path().join("żar/UK/b.mp3")).unwrap(), b"Garage/UK/b.mp3");
+
+        for bad in ["", "  ", "..", ".", ".hidden", "a/b", r"a\b", r"..\x", "C:", "a?", "a.", "CON", "a\nb"] {
+            assert!(rename("Hardbass", bad).is_err(), "{bad}");
+        }
+        assert!(dir.path().join("Hardbass/c.mp3").exists());
+    }
+
+    #[test]
+    fn a_watched_playlist_follows_its_renamed_folder() {
+        let watched = |title: &str, folder: Option<&str>| WatchedPlaylist {
+            url: title.into(), title: title.into(), format: AudioFormat::Mp3, quality: AudioQuality::Best, last_synced_ms: 0,
+            folder_name: folder.map(str::to_string),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut list = [watched("Garage: 1", None), watched("🔥 Mix", Some("garage_ 1")), watched("Garage: 1", Some("Other"))];
+        let output_dir = root.path().to_string_lossy();
+        assert!(!follow_folder(&mut list, &output_dir, &root.path().join("Sub/Garage_ 1"), "New"));
+        assert!(follow_folder(&mut list, &output_dir, &root.path().join("Garage_ 1"), "New"));
+        let folders: Vec<_> = list.iter().map(|w| w.folder()).collect();
+        assert_eq!(folders, ["New", "New", "Other"]);
+    }
+
+    #[test]
+    fn only_collections_inside_of_the_library_are_changed() {
+        let ((dir, root), (other, _), data) = (library(), library(), tempfile::tempdir().unwrap());
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let outside = text(other.path().join("Garage"));
+        let mut refused = vec![
+            root.clone(), format!("{root}/"), format!("{root}/."), outside, text(dir.path().join("Garage").join("..")),
+            text(dir.path().join("..").join(other.path().file_name().unwrap()).join("Garage")), text(dir.path().parent().unwrap().into()),
+            text(dir.path().join("root.mp3")), text(dir.path().join("gone")), String::new(), "Garage".into(), ".".into(),
+            r"\\server\share\Garage".into(), r"\\?\UNC\server\share\Garage".into(), r"\Garage".into(), "C:\\".into(),
+        ];
+        // A link that leads out of the library, which needs no special rights
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("link");
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(other.path()).output().unwrap();
+            assert!(made.status.success());
+            refused.extend([text(link.clone()), text(link.join("Garage"))]);
+        }
+        for path in &refused {
+            assert!(rename_folder(path, "New", &root, data.path()).is_err(), "{path}");
+            let deleted = delete_folder(path, &root, |_| panic!("must not get this far"));
+            assert!(deleted.is_err(), "{path}");
+        }
+        assert!(other.path().join("Garage/a.mp3").exists() && dir.path().join("Garage/a.mp3").exists());
+    }
+
+    #[test]
+    fn a_deleted_collection_goes_to_the_bin_as_a_whole() {
+        let (dir, root) = library();
+        let garage = dir.path().join("Garage");
+        let songs = delete_folder(&garage.to_string_lossy(), &root, |real| {
+            assert_eq!(real, garage.canonicalize().unwrap());
+            Ok(())
+        });
+        let mut songs = songs.unwrap();
+        songs.sort();
+        assert_eq!(songs, [garage.join("UK").join("b.mp3"), garage.join("a.mp3")]);
+        // No bin on this drive: nothing is deleted
+        assert_eq!(delete_folder(&garage.to_string_lossy(), &root, |_| Err(recycle::NO_RECYCLE_BIN.into())).unwrap_err(), "NO_RECYCLE_BIN");
+        assert!(garage.join("a.mp3").exists());
+    }
+
+    /// Puts one tiny folder into the real Recycle Bin and takes it back, so it only runs on request.
+    #[test]
+    #[ignore]
+    fn a_collection_really_goes_to_the_bin() {
+        let (dir, root) = library();
+        let garage = dir.path().join("Garage");
+        let in_bin = std::cell::RefCell::new(None);
+        delete_folder(&garage.to_string_lossy(), &root, |real| {
+            *in_bin.borrow_mut() = recycle::recycle(real)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!garage.exists() && dir.path().join("Hardbass/c.mp3").exists());
+        recycle::restore(&in_bin.take().expect("path in the bin"), &garage).unwrap();
+        assert!(garage.join("UK/b.mp3").exists());
+    }
+
     #[test]
     fn a_note_is_saved_next_to_the_source_link() {
         let dir = tempfile::tempdir().unwrap();
@@ -515,6 +830,49 @@ mod tests {
             save_note(&path, "").unwrap();
             assert_eq!(read_comment(&path), source, "{name}");
         }
+    }
+
+    #[test]
+    fn a_trim_that_changes_nothing_is_refused() {
+        let check = |start, end, fade_in, fade_out, ext| check_trim_changes(start, end, 200.0, fade_in, fade_out, ext);
+        for (start, end) in [(0.0, 200.0), (0.001, 199.9995), (0.0, 250.0), (0.0, 199.95)] {
+            assert_eq!(check(start, end, 0.0, 0.0, "mp3").unwrap_err(), "No trim or fade changes to save", "{start}-{end}");
+        }
+        for (start, end, fade_in, fade_out) in [(0.01, 200.0, 0.0, 0.0), (0.0, 199.9, 0.0, 0.0), (0.0, 200.0, 0.5, 0.0), (0.0, 200.0, 0.0, 0.5)] {
+            assert!(check(start, end, fade_in, fade_out, "mp3").is_ok(), "{start}-{end} {fade_in} {fade_out}");
+        }
+        // The length of these is exact
+        assert!(check(0.0, 199.95, 0.0, 0.0, "wav").is_ok() && check(0.0, 200.0, 0.0, 0.0, "wav").is_err());
+        assert!(check_trim_changes(0.0, 10.0, 0.0, 0.0, 0.0, "mp3").is_ok(), "the length is not known");
+    }
+
+    #[test]
+    fn tags_of_a_wav_are_saved_like_those_of_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.jpg");
+        std::fs::write(&cover, crate::downloader::metadata::tests::small_jpeg(3)).unwrap();
+        for (name, codec) in [("a.wav", "pcm_s24le"), ("a.mp3", "libmp3lame")] {
+            let path = dir.path().join(name);
+            if !make_sine(&path, &["-c:a", codec]) {
+                return; // no FFmpeg here
+            }
+            edit_tags(&path, &TagEdit { bpm: Some(128.0), ..Default::default() }).unwrap();
+            let form = FormTags {
+                title: " Żółw ".into(), artist: "Artist".into(), album: Some("LP".into()), year: Some(2020), genre: Some("House".into()),
+                comment: Some("peak time".into()), custom_cover_path: Some(cover.to_string_lossy().into_owned()),
+            };
+            write_form(&path, form).unwrap();
+            let saved = read_existing_tags(&path);
+            assert_eq!((saved.track.title.as_str(), saved.track.artist.as_str()), ("Żółw", "Artist"), "{name}");
+            assert_eq!((saved.track.album.as_deref(), saved.track.genre.as_deref()), (Some("LP"), Some("House")), "{name}");
+            assert_eq!((saved.track.year, saved.track.bpm), (Some(2020), Some(128.0)), "{name}");
+            assert_eq!(saved.artwork, std::fs::read(&cover).ok(), "{name}");
+            assert_eq!(read_comment(&path), "peak time", "{name}");
+            assert!((0.9..1.2).contains(&saved.duration_sec), "{name}");
+        }
+        let other = dir.path().join("a.txt");
+        std::fs::write(&other, b"x").unwrap();
+        assert!(write_form(&other, FormTags::default()).unwrap_err().contains(".txt"));
     }
 
     #[tokio::test]

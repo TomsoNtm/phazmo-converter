@@ -6,6 +6,10 @@ export interface MenuItem {
   label: string;
   run: () => void;
   danger?: boolean;
+  /** Takes something away that can be put back, for example from a playlist: amber, where `danger` is red. */
+  warn?: boolean;
+  /** A second, quiet line that says what happens, for example to the file. */
+  hint?: string;
   disabled?: boolean;
   /** Shows a check mark. */
   isOn?: boolean;
@@ -101,7 +105,7 @@ export function requestMenu(): number {
 function createItem(item: MenuItem): HTMLButtonElement {
   const b = document.createElement("button");
   b.type = "button";
-  b.className = `dm-select-opt${item.danger ? " danger" : ""}${item.isOn ? " is-selected" : ""}`;
+  b.className = `dm-select-opt${item.danger ? " danger" : ""}${item.warn ? " warn" : ""}${item.isOn ? " is-selected" : ""}`;
   b.setAttribute("role", "menuitem");
   b.disabled = item.disabled === true;
   const label = document.createElement("span");
@@ -109,7 +113,15 @@ function createItem(item: MenuItem): HTMLButtonElement {
   const check = document.createElement("span");
   check.className = "dm-select-check";
   check.textContent = "✓";
-  b.append(label, check);
+  if (item.hint) {
+    const text = document.createElement("span");
+    text.className = "ctx-text";
+    const hint = document.createElement("span");
+    hint.className = "ctx-hint";
+    hint.textContent = item.hint;
+    text.append(label, hint);
+    b.append(text, check);
+  } else b.append(label, check);
   // The item may open another menu, so this one is closed before
   b.addEventListener("click", (e) => { e.stopPropagation(); closeMenu(); item.run(); });
   return b;
@@ -175,10 +187,18 @@ function createGroup(label: string, content: HTMLElement): HTMLElement {
   return row;
 }
 
+/** Marks the chosen one of a row of colors or icons, which stays open to try another. */
+function check(buttons: HTMLElement[], chosen: HTMLElement | null) {
+  for (const b of buttons) {
+    b.setAttribute("aria-checked", String(b === chosen));
+    b.classList.toggle("is-active", b === chosen);
+  }
+}
+
 function createIcons({ label, icons, current, pick }: MenuIcons): HTMLElement {
   const box = document.createElement("div");
   box.className = "ctx-icons";
-  box.append(...icons.map(({ name, svg }) => {
+  const buttons = icons.map(({ name, svg }) => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "ctx-icon";
@@ -186,16 +206,18 @@ function createIcons({ label, icons, current, pick }: MenuIcons): HTMLElement {
     b.setAttribute("role", "menuitemradio");
     b.setAttribute("aria-label", name);
     b.setAttribute("aria-checked", String(name === current));
-    b.addEventListener("click", (e) => { e.stopPropagation(); closeMenu(); pick(name); });
+    b.classList.toggle("is-active", name === current);
+    b.addEventListener("click", (e) => { e.stopPropagation(); check(buttons, b); pick(name); });
     return b;
-  }));
+  });
+  box.append(...buttons);
   return createGroup(label, box);
 }
 
 function createColors({ label, colors, current, preview, pick }: MenuColors): HTMLElement {
   const dots = document.createElement("div");
   dots.className = "ctx-dots";
-  dots.append(...colors.map((color) => {
+  const buttons = colors.map((color) => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "ctx-dot";
@@ -203,14 +225,24 @@ function createColors({ label, colors, current, preview, pick }: MenuColors): HT
     b.setAttribute("role", "menuitemradio");
     b.setAttribute("aria-label", color.name);
     b.setAttribute("aria-checked", String(color.value === current));
-    b.addEventListener("click", (e) => { e.stopPropagation(); closeMenu(); pick(color.value); });
+    b.classList.toggle("is-active", color.value === current);
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      // A color still waiting in the color window must not be saved over this one later
+      commitColor = () => {};
+      isPickingColor = false;
+      well.show(color.value, false);
+      check(buttons, b);
+      pick(color.value);
+    });
     return b;
-  }));
+  });
+  dots.append(...buttons);
   const isCustom = !colors.some(({ value }) => value === current);
   const well = colorWell("Custom color", current, {
     onOpen: () => { isPickingColor = true; },
     onPreview: (color) => {
-      dots.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", "false"));
+      check(buttons, null);
       well.show(color, true);
       preview(color);
     },

@@ -3,7 +3,10 @@ use lofty::config::{ParseOptions, WriteOptions};
 use crate::audio_undo::path_key;
 use crate::downloader::musical_key::MusicalKey;
 use crate::downloader::workfiles::work_path;
+use crate::library::is_library_file;
+use crate::local_media::check_local_path;
 use crate::temp_files::TempFile;
+use crate::AppState;
 use lofty::aac::AacFile;
 use lofty::file::{FileType, TaggedFile};
 use lofty::id3::v2::{AttachedPictureFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame, TimestampFrame};
@@ -26,6 +29,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
+use tauri::State;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -115,6 +119,123 @@ pub async fn fetch_artwork_bytes(http: &Client, track: &TrackInfo) -> Option<Vec
         }
     }
     None
+}
+
+/// A picture for the window, exactly as it is in the file.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverData {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+const MAX_COVER_BASE64: usize = MAX_COVER_BYTES.div_ceil(3) * 4;
+
+/// The front cover in full size. `None` when the song has none.
+fn read_cover(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    check_local_path(path)?;
+    if !path.is_file() || !is_library_file(path) {
+        return Err("Audio file not found.".into());
+    }
+    let (file, _) = open_tagged(path, ParseOptions::new().read_properties(false)).map_err(|e| e.to_string())?;
+    let pictures = file.primary_tag().or_else(|| file.first_tag()).map_or(&[][..], |tag| tag.pictures());
+    let cover = pictures.iter().find(|p| p.pic_type() == PictureType::CoverFront).or_else(|| pictures.first());
+    Ok(cover.map(|p| p.data().to_vec()).filter(|data| !data.is_empty()))
+}
+
+fn encode_image(bytes: &[u8], is_png: bool) -> Result<Vec<u8>, String> {
+    let picture = image::load_from_memory(bytes).map_err(|_| "This picture cannot be read.")?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    if is_png {
+        picture.write_to(&mut out, image::ImageFormat::Png)
+    } else {
+        picture.to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95))
+    }
+    .map_err(|e| format!("Could not convert the picture: {e}"))?;
+    Ok(out.into_inner())
+}
+
+fn export_cover(track: &Path, dest: &Path) -> Result<(), String> {
+    check_local_path(dest)?;
+    let wanted = match crate::path_ext_lower(dest).as_str() {
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "png" => image::ImageFormat::Png,
+        _ => return Err("A cover can be saved as a JPG or PNG file.".into()),
+    };
+    if !dest.parent().is_some_and(Path::is_dir) {
+        return Err("The folder for the cover does not exist.".into());
+    }
+    let cover = read_cover(track)?.ok_or("This song has no cover.")?;
+    // The original bytes when they are in the wanted format already
+    let is_wanted = image::guess_format(&cover).is_ok_and(|format| format == wanted);
+    let data = if is_wanted { cover } else { encode_image(&cover, wanted == image::ImageFormat::Png)? };
+    crate::storage::json_file::write_atomic(dest, data).map_err(|e| format!("Could not save the cover: {e}"))
+}
+
+/// A pasted picture as bytes that every player can show.
+fn decode_cover(mime: &str, data_base64: &str) -> Result<Vec<u8>, String> {
+    use base64::prelude::*;
+    const TOO_LARGE: &str = "Cover image must be under 8 MB.";
+    const UNREADABLE: &str = "This picture cannot be read. Use a JPG, PNG or WEBP image.";
+    if !mime.trim().to_ascii_lowercase().starts_with("image/") {
+        return Err(UNREADABLE.into());
+    }
+    let data = data_base64.trim();
+    if data.len() > MAX_COVER_BASE64 {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = BASE64_STANDARD.decode(data).map_err(|_| UNREADABLE)?;
+    // What the bytes are counts, not what `mime` says
+    let cover = match image::guess_format(&bytes) {
+        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png) => {
+            image::load_from_memory(&bytes).map_err(|_| UNREADABLE)?;
+            bytes
+        }
+        Ok(image::ImageFormat::WebP) => encode_image(&bytes, false)?, // few players know WEBP covers
+        _ => return Err(UNREADABLE.into()),
+    };
+    if cover.len() > MAX_COVER_BYTES { Err(TOO_LARGE.into()) } else { Ok(cover) }
+}
+
+fn set_cover(path: &Path, mime: &str, data_base64: &str) -> Result<(), String> {
+    check_local_path(path)?;
+    if !path.is_file() {
+        return Err("Audio file not found.".into());
+    }
+    let ext = crate::path_ext_lower(path);
+    if format_for_ext(&ext).is_none() {
+        return Err(format!("Covers are not supported for .{ext} files."));
+    }
+    let cover = decode_cover(mime, data_base64)?;
+    edit_tags(path, &TagEdit { cover: Some(cover), ..Default::default() }).map_err(|e| e.to_string())
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_track_cover_base64(path: String) -> Result<Option<CoverData>, String> {
+    blocking(move || {
+        let cover = read_cover(Path::new(&path))?;
+        Ok(cover.map(|data| CoverData { mime: detect_mime_type(&data).to_string(), data_base64: crate::encode_base64(&data) }))
+    })
+    .await
+}
+
+/// The ending of `dest_path` decides between JPG and PNG.
+#[tauri::command]
+pub async fn export_track_cover(track_path: String, dest_path: String) -> Result<(), String> {
+    blocking(move || export_cover(Path::new(&track_path), Path::new(&dest_path))).await
+}
+
+/// Put a pasted picture into the file. All other tags stay.
+#[tauri::command]
+pub async fn set_track_cover_base64(state: State<'_, AppState>, path: String, mime: String, data_base64: String) -> Result<(), String> {
+    let file = path.clone();
+    blocking(move || set_cover(Path::new(&file), &mime, &data_base64)).await?;
+    state.forget_library_entries(&[path]).await;
+    Ok(())
 }
 
 /// A cover from the web, cut to a square.
@@ -1094,6 +1215,65 @@ pub mod tests {
             .arg(dest)
             .status()
             .is_ok_and(|st| st.success())
+    }
+
+    #[test]
+    fn a_cover_is_exported_as_it_is_and_a_pasted_one_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let png = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(9, 9, image::Rgba([1, 2, 3, 128])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        for (name, codec) in [("a.mp3", "libmp3lame"), ("a.m4a", "aac"), ("a.flac", "flac"), ("a.opus", "libopus"), ("a.wav", "pcm_s16le")] {
+            let song = file(name);
+            if !make_sine(&song, &["-c:a", codec]) {
+                return; // no FFmpeg here
+            }
+            assert_eq!(read_cover(&song).unwrap(), None);
+            assert!(export_cover(&song, &file("none.jpg")).is_err() && !file("none.jpg").exists());
+            edit_tags(&song, &TagEdit { title: Some("Żółw".into()), cover: Some(small_jpeg(9)), ..Default::default() }).unwrap();
+            export_cover(&song, &file("out.jpg")).unwrap();
+            assert_eq!(std::fs::read(file("out.jpg")).unwrap(), small_jpeg(9), "{name}");
+
+            set_cover(&song, "image/png", &crate::encode_base64(&png)).unwrap();
+            assert_eq!(read_cover(&song).unwrap().as_ref(), Some(&png), "{name}");
+            assert_eq!(read_existing_tags(&song).track.title, "Żółw");
+            for (ext, format) in [("png", image::ImageFormat::Png), ("jpeg", image::ImageFormat::Jpeg)] {
+                let out = file(&format!("out.{ext}"));
+                export_cover(&song, &out).unwrap();
+                assert_eq!(image::guess_format(&std::fs::read(out).unwrap()).unwrap(), format);
+            }
+        }
+        // ID3v2.3 with a Latin-1 picture frame, which Spotify needs
+        let mp3 = std::fs::read(file("a.mp3")).unwrap();
+        assert_eq!(&mp3[..4], b"ID3\x03");
+        let apic = mp3.windows(4).position(|w| w == b"APIC").unwrap();
+        assert_eq!(&mp3[apic + 10..apic + 21], b"\0image/png\0");
+    }
+
+    #[test]
+    fn covers_of_wrong_places_and_wrong_data_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (song, text) = (dir.path().join("a.mp3"), dir.path().join("a.txt"));
+        std::fs::write(&song, b"x").unwrap();
+        std::fs::write(&text, b"x").unwrap();
+        let sneaky = dir.path().join("x").join("..").join("a.mp3");
+        for path in [Path::new(r"\\server\share\a.mp3"), &sneaky, &text, dir.path()] {
+            assert!(read_cover(path).is_err(), "{}", path.display());
+            assert!(set_cover(path, "image/jpeg", &crate::encode_base64(&small_jpeg(1))).is_err(), "{}", path.display());
+        }
+        for dest in [Path::new(r"\\server\share\a.jpg"), &dir.path().join("..").join("a.jpg"), &dir.path().join("a.exe"), &song] {
+            assert!(export_cover(&song, dest).is_err());
+        }
+        let jpeg = crate::encode_base64(&small_jpeg(1));
+        assert_eq!(decode_cover("image/png", &jpeg).unwrap(), small_jpeg(1));
+        for (mime, data) in [("text/html", jpeg.as_str()), ("image/png", "%%%"), ("image/png", "aGVsbG8="), ("image/jpeg", "")] {
+            assert!(decode_cover(mime, data).is_err(), "{mime} {data}");
+        }
+        assert!(decode_cover("image/png", &"A".repeat(MAX_COVER_BASE64 + 4)).unwrap_err().contains("8 MB"));
+        assert_eq!(std::fs::read(&song).unwrap(), b"x");
     }
 
     /// A real picture, because FLAC and OPUS store its size.

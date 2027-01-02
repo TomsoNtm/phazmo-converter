@@ -4,10 +4,13 @@ use crate::downloader::analysis::analyze_track_musical;
 use crate::downloader::ffmpeg::detect_ffmpeg;
 use crate::downloader::musical_key::MusicalKey;
 use crate::models::LibraryTrack;
+use crate::universal::cancelled;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Emitter};
 
 /// A cue point for Rekordbox. `num` 0-7 is hot cue A-H; any other number gives only a memory cue.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +40,12 @@ struct RekordboxExtras {
 
 /// Grids for all tracks. A first beat the caller does not know is measured from the file; a track
 /// where that fails gets no grid, because one that starts at a wrong place is worse than none.
-async fn beat_grids(tracks: &[LibraryTrack], first_beats: &HashMap<String, f64>) -> HashMap<String, BeatGrid> {
+/// `progress` gets the number of finished tracks, first 0.
+async fn beat_grids(
+    tracks: &[LibraryTrack],
+    first_beats: &HashMap<String, f64>,
+    progress: impl Fn(usize),
+) -> HashMap<String, BeatGrid> {
     let ffmpeg = &detect_ffmpeg().await.path;
     let grid_of = |track: LibraryTrack| async move {
         let tagged = track.bpm.filter(|b| b.is_finite() && *b > 0.0);
@@ -50,14 +58,44 @@ async fn beat_grids(tracks: &[LibraryTrack], first_beats: &HashMap<String, f64>)
         let bpm = tagged.or(Some(found.bpm).filter(|b| *b > 0.0))?;
         Some((track.path, BeatGrid { first_beat_sec, bpm }))
     };
-    futures_util::stream::iter(tracks.to_vec()).map(grid_of).buffer_unordered(4).filter_map(|g| async { g }).collect().await
+    let mut work = futures_util::stream::iter(tracks.to_vec()).map(grid_of).buffer_unordered(4);
+    let mut grids = HashMap::new();
+    let mut done = 0;
+    progress(done);
+    while let Some(grid) = work.next().await {
+        grids.extend(grid);
+        done += 1;
+        progress(done);
+    }
+    grids
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RekordboxExportProgress {
+    /// Finished files, also those without a grid
+    pub done: usize,
+    pub total: usize,
+}
+
+const CANCELLED: &str = "Cancelled";
+static CANCEL: AtomicBool = AtomicBool::new(false);
+/// One at a time, because the flag and the progress belong to a single export.
+static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Stop the export that measures beat grids. It ends with the error `Cancelled` and writes no file.
+#[tauri::command]
+pub fn cancel_rekordbox_export() {
+    CANCEL.store(true, Ordering::Relaxed);
 }
 
 /// Write a playlist. `format`: `rekordbox` (XML), or `m3u8`, `serato` and `traktor` (all .m3u8).
 /// The playlist is called like the file unless `playlist_name` says otherwise.
 /// `include_beatgrid`, `cues` and `first_beats` (seconds) are for Rekordbox only; both maps go by track path.
+/// With `include_beatgrid` it sends `rekordbox-export-progress` after every file.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn export_library_playlist(
+    app: AppHandle,
     dest_path: String,
     format: String,
     tracks: Vec<LibraryTrack>,
@@ -65,6 +103,29 @@ pub async fn export_library_playlist(
     include_beatgrid: Option<bool>,
     cues: Option<HashMap<String, Vec<RekordboxCue>>>,
     first_beats: Option<HashMap<String, f64>>,
+) -> Result<usize, String> {
+    let _only = if include_beatgrid == Some(true) {
+        let only = RUNNING.try_lock().map_err(|_| "Another export is still running.".to_string())?;
+        CANCEL.store(false, Ordering::Relaxed);
+        Some(only)
+    } else {
+        None
+    };
+    let progress = move |event| drop(app.emit("rekordbox-export-progress", event));
+    export(dest_path, format, tracks, playlist_name, include_beatgrid, cues, first_beats, &CANCEL, progress).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export(
+    dest_path: String,
+    format: String,
+    tracks: Vec<LibraryTrack>,
+    playlist_name: Option<String>,
+    include_beatgrid: Option<bool>,
+    cues: Option<HashMap<String, Vec<RekordboxCue>>>,
+    first_beats: Option<HashMap<String, f64>>,
+    cancel: &AtomicBool,
+    progress: impl Fn(RekordboxExportProgress),
 ) -> Result<usize, String> {
     if tracks.is_empty() {
         return Err("No tracks to export.".into());
@@ -77,7 +138,15 @@ pub async fn export_library_playlist(
         .unwrap_or_else(|| "Phazmo".into());
     let content = if format.trim().eq_ignore_ascii_case("rekordbox") || is_xml {
         let grids = match include_beatgrid {
-            Some(true) => beat_grids(&tracks, &first_beats.unwrap_or_default()).await,
+            Some(true) => {
+                let (first_beats, total) = (first_beats.unwrap_or_default(), tracks.len());
+                tokio::select! {
+                    biased;
+                    // Dropping the analysis also stops its FFmpeg
+                    _ = cancelled(cancel) => return Err(CANCELLED.into()),
+                    grids = beat_grids(&tracks, &first_beats, |done| progress(RekordboxExportProgress { done, total })) => grids,
+                }
+            }
             _ => HashMap::new(),
         };
         rekordbox_xml(&tracks, name.trim(), &RekordboxExtras { grids, cues: cues.unwrap_or_default() })
@@ -224,11 +293,14 @@ pub mod tests {
             ]
         }));
         let beats = HashMap::from([(tracks[0].path.clone(), 0.1234)]);
-        export_library_playlist(
+        let events = std::sync::Mutex::new(Vec::new());
+        export(
             out.to_string_lossy().into(), "rekordbox".into(), tracks.clone(), None, Some(true), Some(cues.unwrap()), Some(beats),
+            &AtomicBool::new(false), |e| events.lock().unwrap().push((e.done, e.total)),
         )
         .await
         .unwrap();
+        assert_eq!(events.into_inner().unwrap(), [(0, 2), (1, 2), (2, 2)]);
         let xml = std::fs::read_to_string(&out).unwrap();
         let name = "Drop &lt;&quot;A&quot; &amp; 'B'&gt; ";
         let marks = format!(
@@ -252,6 +324,21 @@ pub mod tests {
         assert_eq!(xml.matches("</TRACK>").count(), 1);
     }
 
+    #[tokio::test]
+    async fn a_cancelled_export_leaves_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("set.xml");
+        std::fs::write(&out, "old").unwrap();
+        let tracks = vec![track(r"C:\Music\one.mp3", "One"); 9];
+        let cancel = AtomicBool::new(true);
+        let start = |beatgrid| {
+            export(out.to_string_lossy().into(), "rekordbox".into(), tracks.clone(), None, beatgrid, None, None, &cancel, |_| {})
+        };
+        assert_eq!(start(Some(true)).await.unwrap_err(), "Cancelled");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+        assert_eq!(start(None).await, Ok(9), "nothing to wait for without grids");
+    }
+
     #[test]
     fn rekordbox_without_extras_has_plain_tracks() {
         let tracks = [track(r"C:\Music\one.mp3", "One")];
@@ -264,7 +351,10 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tracks = vec![track(r"C:\Music\zulu ż.mp3", "Zulu"), track(r"C:\Music\alpha.mp3", "Alpha\nx")];
         let xml_path = dir.path().join("Friday & Set.xml");
-        let n = export_library_playlist(xml_path.to_string_lossy().into(), "rekordbox".into(), tracks.clone(), None, None, None, None).await;
+        let plain = |path: &Path, format: &str| {
+            export(path.to_string_lossy().into(), format.into(), tracks.clone(), None, None, None, None, &CANCEL, |_| panic!("no grids"))
+        };
+        let n = plain(&xml_path, "rekordbox").await;
         assert_eq!(n, Ok(2));
         let xml = std::fs::read_to_string(&xml_path).unwrap();
         assert!(xml.contains("<NODE Name=\"Friday &amp; Set\" Type=\"1\""));
@@ -278,7 +368,7 @@ pub mod tests {
 
         for format in ["m3u8", "serato", "traktor"] {
             let list = dir.path().join(format!("{format}.m3u8"));
-            export_library_playlist(list.to_string_lossy().into(), format.into(), tracks.clone(), None, None, None, None).await.unwrap();
+            plain(&list, format).await.unwrap();
             let text = std::fs::read_to_string(&list).unwrap();
             assert_eq!(
                 text,

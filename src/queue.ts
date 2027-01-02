@@ -10,6 +10,13 @@ import type {
   BgQueueItem, DownloadProgressEvent, LibraryTrack, PlaylistEntry, QueueBatch, QueueHold, SourceCandidate, SourceMatch, TrackInfo,
 } from "./types";
 
+declare module "./types" {
+  interface BgQueueItem {
+    /** What the engine does with a running item. */
+    stage?: "downloading" | "converting" | "tagging";
+  }
+}
+
 /** The download queue: its state, the drawer, the engine events and the copy on disk. */
 export const queue = {
   items: [] as BgQueueItem[],
@@ -54,6 +61,13 @@ export interface QueueHost {
   openSourcePicker(opts: {
     query: string; wantedSec?: number | null; currentUrl?: string; onPick: (cand: SourceCandidate) => Promise<void>;
   }): void;
+  /** Moves the saved file of an unchecked track to the Recycle Bin; true when it is gone.
+   * The button has asked already. Without this the cards have no Delete. */
+  onDeleteItem?(item: BgQueueItem): Promise<boolean>;
+  /** The file that the player plays now; null when it is paused or stopped. `syncQueuePlayingState` tells a change. */
+  getPlayingPath?(): string | null;
+  /** Opens the Library on a saved file. Without this the cards have no Library button. */
+  showInLibrary?(path: string): void;
 }
 let host: QueueHost;
 
@@ -66,6 +80,8 @@ const queuePillBar = $<HTMLSpanElement>("queue-pill-bar");
 const queuePillFill = $<HTMLSpanElement>("queue-pill-fill");
 const queueBadge = $<HTMLSpanElement>("queue-badge");
 const queueErrorBadge = $<HTMLSpanElement>("queue-error-badge");
+/** A badge of its own for tracks to check, if the page has one; else they share the error badge. */
+const queueCheckBadge = document.getElementById("queue-check-badge");
 const queueBackdrop = $<HTMLDivElement>("queue-backdrop");
 export const queueDrawer = $<HTMLElement>("queue-drawer");
 const queueSub = $<HTMLDivElement>("queue-sub");
@@ -78,6 +94,8 @@ let quitting = false;
 interface QueueBase { stamp: string; ids: Set<string>; batches: Set<string> }
 let queueBase: QueueBase | null = null;
 let lastQueueState = "";
+/** An item changed in what only the full list holds. */
+let isListStale = false;
 let queueSaveTimer: number | null = null;
 let queueSaveChain: Promise<void> = Promise.resolve();
 const queueResumeBanner = $<HTMLDivElement>("queue-resume-banner");
@@ -115,12 +133,12 @@ function createGroup(name: string, isFolded = false) {
   head.append(label, actions);
   el.appendChild(head);
   /** Works on the whole group. On the heading of a folded one it must not unfold it. */
-  const addAction = (text: string, run: () => void) => {
+  const addAction = (text: string, run: (e: MouseEvent) => void) => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "text-btn";
     b.textContent = text;
-    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); run(); });
+    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); run(e); });
     actions.append(b);
     return b;
   };
@@ -137,6 +155,42 @@ const btnClearAttention = queueGroups.attention.addAction("Clear", () => {
   pruneBatches();
   renderQueueDrawer();
 });
+/** Two or more downloads are stopped only after a second click, like a Delete on a card. */
+const CANCEL_ASK_MS = 5000;
+let cancelAllTimer: number | null = null;
+function armCancelAll(isAsked: boolean) {
+  if (cancelAllTimer !== null) clearTimeout(cancelAllTimer);
+  cancelAllTimer = isAsked ? window.setTimeout(() => armCancelAll(false), CANCEL_ASK_MS) : null;
+  btnCancelAll.classList.toggle("confirming", isAsked);
+  btnCancelAll.textContent = isAsked ? "Confirm Cancel All" : "Cancel all";
+}
+const isPending = (it: BgQueueItem) => it.status === "queued" || it.status === "running";
+const btnCancelAll = queueGroups.active.addAction("Cancel all", (e) => {
+  // The second click of a double click is no answer
+  if (e.detail > 1) return;
+  if (cancelAllTimer === null && queue.items.filter(isPending).length > 1) return armCancelAll(true);
+  cancelAll();
+});
+
+function cancelAll() {
+  armCancelAll(false);
+  queue.items.filter(isPending).forEach(cancelItem);
+  renderQueueDrawer();
+}
+
+/** Only this track stops; the rest of the batch keeps downloading. */
+function cancelItem(item: BgQueueItem) {
+  item.status = "canceled";
+  invoke("cancel_track", { jobId: item.id }).catch(() => {});
+}
+
+/** Takes one card away; its file, if any, stays. */
+export function dismissQueueItem(item: BgQueueItem) {
+  queue.items = queue.items.filter((it) => it !== item);
+  pruneBatches();
+  renderQueueDrawer();
+}
+
 queueGroups.done.addAction("Clear", () => {
   queue.items = queue.items.filter((it) => groupOf(it) !== "done");
   pruneBatches();
@@ -185,6 +239,8 @@ type QueueCardRefs = {
   actsEl: HTMLDivElement;
   fillEl: HTMLDivElement;
   checkEl?: HTMLDivElement;
+  /** Play of a saved file, which turns into Pause while that file plays. */
+  playEl?: HTMLButtonElement;
   lastStatus: string;
   lastOutputPath?: string;
   group?: QueueGroup;
@@ -223,16 +279,21 @@ async function updateYtdlpAndRetry() {
   }
 }
 
-function retryAll() {
+export function retryAll() {
   const again = queue.items.filter(canRetry);
   again.forEach(requeueItem);
   resumeQueue();
   host.showToast(`Retrying ${again.length} ${again.length === 1 ? "download" : "downloads"}`, { type: "ok" });
 }
 
+/** Retry and Resume mean "download now", so they also end a pause. */
 function resumeQueue() {
+  if (queue.paused) {
+    queue.paused = false;
+    invoke("set_queue_paused", { paused: false }).catch(() => {});
+  }
   renderQueueDrawer();
-  if (!isEngineBusy() && !queue.paused) pumpBackgroundQueue();
+  if (!isEngineBusy()) pumpBackgroundQueue();
 }
 
 /** Put a finished item back in the queue; a new id keeps late events of the old run away from it. */
@@ -242,60 +303,89 @@ function requeueItem(item: BgQueueItem) {
   item.status = "queued";
   item.progress = 0;
   item.speedMbps = 0;
+  item.stage = undefined;
   item.error = undefined;
   item.willRetry = undefined;
   item.startedAtMs = undefined;
   item.elapsedMs = undefined;
 }
 
+function createActionButton(label: string, run: () => void): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "lib-action-btn"; b.textContent = label;
+  b.addEventListener("click", run);
+  return b;
+}
+
+/** The × in the corner of a card. */
+function createCloseButton(label: string, run: () => void): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "queue-cancel-btn"; b.innerHTML = CLOSE_ICON;
+  b.setAttribute("aria-label", label);
+  b.addEventListener("click", run);
+  return b;
+}
+
+function createLibraryButton(item: BgQueueItem): HTMLButtonElement | null {
+  if (!host.showInLibrary || !item.outputPath) return null;
+  return createActionButton("Library", () => host.showInLibrary!(item.outputPath!));
+}
+
 function renderQueueCardActions(refs: QueueCardRefs, item: BgQueueItem) {
   refs.actsEl.innerHTML = "";
+  refs.playEl = undefined;
   if (item.status === "queued" || item.status === "running") {
-    const bCancel = document.createElement("button");
-    bCancel.type = "button"; bCancel.className = "queue-cancel-btn"; bCancel.innerHTML = CLOSE_ICON;
-    bCancel.setAttribute("aria-label", "Cancel download");
-    bCancel.addEventListener("click", () => {
-      // Only this track stops; the rest of the batch keeps downloading
-      item.status = "canceled";
-      invoke("cancel_track", { jobId: item.id }).catch(() => {});
+    refs.actsEl.appendChild(createCloseButton("Cancel download", () => {
+      cancelItem(item);
       renderQueueDrawer();
-    });
-    refs.actsEl.appendChild(bCancel);
-  } else if (item.status === "error" || item.status === "canceled") {
-    const bRetry = document.createElement("button");
-    bRetry.type = "button"; bRetry.className = "lib-action-btn"; bRetry.textContent = "Retry";
-    bRetry.addEventListener("click", () => {
-      requeueItem(item);
-      renderQueueDrawer();
-      pumpBackgroundQueue();
-    });
+    }));
+  } else if (canRetry(item)) {
     const canFind = item.status === "error" && host.canPickSource(item.track) && !["Network", "File problem"].includes(errorReason(item.error));
-    if (canFind) {
-      const bFind = document.createElement("button");
-      bFind.type = "button"; bFind.className = "lib-action-btn"; bFind.textContent = "Find Source";
-      bFind.addEventListener("click", () => findSourceForItem(item));
-      refs.actsEl.appendChild(bFind);
-    }
-    refs.actsEl.appendChild(bRetry);
+    if (canFind) refs.actsEl.appendChild(createActionButton("Find Source", () => findSourceForItem(item)));
+    refs.actsEl.appendChild(createActionButton("Retry", () => {
+      requeueItem(item);
+      resumeQueue();
+    }));
+    refs.actsEl.appendChild(createCloseButton("Remove from the list", () => dismissQueueItem(item)));
   } else if (item.status === "done" && item.outputPath) {
     if (!needsCheck(item)) {
-      const bPlay = document.createElement("button");
-      bPlay.type = "button"; bPlay.className = "lib-action-btn"; bPlay.textContent = "Play";
-      bPlay.addEventListener("click", () => playSaved(item));
-      refs.actsEl.appendChild(bPlay);
+      const bLibrary = createLibraryButton(item);
+      if (bLibrary) refs.actsEl.appendChild(bLibrary);
+      refs.playEl = createActionButton("Play", () => playSaved(item));
+      refs.actsEl.appendChild(refs.playEl);
     }
-    const bOpen = document.createElement("button");
-    bOpen.type = "button"; bOpen.className = "lib-action-btn"; bOpen.textContent = "Folder";
-    bOpen.addEventListener("click", () => {
+    refs.actsEl.appendChild(createActionButton("Folder", () => {
       invoke("reveal_in_explorer", { path: item.outputPath }).catch(() => {});
-    });
-    refs.actsEl.appendChild(bOpen);
+    }));
   }
   refs.checkEl?.remove();
-  refs.checkEl = needsCheck(item) ? createCheckRow(item) : undefined;
+  refs.checkEl = needsCheck(item) ? createCheckRow(item, refs) : undefined;
   if (refs.checkEl) refs.card.insertBefore(refs.checkEl, refs.card.lastElementChild);
+  // The file is being written: nothing on the card may touch it until that is done
+  if (replacing.has(item)) {
+    for (const b of Array.from(refs.card.querySelectorAll("button"))) b.disabled = true;
+  }
   refs.lastStatus = cardState(item);
   refs.lastOutputPath = item.outputPath;
+}
+
+/** Paths from the engine and from the Library may differ in slashes and letter case. */
+const pathKey = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+/** What `syncQueuePlayingState` told last; undefined before it is ever called. */
+let toldPlaying: string | null | undefined;
+const playingPath = () => (toldPlaying !== undefined ? toldPlaying : host.getPlayingPath?.() ?? null);
+
+function showPlaying(refs: QueueCardRefs, path: string | null) {
+  const isPlaying = Boolean(path && refs.playEl && refs.lastOutputPath && pathKey(refs.lastOutputPath) === pathKey(path));
+  refs.card.classList.toggle("is-playing", isPlaying);
+  if (refs.playEl) setText(refs.playEl, isPlaying ? "Pause" : "Play");
+}
+
+/** Call when the player starts, pauses, stops or goes to another file. */
+export function syncQueuePlayingState(path: string | null, paused: boolean) {
+  toldPlaying = paused ? null : path;
+  for (const refs of queueCardMap.values()) showPlaying(refs, toldPlaying);
 }
 
 async function playSaved(item: BgQueueItem) {
@@ -306,7 +396,31 @@ async function playSaved(item: BgQueueItem) {
   }
 }
 
-const cardState = (item: BgQueueItem) => `${item.status}${needsCheck(item) ? "?" : ""}`;
+/** Cards whose audio is being replaced right now. */
+const replacing = new Set<BgQueueItem>();
+const cardState = (item: BgQueueItem) => `${item.status}${needsCheck(item) ? "?" : ""}${replacing.has(item) ? "~" : ""}`;
+
+/** The match that a Replace from the drawer took over, for its Undo. */
+const replacedSources = new Map<string, { id: string; source: SourceMatch }>();
+
+/** The audio from before Replace is back, so the recording has to be checked again. */
+export function restoreNeedsCheck(itemId: string, prevSource: SourceMatch): boolean {
+  const item = queue.items.find((it) => it.id === itemId);
+  if (!item) return false;
+  item.source = { ...prevSource, confirmed: false };
+  renderQueueDrawer();
+  return true;
+}
+
+/** `restoreNeedsCheck` for the files that an Undo of an audio edit has brought back. */
+export function restoreNeedsCheckForFiles(paths: string[]) {
+  for (const key of paths.map(pathKey)) {
+    const before = replacedSources.get(key);
+    if (!before) continue;
+    replacedSources.delete(key);
+    restoreNeedsCheck(before.id, before.source);
+  }
+}
 
 /** Failed track: pick a recording by hand, then download it with the same settings. */
 function findSourceForItem(item: BgQueueItem) {
@@ -327,8 +441,45 @@ function findSourceForItem(item: BgQueueItem) {
   });
 }
 
-/** What was found instead of the wanted recording, with Play, Keep and Replace. */
-function createCheckRow(item: BgQueueItem): HTMLDivElement {
+/** Deletes the file of a card and takes the card away. It stays when the host says no or fails. */
+export async function deleteQueueItem(item: BgQueueItem) {
+  try {
+    if (!(await host.onDeleteItem?.(item))) return;
+  } catch (err) {
+    host.showToast(`The file was not deleted: ${friendlyError(err).text}`, { type: "error" });
+    return;
+  }
+  dismissQueueItem(item);
+}
+
+/** A forgotten question must not turn a later click into a deletion. */
+const DELETE_ASK_MS = 5000;
+
+/** Asks on itself: the first click arms it, the second one deletes. */
+function createDeleteButton(item: BgQueueItem): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "lib-action-btn danger"; b.textContent = "Delete";
+  let timer: number | null = null;
+  const ask = (isAsked: boolean) => {
+    if (timer !== null) clearTimeout(timer);
+    timer = isAsked ? window.setTimeout(() => ask(false), DELETE_ASK_MS) : null;
+    b.classList.toggle("confirming", isAsked);
+    b.textContent = isAsked ? "Confirm Delete" : "Delete";
+  };
+  b.addEventListener("click", async (e) => {
+    // The second click of a double click is no answer
+    if (e.detail > 1) return;
+    if (timer === null) return ask(true);
+    ask(false);
+    b.disabled = true;
+    await deleteQueueItem(item);
+    b.disabled = false;
+  });
+  return b;
+}
+
+/** What was found instead of the wanted recording, with Play, Keep, Replace and Delete. */
+function createCheckRow(item: BgQueueItem, refs: QueueCardRefs): HTMLDivElement {
   const source = item.source!;
   const row = document.createElement("div");
   row.className = "queue-check";
@@ -351,8 +502,9 @@ function createCheckRow(item: BgQueueItem): HTMLDivElement {
     b.type = "button"; b.className = "lib-action-btn"; b.textContent = label;
     b.addEventListener("click", run);
     acts.appendChild(b);
+    return b;
   };
-  add("Play", () => playSaved(item));
+  refs.playEl = add("Play", () => playSaved(item));
   add("Keep", async () => {
     source.confirmed = true;
     renderQueueDrawer();
@@ -360,23 +512,33 @@ function createCheckRow(item: BgQueueItem): HTMLDivElement {
   });
   const isEdited = item.trimStartSec !== null || item.trimEndSec !== null || item.fadeInSec !== null || item.fadeOutSec !== null;
   if (!isEdited) {
-    add("Replace", () => {
+    add(replacing.has(item) ? "Replacing…" : "Replace", () => {
       host.openSourcePicker({
         query: `${item.track.artist} ${item.track.title}`.trim(),
         wantedSec: source.wantedSec,
         currentUrl: source.url,
         onPick: async (cand) => {
+          if (replacing.has(item)) return;
+          replacing.add(item);
+          renderQueueDrawer();
           try {
-            await host.replaceFileAudio(item.outputPath!, cand, host.matchSpecOf(item.track), source.url, item.normalizeAudio);
+            const path = item.outputPath!;
+            await host.replaceFileAudio(path, cand, host.matchSpecOf(item.track), source.url, item.normalizeAudio);
             item.source = host.pickedMatch(cand, source.wantedSec);
+            replacedSources.set(pathKey(path), { id: item.id, source });
           } catch (err) {
             host.showToast(`Audio was not replaced: ${friendlyError(err).text}`, { type: "error" });
+          } finally {
+            replacing.delete(item);
           }
           renderQueueDrawer();
         },
       });
     });
   }
+  const bLibrary = createLibraryButton(item);
+  if (bLibrary) acts.appendChild(bLibrary);
+  if (host.onDeleteItem && item.outputPath) acts.appendChild(createDeleteButton(item));
   row.append(text, where, acts);
   return row;
 }
@@ -387,10 +549,90 @@ function queueHoldText(hold: QueueHold): string {
   return `Disk full · ${formatBytes(hold.freeBytes)} free on ${drive}, needs ${formatBytes(hold.neededBytes)}`;
 }
 
+/** Batches with something still to do; the pill and the time left count their items. */
+function openBatchIds(): Set<string | undefined> {
+  const open = new Set<string | undefined>();
+  for (const it of queue.items) if (isPending(it)) open.add(it.batchId);
+  return open;
+}
+
+/** A running item this far along tells how long one takes. */
+const ETA_MIN_PROGRESS = 10;
+const ETA_SMOOTH_MS = 5000;
+let eta: { ms: number; at: number } | null = null;
+
+/** How long the open downloads still take, from the time that finished and running ones took. Smoothed, or it jumps with every file. */
+function etaMs(): number | null {
+  const now = performance.now();
+  const open = openBatchIds();
+  let [doneMs, done, estimateMs, estimates, running, left] = [0, 0, 0, 0, 0, 0];
+  for (const it of queue.items) {
+    if (!open.has(it.batchId)) continue;
+    if (it.status === "done" && it.elapsedMs) {
+      doneMs += it.elapsedMs;
+      done++;
+    } else if (it.status === "queued") left++;
+    else if (it.status === "running") {
+      running++;
+      left += 1 - it.progress / 100;
+      if (it.startedAtMs !== undefined && it.progress >= ETA_MIN_PROGRESS) {
+        estimateMs += (now - it.startedAtMs) / (it.progress / 100);
+        estimates++;
+      }
+    }
+  }
+  const perItem = done > 0 ? doneMs / done : estimates > 0 ? estimateMs / estimates : 0;
+  if (running === 0 || left <= 0 || perItem <= 0) return (eta = null);
+  let ms = (perItem * left) / running;
+  if (eta) {
+    const passed = now - eta.at;
+    const expected = Math.max(0, eta.ms - passed);
+    ms = expected + (ms - expected) * (1 - Math.exp(-passed / ETA_SMOOTH_MS));
+  }
+  eta = { ms, at: now };
+  return ms;
+}
+
+const etaText = (ms: number) => (ms < 60_000 ? `About ${Math.max(1, Math.ceil(ms / 5000)) * 5}s left` : `About ${Math.round(ms / 60_000)} min left`);
+
 /** Only what the groups below cannot tell. */
 function queueNote(running: number, active: number): string {
   if (queue.paused) return running > 0 ? `Pausing · finishing ${running} started` : "Paused";
-  return queue.hold && active > 0 ? queueHoldText(queue.hold) : "";
+  if (queue.hold && active > 0) return queueHoldText(queue.hold);
+  const ms = etaMs();
+  return ms === null ? "" : etaText(ms);
+}
+
+/** The engine counts a download up to this percent. Then the file waits for a converter without a word. */
+const DOWNLOADED_PCT = 80;
+/** News of a running download come several times a second, so an older speed is over. */
+const SPEED_STALE_MS = 2000;
+const speedSeenAt = new Map<BgQueueItem, number>();
+let speedTimer: number | null = null;
+
+/** A speed counts only while its file is still coming in, or the sum grows with every file that waits. */
+function noteSpeed(item: BgQueueItem, { stage, progress, speedMbps }: DownloadProgressEvent) {
+  item.speedMbps = stage === "downloading" && progress < DOWNLOADED_PCT ? speedMbps : 0;
+  if (item.speedMbps > 0) {
+    speedSeenAt.set(item, performance.now());
+    speedTimer ??= window.setTimeout(dropStaleSpeeds, SPEED_STALE_MS);
+  } else speedSeenAt.delete(item);
+}
+
+/** The last event before a wait may be throttled away, so silence ends a speed too. */
+function dropStaleSpeeds() {
+  speedTimer = null;
+  const now = performance.now();
+  let isDropped = false;
+  for (const [item, seenAt] of speedSeenAt) {
+    if (now - seenAt < SPEED_STALE_MS) continue;
+    speedSeenAt.delete(item);
+    item.speedMbps = 0;
+    changedIds.add(item.id);
+    isDropped = true;
+  }
+  if (speedSeenAt.size > 0) speedTimer = window.setTimeout(dropStaleSpeeds, SPEED_STALE_MS / 4);
+  if (isDropped) renderQueueProgress(false, true);
 }
 
 /** "12/48 · 8.4 MB/s" on the button in the header, for the lists that are not finished yet. */
@@ -402,9 +644,7 @@ function renderQueuePill(activeCount: number) {
     setText(queueLabel, "Downloads");
     return;
   }
-  const isPending = (it: BgQueueItem) => it.status === "queued" || it.status === "running";
-  const openBatches = new Set<string | undefined>();
-  for (const it of queue.items) if (isPending(it)) openBatches.add(it.batchId);
+  const openBatches = openBatchIds();
   let [total, settled, speed, started] = [0, 0, 0, 0];
   for (const it of queue.items) {
     if (it.status === "canceled" || !openBatches.has(it.batchId)) continue;
@@ -422,12 +662,13 @@ function renderQueuePill(activeCount: number) {
 
 function countStatuses() {
   const counts: Record<BgQueueItem["status"], number> = { queued: 0, running: 0, done: 0, error: 0, canceled: 0 };
-  let outdated = 0;
+  let [outdated, toCheck] = [0, 0];
   for (const it of queue.items) {
     counts[it.status]++;
     if (needsYtdlpUpdate(it)) outdated++;
+    if (needsCheck(it)) toCheck++;
   }
-  return { ...counts, outdated };
+  return { ...counts, outdated, toCheck };
 }
 
 /** `isOpening`: what was saved behind a closed drawer goes to its place at once. */
@@ -440,12 +681,20 @@ export function renderQueueDrawer(isOpening = false) {
 export function renderQueueProgress(isOpening = false, isPartial = false) {
   const changed = isPartial ? new Set(changedIds) : null;
   changedIds.clear();
-  const { queued, running: runningCount, error: failedCount, outdated: outdatedCount } = countStatuses();
+  const { queued, running: runningCount, error: failedCount, outdated: outdatedCount, toCheck: needsCheckCount } = countStatuses();
   const activeCount = queued + runningCount;
   setText(queueBadge, String(queue.unresumed.length));
   renderQueuePill(activeCount);
-  setText(queueErrorBadge, String(failedCount));
-  queueErrorBadge.classList.toggle("hidden", failedCount === 0);
+  // Errors come first on a shared badge; the amber one says "only something to check"
+  const isCheckOnShared = !queueCheckBadge && failedCount === 0 && needsCheckCount > 0;
+  setText(queueErrorBadge, String(isCheckOnShared ? needsCheckCount : failedCount));
+  queueErrorBadge.classList.toggle("is-check", isCheckOnShared);
+  queueErrorBadge.classList.toggle("hidden", failedCount === 0 && !isCheckOnShared);
+  if (queueCheckBadge) {
+    setText(queueCheckBadge, String(needsCheckCount));
+    queueCheckBadge.classList.toggle("hidden", needsCheckCount === 0);
+  }
+  btnQueueDrawer.classList.toggle("has-check", needsCheckCount > 0);
   btnQueueDrawer.classList.toggle("has-active", activeCount > 0);
   setText(btnQueuePause, queue.paused ? "Resume" : "Pause");
 
@@ -509,7 +758,7 @@ export function renderQueueProgress(isOpening = false, isPartial = false) {
     }
 
     const sig = [
-      cardState(item), item.progress, item.speedMbps, item.error, item.willRetry, item.elapsedMs, item.outputPath,
+      cardState(item), item.stage, item.progress, item.speedMbps, item.error, item.willRetry, item.elapsedMs, item.outputPath,
       item.customFilename || item.track.title, item.track.artist, item.source?.url,
     ].join("|");
     if (refs.sig === sig) {
@@ -532,8 +781,13 @@ export function renderQueueProgress(isOpening = false, isPartial = false) {
     // The state comes first, so that a long artist cannot cut it off
     const state = document.createElement("span");
     state.className = "queue-item-state";
-    if (item.status === "running") {
-      state.textContent = `${Math.round(item.progress)}%${item.speedMbps > 0 ? ` · ${item.speedMbps.toFixed(1)} MB/s` : ""}`;
+    if (replacing.has(item)) {
+      state.textContent = "Replacing…";
+    } else if (item.status === "running") {
+      const percent = `${Math.round(item.progress)}%`;
+      // After the download there is no speed to show, so the card says what happens instead
+      const step = item.stage === "converting" ? "Converting" : item.stage === "tagging" ? "Tagging" : null;
+      state.textContent = step ? `${step} · ${percent}` : `${percent}${item.speedMbps > 0 ? ` · ${item.speedMbps.toFixed(1)} MB/s` : ""}`;
     } else if (item.status === "queued") {
       state.textContent = item.willRetry ? "Will retry at the end" : "Waiting";
     } else if (item.status === "done") {
@@ -553,6 +807,7 @@ export function renderQueueProgress(isOpening = false, isPartial = false) {
   });
 
   renderGroupHeads(groupCounts);
+  if (cancelAllTimer !== null && activeCount < 2) armCancelAll(false);
 
   // Remove DOM nodes for cleared items
   for (const [id, refs] of queueCardMap) {
@@ -561,6 +816,8 @@ export function renderQueueProgress(isOpening = false, isPartial = false) {
       queueCardMap.delete(id);
     }
   }
+  const playing = playingPath();
+  for (const refs of queueCardMap.values()) showPlaying(refs, playing);
 }
 
 /** Worth keeping after a restart. */
@@ -761,11 +1018,12 @@ const listenToProgress = () =>
         const oldStatus = cur.status;
         changedIds.add(cur.id);
         cur.progress = ev.payload.progress;
-        cur.speedMbps = ev.payload.speedMbps;
+        noteSpeed(cur, ev.payload);
         if (ev.payload.outputPath) cur.outputPath = ev.payload.outputPath;
         if (ev.payload.stage === "downloading" || ev.payload.stage === "converting" || ev.payload.stage === "tagging") {
           if (!cur.startedAtMs) cur.startedAtMs = performance.now();
           cur.status = "running";
+          cur.stage = ev.payload.stage;
         } else if (ev.payload.stage === "done") {
           if (cur.startedAtMs && !cur.elapsedMs) cur.elapsedMs = performance.now() - cur.startedAtMs;
           cur.status = "done";
@@ -899,9 +1157,10 @@ function saveQueue() {
 
   let base: string | null = null;
   const old = queueBase;
-  if (!old || items.some((it) => !old.ids.has(it.id)) || queue.batches.some((b) => !old.batches.has(b.id))) {
+  if (!old || isListStale || items.some((it) => !old.ids.has(it.id)) || queue.batches.some((b) => !old.batches.has(b.id))) {
     const stamp = `${Date.now()}-${queue.seq}`;
     base = packQueue(stamp, items, queue.batches);
+    isListStale = false;
     queueBase = { stamp, ids: new Set(items.map((it) => it.id)), batches: new Set(queue.batches.map((b) => b.id)) };
   }
   const alive = new Set(items.map((it) => it.id));
@@ -926,6 +1185,32 @@ function saveQueue() {
       queueBase = null;
       lastQueueState = "";
     });
+}
+
+/**
+ * A collection folder was renamed or moved: downloads that go into it, and saved files in it, follow. Without this Resume
+ * would make the old folder again.
+ */
+export function renameQueueFolder(oldDir: string, newDir: string) {
+  const from = pathKey(oldDir);
+  const name = newDir.replace(/[\\/]+$/, "").split(/[\\/]/).pop()!;
+  const isInside = (path: string) => pathKey(path) === from || pathKey(path).startsWith(`${from}/`);
+  const moved = (path: string) => newDir.replace(/[\\/]+$/, "") + path.slice(oldDir.replace(/[\\/]+$/, "").length);
+  /** The folder that the engine makes for a playlist; it cleans the name like this. */
+  const playlistDir = (outputDir: string, title: string) =>
+    `${pathKey(outputDir)}/${title.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/ {2,}/g, " ").replace(/[ .]+$/, "").toLowerCase()}`;
+  for (const it of [...queue.items, ...queue.unresumed]) {
+    if (it.createPlaylistSubfolder && it.playlistTitle && playlistDir(it.outputDir, it.playlistTitle) === from) it.playlistTitle = name;
+    else if (isInside(it.outputDir)) it.outputDir = moved(it.outputDir);
+    if (it.outputPath && isInside(it.outputPath)) it.outputPath = moved(it.outputPath);
+  }
+  for (const batch of queue.batches) {
+    if (playlistDir(batch.outputDir, batch.title) === from) batch.title = name;
+    else if (isInside(batch.outputDir)) batch.outputDir = moved(batch.outputDir);
+  }
+  isListStale = true;
+  saveQueue();
+  renderQueueDrawer();
 }
 
 /** Covers of local files are large data URLs and repeat, so each is stored once. */

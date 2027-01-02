@@ -442,10 +442,15 @@ export function nearestBeat(beats: number[], sec: number): number {
 
 /** Further than this from any beat the magnet does not pull. */
 const SNAP_MAX_SEC = 1;
-export function snapToBeat(beats: number[], sec: number): number {
+/** `maxSec` narrows the reach of the magnet, for example to a few pixels of a zoomed view. */
+export function snapToBeat(beats: number[], sec: number, maxSec = SNAP_MAX_SEC): number {
   const i = nearestBeat(beats, sec);
-  return i >= 0 && Math.abs(beats[i] - sec) <= SNAP_MAX_SEC ? beats[i] : sec;
+  return i >= 0 && Math.abs(beats[i] - sec) <= maxSec ? beats[i] : sec;
 }
+
+/** A dragged edge jumps to a beat only when it is this close to it on the screen, so the places between beats stay in reach. */
+const SNAP_REACH_PX = 10;
+export const snapReachSec = (viewSec: number, widthPx: number): number => (SNAP_REACH_PX / Math.max(1, widthPx)) * viewSec;
 
 /** End of a loop of `bars` bars that starts at `start`; null when there is no room or no grid. */
 export function endAfterBars(beats: number[], start: number, bars: number, total: number): number | null {

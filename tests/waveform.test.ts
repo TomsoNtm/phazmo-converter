@@ -43,6 +43,8 @@ test("snap and bar lengths follow the grid", () => {
   assert.equal(snapToBeat(beats, 1.3), 1.5);
   assert.equal(snapToBeat([], 1.3), 1.3);
   assert.equal(snapToBeat([10], 1.3), 1.3);
+  assert.equal(snapToBeat(beats, 1.3, 0.1), 1.3, "a zoomed view reaches less far");
+  assert.equal(snapToBeat(beats, 1.45, 0.1), 1.5);
   assert.equal(endAfterBars(beats, 1, 4, 20), 9);
   assert.equal(endAfterBars(beats, 15, 4, 20), null);
   assert.equal(endAfterBars([], 0, 4, 20), null);

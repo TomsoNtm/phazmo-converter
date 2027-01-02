@@ -10,12 +10,20 @@ let commandsFor: (words: string[]) => PaletteCommand[];
 let searchOnline: (text: string) => void;
 let items: HTMLButtonElement[] = [];
 let active = 0;
+/** What had the focus when the palette opened; it gets it back when nothing was run. */
+let previousFocus: HTMLElement | null = null;
 
 export const isCommandPaletteOpen = () => !modal.classList.contains("hidden");
 export function closeCommandPalette() {
+  const hadFocus = modal.contains(document.activeElement);
   modal.classList.add("hidden");
+  const back = previousFocus;
+  previousFocus = null;
+  // The focus has gone elsewhere meanwhile, and stays there
+  if (!hadFocus) return;
   // A hidden field with the focus would still take the keys
-  if (modal.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+  (document.activeElement as HTMLElement).blur();
+  if (back?.isConnected) back.focus({ preventScroll: true });
 }
 
 function setActive(index: number, scroll = true) {
@@ -63,7 +71,8 @@ function createItem({ command, inLabel, inSub }: PaletteRow, index: number): HTM
   // The browser repeats the last move when the arrows scroll the list under a resting mouse
   b.addEventListener("mousemove", (e) => { if (active !== index && (e.movementX !== 0 || e.movementY !== 0)) setActive(index, false); });
   b.addEventListener("focus", () => setActive(index, false)); // with Tab
-  b.addEventListener("click", () => { closeCommandPalette(); command.run(); });
+  // The command decides where the focus goes
+  b.addEventListener("click", () => { previousFocus = null; closeCommandPalette(); command.run(); });
   return b;
 }
 
@@ -98,6 +107,7 @@ export function toggleCommandPalette() {
   if (isCommandPaletteOpen()) { closeCommandPalette(); return; }
   input.value = "";
   render();
+  previousFocus = document.activeElement as HTMLElement | null;
   modal.classList.remove("hidden");
   input.focus();
 }
@@ -111,7 +121,12 @@ export function bindCommandPalette(commands: (words: string[]) => PaletteCommand
   // On the whole window: Tab moves the focus from the field to a command
   modal.addEventListener("keydown", (e) => {
     if (e.isComposing || e.altKey) return;
-    if (e.key === "ArrowDown") setActive(active + 1);
+    if (e.key === "Tab") {
+      // The focus stays in the palette: from the field through the commands and back
+      const stops: HTMLElement[] = [input, ...items];
+      const at = stops.indexOf(document.activeElement as HTMLElement);
+      stops[at < 0 ? 0 : (at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length].focus();
+    } else if (e.key === "ArrowDown") setActive(active + 1);
     else if (e.key === "ArrowUp") setActive(active - 1);
     else if (e.key === "Enter" && items[active]) { if (!e.repeat) items[active].click(); }
     else return;

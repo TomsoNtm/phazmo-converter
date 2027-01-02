@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { forgetFolderPlace, moveKey, orderCollections, orderFolders, pruneCollectionOrder, saveCollectionOrder, saveFolderOrder } from "../src/sideOrder.ts";
+import { forgetFolderPlace, moveKey, orderCollections, orderFolders, pruneCollectionOrder, renameCollectionPlace, saveCollectionOrder, saveFolderOrder } from "../src/sideOrder.ts";
 
 const saved = new Map<string, string>();
 Object.assign(globalThis, { localStorage: { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => { saved.set(k, v); } } });
@@ -67,4 +67,14 @@ test("a broken saved order is no order", () => {
     assert.deepEqual(folders("a", "b"), ["a", "b"]);
     assert.deepEqual(shown("A", "B"), ["A", "B"]);
   }
+});
+
+test("a renamed collection keeps its place", () => {
+  saveCollectionOrder(ROOT, paths("A", "B", "C"));
+  renameCollectionPlace(`${ROOT}\\B`, `${ROOT}\\New`);
+  assert.deepEqual(shown("C", "New", "A"), ["A", "New", "C"]);
+  // Without an order of the user none is made
+  saved.clear();
+  renameCollectionPlace(`${ROOT}\\B`, `${ROOT}\\New`);
+  assert.equal(saved.size, 0);
 });

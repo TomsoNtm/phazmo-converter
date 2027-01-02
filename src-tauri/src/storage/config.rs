@@ -3,6 +3,11 @@ use crate::storage::json_file::{self, Loaded};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const UNREAD_NOTICE: &str = "Your settings could not be read, probably because another program is using the file. Nothing was overwritten. Default settings are used and changes are not saved until you restart Phazmo.";
+/// Right after an update an antivirus may hold the file for seconds.
+const RELOAD_WAITS_MS: [u64; 5] = [0, 250, 750, 1500, 2500];
 
 /// `PHAZMO_DATA_DIR` keeps test runs away from the user's own config and archive.
 pub fn app_config_dir() -> PathBuf {
@@ -22,6 +27,30 @@ pub fn load_config() -> AppConfig {
     load_from(&config_path())
 }
 
+/// True while the defaults stand in for settings that could not be read.
+pub fn is_config_unread() -> bool {
+    json_file::is_unread(&config_path())
+}
+
+/// The user's settings, when they could not be read at the start and now can. Blocking, up to a few seconds.
+pub fn reload_if_unread() -> Option<AppConfig> {
+    reload_from(&config_path(), &RELOAD_WAITS_MS)
+}
+
+fn reload_from(path: &Path, waits_ms: &[u64]) -> Option<AppConfig> {
+    if !json_file::is_unread(path) {
+        return None;
+    }
+    for ms in waits_ms {
+        std::thread::sleep(Duration::from_millis(*ms));
+        if matches!(json_file::load(path), Loaded::Value(_)) {
+            json_file::drop_notice(UNREAD_NOTICE);
+            return Some(load_from(path));
+        }
+    }
+    None
+}
+
 fn load_from(path: &Path) -> AppConfig {
     let saved = match json_file::load_json::<Map<String, Value>>(path) {
         Loaded::Value(saved) => saved,
@@ -31,9 +60,7 @@ fn load_from(path: &Path) -> AppConfig {
             return AppConfig::default();
         }
         Loaded::Unread => {
-            json_file::add_notice(
-                "Your settings could not be read, probably because another program is using the file. Nothing was overwritten. Default settings are used and changes are not saved until you restart Phazmo.".into(),
-            );
+            json_file::add_notice(UNREAD_NOTICE.into());
             // The setup screen is only for new users
             return AppConfig { onboarding_completed: true, ..AppConfig::default() };
         }
@@ -70,6 +97,7 @@ fn from_saved(mut saved: Map<String, Value>) -> (AppConfig, Vec<String>) {
                     format: cfg.format.clone(),
                     quality: cfg.quality.clone(),
                     last_synced_ms: 0,
+                    folder_name: None,
                 };
                 let Value::Object(fields) = item else {
                     damaged.push("a watched playlist".into());
@@ -233,8 +261,31 @@ mod tests {
         let lock = json_file::lock_for_test(&path);
         let cfg = load_from(&path);
         assert!(cfg.onboarding_completed, "the setup screen is not shown again");
+        assert!(reload_from(&path, &[0]).is_none());
         drop(lock);
         assert!(save_to(&path, &cfg).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Free again: the user's settings come back without a restart
+        let cfg = reload_from(&path, &[0]).unwrap();
+        assert_eq!((cfg.output_dir.as_str(), cfg.watched_playlists.len()), ("D:\\Muzyka", 2));
+        assert!(reload_from(&path, &[0]).is_none() && save_to(&path, &cfg).is_ok());
+    }
+
+    #[test]
+    fn test_watched_playlist_folder_is_optional_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut value = users_config();
+        value["watchedPlaylists"][1]["folderName"] = json!("Hardbass");
+        value["watchedPlaylists"][0]["title"] = json!("A: 🔥");
+        let cfg = load_value(dir.path(), &value);
+        assert_eq!(files(dir.path()), 1, "an older file is not damaged");
+        let folders: Vec<_> = cfg.watched_playlists.iter().map(|w| w.folder()).collect();
+        assert_eq!(folders, ["A_ 🔥", "Hardbass"]);
+        assert!(!cfg.write_playlist_m3u8);
+
+        let path = dir.path().join("config.json");
+        save_to(&path, &cfg).unwrap();
+        assert_eq!(load_from(&path).watched_playlists[1].folder_name.as_deref(), Some("Hardbass"));
     }
 }

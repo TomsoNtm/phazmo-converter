@@ -5,6 +5,35 @@ All notable changes to **Phazmo** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2027-01-02
+
+A major polish and reliability update shaped by real-world testing and an 11-agent usability audit: safer destructive actions, smoother library and playlist workflows, fixed queue and player edge cases, and sharper DJ tools.
+
+### Library, Playlists & Collections
+- **Safer playlist deletion & multi-select**: pressing `Delete` inside a Playlist or Favorites now removes tracks from the list (with Undo) instead of sending files to the Recycle Bin (`Shift+Delete` deletes from disk). Right-click actions (`Delete`, `Favorites`, `Edit Tags`) now scale consistently to the entire selection.
+- **Custom playlist order**: drag tracks (single or multi-select, in List or Grid) to reorder playlists, click the `#` header to jump back to `Playlist order`, and see collection tags directly in playlist rows and cards.
+- **Collections management**: rename or delete Collection folders (to the Recycle Bin) straight from the sidebar, move tracks to Collections from the top-level right-click menu or bulk bar, and keep folder-rename sync across the download queue, Watched Playlists, and the Deck.
+- **Duplicates (`DUPS`) & subfolders**: fixed Grid layout skipping duplicate groups, restricted `Select Lower Quality` to visible results inside `DUPS` only, replaced redundant `DUP` tags with file format pills (`FLAC`, `MP3`, `M4A`, `STREAM`), and unlocked per-view `Include subfolders` in `All Tracks`.
+- **Natural selection & navigation**: `Ctrl+Click` and `Shift+Click` select rows/cards instead of starting playback; Back/Forward restores scroll position; Cover Grid has a sort direction toggle (`↑`/`↓`); color and icon pickers stay open while previewing options; `Move to Collection` preserves legacy playlists cleanly.
+
+### Downloads, Queue & Watched Playlists
+- **Accurate speed & stage readout**: replaced spiky download speeds with a 3-second rolling window and clear `Converting` / `Tagging` stage indicators with ETA.
+- **Usable Downloads Drawer**: the mini-player now stays above the Drawer backdrop so you can scrub and pause tracks while reviewing `Needs a look`, cards show `Play`/`Pause` and `Show in Library`, the `Downloads` pill displays an amber badge for items needing review, `Retry` / `Retry all` unpauses a paused queue, and `Active` gains `Cancel all` plus `Ctrl+J` shortcut.
+- **Watched Playlists & `.m3u8`**: custom playlist folder names are saved and synced, `Watch` normalizes tracking parameters (`?si=`, `utm_*`) to prevent duplicates, `.m3u8` export is now optional in Settings (default off, tied to playlist subfolders, and writes even for 1 new track), and typing a song name switches the main button to `SEARCH`.
+
+### Player, Listening Mode & Up Next
+- **Listening Mode & Fullscreen**: fixed `Cover` mode shrinking covers to 64 px on narrow windows, raised blue/violet cover accents to WCAG AA contrast, added a Heart button and `F` fullscreen toggle, synced fullscreen window borders reliably, and added a subtle LRC lyrics timing offset (`-0.25s` / `+0.25s`).
+- **Up Next & Now Playing**: `Up Next` has crisp borders and shifts the Library/Lyrics layout on wide windows instead of covering controls, persists across restarts, accepts drag-and-drop from Library, and allows removing upcoming tracks. Right-clicking the Docked Player opens a dedicated Now Playing menu; `Previous` on track #1 with `Loop: Off` restarts at `0:00`; deleting the playing track advances cleanly to the next one.
+
+### Deck, Quick Trim, Tags & DJ Tools
+- **Waveform & Quick Trim**: removed accidental auto-zoom jump while dragging `START`/`END` handles, blocked lossless/lossy no-op saves when untouched, unified typed/menu edge logic, added `Undo` on `Switch Audio Source` and closing Quick Trim, added `Snap to Beat` (`S` + `Alt` bypass), Follow playhead on deep zoom, and instant-play Hot Cues on pause.
+- **Tags, Covers & Auto-ID**: `Clean Titles` no longer strips `(Explicit)`, `(Clean Version)`, or `(Original Mix)`; `Cancel` in `Edit Tags` prompts before discarding and never races with saving; WAV tags are editable consistently; `Copy`/`Paste`/`Save…` cover art integrates with the Windows clipboard; `Auto-ID` previews `was → new` with cover art before applying.
+- **Copy to USB, Beam & Set Architect**: `Copy to USB` detects disconnected drives before starting and lists failed files with `Retry failed`; `Beam` minimizes to the background on `Esc`/backdrop instead of trapping the app; `Set Architect` adds drag-to-reorder, beat-matched auditioning, and Rekordbox XML export progress with `Stop`.
+
+### Shortcuts, Command Palette & Lifecycle
+- **Command Palette (`Ctrl+K`) & keyboard**: `Ctrl+K` always opens above other dialogs with a focus trap, expanded app actions, `G S` for Settings, and smarter online search fallback. Arrow keys no longer hijack scrolling in Settings (volume moved to `Ctrl+↑/↓`); `Esc` and `Ctrl+F` work consistently across search bars.
+- **Startup, Tray & Chrome**: decoupled library cache from app version so auto-updates no longer trigger an empty library rescan; clearer disconnected-drive recovery with `Change Folder…`; sticky read-only config warnings; `Play / Pause`, `Next Track`, and live track tooltips in the system tray; edge-aligned maximized close button.
+
 ## [0.8.0] - 2026-12-31
 
 The last release of 2026: a calmer interface on Desktop and Android, a smoother Library, waveform zoom down to half a second, and a full round of security and stability fixes.

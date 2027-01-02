@@ -3,16 +3,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { setDetails } from "./details";
 import { $ } from "./dom";
 import { friendlyError, resultText, type ResultCounts } from "./errors";
+import { isYearText } from "./tagEditor";
 import type { LibraryTrack } from "./types";
 
 type Mode = "fn2tag" | "tag2fn" | "common" | "clean" | "undo";
 
 type BatchOp =
   | { kind: "tagsFromFilename" | "renameFromTags"; template: string }
-  | { kind: "setCommon"; artist: string | null; album: string | null; year: number | null }
+  | { kind: "setCommon"; artist: string | null; album: string | null; year: number | null; genre?: string; comment?: string; customCoverPath?: string }
   | { kind: "cleanTitles"; renameFiles: boolean };
 
-interface TagValues { title?: string; artist?: string; album?: string; year?: number; trackNumber?: number }
+interface TagValues { title?: string; artist?: string; album?: string; year?: number; genre?: string; comment?: string; cover?: string; trackNumber?: number }
 
 interface PlannedFile {
   path: string;
@@ -37,10 +38,12 @@ interface BatchTagsHost {
   defaultTemplate(): string;
   confirmDialog(opts: { title: string; detail: string; confirmLabel?: string }): Promise<boolean>;
   showToast(msg: string, opts?: { type?: "info" | "ok" | "warn" | "error"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number }): void;
-  /** Files that will be renamed must not be open in the player; null means it can be any file. */
-  releaseFiles(paths: string[] | null): void;
+  /** Files that will be renamed must not be open in the player. */
+  releaseFiles(paths: string[]): void;
   beginFileEdit(): () => void;
   onChanged(report: BatchReport): Promise<void>;
+  /** An image file with the copied cover. Without this there is no Paste Cover. */
+  pasteCover?(): Promise<string | null>;
 }
 let host: BatchTagsHost;
 
@@ -60,6 +63,10 @@ const template = $<HTMLInputElement>("bt-template");
 const commonArtist = $<HTMLInputElement>("bt-common-artist");
 const commonAlbum = $<HTMLInputElement>("bt-common-album");
 const commonYear = $<HTMLInputElement>("bt-common-year");
+// Only there when the page has them
+const commonGenre = document.getElementById("bt-common-genre") as HTMLInputElement | null;
+const commonComment = document.getElementById("bt-common-comment") as HTMLInputElement | null;
+const btnPasteCover = document.getElementById("btn-bt-paste-cover") as HTMLButtonElement | null;
 const previewBox = $<HTMLDivElement>("bt-preview-box");
 const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".bt-tab"));
 
@@ -72,6 +79,11 @@ const ACTIONS: Record<BatchOp["kind"], { tab: string; verb: string; question: st
 
 let mode: Mode = "fn2tag";
 let applying = false;
+/** The pasted cover of Set Common, until the window is opened again. */
+let commonCover: string | null = null;
+
+const isBadYear = () => commonYear.value.trim() !== "" && !isYearText(commonYear.value.trim());
+const YEAR_ERROR = "Year has to have 4 digits, for example 2003";
 
 export const isBatchTagsOpen = () => !modal.classList.contains("hidden");
 export const closeBatchTags = () => modal.classList.add("hidden");
@@ -80,15 +92,22 @@ function currentOp(): BatchOp | null {
   if (mode === "fn2tag") return { kind: "tagsFromFilename", template: template.value.trim() };
   if (mode === "tag2fn") return { kind: "renameFromTags", template: template.value.trim() };
   if (mode === "clean") return { kind: "cleanTitles", renameFiles: chkCleanRename.checked };
-  if (mode === "undo") return null;
+  if (mode === "undo" || isBadYear()) return null;
   const artist = commonArtist.value.trim() || null;
   const album = commonAlbum.value.trim() || null;
-  const year = /^\d{4}$/.test(commonYear.value.trim()) ? Number(commonYear.value) : null;
-  return artist || album || year ? { kind: "setCommon", artist, album, year } : null;
+  const year = commonYear.value.trim() ? Number(commonYear.value.trim()) : null;
+  // The fields that the page does not have are left out
+  const extra = {
+    genre: commonGenre?.value.trim() || undefined,
+    comment: commonComment?.value.trim() || undefined,
+    customCoverPath: commonCover ?? undefined,
+  };
+  return artist || album || year || Object.values(extra).some(Boolean) ? { kind: "setCommon", artist, album, year, ...extra } : null;
 }
 
 const FIELD_NAMES: [keyof TagValues, string][] = [
-  ["artist", "artist"], ["title", "title"], ["album", "album"], ["year", "year"], ["trackNumber", "track"],
+  ["artist", "artist"], ["title", "title"], ["album", "album"], ["year", "year"], ["genre", "genre"], ["comment", "comment"],
+  ["cover", "cover"], ["trackNumber", "track"],
 ];
 
 function describeChange(file: PlannedFile): string {
@@ -160,7 +179,9 @@ async function updatePreview() {
   if (mode === "undo") return;
   if (targets.length === 0 || !op) {
     setCount(0, targets.length);
-    showMessage(targets.length === 0 ? "No audio files to change." : "Fill in at least one field above.");
+    if (targets.length === 0) showMessage("No audio files to change.");
+    else if (mode === "common" && isBadYear()) showMessage(YEAR_ERROR, true);
+    else showMessage("Fill in at least one field above.");
     return;
   }
   const paths = targets.map((t) => t.path);
@@ -193,6 +214,8 @@ async function updatePreview() {
 async function apply() {
   const op = currentOp();
   const paths = host.targets().map((t) => t.path);
+  // Enter in a field may come before the preview has said so
+  if (mode === "common" && isBadYear()) return host.showToast(YEAR_ERROR, { type: "error", key: "batch-tags" });
   if (!op || paths.length === 0 || applying) return;
   const action = ACTIONS[op.kind];
   if (!(await host.confirmDialog({
@@ -227,7 +250,7 @@ async function apply() {
 }
 
 async function undoBatch(id: string) {
-  host.releaseFiles(null);
+  // The player is left alone: most of the time it plays a file that the batch never touched
   const editDone = host.beginFileEdit();
   try {
     const report = await invoke<BatchReport>("undo_batch_tags", { id });
@@ -297,8 +320,28 @@ function setMode(next: Mode) {
   else schedulePreview(0);
 }
 
+function syncCoverButton() {
+  if (btnPasteCover) btnPasteCover.textContent = commonCover ? "Remove Cover" : "Paste Cover";
+}
+
+async function toggleCommonCover() {
+  if (commonCover) commonCover = null;
+  else {
+    try {
+      commonCover = await host.pasteCover!();
+    } catch (err) {
+      host.showToast(`Cover was not pasted: ${friendlyError(err).text}`, { type: "error", key: "batch-tags" });
+    }
+    if (!commonCover) host.showToast("Copy a cover in Edit Tags first", { key: "batch-tags" });
+  }
+  syncCoverButton();
+  schedulePreview(0);
+}
+
 export function openBatchTags() {
   template.value = host.defaultTemplate();
+  commonCover = null;
+  syncCoverButton();
   modal.classList.remove("hidden");
   setCount(0, host.targets().length);
   showMessage("Reading tags…");
@@ -319,6 +362,8 @@ export function bindBatchTags(batchHost: BatchTagsHost) {
     });
   });
   chkCleanRename.addEventListener("change", () => schedulePreview(0));
-  [template, commonArtist, commonAlbum, commonYear].forEach((el) => el.addEventListener("input", () => schedulePreview()));
+  [template, commonArtist, commonAlbum, commonYear, commonGenre, commonComment].forEach((el) => el?.addEventListener("input", () => schedulePreview()));
+  btnPasteCover?.classList.toggle("hidden", !batchHost.pasteCover);
+  btnPasteCover?.addEventListener("click", toggleCommonCover);
   btnApply.addEventListener("click", apply);
 }

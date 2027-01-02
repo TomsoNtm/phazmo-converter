@@ -48,6 +48,16 @@ export function toLink(text: string): string | null {
   return /^www\.|\//i.test(s) || isSupportedStreamingUrl(`${link}/`) ? link : null;
 }
 
+/** The same address without what only tells where a link was shared: `si` and `utm_*`. */
+export function withoutTracking(link: string): string {
+  const s = link.trim();
+  const [address, hash] = s.split(/(?=#)/, 2);
+  const [base, query] = address.split(/\?(.*)/s, 2);
+  if (!/^https?:\/\/\S+$/i.test(s) || !query) return s;
+  const kept = query.split("&").filter((part) => part && !/^(?:si|utm_[^=]*)(?:=|$)/i.test(part));
+  return `${base}${kept.length > 0 ? `?${kept.join("&")}` : ""}${hash ?? ""}`;
+}
+
 /** Clean address of one YouTube video or SoundCloud track; null for anything else, also for playlists and channels. */
 export function toSourceUrl(text: string): string | null {
   const s = text.trim();

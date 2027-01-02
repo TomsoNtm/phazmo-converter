@@ -86,3 +86,12 @@ test("a storage that throws stops nothing", () => {
   assert.equal(loadSidebarCollapsed(), false);
   assert.equal(loadToolsOpen(), false);
 });
+
+test("Up Next is kept with the session, and a broken one does not lose the song", () => {
+  savePlayerSession({ ...session, upNextPaths: ["C:\\Music\\b.mp3"] });
+  assert.deepEqual(loadPlayerSession()?.upNextPaths, ["C:\\Music\\b.mp3"]);
+  store.set(KEY, JSON.stringify({ ...session, upNextPaths: ["a", 5, ""] }));
+  assert.deepEqual(loadPlayerSession()?.upNextPaths, ["a"]);
+  store.set(KEY, JSON.stringify({ ...session, upNextPaths: "a" }));
+  assert.deepEqual(loadPlayerSession(), session);
+});

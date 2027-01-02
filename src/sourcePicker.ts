@@ -138,7 +138,8 @@ function createRow(cand: SourceCandidate, opts: SourcePickerOptions): HTMLDivEle
   const thumb = document.createElement("img");
   thumb.className = "source-thumb";
   thumb.alt = "";
-  thumb.src = cand.thumbnail;
+  // An empty address would load the page itself
+  if (cand.thumbnail) thumb.src = cand.thumbnail;
   const meta = document.createElement("span");
   meta.className = "source-meta";
   const title = document.createElement("span");
@@ -220,7 +221,8 @@ async function search(query: string) {
   }
 }
 
-/** Takes a pasted link like a click on a row. Its page is read first, because the track needs the title and the length. */
+/** Takes a pasted link like a click on a row. Its page is read first, because the track needs the title and the length.
+ * With a wanted length the recording is shown first, so that the difference is seen before it is taken. */
 async function pickLink(text: string) {
   const opts = current!;
   const link = toSourceUrl(text);
@@ -235,11 +237,19 @@ async function pickLink(text: string) {
     if (seq !== searchSeq) return;
     if (kind !== "track" || !track) throw "This link is not a single track.";
     const isShortLink = !/^https:\/\/(?:www\.youtube|soundcloud)\.com\//.test(link);
-    closeSourcePicker();
-    opts.onPick({
+    const cand: SourceCandidate = {
       id: String(track.id), title: track.rawTitle || track.title, channel: track.uploader || track.artist,
       durationSec: track.durationMs / 1000, thumbnail: track.artworkUrl ?? "", url: isShortLink ? track.permalinkUrl : link,
-    });
+    };
+    if (opts.wantedSec && opts.wantedSec > 0 && cand.durationSec > 0) {
+      stopPreview();
+      goButton.disabled = false;
+      setStatus(`Click the recording to use it · wanted length ${formatDuration(opts.wantedSec * 1000)}`);
+      list.replaceChildren(createRow(cand, opts));
+      return;
+    }
+    closeSourcePicker();
+    opts.onPick(cand);
   } catch (err) {
     if (seq !== searchSeq) return;
     goButton.disabled = false;

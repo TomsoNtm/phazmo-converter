@@ -7,10 +7,10 @@ import { folderColor, folderIconSvg, forgetFolderColor, getFolderIcon } from "./
 import { PLUS_ICON } from "./icons";
 import { forgetFolderPlace, orderFolders, saveFolderOrder } from "./sideOrder";
 import { dirKey } from "./text";
-import type { LocalPlaylist } from "./types";
+import type { LibraryFolder, LocalPlaylist } from "./types";
 
 interface PlaylistsHost {
-  showToast(msg: string, opts?: { type?: "ok" | "error" | "info"; key?: string }): void;
+  showToast(msg: string, opts?: { type?: "ok" | "error" | "info"; key?: string; actionLabel?: string; onAction?: () => void; durationMs?: number }): void;
   confirmDialog(opts: { title: string; detail: string; confirmLabel?: string; danger?: boolean }): Promise<boolean>;
   /** Songs in a playlist, with those of folders that an older version kept in it */
   countOf(list: LocalPlaylist): number;
@@ -19,6 +19,8 @@ interface PlaylistsHost {
   /** A playlist has other content or another name, or is new. */
   onChange(id: string): void;
   onDelete(wasOpen: boolean): void;
+  /** The open playlist has the same tracks in another order, which may not be on the disk yet. */
+  onReorder(): void;
 }
 let host: PlaylistsHost;
 
@@ -39,8 +41,8 @@ const popover = $<HTMLDivElement>("folder-popover");
 
 const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const tracksText = (n: number) => `${n} ${n === 1 ? "track" : "tracks"}`;
-const isInCollections = (list: LocalPlaylist, path: string) =>
-  list.collections.length > 0 && list.collections.some((dir) => dirKey(path).startsWith(`${dirKey(dir)}\\`));
+const isInDir = (path: string, dir: string) => dirKey(path).startsWith(`${dirKey(dir)}\\`);
+const isInCollections = (list: LocalPlaylist, path: string) => list.collections.some((dir) => isInDir(path, dir));
 
 /** The engine makes Favorites with its first song; until then it is shown empty. */
 export const favorites = (): LocalPlaylist =>
@@ -82,9 +84,13 @@ export async function loadPlaylists() {
   if (!openPlaylist()) openId = null;
 }
 
-function replace(changed: LocalPlaylist) {
+function put(changed: LocalPlaylist) {
   changes++;
   keep(playlists.some((p) => p.id === changed.id) ? playlists.map((p) => (p.id === changed.id ? changed : p)) : [...playlists, changed]);
+}
+
+function replace(changed: LocalPlaylist) {
+  put(changed);
   host.onChange(changed.id);
 }
 
@@ -140,7 +146,8 @@ export async function setFolderPicture(folder: LocalPlaylist, image: string | nu
   replace(await invoke<LocalPlaylist>("set_local_playlist_picture", { id: folder.id, image }));
 }
 
-type Task = { kind: "new" } | { kind: "rename"; folder: LocalPlaylist } | { kind: "add"; paths: string[] };
+type Task = { kind: "new" } | { kind: "rename"; folder: LocalPlaylist } | { kind: "add"; paths: string[] }
+  | { kind: "collection"; folder: LibraryFolder; rename: (name: string) => Promise<void> };
 let task: Task = { kind: "new" };
 
 export const isPlaylistWindowOpen = () => !modal.classList.contains("hidden");
@@ -163,11 +170,11 @@ function pickButton(folder: LocalPlaylist, run: () => void): HTMLButtonElement {
 
 function openModal(next: Task) {
   task = next;
-  modalTitle.textContent = { new: "New Playlist", rename: "Rename Playlist", add: "Add to Playlist" }[task.kind];
-  modalSub.textContent = task.kind === "add" ? tracksText(task.paths.length) : "Only a list: the files stay where they are";
+  modalTitle.textContent = { new: "New Playlist", rename: "Rename Playlist", add: "Add to Playlist", collection: "Rename Collection" }[task.kind];
+  modalSub.textContent = task.kind === "add" ? tracksText(task.paths.length) : task.kind === "collection" ? "Renames the folder on the disk" : "Only a list: the files stay where they are";
   nameLabel.textContent = task.kind === "add" ? "OR A NEW PLAYLIST" : "NAME";
-  nameInput.value = task.kind === "rename" ? task.folder.name : "";
-  btnSave.textContent = { new: "CREATE", rename: "RENAME", add: "CREATE & ADD" }[task.kind];
+  nameInput.value = task.kind === "rename" || task.kind === "collection" ? task.folder.name : "";
+  btnSave.textContent = { new: "CREATE", rename: "RENAME", add: "CREATE & ADD", collection: "RENAME" }[task.kind];
   const paths = task.kind === "add" ? task.paths : null;
   pickList.classList.toggle("hidden", !paths);
   pickList.replaceChildren(...(paths
@@ -183,6 +190,8 @@ const syncSave = () => { btnSave.disabled = nameInput.value.trim() === ""; };
 
 export const askForNewFolder = () => openModal({ kind: "new" });
 export const askForNewName = (folder: LocalPlaylist) => openModal({ kind: "rename", folder });
+/** `rename` does the work; when it fails the window stays open with the error. */
+export const askForCollectionName = (folder: LibraryFolder, rename: (name: string) => Promise<void>) => openModal({ kind: "collection", folder, rename });
 export const askForPlaylist = (paths: string[]) => openModal({ kind: "add", paths });
 
 /** Adds tracks at the end; those that are on the list already stay where they are. */
@@ -200,6 +209,18 @@ export async function addToFolder(id: string, paths: string[]) {
   }
 }
 
+const UNDO_MS = 10_000;
+
+/** Puts removed tracks back in their old places; what was added since then stays at the end. */
+async function putBack(id: string, removed: string[], order: string[]) {
+  try {
+    await invoke("add_tracks_to_local_playlist", { id, paths: removed });
+    replace(await invoke<LocalPlaylist>("reorder_local_playlist", { id, tracks: order }));
+  } catch (err) {
+    host.showToast(`Not put back: ${friendlyError(err).text}`, { type: "error", key: "playlist" });
+  }
+}
+
 /** Takes tracks off a playlist. The files are not touched. */
 async function removeTracks(folder: LocalPlaylist, paths: string[]) {
   try {
@@ -208,15 +229,61 @@ async function removeTracks(folder: LocalPlaylist, paths: string[]) {
     const listed = flat.tracks.filter((t) => paths.some((p) => samePath(p, t)));
     replace(listed.length === 0 ? flat : await invoke<LocalPlaylist>("remove_tracks_from_local_playlist", { id: folder.id, paths: listed }));
     if (listed.length === 0) host.showToast(`Nothing to remove from "${folder.name}"`, { type: "info", key: "playlist" });
-    else host.showToast(`Removed ${tracksText(listed.length)} from "${folder.name}". The files stay on the disk`, { type: "ok", key: "playlist" });
+    else {
+      host.showToast(`Removed ${tracksText(listed.length)} from "${folder.name}". The files stay on the disk`, {
+        type: "ok", key: "playlist", actionLabel: "Undo", onAction: () => { putBack(folder.id, listed, flat.tracks); }, durationMs: UNDO_MS,
+      });
+    }
   } catch (err) {
     host.showToast(`Not removed from the playlist: ${friendlyError(err).text}`, { type: "error" });
   }
 }
 
+/** The heart of many tracks at once. */
+export const setFavorites = (paths: string[], isLiked: boolean) => (isLiked ? addToFolder(FAVORITES_ID, paths) : removeTracks(favorites(), paths));
+
 export async function removeFromOpenPlaylist(paths: string[]) {
   const folder = openPlaylist();
   if (folder) await removeTracks(folder, paths);
+}
+
+/** A new list with the track of `fromIndex` at `toIndex`, which is its place afterwards. The same order for an index outside of the list. */
+export function moveTrackInOrder(tracks: string[], fromIndex: number, toIndex: number): string[] {
+  const moved = [...tracks];
+  const isPlace = (i: number) => Number.isInteger(i) && i >= 0 && i < tracks.length;
+  if (isPlace(fromIndex) && isPlace(toIndex)) moved.splice(toIndex, 0, ...moved.splice(fromIndex, 1));
+  return moved;
+}
+
+/** Puts tracks of the open playlist in front of the track `before`, or at the end without it. The list shows it at once, the disk follows. */
+export async function moveInOpenPlaylist(paths: string[], before: string | null) {
+  const list = openPlaylist();
+  if (!list) return;
+  try {
+    const flat = await flatten(list);
+    let tracks = flat.tracks;
+    const placeOf = (path: string) => tracks.findIndex((t) => samePath(t, path));
+    for (const path of paths) {
+      const from = placeOf(path);
+      const next = before === null ? tracks.length : placeOf(before);
+      // Without the track itself everything after it moves up by one
+      if (from >= 0 && next >= 0) tracks = moveTrackInOrder(tracks, from, next > from ? next - 1 : next);
+    }
+    put({ ...flat, tracks });
+    host.onReorder();
+    put(await invoke<LocalPlaylist>("reorder_local_playlist", { id: list.id, tracks }));
+  } catch (err) {
+    host.showToast(`The new order was not saved: ${friendlyError(err).text}`, { type: "error" });
+    await loadPlaylists();
+  }
+  host.onReorder();
+}
+
+/** Before files go from one folder to another: a playlist that holds their whole folder, made by an older version, would lose them.
+ * It gets its tracks one by one first, and those follow the files. */
+export async function keepInPlaylists(paths: string[], targetDir: string) {
+  const leaves = (dir: string) => dirKey(targetDir) !== dirKey(dir) && !isInDir(targetDir, dir) && paths.some((path) => isInDir(path, dir));
+  for (const list of playlists.filter((p) => p.collections.some(leaves))) put(await flatten(list));
 }
 
 /** Renamed files keep their place in every playlist. */
@@ -253,10 +320,11 @@ async function save() {
   btnSave.disabled = true;
   try {
     if (now.kind === "rename") replace(await invoke<LocalPlaylist>("rename_local_playlist", { id: now.folder.id, name }));
+    else if (now.kind === "collection") await now.rename(name);
     else await createFolder(name, now.kind === "add" ? now.paths : null);
     closePlaylistWindow();
   } catch (err) {
-    host.showToast(`The playlist was not saved: ${friendlyError(err).text}`, { type: "error" });
+    host.showToast(`The ${now.kind === "collection" ? "collection was not renamed" : "playlist was not saved"}: ${friendlyError(err).text}`, { type: "error" });
   } finally {
     syncSave();
   }

@@ -5,6 +5,17 @@ import { cleanMusicTitleClient, foldText } from "./text.ts";
 import { searchWords } from "./textMatch.ts";
 import type { LibraryTrack } from "./types.ts";
 
+/** The collection of a track: the folder right below `rootDir` that it is in, however deep. Null for a file that lies
+ * loose in `rootDir` or outside of it. Takes `\\` and `/`, and letters of either case, as Windows does. */
+export function trackCollectionName(trackPath: string, rootDir: string): string | null {
+  const parts = (path: string) => path.split(/[\\/]+/).filter(Boolean);
+  const root = parts(rootDir);
+  const track = parts(trackPath);
+  // The folder and the file name have to follow the root
+  if (root.length === 0 || track.length < root.length + 2) return null;
+  return root.every((part, i) => part.toLowerCase() === track[i].toLowerCase()) ? track[root.length] : null;
+}
+
 /** "manual" keeps the given order, which is that of a playlist. */
 export type LibrarySort = "manual" | "newest" | "name" | "artist" | "bpm" | "key" | "size" | "time";
 

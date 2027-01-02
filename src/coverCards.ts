@@ -11,6 +11,8 @@ interface CardHost {
   drag(e: DragEvent, item: LibraryTrack): void;
   select(e: MouseEvent, item: LibraryTrack, checkbox: HTMLInputElement): void;
   like(item: LibraryTrack): void;
+  /** A click on the card with Ctrl, Cmd or Shift marks it. Without this it plays, like any click. */
+  modifiedClick?(e: MouseEvent, item: LibraryTrack, checkbox: HTMLInputElement): void;
 }
 
 interface CardLook {
@@ -20,6 +22,10 @@ interface CardLook {
   isLiked: boolean;
   /** The tile is small enough for the picture of 128 px */
   isSmall?: boolean;
+  /** The collection a track of a playlist comes from */
+  collection?: string | null;
+  /** Tells copies of one song apart in the list of duplicates: FLAC, MP3, M4A, STREAM */
+  format?: string | null;
 }
 
 const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, html = ""): HTMLElementTagNameMap[K] => {
@@ -41,6 +47,10 @@ export class CoverCard {
   private readonly titleRow = make("div", "lib-item-title");
   private readonly title = textIn(this.titleRow);
   private readonly dup = make("span", "lib-dup-tag is-off", "DUP");
+  private readonly formatTag = make("span", "lib-dup-tag lib-format-tag is-off");
+  private readonly format = textIn(this.formatTag);
+  private readonly collectionTag = make("span", "track-col-tag is-off");
+  private readonly collection = textIn(this.collectionTag);
   private readonly noteLine = make("span", "lib-mix-note is-off");
   private readonly note = textIn(this.noteLine);
   private readonly artist: Text;
@@ -77,11 +87,11 @@ export class CoverCard {
       make("span", "lib-tile-play", PLAY_ICON + PAUSE_ICON),
     );
 
-    this.titleRow.append(this.dup);
+    this.titleRow.append(this.dup, this.formatTag);
     const sub = make("div", "lib-item-sub");
     const artistEl = make("span", "lib-sub-artist");
     this.artist = textIn(artistEl);
-    sub.append(this.noteLine, artistEl);
+    sub.append(this.noteLine, artistEl, this.collectionTag);
     meta.append(this.titleRow, sub);
     heart.type = "button";
     el.append(lead, art, meta, heart);
@@ -89,10 +99,11 @@ export class CoverCard {
   }
 
   show(item: LibraryTrack, look: CardLook) {
-    const { isDup, note, isLiked, isSmall } = look;
+    const { isDup, note, isLiked, isSmall, collection = null, format = null } = look;
     const was = this.look;
     // A changed track comes as a new object, so the same one with the same look has nothing new to write
-    if (this.item === item && was && was.isDup === isDup && was.note === note && was.isLiked === isLiked && was.isSmall === isSmall) return;
+    if (this.item === item && was && was.isDup === isDup && was.note === note && was.isLiked === isLiked && was.isSmall === isSmall
+      && (was.collection ?? null) === collection && (was.format ?? null) === format) return;
     this.look = look;
     if (this.item?.path !== item.path) {
       // The keyboard focus belongs to the song, not to the element
@@ -105,6 +116,10 @@ export class CoverCard {
     this.note.data = note ?? "";
     this.noteLine.classList.toggle("is-off", note === null);
     this.dup.classList.toggle("is-off", !isDup);
+    this.format.data = format ?? "";
+    this.formatTag.classList.toggle("is-off", !format);
+    this.collection.data = collection ?? "";
+    this.collectionTag.classList.toggle("is-off", !collection);
     this.heart.classList.toggle("is-liked", isLiked);
     this.heart.setAttribute("aria-label", isLiked ? "Remove from Favorites" : "Add to Favorites");
     this.heart.setAttribute("aria-pressed", String(isLiked));
@@ -176,6 +191,15 @@ export class CoverCard {
     host.select(e, this.item!, this.checkbox);
   }
 
+  /** True when the click was taken as a mark. */
+  modifiedClick(e: MouseEvent, host: CardHost): boolean {
+    if (!host.modifiedClick || !(e.ctrlKey || e.metaKey || e.shiftKey)) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    host.modifiedClick(e, this.item!, this.checkbox);
+    return true;
+  }
+
   /** Height of the names under the cover, with their margin. */
   metaHeight = () => this.meta.offsetTop + this.meta.offsetHeight - this.img.parentElement!.offsetHeight;
 }
@@ -202,7 +226,7 @@ export class CardPool {
     on<MouseEvent>("click", (e, item, card) => {
       const part = card.partOf(e.target as Element);
       if (part === "checkbox") return card.select(e, host);
-      if (part === null) return host.play(item);
+      if (part === null) return card.modifiedClick(e, host) ? undefined : host.play(item);
       e.stopPropagation();
       host.like(item);
     });

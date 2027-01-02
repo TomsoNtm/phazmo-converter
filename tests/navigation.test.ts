@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NAV_HISTORY_LIMIT, NavHistory, folderBelow, isInsideRoot, parentInsideRoot, type NavPlace } from "../src/navigation.ts";
+import { NAV_HISTORY_LIMIT, NavHistory, folderBelow, isInsideRoot, movedPath, parentInsideRoot, type NavPlace } from "../src/navigation.ts";
 
 const lib = (dir: string, extra: Partial<NavPlace> = {}): NavPlace => ({
   tab: "library", dir, playlistId: null, allTracks: false, ...extra,
@@ -118,4 +118,35 @@ test("the collection of a track is told from the open folder", () => {
   assert.equal(folderBelow("C:\\Music\\Techno\\2024", "C:\\Music\\Techno"), "2024");
   assert.equal(folderBelow("C:\\Music", "C:\\Music"), "");
   assert.equal(folderBelow("D:\\Other", "C:\\Music"), "");
+});
+
+test("paths follow a renamed folder", () => {
+  const moved = (path: string) => movedPath(path, "C:\\Music\\Garage", "C:\\Music\\UK Garage");
+  assert.equal(moved("c:/music/garage/"), "C:\\Music\\UK Garage");
+  assert.equal(moved("C:\\Music\\Garage\\2024\\a.mp3"), "C:\\Music\\UK Garage\\2024\\a.mp3");
+  for (const other of ["C:\\Music\\Garage 2\\a.mp3", "C:\\Music", ""]) assert.equal(moved(other), other);
+  const h = visited(home, lib("C:\\Music\\Garage"), lib("C:\\Music\\B"));
+  h.renameDir("C:\\Music\\Garage", "C:\\Music\\New");
+  assert.equal(h.step(-1)?.dir, "C:\\Music\\New");
+  assert.equal(h.step(-1)?.tab, "home");
+});
+
+test("Back and Forward bring the scroll of a place", () => {
+  const h = new NavHistory();
+  h.saveScroll(5); // nothing to keep it for
+  assert.equal(h.scrollTop(), 0);
+  h.record(lib("C:\\Music"));
+  h.saveScroll(420);
+  h.record(lib("C:\\Music\\A"));
+  assert.equal(h.scrollTop(), 0);
+  h.saveScroll(-3);
+  assert.equal(h.scrollTop(), 0);
+  h.saveScroll(77);
+  assert.equal(h.step(-1)?.scrollTop, 420);
+  assert.equal(h.scrollTop(), 420);
+  h.record(lib("c:/music/")); // the same place keeps it
+  assert.equal(h.scrollTop(), 420);
+  assert.equal(h.step(1)?.scrollTop, 77);
+  h.saveScroll(NaN);
+  assert.equal(h.scrollTop(), 77);
 });

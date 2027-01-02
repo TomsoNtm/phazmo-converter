@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cardLeft, cardsNeeded, CoverGate, FAST_SCROLL_PX_S, GRID_GAP_X, GRID_SPARE_ROWS, gridSize, hasSeenThumb, isSmallCover, rememberSeenThumb } from "../src/coverGrid.ts";
+import { cardLeft, cardsNeeded, CoverGate, FAST_SCROLL_PX_S, GRID_GAP_X, GRID_SPARE_ROWS, gridSize, hasSeenThumb, isSmallCover, layLines, rememberSeenThumb } from "../src/coverGrid.ts";
 
 test("the cards fill the width and never overlap", () => {
   for (const [width, min] of [[800, 144], [1364, 72], [955, 200], [100, 144], [2200, 100]]) {
@@ -87,4 +87,38 @@ test("the oldest covers are forgotten first", () => {
   rememberSeenThumb("used again");
   rememberSeenThumb("one more");
   assert.deepEqual(["old", "used again", "one more"].map(hasSeenThumb), [false, true, true]);
+});
+
+const SIZES = { columns: 6, row: 200, head: 44, firstHead: 34 };
+/** Groups of these sizes, one after another. */
+const inGroups = (...sizes: number[]) => sizes.flatMap((n, g) => Array<string>(n).fill(`group ${g}`));
+/** Every track of the lines, in their order, without the headings. */
+const tracksIn = ({ lines }: ReturnType<typeof layLines>) => lines.filter((l) => l.group === undefined).flatMap(({ from, to }) => Array.from({ length: to - from }, (_, i) => from + i));
+
+test("every duplicate group has its heading and all its files, for any number of columns", () => {
+  const groups = inGroups(2, 2, 2, 2, 2, 2, 2);
+  for (let columns = 1; columns <= 14; columns++) {
+    const laid = layLines(groups.length, { ...SIZES, columns }, (i) => groups[i]);
+    assert.deepEqual(laid.lines.flatMap((l) => l.group ?? []), [...new Set(groups)], `${columns} columns`);
+    assert.deepEqual(tracksIn(laid), groups.map((_, i) => i), `${columns} columns`);
+  }
+});
+
+test("the groups that stay keep their place when one file is deleted", () => {
+  const lay = (groups: string[]) => layLines(groups.length, SIZES, (i) => groups[i]);
+  const before = lay(inGroups(2, 8, 2, 3));
+  // The last group lost a file, and those above it must not move
+  const after = lay(inGroups(2, 8, 2, 2));
+  assert.deepEqual(after, { lines: [...before.lines.slice(0, -1), { from: 12, to: 14 }], tops: before.tops });
+  // A group that is resolved takes only its own lines away
+  const without = inGroups(2, 8, 2, 3).filter((g) => g !== "group 1");
+  assert.deepEqual(lay(without).lines.flatMap((l) => l.group ?? []), ["group 0", "group 2", "group 3"]);
+});
+
+test("lines without groups are full, and the tops are the sums of the heights", () => {
+  const { lines, tops } = layLines(14, SIZES);
+  assert.deepEqual(lines, [{ from: 0, to: 6 }, { from: 6, to: 12 }, { from: 12, to: 14 }]);
+  assert.deepEqual(tops, [0, 200, 400, 600]);
+  assert.deepEqual(layLines(0, SIZES), { lines: [], tops: [0] });
+  assert.deepEqual(layLines(4, SIZES, (i) => (i < 2 ? "a" : "b")).tops, [0, 34, 234, 278, 478]);
 });

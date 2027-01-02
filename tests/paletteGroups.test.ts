@@ -25,12 +25,31 @@ test("rare commands show up only in a search", () => {
 
 test("a search keeps only the groups with a match", () => {
   assert.deepEqual(shown(["midnight"]), [["Tracks", ["Midnight City — M83"]]]);
-  assert.equal(arrangePalette(commands, ["midnight"]).offersOnline, false);
+  assert.equal(arrangePalette(commands, ["midnight"]).offersOnline, true, "another recording of it may be wanted");
 });
 
 test("words that no song has can be searched online", () => {
   assert.deepEqual(arrangePalette(commands, ["zzz"]), { groups: [], offersOnline: true });
   assert.equal(arrangePalette(commands, ["playlist"]).offersOnline, true, "a command with this word is not a song");
+});
+
+test("the search online is offered unless the words name a command", () => {
+  const all: PaletteCommand[] = [
+    ...commands,
+    { group: "Navigation", label: "Settings", run },
+    { group: "Actions", label: "Toggle Shuffle", run },
+    { group: "Actions", label: "Listening Mode: Full Screen", run },
+    { group: "Navigation", label: "Daft Punk Classics", run },
+    { group: "Recent tracks", label: "Daft Punk — One More Time", run },
+    { group: "Recent tracks", label: "Settle", run },
+  ];
+  const offers = (query: string) => arrangePalette(all, query.split(" ").filter(Boolean)).offersOnline;
+  for (const query of ["daft", "one more time", "settle", "midnight city"]) assert.equal(offers(query), true, query);
+  for (const query of ["settings", "sett", "shuffle", "toggle shuffle", "library", "listening mode", "daft punk classics"]) {
+    assert.equal(offers(query), false, query);
+  }
+  assert.equal(offers("d"), false, "one letter is not a search yet");
+  assert.equal(offers(""), false);
 });
 
 test("no command starts with Go to", () => {

@@ -10,6 +10,10 @@ interface PlaylistsModule {
   addToFolder(id: string, paths: string[]): Promise<void>;
   setOpenPlaylist(id: string | null): void;
   removeFromOpenPlaylist(paths: string[]): Promise<void>;
+  moveInOpenPlaylist(paths: string[], before: string | null): Promise<void>;
+  keepInPlaylists(paths: string[], targetDir: string): Promise<void>;
+  openPlaylist(): { tracks: string[]; collections: string[] } | null;
+  moveTrackInOrder(tracks: string[], fromIndex: number, toIndex: number): string[];
 }
 
 test("an older list from the disk does not take back a new favorite", async () => {
@@ -88,4 +92,49 @@ test("the heart takes a song of an old collection out of Favorites", async () =>
   assert.equal(mod.isFavorite(ALBUM[0]), false);
   assert.equal(mod.isFavorite(ALBUM[1]), true);
   assert.deepEqual(list.tracks, ["C:\\M\\loose.mp3", ALBUM[1]]);
+});
+
+test("a track moves to its new place and the others keep their order", async () => {
+  const { moveTrackInOrder } = await loadModule<PlaylistsModule>("src/playlists.ts", () => null);
+  const tracks = ["a", "b", "c", "d"];
+  assert.deepEqual(moveTrackInOrder(tracks, 0, 2), ["b", "c", "a", "d"]);
+  assert.deepEqual(moveTrackInOrder(tracks, 3, 0), ["d", "a", "b", "c"]);
+  assert.deepEqual(moveTrackInOrder(tracks, 1, 1), tracks);
+  for (const [from, to] of [[-1, 0], [0, 4], [4, 0], [0.5, 1]]) assert.deepEqual(moveTrackInOrder(tracks, from, to), tracks);
+  assert.deepEqual(tracks, ["a", "b", "c", "d"]);
+  assert.notEqual(moveTrackInOrder(tracks, 0, 0), tracks);
+});
+
+test("a new order is shown at once, saved, and taken back when it cannot be saved", async () => {
+  const list = { id: "p", name: "Mix", tracks: ["C:\\a", "C:\\b", "C:\\gone", "C:\\c", "C:\\d"], collections: [], updatedMs: 0 };
+  const shown: string[] = [];
+  let isBroken = false;
+  const mod = await loadModule<PlaylistsModule>("src/playlists.ts", (command, { tracks }) => {
+    if (command === "reorder_local_playlist") {
+      if (isBroken) throw "disk";
+      list.tracks = tracks as string[];
+    }
+    return command === "list_local_playlists" ? [structuredClone(list)] : structuredClone(list);
+  });
+  const names = () => mod.openPlaylist()!.tracks.map((t) => t.slice(3)).join(" ");
+  mod.bindPlaylists({ showToast() {}, onReorder: () => { shown.push(names()); } });
+  await mod.loadPlaylists();
+  mod.setOpenPlaylist("p");
+  await mod.moveInOpenPlaylist(["C:\\d"], "c:\\B");
+  assert.deepEqual(shown, ["a d b gone c", "a d b gone c"]);
+  await mod.moveInOpenPlaylist(["C:\\a", "C:\\b"], null);
+  assert.equal(names(), "d gone c a b");
+  assert.deepEqual(list.tracks.map((t) => t.slice(3)).join(" "), names());
+  isBroken = true;
+  await mod.moveInOpenPlaylist(["C:\\b"], "C:\\d");
+  assert.deepEqual(shown.slice(-2), ["b d gone c a", "d gone c a b"]);
+});
+
+test("a track that leaves the folder of an old collection stays in the playlist", async () => {
+  const { mod, list } = await withOldPlaylist(ALBUM);
+  await mod.keepInPlaylists(ALBUM, "C:\\M\\Album\\CD 1");
+  await mod.keepInPlaylists(["C:\\M\\other.mp3"], "C:\\M\\Hardbass");
+  assert.deepEqual(list.collections, ["C:\\M\\Album"], "nothing leaves the folder");
+  await mod.keepInPlaylists([ALBUM[0]], "C:\\M\\Hardbass");
+  assert.deepEqual([list.tracks, list.collections], [["C:\\M\\loose.mp3", ...ALBUM], []]);
 });

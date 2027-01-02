@@ -47,7 +47,10 @@ pub struct UsbCopyEstimate {
     pub needed_bytes: u64,
     /// Missing when the drive does not tell
     pub free_bytes: Option<u64>,
+    /// Always false when the folder does not exist
     pub fits: bool,
+    /// False when the folder is gone, for example because the drive was pulled out
+    pub dest_exists: bool,
     pub files: usize,
     pub opus_files: usize,
     pub missing_files: usize,
@@ -109,15 +112,19 @@ fn size_on_drive(track: &LibraryTrack, opus_to: OpusTo) -> Option<u64> {
 fn estimate(req: &UsbCopyRequest) -> UsbCopyEstimate {
     let sizes: Vec<_> = req.tracks.iter().map(|t| size_on_drive(t, req.opus_to)).collect();
     let needed_bytes = sizes.iter().flatten().sum::<u64>() + 1024 * 1024;
-    let free_bytes = free_space(Path::new(&req.dest_dir));
+    let dest = Path::new(req.dest_dir.trim());
+    let dest_exists = dest.is_dir();
+    // Without the folder this would be the space of some other folder above it
+    let free_bytes = dest_exists.then(|| free_space(dest)).flatten();
     UsbCopyEstimate {
         needed_bytes,
         free_bytes,
-        fits: free_bytes.is_none_or(|free| free >= needed_bytes),
+        fits: dest_exists && free_bytes.is_none_or(|free| free >= needed_bytes),
+        dest_exists,
         files: sizes.iter().flatten().count(),
         opus_files: req.tracks.iter().filter(|t| is_opus(t)).count(),
         missing_files: sizes.iter().filter(|s| s.is_none()).count(),
-        file_system: file_system(Path::new(&req.dest_dir)),
+        file_system: if dest_exists { file_system(dest) } else { None },
     }
 }
 
@@ -234,15 +241,14 @@ async fn run(
         return Err("No tracks to copy.".into());
     }
     let dest = PathBuf::from(req.dest_dir.trim());
-    let (req, plan) = blocking({
-        let dest = dest.clone();
-        move || {
-            let plan = dest.is_dir().then(|| estimate(&req));
-            (req, plan)
-        }
+    let (req, plan) = blocking(move || {
+        let plan = estimate(&req);
+        (req, plan)
     })
     .await?;
-    let plan = plan.ok_or("The chosen folder does not exist.")?;
+    if !plan.dest_exists {
+        return Err("The chosen folder does not exist.".into());
+    }
     if !plan.fits {
         let mb = |b: u64| b.div_ceil(1024 * 1024);
         let free = plan.free_bytes.unwrap_or(0);
@@ -477,6 +483,22 @@ mod tests {
         req.tracks[0].duration_sec = 1 << 40;
         let plan = estimate(&req);
         assert!(!plan.fits && plan.opus_files == 1 && plan.missing_files == 0);
+    }
+
+    #[test]
+    fn nothing_fits_in_a_folder_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("a.mp3");
+        std::fs::write(&song, b"abc").unwrap();
+        let plan = estimate(&request(dir.path(), &[&song], OpusTo::Keep));
+        assert!(plan.dest_exists && plan.fits);
+        assert_eq!(serde_json::to_value(&plan).unwrap()["destExists"], true);
+        // A file is not a folder either
+        for gone in [dir.path().join("gone"), song.clone(), PathBuf::new()] {
+            let plan = estimate(&request(&gone, &[&song], OpusTo::Keep));
+            assert!(!plan.dest_exists && !plan.fits && plan.files == 1, "{plan:?}");
+            assert_eq!((plan.free_bytes, plan.file_system), (None, None));
+        }
     }
 
     #[tokio::test]

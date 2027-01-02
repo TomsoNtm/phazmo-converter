@@ -45,7 +45,10 @@ body.lib-moving-collections #side-collections .side-item { opacity: 1; }
 .side-root { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 11px; color: var(--fg); }
 .side-stats { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 10px; line-height: 1.5; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* Only the pictures are left; the name of the open place stands in its head */
-.side-collapsed :is(.side-name, .side-count, .side-hint, .side-foot, .side-title) { display: none; }
+.side-collapsed :is(.side-name, .side-count, .side-hint, .side-title, .side-root, .side-stats, #btn-lib-folder > span) { display: none; }
+.side-collapsed .side-foot { align-items: center; padding: 8px 0; }
+.lib-sidebar:not(.side-collapsed *) .side-root-icon { display: none; }
+.side-collapsed #btn-lib-folder { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 28px; }
 .side-collapsed .side-top { justify-content: center; padding: 12px 0 6px; }
 .side-collapsed .side-head { justify-content: center; margin: 8px 0 2px; border-top: 1px solid var(--border); padding-top: 6px; height: auto; min-height: 7px; }
 .side-collapsed .side-item { justify-content: center; padding: 0; anchor-name: --side-item; anchor-scope: --side-item; }
@@ -132,7 +135,12 @@ body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: 
 }
 .lib-toolbar { display: flex; align-items: center; gap: 8px; height: 48px; }
 /* The search gives its width to the chips */
-#lib-search { flex: 0 1000 260px; min-width: 96px; width: auto; height: 30px; }
+.lib-search-wrap { position: relative; flex: 0 1000 260px; min-width: 96px; }
+#lib-search { width: 100%; height: 30px; }
+#lib-search:not(:placeholder-shown) { padding-right: 30px; }
+#btn-lib-search-clear { position: absolute; right: 3px; top: 3px; }
+#btn-lib-search-clear.hidden { display: none; }
+.tool-btn.sort-dir-btn { margin-left: 4px; padding: 0 8px; }
 .tool-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; flex-shrink: 0; border-radius: 8px;
   border: 1px solid var(--border); background: var(--recessed); color: var(--fg); font-size: 12px; font-weight: 600; cursor: pointer;
@@ -168,9 +176,9 @@ body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: 
 @container stage (max-width: 520px) {
   .lib-sort-group .dm-select-btn { min-width: 84px; }
   .lib-toolbar { gap: 5px; }
-  #lib-search { min-width: 72px; }
+  .lib-search-wrap { min-width: 72px; }
   .tool-btn { padding: 0 8px; }
-  .tool-btn svg { display: none; }
+  .tool-btn:not(.sort-dir-btn) svg { display: none; }
   .lib-views button { width: 22px; }
 }
 
@@ -203,6 +211,30 @@ body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: 
 .lib-item-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lib-list-full:not(.is-grid) .lib-item-sub { font-family: inherit; font-size: 11.5px; }
 .lib-list-full:not(.is-grid) .lib-art-wrap :is(.lib-art, .lib-art-placeholder) { border: none; }
+
+/* The collection that a track of a playlist comes from */
+.track-col-tag {
+  display: inline-block; max-width: 160px; margin-left: 6px; padding: 0 5px; border-radius: 4px; vertical-align: top;
+  background: rgba(255, 255, 255, 0.06); color: var(--muted); font-size: 10px; font-weight: 600; line-height: 13px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+button.track-col-tag { border: none; font-family: inherit; cursor: pointer; }
+button.track-col-tag:hover { background: rgba(255, 255, 255, 0.13); color: var(--fg-bright); }
+/* In DUPS every track is a duplicate, so the tag names the format */
+.lib-format-tag { background: rgba(255, 255, 255, 0.08); color: var(--fg); }
+
+/* A row or a card on its way to another place in a playlist, and the line where it would land */
+.lib-item.is-reordering { opacity: 0.4; }
+.lib-item:is(.is-reorder-above, .is-reorder-below)::before {
+  content: ""; position: absolute; z-index: 5; left: 4px; right: 4px; height: 2px; border-radius: 1px; background: var(--primary); pointer-events: none;
+}
+.lib-item.is-reorder-above::before { top: -1px; }
+.lib-item.is-reorder-below::before { bottom: -1px; }
+/* Cards stand side by side, so there the line is upright */
+.is-grid .lib-item:is(.is-reorder-above, .is-reorder-below)::before { top: 0; bottom: 0; width: 2px; height: auto; }
+.is-grid .lib-item.is-reorder-above::before { left: -5px; right: auto; }
+.is-grid .lib-item.is-reorder-below::before { left: auto; right: -5px; }
 
 /* The number gives its place to the checkbox */
 .lib-lead { position: relative; display: flex; align-items: center; justify-content: center; height: 100%; }
@@ -258,6 +290,24 @@ body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: 
 :is(.lib-row-actions, .export-actions) [data-tip]:hover::after, body.keyboard-nav :is(.lib-row-actions, .export-actions) [data-tip]:focus-visible::after { opacity: 1; transform: translate(-50%, 0); transition-delay: 0.1s; }
 :is(.lib-row-actions, .export-actions) [data-tip]:last-child:hover::after, body.keyboard-nav :is(.lib-row-actions, .export-actions) [data-tip]:last-child:focus-visible::after { transform: none; }
 
+/* Names of the icons in the frame of the window, the sidebar, the player and Listening Mode. Fixed, so no box cuts them off,
+   and kept inside of the window by `anchor-center` */
+:is(.header-right, .docked-player, .listening, .lib-sidebar) button[data-tip]:is(:hover, :focus-visible), :is(.sort-dir-btn, #btn-lib-folder):is(:hover, :focus-visible) { anchor-name: --tip; }
+:is(.header-right, .docked-player, .listening, .lib-sidebar) button[data-tip]:not(.side-item)::after, .sort-dir-btn[data-tip]::after {
+  content: attr(data-tip); position: fixed; position-anchor: --tip; top: calc(anchor(bottom) + 6px); justify-self: anchor-center; z-index: 50;
+  height: 20px; margin: 0 6px; padding: 0 7px; border-radius: 5px; background: #0c0c0f; border: 1px solid var(--border-hi);
+  color: var(--fg-bright); font-family: inherit; font-size: 10.5px; font-weight: 600; line-height: 18px; letter-spacing: normal; white-space: nowrap;
+  visibility: hidden; opacity: 0; pointer-events: none; transition: opacity 0.1s;
+}
+:is(.docked-player, .ls-bottom, .side-foot) button[data-tip]:not(.side-item)::after { top: auto; bottom: calc(anchor(top) + 6px); }
+:is(.header-right, .docked-player, .listening, .lib-sidebar) button[data-tip]:not(.side-item):hover::after, .sort-dir-btn[data-tip]:hover::after,
+body.keyboard-nav :is(.header-right, .docked-player, .listening, .lib-sidebar) button[data-tip]:not(.side-item):focus-visible::after, body.keyboard-nav .sort-dir-btn[data-tip]:focus-visible::after {
+  visibility: visible; opacity: 1; transition-delay: 0.25s;
+}
+/* Over the page below it while a name is open */
+.studio-header:hover { z-index: 2; }
+.docked-player:hover { z-index: 41; } /* and over Up Next */
+
 /* Compact: 38 px */
 .is-compact.lib-list-full:not(.is-grid) .lib-item { height: 38px; }
 .is-compact .lib-art-wrap { width: 28px; height: 28px; margin-left: 5px; border-radius: 5px; }
@@ -275,6 +325,8 @@ body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: 
 .is-table .lib-item-title { font-size: 12.5px; }
 .is-table .lib-item .lib-item-sub { flex-shrink: 0; font-size: 10.5px; }
 .is-table .lib-item-sub > :not(.lib-mix-note) { display: none; }
+.is-table .lib-item-sub > .track-col-tag { display: inline-block; margin-left: 0; }
+.is-table.is-dups .lib-item-sub > .lib-sub-rest { display: inline; }
 .is-table .lib-cell-artist { display: block; min-width: 0; font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .is-table .lib-musical-tags :is(.musical-pill, .bpm-badge) { height: 18px; }
 .is-table .lib-row-actions .lib-action-btn { height: 24px; }
@@ -297,6 +349,7 @@ body.keyboard-nav .side-collapsed .side-item:focus-visible::after { visibility: 
 .lib-table-head button { cursor: pointer; }
 .lib-table-head button:hover { color: var(--fg-bright); }
 .lib-table-head button.active { color: var(--primary); }
+.lib-table-head button:disabled { color: var(--muted); cursor: default; }
 
 /* Narrow list, for example beside the lyrics: BPM and key go */
 @container stage (max-width: 580px) {
@@ -399,11 +452,15 @@ body.keyboard-nav .color-well:focus-within { outline: 2px solid var(--primary); 
   display: flex; flex-direction: column; background: #141317; border-left: 1px solid var(--border-hi); box-shadow: -14px 0 36px rgba(0, 0, 0, 0.5);
   transition: transform 180ms var(--ease), display 180ms allow-discrete;
 }
-/* Over the listening mode, between its two rows of controls */
-.app-shell:has(.listening:not(.hidden)) .up-next { top: anchor(--ls-top bottom); bottom: anchor(--ls-bottom top); z-index: 61; }
-/* There the cover gives the colors, and its blurred picture shows through */
-.up-next.is-listening { --primary: var(--ls-accent); background: rgba(13, 12, 16, 0.88); backdrop-filter: blur(40px); }
+/* Over the listening mode, between its two rows of controls, and clear of the seek bar */
+.app-shell:has(.listening:not(.hidden)) .up-next { top: calc(anchor(--ls-top bottom) + 4px); bottom: calc(anchor(--ls-bottom top) + 12px); right: 12px; z-index: 61; }
+/* There the cover gives the colors, and its blurred picture shows through. A frame of its own, or it sinks into the dark backdrop */
+.up-next.is-listening {
+  --primary: var(--ls-accent); background: rgba(13, 12, 16, 0.88); backdrop-filter: blur(40px); overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 14px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.65), 0 2px 12px rgba(0, 0, 0, 0.45);
+}
 .up-next.is-listening .un-item.is-now { background: color-mix(in srgb, var(--primary) 13%, transparent); }
+.up-next.is-drop { outline: 1.5px solid var(--primary); outline-offset: -1.5px; }
 .up-next.hidden { transform: translateX(105%); pointer-events: none; transition-duration: 120ms; transition-timing-function: ease-in; }
 @starting-style { .up-next { transform: translateX(105%); } }
 .un-top { display: flex; align-items: center; justify-content: space-between; padding: 13px 14px 10px 16px; border-bottom: 1px solid var(--border); }
@@ -426,7 +483,7 @@ button.un-pick { cursor: pointer; }
 .un-buttons { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); display: flex; opacity: 0; pointer-events: none; }
 .un-item:is(:hover, :focus-within) .un-buttons { opacity: 1; pointer-events: auto; }
 #up-next-added .un-item:is(:hover, :focus-within) .un-names { padding-right: 46px; }
-#up-next-added .un-item:is(:hover, :focus-within) .un-time { visibility: hidden; }
+.un-item:is(:hover, :focus-within):has(.un-buttons) .un-time { visibility: hidden; }
 .un-btn { width: 25px; height: 25px; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
 .un-btn:hover { color: var(--fg-bright); background: rgba(255, 255, 255, 0.09); }
 .un-btn:disabled { opacity: 0.25; pointer-events: none; }

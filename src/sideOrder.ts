@@ -63,6 +63,12 @@ export function saveCollectionOrder(root: string, paths: string[]) {
   save(COLLECTIONS_KEY, [...paths.map(dirKey), ...load(COLLECTIONS_KEY).filter((key) => !isHere(key))]);
 }
 
+/** A renamed collection keeps its place. */
+export function renameCollectionPlace(from: string, to: string) {
+  const saved = load(COLLECTIONS_KEY);
+  if (saved.includes(dirKey(from))) save(COLLECTIONS_KEY, saved.map((key) => (key === dirKey(from) ? dirKey(to) : key)));
+}
+
 /** Forgets deleted collections, so one downloaded again is new. An empty list may be a disk that did not answer. */
 export function pruneCollectionOrder(root: string, paths: string[]) {
   const saved = load(COLLECTIONS_KEY);

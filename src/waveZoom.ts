@@ -10,6 +10,8 @@ export const ZOOM_TRACK_PX = 9;
 export const WHOLE_WAVE_BINS = 12000;
 
 const FRAME_MS = 1000 / 60;
+/** The playhead stands near the left edge of a new page. */
+const PAGE_LEAD = 0.45;
 /** After a longer break, like a hidden window, the animation goes on from where it was. */
 const MAX_STEP_MS = 100;
 
@@ -29,6 +31,28 @@ export function createWaveZoom({ wrap, badge, track, thumb }: ZoomParts, host: Z
   const view = () => waveView(host.total(), zoom, center);
   const isZoomed = () => zoom > 1.05;
   const stop = () => { if (frame !== null) cancelAnimationFrame(frame); frame = null; };
+  /** Off after the view was moved by hand, until the next Play. */
+  let isFollowing = false;
+  let wasInView = false;
+
+  /** Call at Play: the view goes along with the playhead. */
+  function startFollowing() {
+    isFollowing = wasInView = true;
+  }
+
+  /** Call for every frame of the playback: turns the page when the playhead leaves a zoomed view. */
+  function follow(sec: number) {
+    if (!isFollowing || !isZoomed()) return;
+    const { start, end } = view();
+    const isInView = sec >= start && sec <= end;
+    // Zooming in on another place is no reason to go back
+    if (isInView || !wasInView || frame !== null) {
+      wasInView = isInView;
+      return;
+    }
+    center = targetCenter = clampCenter(sec + (end - start) * PAGE_LEAD, zoom, host.total());
+    host.redraw();
+  }
 
   function animateTo(newZoom: number, newCenter: number) {
     const total = host.total();
@@ -85,6 +109,7 @@ export function createWaveZoom({ wrap, badge, track, thumb }: ZoomParts, host: Z
     const delta = e.deltaY || e.deltaX;
     if (delta === 0) return;
     if (e.shiftKey && isZoomed()) {
+      isFollowing = false;
       animateTo(targetZoom, targetCenter + Math.sign(delta) * (total / targetZoom) * 0.18);
       return;
     }
@@ -102,6 +127,7 @@ export function createWaveZoom({ wrap, badge, track, thumb }: ZoomParts, host: Z
     e.stopPropagation();
     track.setPointerCapture(e.pointerId);
     track.classList.add("is-panning");
+    isFollowing = false;
     host.onPanStart?.();
     if (frame !== null) {
       stop();
@@ -128,7 +154,7 @@ export function createWaveZoom({ wrap, badge, track, thumb }: ZoomParts, host: Z
     track.addEventListener("pointercancel", finish, drag);
   });
 
-  return { view, isZoomed, level: () => zoom, animateTo, reset, syncParts };
+  return { view, isZoomed, animateTo, reset, syncParts, startFollowing, follow };
 }
 
 /** The view has to rest this long before its finer picture is loaded. */

@@ -203,11 +203,12 @@ fn format_name(parts: &[Part], tags: &TagEdit) -> Option<String> {
     any.then(|| sanitize_filename(out.trim().trim_matches('-').trim()))
 }
 
+/// Words about the upload go. Those that tell versions of a song apart (Explicit, Clean Version, Original Mix) stay.
 pub fn clean_music_title(raw: &str) -> String {
     static JUNK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = JUNK_RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|music\s+video|lyric\s+video|lyrics|visualizer|full\s+audio|audio|video|hd|hq|4k|8k|1080p|explicit|clean\s+version|original\s+mix)\s*[\)\]]"
+            r"(?i)\s*[\(\[]\s*(official\s+(music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|music\s+video|lyric\s+video|lyrics|visualizer|full\s+audio|audio|video|hd|hq|4k|8k|1080p)\s*[\)\]]"
         ).unwrap()
     });
     let mut s = re.replace_all(raw, "").to_string();
@@ -563,6 +564,17 @@ mod tests {
         assert!(!odd.is_empty() && !odd.contains(['/', '\\', ':', '?']), "{odd}");
         assert_eq!(format_name(&parse_template("{track} {title}").unwrap(), &tags("Song", "", "", 0, 0)).unwrap(), "Song");
         assert_eq!(format_name(&parse_template("{album}").unwrap(), &TagEdit::default()), None);
+    }
+
+    #[test]
+    fn clean_titles_keep_the_version_of_a_song() {
+        for kept in ["Stronger (Explicit)", "Stronger (Clean Version)", "Your Mind (Original Mix)", "Song [Extended Mix]"] {
+            assert_eq!(clean_music_title(kept), kept);
+        }
+        for junk in ["(Official Music Video)", "[Official Audio]", "(Lyrics)", "[HD]", "(4K)", "(Visualizer)"] {
+            assert_eq!(clean_music_title(&format!("Stronger {junk}")), "Stronger", "{junk}");
+        }
+        assert_eq!(clean_music_title("Stronger (Explicit) (Official Music Video)"), "Stronger (Explicit)");
     }
 
     #[test]

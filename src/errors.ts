@@ -52,6 +52,14 @@ export function friendlyError(error: unknown, online = navigator.onLine !== fals
   return { text: stripped.length > 135 ? `${stripped.slice(0, 132)}…` : stripped || "Download error", isAgeGate: false };
 }
 
+const FOLDER_GONE = /os error [23]\b|cannot find the (?:path|file) specified|no such file or directory/i;
+
+/** For work on a folder: there a missing path is the folder or its drive, not "the source file". */
+export function friendlyFolderError(error: unknown): FriendlyError {
+  if (FOLDER_GONE.test(String(error))) return { text: "Folder not found or drive disconnected", isAgeGate: false };
+  return friendlyError(error);
+}
+
 export interface ResultCounts {
   updated: number;
   skipped?: number;

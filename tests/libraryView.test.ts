@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { duplicateGroups, folderColumns, hasSameItems, isAscending, keepSameTracks, lowerQualityDuplicates, matchesQuery, mixNoteFor, nextSort, tracksWithText, visibleTracks, type LibraryView } from "../src/libraryView.ts";
+import { duplicateGroups, folderColumns, hasSameItems, isAscending, keepSameTracks, lowerQualityDuplicates, matchesQuery, mixNoteFor, nextSort, trackCollectionName, tracksWithText, visibleTracks, type LibraryView } from "../src/libraryView.ts";
 import type { LibraryTrack } from "../src/types.ts";
 
 let made = 0;
@@ -159,4 +159,16 @@ test("a second click on a column turns it around, another column starts its own 
   assert.deepEqual(nextSort(second, "name"), first);
   assert.deepEqual(nextSort(second, "size"), { sort: "size", isReversed: false });
   assert.deepEqual([isAscending("name", false), isAscending("name", true), isAscending("size", false), isAscending("size", true)], [true, false, false, true]);
+});
+
+test("the collection of a track is the folder right below the root", () => {
+  assert.equal(trackCollectionName("C:\\Music\\Techno\\a.mp3", "C:\\Music"), "Techno");
+  assert.equal(trackCollectionName("C:\\Music\\Techno\\2024\\a.mp3", "C:\\Music\\"), "Techno");
+  assert.equal(trackCollectionName("c:/music/Łona Live/a.mp3", "C:\\Music"), "Łona Live");
+  assert.equal(trackCollectionName("D:\\Sets\\a.mp3", "D:\\"), "Sets");
+  assert.equal(trackCollectionName("\\\\nas\\share\\Rap\\a.mp3", "\\\\nas\\share"), "Rap");
+  assert.equal(trackCollectionName("C:\\Music\\a.mp3", "C:\\Music"), null);
+  assert.equal(trackCollectionName("C:\\Music 2\\Techno\\a.mp3", "C:\\Music"), null);
+  assert.equal(trackCollectionName("D:\\Other\\a.mp3", "C:\\Music"), null);
+  assert.equal(trackCollectionName("C:\\Music\\Techno\\a.mp3", ""), null);
 });

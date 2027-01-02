@@ -82,6 +82,8 @@ export interface WatchedPlaylist {
   format: AudioFormat;
   quality: AudioQuality;
   lastSyncedMs: number;
+  /** Folder for new songs when it is not named after the playlist */
+  folderName?: string | null;
 }
 
 export interface AppConfig {
@@ -118,7 +120,8 @@ export interface AppConfig {
   analyzeAfterDownload?: boolean;
   watchedPlaylists?: WatchedPlaylist[];
   syncOnStart?: boolean;
-  playlistFile?: boolean;
+  /** Keep an .m3u8 in the source order inside each playlist folder. */
+  writePlaylistM3u8: boolean;
   rememberMatches?: boolean;
   pasteTracklist?: boolean;
 }

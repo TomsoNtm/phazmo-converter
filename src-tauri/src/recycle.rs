@@ -18,7 +18,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     recycle(path).map(|_| ())
 }
 
-/// Move a file to the bin and tell where Windows keeps it there (`$Recycle.Bin\...\$R....mp3`).
+/// Move a file or a folder to the bin and tell where Windows keeps it there (`$Recycle.Bin\...\$R....mp3`).
 #[cfg(target_os = "windows")]
 pub fn recycle(path: &Path) -> Result<Option<PathBuf>, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,7 +108,7 @@ pub fn recycle(path: &Path) -> Result<Option<PathBuf>, String> {
         return Err("Could not move to Recycle Bin: the file is in use.".into());
     }
     let place = in_bin.lock().unwrap_or_else(|e| e.into_inner()).take();
-    Ok(place.filter(|p| p.is_file()))
+    Ok(place.filter(|p| p.exists()))
 }
 
 /// Take a file out of the bin. It lies there under another name on the same drive, so this is a

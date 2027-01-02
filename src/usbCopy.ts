@@ -17,6 +17,8 @@ interface UsbEstimate {
   missingFiles: number;
   /** For example "FAT32"; null when Windows does not tell */
   fileSystem: string | null;
+  /** False when the folder is gone, for example with its drive */
+  destExists?: boolean;
 }
 
 interface UsbProgress {
@@ -36,6 +38,7 @@ interface UsbReport {
   failed: number;
   cancelled: boolean;
   firstError: string | null;
+  errors?: { path: string; error: string }[];
 }
 
 interface UsbHost {
@@ -48,6 +51,8 @@ interface UsbHost {
 let host: UsbHost;
 
 const DEST_KEY = "phazmo_usb_dest";
+/** How often a drive that is not there is looked for again. */
+const DRIVE_CHECK_MS = 2000;
 
 const modal = $<HTMLDivElement>("usb-modal");
 const sub = $<HTMLDivElement>("usb-sub");
@@ -66,9 +71,17 @@ const progressFill = $<HTMLDivElement>("usb-progress-fill");
 const btnCancel = $<HTMLButtonElement>("btn-usb-cancel");
 const btnCopy = $<HTMLButtonElement>("btn-usb-copy");
 
+/** What the last copy could not bring over; shown until the window is opened for something new. */
+const failures = document.createElement("div");
+failures.className = "usb-failed hidden";
+Object.assign(failures.style, { maxHeight: "9rem", overflowY: "auto" });
+
 let tracks: LibraryTrack[] = [];
 let copying = false;
 let estimateSeq = 0;
+let driveTimer: number | undefined;
+/** The window stays open with the failed files, and COPY copies just those. */
+let isRetry = false;
 
 const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
 const isOpus = (t: LibraryTrack) => /^(opus|ogg)$/i.test(t.ext);
@@ -91,12 +104,15 @@ function syncCopying() {
   form.classList.toggle("hidden", copying);
   progress.classList.toggle("hidden", !copying);
   btnCopy.classList.toggle("hidden", copying);
+  failures.classList.toggle("hidden", copying || !isRetry);
+  btnCopy.textContent = isRetry ? "Retry failed" : "COPY";
   btnCancel.disabled = false;
-  btnCancel.textContent = copying ? "Stop" : "Cancel";
+  btnCancel.textContent = copying ? "Stop" : isRetry ? "Close" : "Cancel";
 }
 
 async function updateSpace() {
   const seq = ++estimateSeq;
+  window.clearTimeout(driveTimer);
   space.classList.remove("is-error");
   fsNote.classList.add("hidden");
   btnCopy.disabled = true;
@@ -107,6 +123,13 @@ async function updateSpace() {
   try {
     const est = await invoke<UsbEstimate>("estimate_usb_copy", { request: request() });
     if (seq !== estimateSeq) return;
+    if (est.destExists === false) {
+      space.textContent = "Drive not connected. Choose a folder";
+      space.classList.add("is-error");
+      // It comes back by itself when the drive is plugged in
+      driveTimer = window.setTimeout(() => { if (isUsbCopyOpen() && !copying) updateSpace(); }, DRIVE_CHECK_MS);
+      return;
+    }
     const parts = [`Needs ${formatBytes(est.neededBytes)}`];
     if (est.freeBytes !== null) parts.push(`${formatBytes(est.freeBytes)} free`);
     if (!est.fits) parts.push("not enough space");
@@ -127,6 +150,7 @@ async function updateSpace() {
 /** `set` is a ready order of tracks; without it the tracks come from the Library list. */
 export function openUsbCopy(set?: LibraryTrack[]) {
   if (!copying) {
+    isRetry = false;
     tracks = set ?? host.targets();
     if (tracks.length === 0) return;
     sub.textContent = set ? `${files(set.length)}, in the order of the set` : `${host.scopeLabel(tracks.length)}, in the order on screen`;
@@ -142,25 +166,66 @@ export function openUsbCopy(set?: LibraryTrack[]) {
   showUsbCopy();
 }
 
+/** The files that did not get to the drive. A drive that was removed also leaves out all after the failed one. */
+function notCopied(report: UsbReport): LibraryTrack[] {
+  const errors = report.errors ?? [];
+  const failed = new Set(errors.map((e) => e.path));
+  const stoppedAt = errors.length < report.failed && errors.length > 0 ? tracks.findIndex((t) => t.path === errors[errors.length - 1].path) : -1;
+  return tracks.filter((t, i) => failed.has(t.path) || (stoppedAt >= 0 && i > stoppedAt));
+}
+
+function showFailures(report: UsbReport, left: LibraryTrack[]) {
+  const line = (cls: string, ...texts: string[]) => {
+    const row = document.createElement("div");
+    row.className = cls;
+    row.append(...texts.map((text) => {
+      const cell = document.createElement("span");
+      cell.textContent = text;
+      return cell;
+    }));
+    return row;
+  };
+  const errorOf = new Map((report.errors ?? []).map((e) => [e.path, e.error]));
+  const rows = left.map((t) => {
+    const error = errorOf.get(t.path) ?? report.firstError ?? "Not copied";
+    const row = line("usb-failed-row queue-item-sub", t.filename, ` · ${friendlyError(error).text}`);
+    setDetails(row, `${t.path}\n${error}`);
+    return row;
+  });
+  failures.replaceChildren(line("usb-failed-head mono-label", `${files(left.length)} not copied. Retry puts ${left.length === 1 ? "it" : "them"} in a new folder`), ...rows);
+}
+
 async function copy() {
   if (copying || btnCopy.disabled) return;
   copying = true;
+  const wasRetry = isRetry;
+  isRetry = false;
   progressText.textContent = "Starting…";
   progressFill.style.width = "0%";
   syncCopying();
   try {
     const report = await invoke<UsbReport>("copy_to_usb", { request: request() });
     const verb = report.cancelled ? "Stopped · Copied" : "Copied";
+    const left = report.failed > 0 ? notCopied(report) : [];
+    if (left.length > 0) {
+      showFailures(report, left);
+      tracks = left;
+      isRetry = true;
+      sub.textContent = `${files(left.length)} to try again`;
+    }
+    const explorer = { actionLabel: "Open in Explorer", onAction: () => { invoke("open_folder", { path: report.folder }).catch((err) => host.showToast(friendlyError(err).text, { type: "error" })); } };
+    // A window that was closed meanwhile is the only way to the list of failed files
+    const show = { actionLabel: "Show", onAction: showUsbCopy };
     host.showToast(resultText(verb, { updated: report.copied, failed: report.failed, firstError: report.firstError }), {
       type: report.failed > 0 || report.cancelled ? "warn" : "ok",
       key: "usb",
       durationMs: 10_000,
-      ...(report.copied > 0
-        ? { actionLabel: "Open in Explorer", onAction: () => { invoke("open_folder", { path: report.folder }).catch((err) => host.showToast(friendlyError(err).text, { type: "error" })); } }
-        : {}),
+      ...(isRetry && !isUsbCopyOpen() ? show : report.copied > 0 ? explorer : {}),
     });
-    modal.classList.add("hidden");
+    if (!isRetry) modal.classList.add("hidden");
   } catch (err) {
+    // The list of what is still missing stays
+    isRetry = wasRetry;
     host.showToast(`Copy to USB failed: ${friendlyError(err).text}`, { type: "error", key: "usb" });
   } finally {
     copying = false;
@@ -171,6 +236,7 @@ async function copy() {
 
 export async function bindUsbCopy(usbHost: UsbHost) {
   host = usbHost;
+  progress.after(failures);
   $<HTMLButtonElement>("btn-bulk-usb").addEventListener("click", () => openUsbCopy());
   $<HTMLButtonElement>("btn-usb-close").addEventListener("click", closeUsbCopy);
   modal.addEventListener("click", (e) => { if (e.target === modal) closeUsbCopy(); });

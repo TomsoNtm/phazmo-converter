@@ -46,6 +46,24 @@ export function edgeAt(which: "start" | "end", sec: number, start: number, end: 
   return { start: sec < start + MIN_CLIP_SEC ? 0 : start, end: sec >= total - PLAY_AGAIN_SEC ? total : sec };
 }
 
+/** How far before a new end the playhead is put, so that a playing deck runs into it. */
+const BEFORE_END_SEC = 0.01;
+
+/**
+ * `edgeAt` with the playhead, for the deck and the trim window. `cursor` is where the playhead has to go so that it does not
+ * stay outside of the edge that was moved; null when it can stay where it is. The whole result is null where no clip would be left.
+ */
+export function applyTrimEdge(
+  range: { start: number; end: number }, which: "start" | "end", sec: number, duration: number, currentCursor: number,
+): { start: number; end: number; cursor: number | null } | null {
+  const next = edgeAt(which, sec, range.start, range.end, duration);
+  if (!next) return null;
+  let cursor: number | null = null;
+  if (which === "start" && currentCursor < next.start) cursor = next.start;
+  else if (which === "end" && currentCursor > next.end) cursor = Math.max(next.start, next.end - BEFORE_END_SEC);
+  return { ...next, cursor };
+}
+
 /** Playback stops where it runs into the end of the selection, but not when the user has put it behind that end. */
 export function createEndWatch() {
   let isBehind = false;
